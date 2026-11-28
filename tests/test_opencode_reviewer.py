@@ -311,7 +311,7 @@ class GateTests(GateBase):
                 self.write(reviewer=config)
                 answer = self.shell("python build.py")
                 self.assertEqual(answer["decision"], "deny")
-                self.assertIn("CLI Subagents review: denied", answer["reason"])
+                self.assertIn("Review: denied", answer["reason"])
                 self.assertIn(text, answer["reason"])
 
     def counted(self, name, response=ALLOW, kind="agy", **env):
@@ -450,7 +450,7 @@ class GateTests(GateBase):
             with self.subTest(tool=tool, args=args):
                 answer = self.review(tool, args)
                 self.assertEqual(answer["decision"], "deny")
-                self.assertIn("CLI Subagents review", answer["reason"])
+                self.assertRegex(answer["reason"], r"^(CLI Subagents review|Review): ")
         self.write(access="read")
         self.assertIn("read-only jobs", self.shell("python build.py")["reason"])
         self.assertEqual(self.calls(), 0)

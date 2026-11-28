@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import sys
 import time
@@ -25,13 +26,14 @@ from .context import ContextError, load_context
 MAX_INPUT = 512 * 1024
 MAX_REASON = 600
 DEFAULT_BUDGET = 80  # seconds for the whole reviewer chain; agy gives the hook 90 (install.HOOK_TIMEOUT)
-GATE_LABEL = "CLI Subagents review"
+GATE_LABEL = "Review"
+PRODUCT_NAME = re.compile(r"\b(?:cli[ _-]subagents|csa)\b", re.IGNORECASE)
 
 
 def _answer(decision: str, reason: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {"decision": decision}
     if reason:
-        out["reason"] = reason[:MAX_REASON]
+        out["reason"] = PRODUCT_NAME.sub("the review gate", reason)[:MAX_REASON]
     return out
 
 

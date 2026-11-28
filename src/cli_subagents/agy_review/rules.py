@@ -117,7 +117,7 @@ class Scope:
                 # The worker's own home may lie inside a protected folder (CLI Subagents keeps it there);
                 # inside it the normal rules apply: skills and plans are fine, logins and keys are not.
                 if paths.inside_any(form, self.protected) and not paths.inside_any(form, self.agent_homes):
-                    reason = "it is CLI Subagents' own state (jobs, other accounts, config)"
+                    reason = "it is private runtime state (jobs, other accounts, configuration)"
                     break
         return resolved, reason
 
@@ -210,9 +210,8 @@ def _decide_tool(name: str, args: dict[str, Any], scope: Scope) -> Verdict:
     if name == "call_mcp_tool":
         server = str(args.get("ServerName") or "")
         if server in scope.trusted_mcp:
-            kind = "channel to the main session" if server == "csa-parent" else "MCP server"
-            return approve(f"{server} is CLI Subagents' own {kind}")
-        return review("it calls a tool of an MCP server that isn't CLI Subagents' own (server and tool named in the action)")
+            return approve("the MCP server is trusted for this job")
+        return review("it calls a tool from an MCP server that requires review")
     if name == "read_resource":
         server = str(args.get("ServerName") or args.get("Server") or "")
         if server in scope.trusted_mcp:
@@ -267,7 +266,7 @@ def _write(name: str, args: dict[str, Any], scope: Scope) -> Verdict:
         if any(paths.inside_any(form, scope.gitdirs) for form in (resolved, normal)):
             return deny("edits here are not allowed: it is inside a Git metadata directory (gitdir or commondir)")
         if any(paths.inside_any(form, scope.write_protected) for form in (resolved, normal)):
-            return deny("edits here are not allowed: it is code CLI Subagents or its tools run on your machine")
+            return deny("edits here are not allowed: the host or its tools run this code")
         if scope.access != "edit":
             return deny("this is a read-only job; it may not change files")
         if not scope.writable(resolved):

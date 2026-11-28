@@ -244,7 +244,7 @@ def collect_native_servers(host: str, primary: Path, cwd: str, environ: dict[str
     if host == "codex":
         from cli_subagents.runtimes.codex import config_files
 
-        for path in config_files(primary, cwd):
+        for path in config_files(primary, cwd, trusted_only=True):
             try:
                 data = tomllib.loads(path.read_text(encoding="utf-8")).get("mcp_servers") or {}
                 if isinstance(data, dict):

@@ -194,3 +194,62 @@ the worker instruction `Continue where you stopped.` A model switch puts it
 before the manager's follow-up. `test_explicit_same_model_resume_has_no_model_switch_note`
 covers resuming with the same model. Fresh-conversation handoffs retain the
 previous output and ask the worker to check the files before redoing work.
+
+### Antigravity prompt audit
+
+- `runner.py` used the product name in `CONTINUE_NOTE`, `CAPACITY_CONTINUE_NOTE`
+  and `handoff_prompt`. Those are now neutral. The branding in
+  `_undelivered_note` goes to the manager in the result. The `csa.*` event
+  names are internal log types.
+- `runtimes/base.py` named `csa-parent` in `WORKER_TOOLS_NOTE`. The merged
+  instruction now lists the parent tools by their individual names. The
+  MCP server identifier itself remains `csa-parent` in tool registration
+  and in the hook's trusted-server context.
+- `runtimes/antigravity.py` adds `WORKER_NOTE`, `GATE_NOTE`, `SANDBOX_NOTE`
+  and the parent instructions and skill paths from `hosts.parent_note`.
+  The generated wording contains no product name. The account setup and
+  login commands are status text for the manager. The parent context can
+  include literal user paths and tool names.
+- In the merged `agy_review/`, the product name appears in internal notes in
+  `__init__.py`, `context.py`, `hook.py` and `rules.py`. `hook.py` also matches
+  the names in `PRODUCT_NAME` to strip them from worker-visible reasons.
+  The reviewer prompt and policy contain no static product name. Review
+  requests can quote the literal action under review.
+
+### Merged 0.2.53 verification
+
+The merge took `main` at `08aa3e2`. The import conflicts in
+`runtimes/antigravity.py` were resolved by keeping the imports for both the
+conversation transfer and the gate's attempt context. The merged transfer
+fixture SHA-256 is
+`0dd9f15ef29f9aac6e0cb8457501093f05864c9c2dc9565cedd108e23f98328f`.
+
+```powershell
+python -m unittest test_antigravity_transfer test_antigravity.ParserTests
+```
+
+```text
+----------------------------------------------------------------------
+Ran 39 tests in 28.639s
+
+OK
+```
+
+From `adapters/antigravity`, `python -m unittest discover -s tests` ended with
+the following result.
+
+```text
+----------------------------------------------------------------------
+Ran 58 tests in 1.388s
+
+OK (skipped=1)
+```
+
+On `main` after the merge (5c4524f, 2026-11-28, Windows 11, Python 3.12, `PYTHONPATH=src`), the CI command `python -m unittest discover -s tests -t tests` ended with:
+
+```text
+Ran 1181 tests in 676.785s
+
+OK (skipped=6)
+```
+

@@ -944,9 +944,12 @@ class AntigravityRuntime:
             raise RuntimeError("agy binary not found; install Antigravity CLI or set [antigravity] binary")
         home = self.worker_home(config, account)
         warnings: list[str] = []
-        gate = spec.access in GATED_ACCESS and home is not None and bool(setup.get("review_gate"))
-        sandbox = gate and config.sandbox and spec.access == "edit"
-        if spec.access in GATED_ACCESS and not gate:
+        gated_access = spec.access in GATED_ACCESS
+        gate = gated_access and home is not None
+        if gate and not setup.get("review_gate"):
+            raise RuntimeError("could not install the Antigravity review gate for this managed account")
+        sandbox = config.sandbox and spec.access == "edit"
+        if gated_access and not gate:
             warnings.append(
                 "this job runs without the review gate, so agy refuses commands, MCP calls and reads outside the "
                 "workspace (headless mode can't ask)"
@@ -955,7 +958,9 @@ class AntigravityRuntime:
         if setup.get("parent_channel"):
             extra += WORKER_TOOLS_NOTE
         if gate:
-            extra += GATE_NOTE + (SANDBOX_NOTE if sandbox else "")
+            extra += GATE_NOTE
+        if sandbox:
+            extra += SANDBOX_NOTE
         note = WORKER_NOTE.rstrip("]\n") + extra + "]\n\n" if extra else WORKER_NOTE
         text = note + ("" if spec.resume_session else parent_note(spec.parent, "antigravity")) + prompt
         if len(text) > MAX_PROMPT_CHARS:

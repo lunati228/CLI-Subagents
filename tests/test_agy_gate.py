@@ -212,7 +212,20 @@ class GateJobTests(AgyHome):
         record = self.worker_record()
         self.assertEqual(record["env"].get("HOME"), os.environ.get("HOME"))
         self.assertNotIn("AGY_REVIEW_CONTEXT", record["env"])
+        self.assertIn("--sandbox", record["argv"])
         self.assertTrue(any("without the review gate" in item for item in status["warnings"]), status)
+
+    def test_managed_job_requires_a_working_gate(self):
+        runtime = AntigravityRuntime()
+        config = self.runtime_config()
+        account = config.primary_account()
+        for access in ("read", "edit"):
+            with self.subTest(access=access), patch.object(runtime, "_write_hooks", return_value=False):
+                spec = JobSpec("test-job", "antigravity", "task", str(self.project), access=access)
+                report = runtime.prepare(config, account, spec)
+                for setup in (report, {}):
+                    with self.assertRaisesRegex(RuntimeError, "review gate"):
+                        runtime.launch(config, account, spec, spec.prompt, setup)
 
     def test_live_view_prints_gate_decisions(self):
         self.tools(

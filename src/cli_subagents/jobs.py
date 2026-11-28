@@ -221,10 +221,12 @@ def _create_job(
     write_json(folder / "status.json", status)
     if start:
         try:
+            entry = str(Path(__file__).resolve().with_name("__main__.py"))
             pid = spawn_detached(
-                [python_executable(), "-m", "cli_subagents", "_runner", spec.job_id],
+                [python_executable(), "-I", entry, "_runner", spec.job_id],
                 folder / "runner.log",
                 env=_runner_env(),
+                cwd=folder,
             )
         except OSError as exc:
             mark_pending(spec.job_id)

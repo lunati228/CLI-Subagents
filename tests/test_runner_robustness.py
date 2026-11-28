@@ -489,5 +489,29 @@ class ParentApprovalTests(RobustnessBase):
                     self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", launch.argv)
 
 
+class CoreHardeningTests(RobustnessBase):
+    def test_detached_runner_uses_isolated_mode_and_cannot_import_project_package(self):
+        planted = self.project / "cli_subagents"
+        planted.mkdir()
+        marker = self.root / "planted-imported"
+        (planted / "__init__.py").write_text(
+            f"from pathlib import Path; Path({str(marker)!r}).write_text('pwned', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (planted / "__main__.py").write_text(
+            f"from pathlib import Path; Path({str(marker)!r}).write_text('pwned', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        old_cwd = os.getcwd()
+        os.chdir(self.project)
+        try:
+            status = jobs.create_job(runtime="codex", prompt="hello", cwd=str(self.project), access="read")
+            done = jobs.wait_for(status["job_id"], 30)
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(done["state"], "done", done)
+        self.assertFalse(marker.exists(), "detached runner imported project-local cli_subagents package")
+
+
 if __name__ == "__main__":
     unittest.main()

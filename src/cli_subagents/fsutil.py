@@ -672,7 +672,12 @@ def worker_process(argv: list[str], **kwargs: Any) -> Iterator[subprocess.Popen]
 _SPAWNED: list[subprocess.Popen] = []
 
 
-def spawn_detached(argv: list[str], log_path: Path, env: dict[str, str] | None = None) -> int:
+def spawn_detached(
+    argv: list[str],
+    log_path: Path,
+    env: dict[str, str] | None = None,
+    cwd: str | Path | None = None,
+) -> int:
     """Start a background process that outlives its parent. Returns its PID."""
 
     _SPAWNED[:] = [process for process in _SPAWNED if process.poll() is None]
@@ -684,6 +689,8 @@ def spawn_detached(argv: list[str], log_path: Path, env: dict[str, str] | None =
         "close_fds": True,
         "env": env,
     }
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
     try:
         if os.name == "nt":
             base = (

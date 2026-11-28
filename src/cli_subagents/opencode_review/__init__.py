@@ -104,11 +104,33 @@ def _git_ignores(folder: Path, name: str, git: str | None) -> bool:
     return result.returncode == 0
 
 
+def _has_rg_ignore_override(root: str) -> bool:
+    """True if `.ignore` or `.rgignore` exists in `root` or any ancestor up to the git root.
+
+    Ripgrep lets `.ignore` and `.rgignore` override `.gitignore`, so `git check-ignore`
+    cannot guarantee ripgrep will skip `node_modules` when one is present.
+    """
+
+    current = os.path.normpath(root)
+    seen: set[str] = set()
+    while current and current not in seen:
+        seen.add(current)
+        if any(os.path.isfile(os.path.join(current, marker)) for marker in (".ignore", ".rgignore")):
+            return True
+        if os.path.exists(os.path.join(current, ".git")):
+            break
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return False
+
+
 def _skipped_dir(root: str, name: str, cache: dict[str, bool], git: str | None) -> bool:
     """Whether rg's search leaves this folder out: `.git` always, `node_modules` only when git ignores it.
 
-    rg follows .gitignore, so a node_modules that isn't in it gets searched. The
-    answer is cached per folder for this walk.
+    rg follows .gitignore (unless overridden by .ignore/.rgignore), so a node_modules
+    that isn't definitely ignored gets searched. The answer is cached per folder for this walk.
     """
 
     if name in GREP_SKIP_DIRS:
@@ -117,7 +139,7 @@ def _skipped_dir(root: str, name: str, cache: dict[str, bool], git: str | None) 
         return False
     folder = os.path.join(root, name)
     if folder not in cache:
-        cache[folder] = _git_ignores(Path(root), name, git)
+        cache[folder] = False if _has_rg_ignore_override(root) else _git_ignores(Path(root), name, git)
     return cache[folder]
 
 
@@ -133,9 +155,9 @@ def _include_matches(name: str, include: str | None) -> bool:
 
 
 def _check_folder_grep(folder: Path, include: str | None, context: dict[str, Any]) -> None:
-    """Raise Denied when a folder grep could return lines of a secrets file."""
+    """Raise Denied when a folder grep could return lines of a secrets or protected file."""
 
-    homes = [str(context.get("user_home") or "")]
+    scope = rules.Scope(context, {})
     trusted = [str(item) for item in [*(context.get("workspaces") or []), *(context.get("read_paths") or [])] if item]
     seen = 0
     skipped: dict[str, bool] = {}
@@ -155,10 +177,7 @@ def _check_folder_grep(folder: Path, include: str | None, context: dict[str, Any
             full = os.path.join(root, name)
             if paths.link_targets_network(full, trusted=trusted):
                 raise Denied(f"CLI Subagents review: denied, {paths.NETWORK_REASON}.")
-            reason = paths.secret_reason(full, homes, trusted=str(folder))
-            if reason is None and any(paths.inside(paths.resolve(full), paths.resolve(str(secret)))
-                                      for secret in context.get("secret_paths") or []):
-                reason = "an agent login or service credential"
+            _resolved, reason = scope.check(full, base=str(folder))
             if reason:
                 relative = os.path.relpath(full, folder)
                 raise Denied(f"CLI Subagents review: this search would also read {relative} ({reason}). Narrow it with "
@@ -260,6 +279,12 @@ def translate(event: dict[str, Any], context: dict[str, Any]) -> list[dict[str, 
         _refuse_network(str(path or base), context, str(target))
         # A folder search is allowed inside the workspace when no searched file can hold secrets.
         if target.is_dir():
+            scope = rules.Scope(context, {})
+            resolved_target, root_reason = scope.check(str(target))
+            if root_reason:
+                raise Denied(f"CLI Subagents review: denied, this path is off limits: {root_reason}.")
+            if not scope.readable(resolved_target):
+                return [_call("grep_search", {**args, "SearchPath": str(target)})]
             include = args.get("include")
             _check_folder_grep(target, include if isinstance(include, str) and include.strip() else None, context)
             return [_call("find_by_name", {**args, "SearchDirectory": str(target)})]

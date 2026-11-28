@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 import hashlib
 import json
@@ -391,21 +392,37 @@ def process_start_time(pid: int | None) -> int | None:
         fields = raw[raw.rindex(")") + 2 :].split()
         return int(fields[19])
     except (OSError, ValueError, IndexError):
-        return None
+        pass
+    try:  # macOS and other Unixes without /proc
+        env = {**os.environ, "LC_ALL": "C", "TZ": "UTC"}
+        done = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(int(pid))],
+            capture_output=True, text=True, timeout=10, env=env,
+        )
+        text = " ".join(done.stdout.strip().split())
+        if done.returncode == 0 and text:
+            return int(calendar.timegm(time.strptime(text, "%a %b %d %H:%M:%S %Y")))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
 
 
-def same_process(pid: int | None, started: int | None) -> bool:
+def same_process(pid: int | None, started: int | None, *, require_match: bool = False) -> bool:
     """True if `pid` is alive and is the process whose start stamp was recorded.
 
-    When either stamp is unknown (unsupported OS), an alive PID counts as a match.
+    When `require_match` is False (liveness checks), an unknown stamp still counts
+    as a match. When `require_match` is True (destructive cleanup), both stamps must
+    be known and equal.
     """
 
     if not pid or not pid_alive(int(pid)):
         return False
     if started is None:
-        return True
+        return not require_match
     current = process_start_time(int(pid))
-    return current is None or current == int(started)
+    if current is None:
+        return not require_match
+    return current == int(started)
 
 
 def recorded_process_alive(pid: Any, started: Any) -> bool:

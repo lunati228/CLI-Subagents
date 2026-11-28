@@ -347,18 +347,31 @@ def read_status(job_id: str) -> dict[str, Any]:
         pid = status.get("runner_pid") or _runner_pid(folder)
         stale = time.time() - float(status.get("updated_at") or 0) > 15
         if pid and stale and not _runner_alive(status, pid):
-            status.update(state="done", outcome=LOST, message="the runner process stopped unexpectedly")
             _stop_orphan(status)
+            finished = time.time()
+            recovery = {
+                "state": "done",
+                "outcome": LOST,
+                "message": "the runner process stopped unexpectedly",
+                "finished_at": finished,
+                "child_pid": None,
+                "child_started": None,
+            }
+            status.update(recovery)
+            try:
+                update_status(job_id, **recovery)
+            except OSError:
+                pass
     return status
 
 
 def _stop_orphan(status: dict[str, Any]) -> None:
-    """Kill the worker a dead runner left behind, if it is still the same process."""
+    """Kill the worker a dead runner left behind, only with a positive identity match."""
 
     pid = status.get("child_pid")
     started = status.get("child_started")
     try:
-        if pid and same_process(int(pid), int(started) if started is not None else None):
+        if pid and started is not None and same_process(int(pid), int(started), require_match=True):
             kill_tree(int(pid))
     except (TypeError, ValueError, OSError, subprocess.SubprocessError):
         pass

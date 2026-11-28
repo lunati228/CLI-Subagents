@@ -534,6 +534,53 @@ class CoreHardeningTests(RobustnessBase):
             with self.assertRaisesRegex(ValueError, "parent"):
                 jobs.create_job(runtime="codex", prompt="missing parent", cwd=str(self.project), access="read", start=False)
 
+    def test_resuming_older_claude_job_routes_to_latest_continuation_and_preserves_transcript(self):
+        from cli_subagents import accounts as accounts_mod
+        from cli_subagents.runtimes.claude import _project_dir_name
+
+        config = load_config()
+        a1 = config.runtime("claude").find("a1")
+        a2 = config.runtime("claude").find("a2")
+        sess = "11111111-2222-3333-4444-555555555555"
+        proj_key = _project_dir_name(str(self.project))
+        t1 = a1.home / "projects" / proj_key / f"{sess}.jsonl"
+        t2 = a2.home / "projects" / proj_key / f"{sess}.jsonl"
+        t1.parent.mkdir(parents=True, exist_ok=True)
+        t1.write_text('{"turn":1}\n', encoding="utf-8")
+
+        # Job 1 finished on a1.
+        job1 = jobs.create_job(runtime="claude", prompt="turn 1", cwd=str(self.project), start=False)["job_id"]
+        jobs.update_status(job1, state="done", outcome=SUCCESS, account="a1", session_id=sess,
+                           attempts=[{"account": "a1", "session_id": sess, "before_start": False, "outcome": SUCCESS}])
+
+        # a1 cools down; first follow-up continues on a2 and appends turn 2 to a2's transcript.
+        accounts_mod.set_cooldown("claude", "a1", time.time() + 3600, "limit")
+        job2 = jobs.create_job(runtime="claude", prompt="turn 2", cwd=str(self.project), resume_job=job1, start=False)["job_id"]
+        r2 = Runner(job2)
+
+        def fake_launch_2(cfg, acct, spec, prompt, setup):
+            self.assertEqual(acct.name, "a2")
+            # Append turn 2 to a2's copied transcript.
+            with t2.open("a", encoding="utf-8") as fh:
+                fh.write('{"turn":2}\n')
+            raise RuntimeError("stop-after-turn2")
+
+        with patch.object(r2.runtime, "launch", side_effect=fake_launch_2):
+            r2.run()
+        jobs.update_status(job2, state="done", outcome=SUCCESS, account="a2", session_id=sess,
+                           attempts=[{"account": "a2", "session_id": sess, "before_start": False, "outcome": SUCCESS}])
+        self.assertIn('{"turn":2}', t2.read_text(encoding="utf-8"))
+
+        # Second follow-up addressed to the ORIGINAL job1 must route through job2 (owner=a2),
+        # never copying a1's older transcript over a2's updated transcript.
+        job3 = jobs.create_job(runtime="claude", prompt="turn 3", cwd=str(self.project), resume_job=job1, start=False)["job_id"]
+        spec3 = jobs.read_spec(job3)
+        self.assertEqual(spec3.resume_account, "a2")
+        r3 = Runner(job3)
+        with patch.object(r3.runtime, "launch", side_effect=RuntimeError("stop-turn3")):
+            r3.run()
+        self.assertIn('{"turn":2}', t2.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,8 +17,8 @@ from typing import Any
 
 from cli_subagents import accounts, limits, messages, openrouter, plans, quota, sandbox, spend
 from cli_subagents.config import OPT_IN_FAILOVER, Account, RuntimeConfig, load_config
-from cli_subagents.fsutil import kill_tree, open_private, process_start_time, unlock, worker_process, write_text
-from cli_subagents.jobs import job_dir, mark_pending, read_spec, update_status
+from cli_subagents.fsutil import kill_tree, open_private, process_start_time, read_json, unlock, worker_process, write_text
+from cli_subagents.jobs import job_dir, mark_pending, read_spec, record_continuation, update_status
 from cli_subagents.runtimes import get_runtime
 from cli_subagents.runtimes.base import (
     AUTH,
@@ -202,6 +202,9 @@ class Runner:
 
     def run(self) -> int:
         self.status(state="starting", started_at=time.time())
+        continues = (read_json(self.folder / "status.json", {}) or {}).get("continues")
+        if isinstance(continues, str) and continues:
+            record_continuation(continues, self.job_id)
         prompt = self.spec.prompt
         # The task as a fresh start must see it: the prompt plus every follow-up already
         # taken from the inbox, so a restart on another account doesn't drop them.

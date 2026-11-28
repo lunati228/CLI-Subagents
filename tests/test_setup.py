@@ -331,6 +331,20 @@ class SandboxHookSettingsTests(SetupBase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_disable_all_hooks_fails_setup_and_doctor_when_sandbox_mode_enabled(self):
+        config = self.set_mode("block-bash")
+        self.write_settings({"disableAllHooks": True, "hooks": setup.claude_sandbox_hooks()})
+        report = setup.Report()
+        setup.sync_claude_sandbox_hooks(config, report)
+        self.assertTrue(any("disableAllHooks" in msg for msg in report.failed), report.failed)
+        status, matches = setup.claude_sandbox_hook_status(config)
+        self.assertFalse(matches)
+        self.assertIn("disableAllHooks", status)
+        # When mode is off and no managed hooks are present, disableAllHooks is not a conflict.
+        config_off = self.set_mode("off")
+        self.write_settings({"disableAllHooks": True})
+        self.assertTrue(setup.claude_sandbox_hook_status(config_off)[1])
+
     def test_dry_run_enable_and_disable_leave_files_and_backups_alone(self):
         self.set_mode("powershell")
         code, out = self.run_cli("--host", "claude", "--dry-run")

@@ -468,6 +468,12 @@ def sync_claude_sandbox_hooks(config: Config, report: Report) -> None:
     enabled = config.sandbox.claude.mode != "off"
     try:
         data = _read_claude_settings(primary)
+        if enabled and data.get("disableAllHooks") is True:
+            report.failed.append(
+                f"Claude Code: {path} has disableAllHooks enabled, so sandbox hooks for mode "
+                f"{config.sandbox.claude.mode} would never run; set disableAllHooks to false or turn off [sandbox.claude]."
+            )
+            return
         remaining, owned = _split_claude_sandbox_hooks(data)
         expected = claude_sandbox_hooks() if enabled else {}
         if owned == expected:
@@ -498,9 +504,12 @@ def claude_sandbox_hook_status(config: Config) -> tuple[str, bool]:
     path = config.runtime("claude").primary / "settings.json"
     mode = config.sandbox.claude.mode
     try:
-        _, owned = _split_claude_sandbox_hooks(_read_claude_settings(path.parent))
+        data = _read_claude_settings(path.parent)
+        _, owned = _split_claude_sandbox_hooks(data)
     except (OSError, ValueError) as exc:
         return f"Claude Code sandbox hooks: can't inspect {path} ({exc}).", False
+    if mode != "off" and data.get("disableAllHooks") is True:
+        return f"Claude Code sandbox hooks: disableAllHooks is true in {path}, so mode {mode} hooks will not run.", False
     installed = owned == claude_sandbox_hooks()
     state = "installed" if installed else "partially installed or modified" if owned else "not installed"
     matches = installed if mode != "off" else not owned

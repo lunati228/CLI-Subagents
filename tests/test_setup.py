@@ -524,6 +524,25 @@ class AccountTests(SetupBase):
         self.assertIn("already belongs to claude account 'a'", out.getvalue())
         self.assertEqual([a.name for a in load_config().runtime("claude").accounts], ["a"])
 
+    def test_concurrent_account_registration_does_not_reenable_disabled_account(self):
+        work_dir = self.root / "work-home"
+        work_dir.mkdir()
+        extra_dir = self.root / "extra-home"
+        extra_dir.mkdir()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["accounts", "add", "work", "--home", str(work_dir), "--no-login"]), 0)
+        stale_config = load_config()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["accounts", "disable", "work"]), 0)
+        self.assertFalse(load_config().runtime("claude").find("work").enabled)
+        # Registering another account starting from a stale snapshot must not re-enable 'work'.
+        report = setup.Report()
+        setup.setup_accounts(stale_config, [f"claude:extra={extra_dir}"], report)
+        final = load_config().runtime("claude")
+        self.assertFalse(final.find("work").enabled, "disabled account was re-enabled by stale config save")
+        self.assertIsNotNone(final.find("extra"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,7 +22,7 @@ import sysconfig
 import time
 from typing import Any
 
-from cli_subagents.config import NAME_RE, Account, Config, save_config
+from cli_subagents.config import NAME_RE, Account, Config, config_lock, load_config, save_config
 from cli_subagents.fsutil import (copy_exclusive, find_program, is_link, no_window_kwargs, same_path, write_json,
                                   write_private)
 from cli_subagents.runtimes import get_runtime
@@ -644,39 +644,51 @@ def _probe_spec(runtime: str) -> JobSpec:
 
 
 def setup_accounts(config: Config, values: list[str], report: Report) -> None:
-    changed = False
+    if not values:
+        return
     to_check: list[tuple[str, Account]] = []
-    for value in values:
-        try:
-            runtime, name, folder = parse_account(value)
-        except ValueError as exc:
-            report.failed.append(str(exc))
-            continue
-        runtime = runtime or guess_runtime(folder)
-        if not folder.is_dir():
-            report.failed.append(
-                f"Account '{name}': folder {folder} doesn't exist. To make a new account, run `csa accounts add {name}`"
-                + ("" if runtime == "claude" else f" --runtime {runtime}") + " and log in."
-            )
-            continue
-        try:
-            status, account = register_account(config, runtime, name, folder)
-        except ValueError as exc:
-            report.failed.append(f"Account '{name}': {exc}")
-            continue
-        alias = f" (already registered as '{account.name}')" if account.name != name else ""
-        if report.dry_run:
-            verb = "would register and sync" if status == "added" else "already registered; would sync"
-            report.done.append(f"{runtime} account '{name}' ({folder}): {verb}{alias}")
-            continue
-        changed = changed or status == "added"
-        to_check.append((runtime, account))
-        if status == "added":
-            report.done.append(f"{runtime} account '{account.name}' ({folder}): registered")
-        else:
-            report.unchanged.append(f"{runtime} account '{account.name}' ({folder}): already registered{alias}")
-    if changed:
-        save_config(config)
+
+    def _apply(target_config: Config) -> bool:
+        changed = False
+        for value in values:
+            try:
+                runtime, name, folder = parse_account(value)
+            except ValueError as exc:
+                report.failed.append(str(exc))
+                continue
+            runtime = runtime or guess_runtime(folder)
+            if not folder.is_dir():
+                report.failed.append(
+                    f"Account '{name}': folder {folder} doesn't exist. To make a new account, run `csa accounts add {name}`"
+                    + ("" if runtime == "claude" else f" --runtime {runtime}") + " and log in."
+                )
+                continue
+            try:
+                status, account = register_account(target_config, runtime, name, folder)
+            except ValueError as exc:
+                report.failed.append(f"Account '{name}': {exc}")
+                continue
+            alias = f" (already registered as '{account.name}')" if account.name != name else ""
+            if report.dry_run:
+                verb = "would register and sync" if status == "added" else "already registered; would sync"
+                report.done.append(f"{runtime} account '{name}' ({folder}): {verb}{alias}")
+                continue
+            changed = changed or status == "added"
+            to_check.append((runtime, account))
+            if status == "added":
+                report.done.append(f"{runtime} account '{account.name}' ({folder}): registered")
+            else:
+                report.unchanged.append(f"{runtime} account '{account.name}' ({folder}): already registered{alias}")
+        return changed
+
+    if report.dry_run:
+        _apply(config)
+    else:
+        with config_lock():
+            fresh = load_config()
+            if _apply(fresh):
+                save_config(fresh)
+            config.runtimes = fresh.runtimes
     for runtime, account in to_check:
         runtime_config = config.runtime(runtime)
         adapter = get_runtime(runtime)

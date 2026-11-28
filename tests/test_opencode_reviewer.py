@@ -47,7 +47,8 @@ emit({"type": "turn.completed", "usage": {}})
 
 
 E = ReviewerEntry
-DEFAULTS = [E("claude", "haiku"), E("agy", "gemini-4-hydrogen-low")]
+DEFAULTS = [E("claude", "haiku", effort="medium"), E("codex", "gpt-6-luna", "codex-2", effort="medium"),
+            E("codex", "gpt-6-luna", "primary", effort="medium")]
 
 
 class ReviewerConfigTests(OpenCodeHome):
@@ -65,7 +66,7 @@ class ReviewerConfigTests(OpenCodeHome):
     def chains(self, config):
         return {name: config.runtime(name).review_chain() for name in ("antigravity", "opencode")}
 
-    def test_defaults_are_haiku_then_gemini_flash_for_both_gates(self):
+    def test_defaults_are_haiku_then_luna_on_two_accounts_for_both_gates(self):
         self.assertEqual(self.chains(self.config_text("")), {"antigravity": (DEFAULTS, True), "opencode": (DEFAULTS, True)})
         self.assertEqual(RuntimeConfig(runtime="opencode", primary=self.root).review_chain(), (DEFAULTS, True))
 
@@ -131,39 +132,46 @@ class ReviewerLaunchTests(OpenCodeHome):
     def with_agy(self):
         return patch.dict(os.environ, {"CLI_SUBAGENTS_AGY_COMMAND": json.dumps(self.FAKE_AGY)})
 
-    def test_default_chain_is_haiku_then_gemini_flash_and_fits_the_backstop(self):
-        with self.with_agy():
-            launch = self.launch(access="edit")
+    def test_default_chain_is_haiku_then_luna_on_two_accounts_and_fits_the_backstop(self):
+        primary_home = self.root / "parent-codex"
+        secondary_home = self.root / "secondary-codex"
+        for folder in (primary_home, secondary_home):
+            folder.mkdir()
+        with (self.home / "config.toml").open("a", encoding="utf-8") as config:
+            config.write('\n[[codex.accounts]]\nname = "codex-2"\n'
+                         f'home = {json.dumps(str(secondary_home))}\n')
+        launch = self.launch(access="edit")
         context, settings = self.context_of(launch)
-        claude, agy = context["reviewers"]
+        claude, secondary, primary = context["reviewers"]
         self.assertEqual((claude["kind"], claude["model"], claude["timeout"]), ("claude", "haiku", 75))
         self.assertEqual(claude["command"], json.loads(os.environ["CLI_SUBAGENTS_CLAUDE_COMMAND"]))
         self.assertEqual(claude["env"], {"CLAUDE_CONFIG_DIR": str(self.root / "parent-claude")})
         self.assertTrue(Path(claude["work_dir"]).is_dir())
-        folder = self.home / "homes" / "antigravity" / ".reviewer" / "primary"
-        self.assertEqual((agy["kind"], agy["model"], agy["command"]), ("agy", "gemini-4-hydrogen-low", self.FAKE_AGY))
-        self.assertEqual(agy["env"], {"HOME": str(folder), "USERPROFILE": str(folder)})
-        self.assertIn("agy_review", (folder / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertEqual(claude["effort"], "medium")
+        for entry, name, folder in ((secondary, "codex-2", secondary_home), (primary, "primary", primary_home)):
+            self.assertEqual((entry["kind"], entry["model"], entry["account"], entry["effort"]),
+                             ("codex", "gpt-6-luna", name, "medium"))
+            self.assertEqual(entry["env"], {"CODEX_HOME": str(folder)})
         self.assertGreater(settings["reviewMs"], context["review_budget"] * 1000)
         self.assertEqual(launch.warnings, [])
         self.assertIn("reviewer", launch.stdin.split("]\n\n", 1)[0])
 
     def test_defaults_skip_a_missing_cli_quietly(self):
-        with self.no_agy():
+        with patch("cli_subagents.runtimes.codex.CodexRuntime.find_binary", return_value=None):
             launch = self.launch(access="edit")
         context, _settings = self.context_of(launch)
         self.assertEqual([item["kind"] for item in context["reviewers"]], ["claude"])
         self.assertEqual(launch.warnings, [])
-        with self.no_agy(), patch("cli_subagents.runtimes.claude.ClaudeRuntime.find_binary", return_value=None):
+        with patch("cli_subagents.runtimes.claude.ClaudeRuntime.find_binary", return_value=None):
             launch = self.launch(access="edit")
             lines = "\n".join(chain_setup.describe_chain(self.config))
         context, settings = self.context_of(launch)
         self.assertEqual((context["reviewers"], settings["reviewMs"]), ([], 10000))
         self.assertTrue(any("no reviewer is available" in warning for warning in launch.warnings))
         self.assertIn("1. claude haiku: skipped, the claude CLI isn't installed", lines)
-        self.assertIn("2. antigravity gemini-4-hydrogen-low: skipped, the agy CLI isn't installed", lines)
-        with self.with_agy():
-            self.assertIn("2. antigravity gemini-4-hydrogen-low: ready", "\n".join(chain_setup.describe_chain(self.config)))
+        self.assertIn("2. codex gpt-6-luna (account codex-2): skipped, 'codex-2' is not a Codex account", lines)
+        (self.root / "parent-codex").mkdir()
+        self.assertIn("3. codex gpt-6-luna (account primary): ready", "\n".join(chain_setup.describe_chain(self.config)))
 
     def test_configured_reviewers_that_cant_run_are_named(self):
         self.config.reviewers = [E("claude", "sonnet", "nobody"), E("agy"), E("claude", "sonnet")]

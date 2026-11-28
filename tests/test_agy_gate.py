@@ -31,7 +31,7 @@ class GateJobTests(AgyHome):
     def write_agy_config(self, accounts=("a1",), failover="off", extra=""):
         # These tests are about the agy reviewer; the default chain (Claude Haiku first) has its own test.
         if "reviewer" not in extra:
-            extra += '\nreviewer = "agy"'
+            extra += '\nreviewer = "agy"\nreviewer_model = "gemini-4-argon-medium"'
         super().write_agy_config(accounts=accounts, failover=failover, extra=extra)
 
     def tools(self, *calls):
@@ -46,20 +46,30 @@ class GateJobTests(AgyHome):
     def reviewer_records(self):
         return [record for record in self.records() if record.get("reviewer")]
 
-    def test_default_chain_falls_back_from_claude_to_agy(self):
-        # The fake claude prints no reviewer JSON (no verdict), so the fake agy decides.
+    def test_default_chain_falls_back_from_haiku_and_secondary_luna_to_primary_luna(self):
         call = {"name": "run_command", "args": {"CommandLine": "npm install", "Cwd": str(self.project), "BypassSandbox": True}}
         self.tools(call)
         super().write_agy_config()
-        status = self.run_job(access="edit")
+        primary = self.root / "codex-primary"
+        secondary = self.root / "codex-secondary"
+        primary.mkdir()
+        secondary.mkdir()
+        with (self.home / "config.toml").open("a", encoding="utf-8") as config:
+            config.write(f'\n[codex]\nprimary = {json.dumps(str(primary))}\n[[codex.accounts]]\n'
+                         f'name = "codex-2"\nhome = {json.dumps(str(secondary))}\n')
+        with patch.dict(os.environ, {"FAKE_CODEX_REVIEW_ACCOUNT": primary.name}):
+            status = self.run_job(access="edit")
         self.assertEqual(self.answer_lines(status), ["run_command: auto_approve"])
-        claude_calls = [record for record in self.records() if "reviewer" not in record]
-        self.assertEqual(len(claude_calls), 1)
-        self.assertIn("--tools", claude_calls[0]["argv"])
-        self.assertEqual(len(self.reviewer_records()), 1)
+        claude, *codex = [record for record in self.records() if "reviewer" not in record]
+        self.assertIn("--tools", claude["argv"])
+        effort = claude["argv"].index("--effort")
+        self.assertEqual(claude["argv"][effort + 1], "medium")
+        self.assertEqual([Path(record["env"]["CODEX_HOME"]) for record in codex], [secondary, primary])
+        self.assertTrue(all('model_reasoning_effort="medium"' in record["argv"] for record in codex))
+        self.assertEqual(self.reviewer_records(), [])
         entry = self.review_log(status)[0]
-        self.assertEqual((entry["source"], entry["reviewer"]), ("reviewer", "agy/gemini-4-hydrogen-low"))
-        self.assertEqual(entry["failed"][0]["reviewer"], "claude/haiku")
+        self.assertEqual((entry["source"], entry["reviewer"]), ("reviewer", "codex/gpt-6-luna@primary"))
+        self.assertEqual([item["reviewer"] for item in entry["failed"]], ["claude/haiku", "codex/gpt-6-luna@codex-2"])
 
     def review_log(self, status):
         path = jobs.job_dir(status["job_id"]) / "review.jsonl"
@@ -96,7 +106,7 @@ class GateJobTests(AgyHome):
         self.assertEqual(reviews[0]["env"].get("AGY_REVIEW_ROLE"), "reviewer")
         self.assertNotIn("AGY_REVIEW_CONTEXT", reviews[0]["env"])
         self.assertEqual(reviews[0]["argv"][reviews[0]["argv"].index("--mode") + 1], "plan")
-        self.assertIn("gemini-4-hydrogen-low", reviews[0]["argv"])
+        self.assertIn("gemini-4-argon-medium", reviews[0]["argv"])
         # The reviewer runs from its own bare folder: gate-only hooks, no MCP servers.
         reviewer_home = self.home / "homes" / "antigravity" / ".reviewer" / "primary"
         self.assertEqual(Path(reviews[0]["env"]["HOME"]), reviewer_home)

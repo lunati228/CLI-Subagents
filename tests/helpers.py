@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 FAKE_CLAUDE = Path(__file__).with_name("fake_claude.py")
+FAKE_CODEX = Path(__file__).with_name("fake_codex.py")
 
 
 def stop_job_runners(home: Path, wait: float = 2.0) -> None:
@@ -64,6 +65,7 @@ class TempHome(unittest.TestCase):
                 "CLAUDE_CONFIG_DIR": str(self.root / "claude-config"),
                 "CODEX_HOME": str(self.root / "codex-config"),
                 "CLI_SUBAGENTS_CLAUDE_COMMAND": json.dumps([sys.executable, str(FAKE_CLAUDE)]),
+                "CLI_SUBAGENTS_CODEX_COMMAND": json.dumps([sys.executable, str(FAKE_CODEX)]),
                 "FAKE_CLAUDE_RECORD": str(self.record),
                 "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
             },

@@ -73,6 +73,8 @@ def _agy(entry: ReviewerEntry, base: dict[str, Any], *, own: OwnAgy | None, dry:
         command, folder = own
         if not command:
             raise Unavailable("the agy CLI isn't installed")
+        if not dry and not folder:
+            raise Unavailable("its reviewer folder could not be prepared")
         env = {"HOME": folder, "USERPROFILE": folder} if folder else {}
         return {} if dry else {**base, "command": command, "model": model, "env": env}
     from cli_subagents.runtimes.antigravity import AntigravityRuntime, GOOGLE_LOGIN_ENV, SSH_ENV, XDG_ENV, file_login_env

@@ -162,6 +162,15 @@ GOOGLE_LOGIN_ENV = (
     "GOOGLE_CLOUD_ACCESS_TOKEN",
     "CLOUDSDK_CONFIG",
 )
+
+
+def file_login_env(home: Path) -> dict[str, str]:
+    env = {"HOME": str(home), "USERPROFILE": str(home), **SSH_ENV}
+    if os.name != "nt":
+        env.update({key: str(home / relative) for key, relative in XDG_ENV.items()})
+    return env
+
+
 # Login files agy writes in an SSH-style session, relative to the account folder. The first
 # name is the one caam and a community skill report; the others are fallbacks. Any file whose
 # name contains "oauth-token" in .gemini/antigravity-cli (or one folder below) counts too.
@@ -464,13 +473,7 @@ class AntigravityRuntime:
         for key in list(env):
             if key.upper() in GOOGLE_LOGIN_ENV:
                 del env[key]
-        home = Path(account.home).expanduser()
-        env["HOME"] = str(home)
-        env["USERPROFILE"] = str(home)
-        env.update(SSH_ENV)
-        if os.name != "nt":
-            for key, relative in XDG_ENV.items():
-                env[key] = str(home / relative)
+        env.update(file_login_env(Path(account.home).expanduser()))
         return env
 
     def worker_home(self, config: RuntimeConfig, account: Account) -> Path | None:

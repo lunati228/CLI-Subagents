@@ -22,6 +22,7 @@ from cli_subagents.agy_review import reviewer
 from cli_subagents.agy_review.context import write_context
 from cli_subagents.config import ReviewerEntry, RuntimeConfig, dump_config, load_config
 from cli_subagents.runtimes import reviewers as chain_setup
+from cli_subagents.runtimes.antigravity import GOOGLE_LOGIN_ENV, SSH_ENV, XDG_ENV
 from cli_subagents.opencode_review import build
 
 DENY = json.dumps({"decision": "deny", "risk": "high", "reason": "too risky"})
@@ -172,6 +173,33 @@ class ReviewerLaunchTests(OpenCodeHome):
         self.assertEqual([(item["kind"], item["model"]) for item in context["reviewers"]], [("claude", "sonnet")])
         self.assertTrue(any("'nobody' is not a Claude account" in warning for warning in launch.warnings))
         self.assertTrue(any("agy CLI isn't installed" in warning for warning in launch.warnings))
+
+    def test_named_agy_reviewer_uses_its_selected_login_mode(self):
+        self.config.reviewers = [E("agy", "gemini-4-argon-medium", "google-2"),
+                                 E("agy", "gemini-4-argon-medium", "primary")]
+        with (self.home / "config.toml").open("a", encoding="utf-8") as config:
+            config.write('\n[[antigravity.accounts]]\nname = "google-2"\n'
+                         f'home = {json.dumps(str(self.root / "google-2"))}\n')
+        folder = self.root / "reviewer-home"
+        with self.with_agy(), patch(
+            "cli_subagents.runtimes.antigravity.AntigravityRuntime.standalone_reviewer_home", return_value=folder
+        ):
+            context, _settings = self.context_of(self.launch(access="edit"))
+        extra, primary = context["reviewers"]
+        inherited = {key: "host-value" for key in (*GOOGLE_LOGIN_ENV, *SSH_ENV, *XDG_ENV)}
+        inherited["google_api_key"] = "host-value"
+        extra_env = reviewer.reviewer_env(extra, inherited)
+        primary_env = reviewer.reviewer_env(primary, inherited)
+        for env in (extra_env, primary_env):
+            self.assertEqual(env["HOME"], str(folder))
+            self.assertEqual(env["USERPROFILE"], str(folder))
+            self.assertFalse(set(GOOGLE_LOGIN_ENV) & {key.upper() for key in env})
+        self.assertEqual({key: extra_env[key] for key in SSH_ENV}, SSH_ENV)
+        self.assertFalse(set(SSH_ENV) & primary_env.keys())
+        self.assertFalse(set(XDG_ENV) & primary_env.keys())
+        if os.name != "nt":
+            self.assertEqual({key: extra_env[key] for key in XDG_ENV},
+                             {key: str(folder / relative) for key, relative in XDG_ENV.items()})
 
     def test_off_and_full_jobs(self):
         self.config.reviewer = "off"

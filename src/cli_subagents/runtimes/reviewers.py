@@ -75,7 +75,7 @@ def _agy(entry: ReviewerEntry, base: dict[str, Any], *, own: OwnAgy | None, dry:
             raise Unavailable("the agy CLI isn't installed")
         env = {"HOME": folder, "USERPROFILE": folder} if folder else {}
         return {} if dry else {**base, "command": command, "model": model, "env": env}
-    from cli_subagents.runtimes.antigravity import AntigravityRuntime
+    from cli_subagents.runtimes.antigravity import AntigravityRuntime, GOOGLE_LOGIN_ENV, SSH_ENV, XDG_ENV, file_login_env
 
     agy_config = load_config().runtime("antigravity")
     account = agy_config.find(entry.account or "primary")
@@ -92,7 +92,9 @@ def _agy(entry: ReviewerEntry, base: dict[str, Any], *, own: OwnAgy | None, dry:
     folder = runtime.standalone_reviewer_home(agy_config, account, warnings)
     if folder is None:
         raise Unavailable("its reviewer folder could not be prepared")
-    return {**base, "command": command, "model": model, "env": {"HOME": str(folder), "USERPROFILE": str(folder)}}
+    env = ({"HOME": str(folder), "USERPROFILE": str(folder)} if account.is_primary else file_login_env(folder))
+    return {**base, "command": command, "model": model, "env": env,
+            "unset_env": [*GOOGLE_LOGIN_ENV, *SSH_ENV, *XDG_ENV]}
 
 
 def _codex(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unset_env: Iterable[str],

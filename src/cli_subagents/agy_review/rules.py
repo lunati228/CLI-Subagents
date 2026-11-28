@@ -326,6 +326,8 @@ def _command(args: dict[str, Any], scope: Scope) -> Verdict:
     if sandboxed and scope.access == "edit" and not suspicious:
         if not scope.writable(cwd):
             return review("the command runs outside the workspace")
+        if any(paths.inside(wp, ws) or paths.inside(ws, wp) for wp in scope.write_protected for ws in scope.workspaces):
+            return review("a write-protected host folder overlaps the workspace, which the sandbox doesn't protect")
         if commands.touches_protected(_without_folders(line, scope.artifacts)):
             return review("the command names git internals, hooks or agent settings, which the sandbox doesn't protect")
         return approve("runs in agy's sandbox (no network, writes only to the workspace and temp folders)")

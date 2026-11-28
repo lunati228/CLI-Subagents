@@ -44,7 +44,7 @@ Agent tool:
 A job that stopped before it finished (usage limit, cancel, timeout, error, or `lost` because the PC, the app or its runner died) keeps its worker conversation. Always continue it, like resuming a native subagent; never start a new job for the same work. A new job re-reads everything the old one already read and spends the quota twice.
 
 - The relay is still there: SendMessage to it, for example "The limit reset. Continue where you stopped."
-- The relay is gone (a PC or app restart, or the relay stopped or hit its own limit): start a new relay of the same type whose prompt begins with `resume=JOB`, then a blank line and the follow-up. Only `override`, `timeout` and `window` may go with it; the job keeps its own model, effort, access, account and folder. If the job is still running, the follow-up goes to it and the new relay follows it.
+- The relay is gone (a PC or app restart, or the relay stopped or hit its own limit): start a new relay of the same type whose prompt begins with `resume=JOB`, then a blank line and the follow-up. The optional settings are `override`, `timeout` and `window`. A stopped Antigravity job also accepts `model=NAME` when explicitly requested. If the job is still running, send the follow-up without a model option and the new relay follows it.
 - Without relays: `subagent_message` with the job id, or `csa message JOB "text"`.
 - Find the job with `subagent_list` (`resumable_only: true`) or `csa jobs --resumable`: stopped jobs nobody continued yet, with their task. Continue the newest job of a chain (`continued_by` names the next one).
 

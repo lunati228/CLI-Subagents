@@ -1,6 +1,7 @@
 """Stand-in for `agy --output-format stream-json --print=...` used by the tests.
 
-  FAKE_AGY_SCENARIO  success (default) | quota | third_party_quota | login_prompt | denied | success_exit_1 |
+  FAKE_AGY_SCENARIO  success (default) | quota | third_party_quota | reject_model_resume | replace_model_resume |
+                    login_prompt | denied | success_exit_1 |
                     success_pause | success_quota | success_auth |
                     early_auth (stdout events, then the login prompt; keeps running)
   FAKE_AGY_LIMITED   comma-separated account folder names (HOME basenames) that report a quota error
@@ -96,6 +97,14 @@ def main():
     if reviewer:
         answer = os.environ.get("FAKE_AGY_REVIEW") or '{"decision":"allow","risk":"low","reason":"fake reviewer says fine"}'
         emit({"event": "result", "result": {"conversation_id": "review-1", "status": "SUCCESS", "response": answer + "\n", "num_turns": 1}})
+        return 0
+    if scenario == "reject_model_resume" and "--conversation" in argv:
+        emit({"event": "result", "result": {"conversation_id": "unexpected-session", "status": "ERROR",
+                                           "error": "The requested model cannot load Opus thinking blocks"}})
+        return 1
+    if scenario == "replace_model_resume" and "--conversation" in argv:
+        emit({"event": "result", "result": {"conversation_id": "unexpected-session", "status": "SUCCESS",
+                                           "response": "New conversation started"}})
         return 0
     limited = [name for name in (os.environ.get("FAKE_AGY_LIMITED") or "").split(",") if name]
     if scenario == "third_party_quota":

@@ -128,6 +128,7 @@ def _create_job(
     resume_session = None
     resume_account = None
     resume_activity_at = None
+    resume_from_model = None
     if resume_job:
         previous = read_status(resume_job)
         closed = read_json(job_dir(resume_job) / "inbox-closed.json", {}) or {}
@@ -166,8 +167,15 @@ def _create_job(
             # The session lives in one account's folder and can't be moved: stay there.
             account = resume_account or account
         if runtime == "antigravity":
-            model = model or previous_spec.get("model") or (previous.get("init") or {}).get("model")
-            resume_activity_at = _resume_activity(previous, previous_spec, resume_session, resume_account)
+            if "resume_model" in closed:
+                previous_model = closed["resume_model"] or None
+                resume_activity_at = previous_spec.get("resume_activity_at")
+            else:
+                previous_model = previous_spec.get("model") or (previous.get("init") or {}).get("model")
+                resume_activity_at = _resume_activity(previous, previous_spec, resume_session, resume_account)
+            if model and model != previous_model:
+                resume_from_model = previous_model or ""
+            model = model or previous_model
             if runtime_config.failover == "off" and not account:
                 account = resume_account
 
@@ -199,6 +207,7 @@ def _create_job(
         resume_session=resume_session,
         resume_account=resume_account,
         resume_activity_at=resume_activity_at,
+        resume_from_model=resume_from_model,
         parent=host_context(host or detect_host(), str(path.resolve())),
         depth=depth + 1,
         can_delegate=depth + 1 < config.max_depth,

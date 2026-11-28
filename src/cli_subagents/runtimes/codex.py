@@ -125,10 +125,10 @@ def _default_home() -> Path:
 def _is_self_server(server: Any) -> bool:
     if not isinstance(server, dict):
         return False
-    command = Path(str(server.get("command") or "")).name.lower()
+    command = str(server.get("command") or "")
     args = server.get("args")
     args = [str(item) for item in args] if isinstance(args, list) else []
-    return command in SELF_COMMANDS or any("cli_subagents" in item for item in args)
+    return mcp_translate.is_csa_command(command, args)
 
 
 def _norm_project_key(path: str | Path) -> str:
@@ -241,8 +241,7 @@ def self_server_overrides(files: list[Path], delegate_env: dict[str, str] | None
         for key, value in sorted(delegate_env.items()):
             overrides += ["-c", f"mcp_servers.{name}.env.{key}={json.dumps(value)}"]
         # A headless worker can't approve tool calls (approval policy "never"), and Codex 0.162
-        # still asks for unannotated MCP tools in Auto: approve csa's own tools, as for csa_parent.
-        overrides += ["-c", f'mcp_servers.{name}.default_tools_approval_mode="approve"']
+        # still asks for unannotated MCP tools in Auto: approve only csa's own job tools by name.
         for tool in JOB_TOOLS:
             overrides += ["-c", f'mcp_servers.{name}.tools.{tool}.approval_mode="approve"']
     return overrides

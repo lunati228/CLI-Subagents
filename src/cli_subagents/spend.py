@@ -160,6 +160,30 @@ def _import_attempts(runtime: RuntimeConfig | str, ledger: dict[str, Any], now: 
             raise SpendLimitError(f"Cannot import spend from {path}; repair the job history before starting capped jobs or cleaning it") from exc
         if not isinstance(status, dict) or status.get("runtime") != _name(runtime):
             continue
+        attempts = [attempt for attempt in (status.get("attempts") or []) if isinstance(attempt, dict) and attempt.get("account")]
+        if not attempts:
+            job_account = status.get("account")
+            job_cost = _cost(status.get("cost_usd"))
+            finished = _cost(status.get("finished_at") or status.get("updated_at") or status.get("started_at"))
+            prefix = f"{path.parent.name}:"
+            if (status.get("state") not in ("queued", "starting", "running")
+                    and isinstance(job_account, str) and NAME_RE.fullmatch(job_account)
+                    and (job_cost is not None or status.get("started_at"))
+                    and not any(existing.startswith(prefix) for existing in ledger["attempts"])):
+                acct_obj = runtime_cfg.find(job_account) if runtime_cfg else None
+                started = _cost(status.get("started_at") or status.get("created_at") or finished) or now
+                ledger["attempts"][f"{path.parent.name}:job"] = {
+                    "account": job_account,
+                    "account_id": _account_key(acct_obj) if acct_obj else None,
+                    "state": "settled",
+                    "started_at": started,
+                    "ended_at": finished if finished is not None else now,
+                    "cost_usd": job_cost,
+                    "budget_usd": _cost(status.get("budget_usd")),
+                    "before_start": False,
+                }
+                changed = True
+            continue
         for index, attempt in enumerate(status.get("attempts") or []):
             if not isinstance(attempt, dict) or not attempt.get("account"):
                 continue

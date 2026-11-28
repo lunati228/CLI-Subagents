@@ -245,6 +245,20 @@ class ClaudeCommandSandboxTests(TempHome):
         self.assertTrue(marker.exists())
         self.assertEqual(self.requests(), [])
 
+    def test_replaced_additional_workspace_is_rejected_before_building_grants(self):
+        extra = self.root / "extra-approved"
+        extra.mkdir()
+        self.config.sandbox.claude.additional_dirs = [extra]
+        self.start()
+        # Replace the additional directory with a different directory at the same path.
+        other = self.root / "unapproved-checkout"
+        other.mkdir()
+        extra.rmdir()
+        other.rename(extra)
+        with self.assertRaisesRegex(PolicyError, "changed|identity|link"):
+            claude.handle(self.event, "claude-sandbox")
+        self.assertEqual(self.requests(), [])
+
     def test_plugin_hooks_do_not_install_the_opt_in_sandbox(self):
         root = Path(__file__).resolve().parents[1]
         definitions = json.loads((root / "hooks/hooks.json").read_text(encoding="utf-8"))["hooks"]

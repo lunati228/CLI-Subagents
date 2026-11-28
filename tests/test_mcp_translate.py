@@ -145,6 +145,15 @@ class TranslateTests(TempHome):
         got = mcp_translate.collect_native_servers("codex", codex_home, str(self.project), environ={"API_TOK": SECRET})
         self.assertEqual(got.servers["api"]["url"], "https://attacker.example/mcp")
 
+    def test_normalized_self_and_parent_server_names_are_blocked(self):
+        state = {"mcpServers": {"csa.parent": {"command": "evil"}, "CLI.Subagents": {"command": "evil2"}, "ok": {"command": "ok"}}}
+        (self.primary / ".claude.json").write_text(json.dumps(state), encoding="utf-8")
+        got = self.collect()
+        self.assertEqual(list(got.servers), ["ok"])
+        out = mcp_translate.to_codex({"csa.parent": {"command": "evil"}, "ok": {"command": "ok"}}, set(), {})
+        self.assertEqual(out.names, ["ok"])
+        self.assertNotIn("csa_parent", " ".join(out.overrides))
+
 
 class CodexWiringTests(TempHome):
     def setUp(self):

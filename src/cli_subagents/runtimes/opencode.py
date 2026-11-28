@@ -349,13 +349,16 @@ class OpenCodeRuntime:
         return rules
 
     def _plugin(self, config: RuntimeConfig, spec: JobSpec, model: str | None, variant: str | None,
-                warnings: list[str]) -> Path:
+                warnings: list[str], env: dict[str, str] | None = None) -> Path:
         job = jobs_dir() / spec.job_id
         folder = job / "opencode-plugin"
         make_private_dir(folder)
         context: Path | None = None
         reviewers: list[dict[str, Any]] = []
         if spec.access in ("read", "edit"):
+            from cli_subagents.sandbox import policy as sandbox_policy
+
+            effective_env = dict(os.environ) if env is None else env
             # The reviewer chain for what the fixed rules can't settle (default: Claude Haiku, then
             # Gemini 4 Hydrogen through agy on its own account's bare reviewer folder).
             reviewers = build_chain(config, job, warnings)
@@ -365,19 +368,26 @@ class OpenCodeRuntime:
             command_sandbox = None
             host_paths: list[str] = []
             if spec.sandbox:
-                from cli_subagents.sandbox import add_shims, policy
-                env = add_shims(dict(os.environ), job)
-                grants = policy.command_policy([spec.cwd, *spec.add_dirs], env)
+                from cli_subagents.sandbox import add_shims
+                sandbox_env = add_shims({**os.environ, **effective_env}, job)
+                grants = sandbox_policy.command_policy([spec.cwd, *spec.add_dirs], sandbox_env)
                 grants.readonly.append(str(job / "sandbox-bin"))
-                host_paths = policy._unique([
-                    *policy.host_paths((spec.sandbox_backend or {}).get("command") or []),
-                    *policy.host_paths(self.find_binary(config) or []),
-                    *(path for entry in reviewers for path in policy.host_paths(entry.get("command") or [])),
+                host_paths = sandbox_policy._unique([
+                    *sandbox_policy.host_paths((spec.sandbox_backend or {}).get("command") or []),
+                    *sandbox_policy.host_paths(self.find_binary(config) or []),
+                    *(path for entry in reviewers for path in sandbox_policy.host_paths(entry.get("command") or [])),
                 ])
-                grants = replace(grants, pinned=policy._unique([*grants.pinned, *host_paths]))
+                grants = replace(grants, pinned=sandbox_policy._unique([*grants.pinned, *host_paths]))
                 command_sandbox = {"backend": spec.sandbox_backend or {"name": "mxc", "command": []},
                                    "policy": grants.to_dict(),
-                                   "command_path": next((value for key, value in env.items() if key.upper() == "PATH"), "")}
+                                   "command_path": next((value for key, value in sandbox_env.items() if key.upper() == "PATH"), "")}
+            xdg_data = effective_env.get("XDG_DATA_HOME") or os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+            xdg_config = effective_env.get("XDG_CONFIG_HOME") or os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+            secret_paths = sandbox_policy._unique([
+                str(Path(xdg_data) / "opencode" / "auth.json"),
+                str(Path(xdg_config) / "opencode" / "service.json"),
+                *sandbox_policy.opencode_db_paths(effective_env, spec.cwd),
+            ])
             context = write_context(job / "review-context.json", {
                 "version": 1, "job": spec.job_id, "access": spec.access, "sandbox": bool(spec.sandbox),
                 **({"sandbox_kind": (spec.sandbox_backend or {}).get("name", "mxc"), "sandbox_network": False, "sandbox_mode": "command",
@@ -387,10 +397,7 @@ class OpenCodeRuntime:
                 # opencode_review refuses edits to csa's own package (with an editable
                 # install it is the gate's source) but still lets jobs read it.
                 "protected_paths": [str(home())], "write_protected_paths": host_paths,
-                "secret_paths": [
-                    str(Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "opencode" / "auth.json"),
-                    str(Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "opencode" / "service.json"),
-                ],
+                "secret_paths": secret_paths,
                 "agent_home": "", "user_home": str(Path.home()),
                 "trusted_mcp_servers": [PARENT_SERVER], "reviewers": reviewers,
                 "review_budget": OPENCODE_REVIEW_BUDGET,
@@ -492,7 +499,7 @@ class OpenCodeRuntime:
             generated["instructions"] = instructions
         if skills:
             generated["skills"] = list(dict.fromkeys(skills))
-        plugin = self._plugin(config, spec, model, variant, warnings)
+        plugin = self._plugin(config, spec, model, variant, warnings, env=env)
         generated["plugins"] = [*(generated.get("plugins") or []), str(plugin)]
         # Guarded jobs don't get the parent's other MCP servers: the gate denies their tools.
         # Servers from the user's global OpenCode config still start, and are denied the same way.

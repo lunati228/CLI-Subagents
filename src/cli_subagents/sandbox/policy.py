@@ -477,6 +477,33 @@ def _toolchain_credential_denials(env: dict[str, str]) -> list[str]:
     return _unique(_real(path) for path in denials)
 
 
+def opencode_db_paths(env: dict[str, str] | None = None, cwd: str | None = None) -> list[str]:
+    """Effective OpenCode v2 SQLite database paths and their journal/WAL sidecars."""
+
+    user = Path.home()
+    sources: list[dict[str, str]] = [dict(os.environ)]
+    if env is not None:
+        sources.append(dict(env))
+    db_files: list[Path] = [user / ".local" / "share" / "opencode" / "opencode.db"]
+    base = Path(cwd) if cwd else None
+    for source in sources:
+        xdg = _env_lookup(source, "XDG_DATA_HOME")
+        if xdg and xdg.strip():
+            db_files.append(Path(os.path.expandvars(xdg.strip())).expanduser() / "opencode" / "opencode.db")
+        override = _env_lookup(source, "OPENCODE_DB")
+        if override and override.strip() and override.strip() != ":memory:":
+            candidate = Path(os.path.expandvars(override.strip())).expanduser()
+            if not candidate.is_absolute() and base is not None:
+                candidate = base / candidate
+            db_files.append(candidate)
+    result: list[str] = []
+    for db in db_files:
+        real = _real(db)
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            result.append(f"{real}{suffix}")
+    return _unique(result)
+
+
 def resolve_program(argv: list[str], env: dict[str, str]) -> list[str]:
     """argv with an absolute program path: the container is started by path, not by PATH search."""
 
@@ -503,7 +530,7 @@ def command_policy(workspaces: list[str], env: dict[str, str], *,
     roots = verify_workspaces(workspaces, expected_ids) if expected_ids is not None else [check_workspace(root) for root in workspaces]
     identities = workspace_identities(roots)
     denied = [*private_roots(), *(str(Path.home() / name) for name in HOME_SECRETS),
-              *_toolchain_credential_denials(env)]
+              *_toolchain_credential_denials(env), *opencode_db_paths(env, roots[0] if roots else None)]
     git_paths = []
     seen = 0
     protected = {_key(name) for name in PROTECTED_NAMES}

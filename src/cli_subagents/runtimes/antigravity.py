@@ -29,12 +29,14 @@ folders without network unless the reviewer lets one out. Full jobs skip both.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from datetime import datetime
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Any
 
 from cli_subagents import agy_review, mcp_translate, plans, sync
@@ -52,6 +54,7 @@ from cli_subagents.fsutil import (
     read_json,
     remove_link,
     same_path,
+    temp_sibling,
     write_text,
 )
 from cli_subagents.hosts import parent_note
@@ -108,6 +111,8 @@ SANDBOX_NOTE = (
 )
 
 LIMIT_RE = re.compile(r"quota|resource exhausted|rate limit|usage limit|\b429\b", re.IGNORECASE)
+THIRD_PARTY_QUOTA_RE = re.compile(r"\bthird-party quota reached\b", re.IGNORECASE)
+RELATIVE_RESET_RE = re.compile(r"\bresets in\s+((?:\d{1,9}\s*[dhms]\s*)+)(?!\w)", re.IGNORECASE)
 CAPACITY_RE = re.compile(
     r"\boverloaded\b|\bno capacity available for model\b|\bmodel is at capacity\b|"
     r"\b503\s+(?:UNAVAILABLE|Service Unavailable)\b|\bUNAVAILABLE\s*\(code 503\)|"
@@ -296,6 +301,11 @@ def _reset_time(result: dict[str, Any], error: Any, text: str) -> float | None:
                 return float(value) if value.replace(".", "", 1).isdigit() else datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
         except (ValueError, OverflowError):
             continue
+    relative = RELATIVE_RESET_RE.search(text)
+    if relative:
+        units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+        seconds = sum(int(amount) * units[unit] for amount, unit in re.findall(r"(\d+)\s*([dhms])", relative[1].lower()))
+        return time.time() + seconds if seconds else None
     return None
 
 
@@ -375,12 +385,18 @@ class AntigravityParser:
         text = response  # retain the response even if the CLI failed after emitting it
         error = result.get("error")
         error_text = error if isinstance(error, str) else str((error or {}).get("message") or "")
-        haystack = "\n".join(part for part in (error_text, stderr_tail) if part)
+        # A terminal vendor error can appear in the response field of an ERROR result.
+        raw_response = result.get("response")
+        quota_response = raw_response if (result.get("status") == "ERROR" and isinstance(raw_response, str)
+                                         and THIRD_PARTY_QUOTA_RE.match(raw_response.lstrip())) else ""
+        haystack = "\n".join(part for part in (error_text, quota_response, stderr_tail) if part)
         message = next((line.strip() for line in haystack.splitlines() if line.strip()), "")[:300]
-        if (isinstance(error, dict) and error.get("code") == 503) or CAPACITY_RE.search(haystack):
+        code = error.get("code") if isinstance(error, dict) else None
+        third_party_quota = THIRD_PARTY_QUOTA_RE.search(haystack)
+        if not third_party_quota and code != 429 and (code == 503 or CAPACITY_RE.search(haystack)):
             return AttemptResult(ERROR, message=message or "model at capacity (HTTP 503)", text=text,
                                  error_text=haystack[-4000:], at_capacity=True, **common)
-        if LIMIT_RE.search(haystack):
+        if code == 429 or LIMIT_RE.search(haystack):
             return AttemptResult(
                 USAGE_LIMIT, message=message or "quota reached", text=text, error_text=haystack[-4000:],
                 resets_at=_reset_time(result, error, haystack), **common
@@ -545,6 +561,141 @@ class AntigravityRuntime:
             "paste the code back into agy, then exit agy (/exit or Ctrl+C). Ignore odd characters in the "
             "prompt: agy thinks it runs over SSH and queries the terminal."
         )
+
+    # Conversation transfer ------------------------------------------------
+
+    @staticmethod
+    def conversation_folder(account: Account) -> Path:
+        """The antigravity-cli folder that holds an account's job conversations (follows worker_home)."""
+
+        home = Path(account.home).expanduser()
+        if not account.is_primary:
+            return home / ".gemini" / "antigravity-cli"
+        # The primary's home is the [antigravity] primary path (~/.gemini/antigravity-cli by default),
+        # but its jobs run in homes/antigravity/primary unless its login is a token file in the real home.
+        gemini = home.parent if home.name == "antigravity-cli" else home
+        if has_file_login(gemini.parent):
+            return Path.home() / ".gemini" / "antigravity-cli"
+        return homes_dir() / "antigravity" / PRIMARY_FOLDER / ".gemini" / "antigravity-cli"
+
+    def transfer_session(self, source: Account, target: Account, session_id: str, cwd: str) -> bool:
+        """Copy an agy conversation so `target` can continue it with --conversation. Copies only.
+
+        agy keeps a conversation as conversations/<id>.db plus brain/<id>/ in the account's
+        antigravity-cli folder. Checked by hand on 2026-11-28 between two AI Pro accounts: the
+        copy resumed there with its memory intact (the prompt cache did not carry over). A copy
+        the target already has is replaced only when the source's is newer, so resuming an older
+        job never overwrites a conversation that went on in the target. Never writes through a
+        link; returns False when it can't copy, and the runner then starts fresh with a summary.
+        """
+
+        if not isinstance(session_id, str) or not re.fullmatch(r"[0-9A-Za-z-]{8,64}", session_id):
+            return False
+        source_root = self.conversation_folder(source)
+        target_root = self.conversation_folder(target)
+        try:
+            with file_lock(state_dir() / "antigravity-transfer.lock", timeout=30):
+                return self._copy_conversation(source_root, target_root, session_id)
+        except OSError:
+            return False
+
+    @staticmethod
+    def _conversation_time(database: Path) -> int:
+        """When agy last wrote a conversation: its .db, or the .db-wal next to it if newer."""
+
+        times = [database.lstat().st_mtime_ns]
+        wal = database.with_name(database.name + "-wal")
+        if os.path.lexists(wal):
+            times.append(wal.lstat().st_mtime_ns)
+        return max(times)
+
+    @staticmethod
+    def _brain_entries(brain: Path) -> tuple[list[Path], list[Path]]:
+        dirs, files = [brain] if brain.is_dir() else [], []
+        for directory in dirs:
+            for child in directory.iterdir():
+                if is_link(child):
+                    raise OSError(f"linked conversation entry: {child.name}")
+                if child.is_dir():
+                    dirs.append(child)
+                elif child.is_file():
+                    files.append(child)
+                else:
+                    raise OSError(f"invalid conversation entry: {child.name}")
+        return dirs, files
+
+    def _copy_conversation(self, source_root: Path, target_root: Path, session_id: str) -> bool:
+        name = f"{session_id}.db"
+        database = source_root / "conversations" / name
+        wal = database.with_name(name + "-wal")
+        brain = source_root / "brain" / session_id
+        paths = (*database.parents, *brain.parents, database, wal, brain, database.with_name(name + "-shm"))
+        if any(is_link(path) for path in paths) or not database.is_file():
+            return False
+        if os.path.lexists(brain) and not brain.is_dir():
+            return False
+        if os.path.lexists(wal) and not wal.is_file():
+            return False
+        dirs, files = self._brain_entries(brain)
+        if same_path(source_root, target_root):
+            return True
+        has_wal = wal.is_file()
+        if has_wal:
+            files.append(wal)
+        files.append(database)  # publish the database last
+        source_version = self._conversation_time(database)
+        target_database = target_root / "conversations" / name
+        target_wal = target_database.with_name(name + "-wal")
+        target_shm = target_database.with_name(name + "-shm")
+        target_brain = target_root / "brain" / session_id
+        target_dirs = [target_root / path.relative_to(source_root) for path in dirs]
+        copies = [(path, target_root / path.relative_to(source_root)) for path in files]
+        checked = {*target_database.parents, *target_brain.parents, target_brain, target_wal, target_shm,
+                   *target_dirs, *(destination for _, destination in copies)}
+
+        def target_state() -> bool | None:
+            if any(is_link(path) for path in checked):
+                return False
+            if os.path.lexists(target_database):
+                if not target_database.is_file():
+                    return False
+                if self._conversation_time(target_database) >= source_version:
+                    return True  # keep a conversation that already continued here
+            if os.path.lexists(target_wal) or os.path.lexists(target_shm):
+                return False  # the target may be open and its sidecars belong to its database
+            return None
+
+        state = target_state()
+        if state is not None:
+            return state
+        if any(os.path.lexists(path) and not path.is_file() for _, path in copies):
+            return False
+        with ExitStack() as cleanup:
+            for path in target_dirs:
+                path.mkdir(parents=True, exist_ok=True)
+            target_database.parent.mkdir(parents=True, exist_ok=True)
+            staged = []
+            for source, destination in copies:
+                info = source.stat()
+                temporary = temp_sibling(destination)
+                copy_exclusive(source, temporary)
+                cleanup.callback(temporary.unlink, missing_ok=True)
+                os.utime(temporary, ns=(info.st_atime_ns, info.st_mtime_ns))
+                staged.append((temporary, destination))
+            if self._conversation_time(database) != source_version or wal.is_file() != has_wal:
+                return False  # the source changed while it was being copied
+            state = target_state()
+            if state is not None:
+                return state
+            for temporary, destination in staged[:-1]:
+                os.replace(temporary, destination)
+            try:
+                os.replace(*staged[-1])
+            except OSError:
+                if has_wal:
+                    target_wal.unlink()
+                raise
+        return True
 
     # Shared setup ---------------------------------------------------------
 

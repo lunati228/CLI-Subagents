@@ -127,6 +127,7 @@ def _create_job(
 
     resume_session = None
     resume_account = None
+    resume_activity_at = None
     if resume_job:
         previous = read_status(resume_job)
         closed = read_json(job_dir(resume_job) / "inbox-closed.json", {}) or {}
@@ -149,20 +150,26 @@ def _create_job(
                 "Start the task again as a new job."
             )
         resume_session, resume_account = point
+        previous_spec = read_json(job_dir(resume_job) / "spec.json", {}) or {}
         if override is None:
             # The user authorized this work when it started; continuing it is the same work.
-            override = (read_json(job_dir(resume_job) / "spec.json", {}) or {}).get("override") or None
+            override = previous_spec.get("override") or None
         resume_config = runtime_config.find(resume_account) if resume_account else None
         if resume_config and resume_config.explicit_only and account != resume_account:
             # Continuing a conversation that was started by naming this account names it again.
             # The account's limits, spend caps and cooldowns still apply below and in the runner.
-            started_there = (read_json(job_dir(resume_job) / "spec.json", {}) or {}).get("account") == resume_account
+            started_there = previous_spec.get("account") == resume_account
             if account or not started_there:
                 raise ValueError(f"Resuming explicit-only account '{resume_account}' requires account='{resume_account}'")
             account = resume_account
         if not hasattr(get_runtime(runtime), "transfer_session"):
             # The session lives in one account's folder and can't be moved: stay there.
             account = resume_account or account
+        if runtime == "antigravity":
+            model = model or previous_spec.get("model") or (previous.get("init") or {}).get("model")
+            resume_activity_at = _resume_activity(previous, previous_spec, resume_session, resume_account)
+            if runtime_config.failover == "off" and not account:
+                account = resume_account
 
     try:
         admission = limits.admit(config, runtime, account=account, model=model, effort=effort, override=override,
@@ -191,6 +198,7 @@ def _create_job(
         add_dirs=directories,
         resume_session=resume_session,
         resume_account=resume_account,
+        resume_activity_at=resume_activity_at,
         parent=host_context(host or detect_host(), str(path.resolve())),
         depth=depth + 1,
         can_delegate=depth + 1 < config.max_depth,
@@ -274,6 +282,18 @@ def resume_point(job_id: str) -> tuple[str, str | None] | None:
             return str(spec["resume_session"]), spec.get("resume_account") or account
         return None
     return str(session), account
+
+
+def _resume_activity(status: dict, spec: dict, session: str, account: str | None) -> float | None:
+    for attempt in reversed(status.get("attempts") or []):
+        if (isinstance(attempt, dict) and not attempt.get("before_start") and attempt.get("session_id") == session
+                and attempt.get("account") == account and attempt.get("ended_at")):
+            return attempt["ended_at"]
+    if spec.get("resume_session") == session and spec.get("resume_account") == account and spec.get("resume_activity_at"):
+        return spec.get("resume_activity_at")
+    if status.get("session_id") == session and status.get("account") == account and status.get("started_at"):
+        return status.get("finished_at")
+    return None
 
 
 def _session_from_events(folder: Path, runtime: str) -> str | None:

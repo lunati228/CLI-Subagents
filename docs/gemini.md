@@ -102,13 +102,19 @@ Each account keeps its own login, conversations, project settings (`config/proje
 3. Run `csa doctor --runtime antigravity`. It lists each account with its folder, whether a login file exists, whether it's enabled, and any cooldown.
 4. Pin a job to the account with `account: "NAME"` (`--account NAME` on the command line). Rotation between accounts is on by default; `failover = "off"` under `[antigravity]` turns it off.
 
-With `failover = "on-limit"`, the default, a job goes to the least recently used account that isn't cooling down, the primary included (`include_primary = false` leaves it out). When an account runs out of quota, it cools down and the job starts again on the next account with the partial output attached. A conversation can't move between account folders, so the next account starts a new one. In rotation an account without a login file is skipped; a job pinned to it ends at once with `auth`. With `failover = "off"`, jobs without `account` run on your primary account only.
+With `failover = "on-limit"`, the default, a new job goes to the least recently used account that isn't cooling down. `include_primary = false` leaves the primary out of that rotation. When an account runs out of quota during a job, csa tries to continue the conversation on the next account. The copy includes `conversations/<id>.db`, its write-ahead log if present, and `brain/<id>/`. The first turn after the move starts with a cold prompt cache. If the destination already has the same or a newer copy, csa keeps it. If the copy fails, the job starts a new conversation with any available partial output.
+
+An unpinned `resume_job` first tries the account that ran the previous job. If its quota reset is scheduled before the prompt cache expires, csa waits for it. If the reset is at or after expiry, csa tries another account right away. When the owner's slots are busy, csa waits for a slot until the cache expires, then tries another account. `csa follow` prints the reason for each decision.
+
+The window starts at the previous turn's recorded end. Set `resume_cache_minutes` under `[antigravity]` to change the 60-minute default. `opus_resume_cache_minutes` defaults to 5 for `claude-opus-*`. Set either window to `0` to skip cache-based waiting for those models. A resume without a model uses the previous job's model when recorded.
+
+In rotation, accounts without a login file are skipped. A job pinned to one ends with `auth`. With `failover = "off"`, unpinned new jobs use the primary account and continuations stay with their previous account.
 
 ### Limits
 
 - `agy` reports no usage figures, so rotation picks the least recently used account, not the one with the most quota left.
 - MCP servers and hooks run with the account folder as their home folder, so whatever they keep under `~` (caches, their own logins) is separate for each account.
-- The quota error wording of `agy` is matched loosely ("quota", "resource exhausted", "rate limit", "429"). If a limit isn't recognised, the job ends with an error instead of moving on.
+- `agy` quota errors include wording such as "quota", "resource exhausted", "rate limit" or "429". A reset such as `Resets in 147h42m` supplies the cooldown end. When the model matches a configured pool, the cooldown applies to that account's pool. Other models can still run there.
 - `csa launch --runtime antigravity --account NAME` opens an interactive session on an extra account; it doesn't take a job slot.
 
 ## Safety

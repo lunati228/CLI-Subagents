@@ -151,6 +151,8 @@ class RuntimeConfig:
     edit_permission_mode: str = "auto"
     default_model: str | None = None
     cooldown_minutes: int = 60
+    resume_cache_minutes: int = 60  # [antigravity]: Gemini prompt cache
+    opus_resume_cache_minutes: int = 5  # [antigravity]: claude-opus-* prompt cache
     capacity_retries: int = 3
     capacity_retry_seconds: int = 30  # initial delay; doubles for each retry
     windows_sandbox: str = "unelevated"  # [codex] only
@@ -517,6 +519,8 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
         edit_permission_mode=str(data.get("edit_permission_mode", "accept-edits" if name == "antigravity" else "auto")),
         default_model=data.get("default_model") or None,
         cooldown_minutes=max(1, int(data.get("cooldown_minutes", 60))),
+        resume_cache_minutes=max(0, int(data.get("resume_cache_minutes", 60))) if name == "antigravity" else 60,
+        opus_resume_cache_minutes=max(0, int(data.get("opus_resume_cache_minutes", 5))) if name == "antigravity" else 5,
         capacity_retries=capacity_retries,
         capacity_retry_seconds=capacity_retry_seconds,
         windows_sandbox=windows_sandbox,
@@ -703,6 +707,8 @@ def dump_config(config: Config) -> str:
                     if value:
                         lines.append(f"{key} = {_toml_value(value)}")
         if name == "antigravity":
+            lines += [f"resume_cache_minutes = {runtime.resume_cache_minutes}",
+                      f"opus_resume_cache_minutes = {runtime.opus_resume_cache_minutes}"]
             if not runtime.sandbox:
                 lines.append("sandbox = false")
         for key, value in (

@@ -8,13 +8,15 @@ from stream tokens (models, caching and provider billing can differ).
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import math
 import os
+from pathlib import Path
 import re
 from typing import Any
 
-from cli_subagents.config import NAME_RE, Account, RuntimeConfig, jobs_dir, state_dir
+from cli_subagents.config import NAME_RE, Account, RuntimeConfig, jobs_dir, load_config, state_dir
 from cli_subagents.fsutil import file_lock, process_start_time, read_json, read_text, same_process, write_json
 from cli_subagents.runtimes.base import AttemptResult
 
@@ -37,6 +39,33 @@ class SpendLimitError(ValueError):
 
 def _name(runtime: RuntimeConfig | str) -> str:
     return runtime.runtime if isinstance(runtime, RuntimeConfig) else runtime
+
+
+def _runtime_config(runtime: RuntimeConfig | str) -> RuntimeConfig | None:
+    if isinstance(runtime, RuntimeConfig):
+        return runtime
+    try:
+        return load_config().runtime(runtime)
+    except Exception:
+        return None
+
+
+def _account_key(account: Account) -> str:
+    """Stable identifier for an account across renames, derived from its canonical home folder."""
+
+    try:
+        resolved = account.home.expanduser().resolve()
+    except OSError:
+        resolved = Path(os.path.abspath(os.path.expanduser(str(account.home))))
+    norm = os.path.normcase(os.path.normpath(str(resolved)))
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:32]
+
+
+def _entry_matches_account(entry: dict[str, Any], account: Account, account_id: str) -> bool:
+    stored_id = entry.get("account_id")
+    if isinstance(stored_id, str) and stored_id:
+        return stored_id == account_id
+    return entry.get("account") == account.name
 
 
 def _path(runtime: RuntimeConfig | str):
@@ -67,6 +96,7 @@ def _load(runtime: RuntimeConfig | str) -> dict[str, Any]:
         valid = isinstance(entry, dict)
         if valid:
             valid = (isinstance(entry.get("account"), str) and NAME_RE.fullmatch(entry["account"])
+                     and (entry.get("account_id") is None or isinstance(entry.get("account_id"), str))
                      and entry.get("state") in ("reserved", "settled")
                      and type(entry.get("before_start")) is bool
                      and type(entry.get("started_at")) in (int, float) and _cost(entry["started_at"]) is not None)
@@ -117,6 +147,7 @@ def _import_attempts(runtime: RuntimeConfig | str, ledger: dict[str, Any], now: 
     """Import existing history idempotently, including records from older csa versions."""
 
     changed = False
+    runtime_cfg = _runtime_config(runtime)
     for path in jobs_dir().glob("*/status.json"):
         try:
             status = json.loads(read_text(path))
@@ -147,8 +178,11 @@ def _import_attempts(runtime: RuntimeConfig | str, ledger: dict[str, Any], now: 
             ended = attempt.get("ended_at")
             if not ended and status.get("state") not in ("queued", "starting", "running"):
                 ended = status.get("finished_at") or status.get("updated_at") or now
+            acct_obj = runtime_cfg.find(attempt["account"]) if runtime_cfg else None
             entry.update(
-                account=attempt["account"], state="settled" if ended else "reserved",
+                account=attempt["account"],
+                account_id=entry.get("account_id") or (_account_key(acct_obj) if acct_obj else None),
+                state="settled" if ended else "reserved",
                 started_at=_cost(attempt.get("started_at") or attempt.get("attempted_at") or status.get("created_at")) or now,
                 ended_at=(_cost(ended) if _cost(ended) is not None else now) if ended else None,
                 cost_usd=_cost(attempt.get("cost_usd")),
@@ -159,6 +193,23 @@ def _import_attempts(runtime: RuntimeConfig | str, ledger: dict[str, Any], now: 
                 entry.update(runner_pid=status.get("runner_pid"), runner_started=status.get("runner_started"),
                              worker_pid=status.get("child_pid"), worker_started=status.get("child_started"))
             ledger["attempts"][key] = entry
+            changed = True
+    return changed
+
+
+def _backfill_account_ids(runtime: RuntimeConfig | str, ledger: dict[str, Any]) -> bool:
+    """Attach stable account_id to legacy name-keyed entries when their account is configured."""
+
+    runtime_cfg = _runtime_config(runtime)
+    if runtime_cfg is None:
+        return False
+    changed = False
+    for entry in ledger["attempts"].values():
+        if entry.get("account_id"):
+            continue
+        acct = runtime_cfg.find(str(entry.get("account") or ""))
+        if acct is not None:
+            entry["account_id"] = _account_key(acct)
             changed = True
     return changed
 
@@ -197,8 +248,9 @@ def _window_snapshot(ledger: dict[str, Any], account: Account, cap: float | None
     rolling = bool(re.fullmatch(r"[1-9][0-9]*(h|d)", window))
     rolling_begin = now - int(window[:-1]) * (3600 if window[-1] == "h" else 86400) if rolling else None
     spent, reserved = 0.0, 0.0
+    account_id = _account_key(account)
     for entry in ledger["attempts"].values():
-        if entry.get("account") != account.name:
+        if not _entry_matches_account(entry, account, account_id):
             continue
         if entry.get("state") == "reserved":
             # Carry running commitments across calendar boundaries and manual resets.
@@ -229,6 +281,7 @@ def _snapshot(ledger: dict[str, Any], account: Account, now: float) -> dict[str,
 
 def _refresh(runtime: RuntimeConfig | str, ledger: dict[str, Any], now: float) -> None:
     changed = _import_attempts(runtime, ledger, now)
+    changed = _backfill_account_ids(runtime, ledger) or changed
     changed = _recover(ledger, now) or changed
     if changed:
         write_json(_path(runtime), ledger)
@@ -305,7 +358,8 @@ def reserve(runtime: RuntimeConfig | str, account: Account, job_id: str, attempt
             if budget <= 0:
                 raise SpendLimitError(f"Account '{account.name}' job_budget_usd is below the CLI's $0.000001 precision")
         ledger["attempts"][key] = {
-            "account": account.name, "state": "reserved", "started_at": now,
+            "account": account.name, "account_id": _account_key(account),
+            "state": "reserved", "started_at": now,
             "budget_usd": budget, "cost_usd": None, "before_start": False,
             "runner_pid": os.getpid(), "runner_started": process_start_time(os.getpid()),
         }
@@ -332,7 +386,9 @@ def settle(runtime: RuntimeConfig | str, account: Account, job_id: str, attempt_
         key = f"{job_id}:{attempt_index}"
         entry = ledger["attempts"].get(key)
         if entry is None:
-            entry = {"account": account.name, "started_at": now, "budget_usd": None}
+            entry = {"account": account.name, "account_id": _account_key(account), "started_at": now, "budget_usd": None}
             ledger["attempts"][key] = entry
+        elif not entry.get("account_id"):
+            entry["account_id"] = _account_key(account)
         entry.update(state="settled", ended_at=now, cost_usd=_cost(result.cost_usd), before_start=result.before_start)
         write_json(path, ledger)

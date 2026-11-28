@@ -270,6 +270,20 @@ class SpendAccountingTests(SpendHome):
         with self.assertRaisesRegex(spend.SpendLimitError, "ledger"):
             spend.reserve("claude", self.account, "corrupt", 0)
 
+    def test_renaming_an_account_preserves_settled_and_reserved_spend(self):
+        now = utc("2026-10-15T12:00:00")
+        spend.reserve(self.runtime, self.account, "job-settled", 0, now=now)
+        spend.settle(self.runtime, self.account, "job-settled", 0, AttemptResult("success", cost_usd=7.0), now=now)
+        spend.reserve(self.runtime, self.account, "job-active", 0, now=now)
+        # Rename 'paid' to 'paid-renamed' pointing at the same account folder.
+        renamed = Account("paid-renamed", self.account.home, spend_cap_usd=10.0, spend_period="month")
+        state = spend.snapshot(self.runtime, renamed, now=now)
+        self.assertEqual(state["spent_usd"], 7.0)
+        self.assertEqual(state["reserved_usd"], 3.0)
+        self.assertEqual(state["remaining_usd"], 0.0)
+        with self.assertRaises(spend.SpendLimitError):
+            spend.reserve(self.runtime, renamed, "job-over", 0, now=now)
+
 
 class SpendRunnerTests(SpendHome):
     def run_job(self, *, pinned="paid"):

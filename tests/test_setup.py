@@ -345,6 +345,29 @@ class SandboxHookSettingsTests(SetupBase):
         self.write_settings({"disableAllHooks": True})
         self.assertTrue(setup.claude_sandbox_hook_status(config_off)[1])
 
+    def test_concurrent_claude_settings_edit_is_not_erased_by_merge(self):
+        config = self.set_mode("off")
+        self.write_settings({"permissions": {"allow": ["Read"]}})
+        real_allow_rules = setup._allow_rules
+        injected = False
+
+        def intercept_allow(data):
+            nonlocal injected
+            if not injected:
+                injected = True
+                # Simulate Claude Code saving a new deny rule after setup read settings.json.
+                self.write_settings({"permissions": {"allow": ["Read"], "deny": ["Bash(rm -rf:*)"]}})
+            return real_allow_rules(data)
+
+        report = setup.Report()
+        with patch.object(setup, "relay_inbox_rule", return_value="Edit(~/.cli-subagents/relay-inbox/**)"), \
+                patch.object(setup, "_allow_rules", side_effect=intercept_allow):
+            setup.sync_relay_inbox_rule(config, report)
+        self.assertFalse(report.failed, report.failed)
+        final = self.settings()
+        self.assertIn("Bash(rm -rf:*)", final["permissions"].get("deny", []))
+        self.assertIn("Edit(~/.cli-subagents/relay-inbox/**)", final["permissions"].get("allow", []))
+
     def test_dry_run_enable_and_disable_leave_files_and_backups_alone(self):
         self.set_mode("powershell")
         code, out = self.run_cli("--host", "claude", "--dry-run")

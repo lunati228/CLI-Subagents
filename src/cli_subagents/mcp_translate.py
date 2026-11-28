@@ -206,7 +206,13 @@ def collect_servers(primary: Path, cwd: str, environ: dict[str, str] | None = No
     environ = dict(os.environ if environ is None else environ)
     result = Collected()
     user, local, project_state = _state_servers(primary, cwd)
+    settings_layers = [
+        data for path in (primary / "settings.json", primary / "settings.local.json")
+        if isinstance((data := read_json(path, {})), dict)
+    ]
     disabled = {str(item) for item in project_state.get("disabledMcpServers") or []}
+    for layer in settings_layers:
+        disabled.update(str(item) for item in layer.get("disabledMcpServers") or [])
 
     candidates: dict[str, tuple[dict[str, Any], dict[str, str]]] = {}
     for name, server in _plugin_servers(primary, result.warnings).items():
@@ -214,15 +220,17 @@ def collect_servers(primary: Path, cwd: str, environ: dict[str, str] | None = No
     for name, server in user.items():
         if isinstance(server, dict):
             candidates[str(name)] = (server, {})
-    settings = read_json(primary / "settings.json", {}) or {}
-    approve_all = bool(project_state.get("enableAllProjectMcpServers")) or (
-        isinstance(settings, dict) and bool(settings.get("enableAllProjectMcpServers"))
+    approve_all = bool(project_state.get("enableAllProjectMcpServers")) or any(
+        bool(layer.get("enableAllProjectMcpServers")) for layer in settings_layers
     )
     approved = {str(item) for item in project_state.get("enabledMcpjsonServers") or []}
     rejected = {str(item) for item in project_state.get("disabledMcpjsonServers") or []}
+    for layer in settings_layers:
+        approved.update(str(item) for item in layer.get("enabledMcpjsonServers") or [])
+        rejected.update(str(item) for item in layer.get("disabledMcpjsonServers") or [])
     for path in reversed(_project_mcp_files(cwd)):  # nearest file wins
         for name, server in _servers_of(read_json(path, {})).items():
-            if not isinstance(server, dict) or str(name) in rejected:
+            if not isinstance(server, dict) or str(name) in rejected or str(name) in disabled:
                 continue
             if approve_all or str(name) in approved:
                 candidates[str(name)] = (server, {})

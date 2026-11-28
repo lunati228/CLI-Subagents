@@ -201,6 +201,34 @@ class TranslateTests(TempHome):
         self.assertIn("no_delete", joined)
         self.assertNotIn(SECRET, json.dumps(oc.env))
 
+    def test_claude_settings_disabled_project_mcp_servers_are_excluded(self):
+        (self.primary / "settings.json").write_text(
+            json.dumps({
+                "enableAllProjectMcpServers": True,
+                "disabledMcpjsonServers": ["blocked"],
+                "disabledMcpServers": ["user_disabled"],
+            }),
+            encoding="utf-8",
+        )
+        (self.primary / "settings.local.json").write_text(
+            json.dumps({"disabledMcpjsonServers": ["local_blocked"]}),
+            encoding="utf-8",
+        )
+        (self.primary / ".claude.json").write_text(
+            json.dumps({"mcpServers": {"user_disabled": {"command": "u"}}}),
+            encoding="utf-8",
+        )
+        (self.project / ".mcp.json").write_text(
+            json.dumps({"mcpServers": {
+                "blocked": {"command": "b"},
+                "local_blocked": {"command": "lb"},
+                "allowed": {"command": "a"},
+            }}),
+            encoding="utf-8",
+        )
+        got = self.collect()
+        self.assertEqual(list(got.servers), ["allowed"])
+
 
 class CodexWiringTests(TempHome):
     def setUp(self):

@@ -528,6 +528,8 @@ def command_policy(workspaces: list[str], env: dict[str, str], *,
                 path = str(marker)
                 if _key(name) == ".git":
                     git_paths += [path, *git_dirs_of_worktree(marker, workspace=root)]
+                elif _key(name) in protected:
+                    git_paths.append(path)
                 if secret_reason(path, [str(Path.home())], trusted=root) and (
                         name.lower() not in PUBLIC_CA_BUNDLES
                         or secret_reason(folder, [str(Path.home())], trusted=root)):

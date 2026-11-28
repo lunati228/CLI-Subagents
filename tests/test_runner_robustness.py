@@ -252,6 +252,36 @@ class InboxFinalizationTests(RobustnessBase):
         self.assertIn(note[0], result)
         self.assertIn(note[0], tools.call("subagent_result", {"job_id": status["job_id"]})["warnings"])
 
+    def test_follow_up_that_cannot_acquire_an_account_fails_and_reports_undelivered(self):
+        runner = self.runner(account="a1")
+        sent = []
+        waits = 0
+        real_wait = runner._wait_for_account
+
+        def wait_once(excluded, prefer=None, pinned=None):
+            nonlocal waits
+            waits += 1
+            if waits == 1:
+                return real_wait(excluded, prefer=prefer, pinned=pinned)
+            return None
+
+        def attempt(lease, prompt, session, owner, fallback):
+            record = messages.queue_for_worker(runner.job_id, "critical follow-up")
+            self.assertIsNotNone(record)
+            sent.append(record)
+            return AttemptResult(SUCCESS, text="first answer", session_id="s1")
+
+        with patch.object(runner, "_wait_for_account", side_effect=wait_once), \
+                patch.object(runner, "_attempt", side_effect=attempt):
+            code = runner.run()
+        status = jobs.read_status(runner.job_id)
+        result = jobs.read_result(runner.job_id)["result"]
+        self.assertEqual(code, 1)
+        self.assertEqual(status["outcome"], "no_account")
+        self.assertEqual(status["session_id"], "s1")
+        self.assertTrue(any(f"[{sent[0]['id']}] critical follow-up" in w for w in status["warnings"]), status["warnings"])
+        self.assertIn(f"[{sent[0]['id']}] critical follow-up", result)
+
     def test_follow_up_past_the_turn_limit_is_reported(self):
         sent, status, result = self.run_queueing(
             [AttemptResult(SUCCESS, text="first", session_id="s1"), AttemptResult(SUCCESS, text="second", session_id="s1")],

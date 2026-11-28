@@ -555,8 +555,13 @@ def _sandbox_from(data: Any) -> SandboxSettings:
     if enabled is not None and not isinstance(enabled, bool):
         raise ValueError("[sandbox] enabled must be true or false")
     path = data.get("path")
-    if path is not None and (not isinstance(path, str) or not path.strip()):
-        raise ValueError("[sandbox] path must be the full path of wxc-exec.exe")
+    resolved_path: Path | None = None
+    if path is not None:
+        if not isinstance(path, str) or not path.strip() or "\0" in path:
+            raise ValueError("[sandbox] path must be the full path of wxc-exec.exe")
+        resolved_path = _path(path, Path())
+        if not resolved_path.is_absolute():
+            raise ValueError("[sandbox] path must be the full path of wxc-exec.exe")
     claude = data.get("claude", {})
     if not isinstance(claude, dict) or set(claude) - {"mode", "additional_dirs", "timeout_seconds"}:
         raise ValueError("[sandbox.claude] accepts mode, additional_dirs and timeout_seconds")
@@ -570,7 +575,7 @@ def _sandbox_from(data: Any) -> SandboxSettings:
     timeout = claude.get("timeout_seconds", 120)
     if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 86400:
         raise ValueError("[sandbox.claude] timeout_seconds must be an integer from 1 to 86400")
-    return SandboxSettings(enabled=enabled, path=_path(path, Path()) if path else None,
+    return SandboxSettings(enabled=enabled, path=resolved_path,
                            claude=ClaudeSandboxSettings(mode, [Path(p) for p in directories], timeout))
 
 

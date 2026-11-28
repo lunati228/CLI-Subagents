@@ -17,7 +17,8 @@ from cli_subagents.fsutil import (make_private_dir, process_start_time, recorded
                                   worker_process, write_json, write_text)
 from cli_subagents.sandbox.backends import get_backend
 from cli_subagents.sandbox.model import Command, Policy, SandboxError
-from cli_subagents.sandbox.policy import PROTECTED_NAMES, _inside, _key, _real, _unique, host_paths
+from cli_subagents.sandbox.policy import (PROTECTED_NAMES, _inside, _key, _real, _unique,
+                                          canonical_executable, host_paths)
 
 # A launcher's own pre-command snapshot, kept beside its private request until its
 # post-command check has run. A launcher killed before that leaves the record behind.
@@ -232,6 +233,7 @@ def execute(policy: Policy, command: Command, backend: dict[str, Any], folder: P
     argv = backend.get("command")
     if not isinstance(argv, list) or not argv or not all(isinstance(v, str) and v for v in argv):
         raise SandboxError("no backend executable configured")
+    argv = canonical_executable(argv)
     make_private_dir(folder)
     token = secrets.token_hex(12)
     path = folder / f"policy-{token}.json"

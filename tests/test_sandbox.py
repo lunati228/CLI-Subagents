@@ -294,11 +294,40 @@ class ConfigTests(TempHome):
         (self.home / "config.toml").write_text(dump_config(config), encoding="utf-8")
         self.assertIs(load_config().sandbox.enabled, False)
         self.assertIsNone(load_config(self.root / "missing.toml").sandbox.enabled)
-        for text in ('[sandbox]\nenabled = "false"\n', "[sandbox]\nenable = false\n", '[sandbox]\npath = ""\n'):
+        for text in ('[sandbox]\nenabled = "false"\n', "[sandbox]\nenable = false\n", '[sandbox]\npath = ""\n',
+                     '[sandbox]\npath = "relative/wxc-exec.exe"\n'):
             with self.subTest(text=text):
                 (self.home / "config.toml").write_text(text, encoding="utf-8")
                 with self.assertRaises(ValueError):
                     load_config()
+
+    def test_host_executor_must_be_absolute_and_canonicalized_for_launch(self):
+        from cli_subagents.sandbox import launcher
+        from cli_subagents.sandbox.model import Command, Policy
+
+        with self.assertRaises(PolicyError):
+            policy.host_paths(["relative/wxc-exec.exe"])
+        with self.assertRaises(mxc.MxcError):
+            mxc.launcher(Path("relative/wxc-exec.exe"))
+        # A non-canonical path (e.g. containing '..') must be canonicalized for both pinning and launch.
+        target = self.root / "real-bin" / "wxc-exec.exe"
+        target.parent.mkdir()
+        target.write_text("fixture", encoding="utf-8")
+        alias = self.root / "alias" / ".." / "real-bin" / "wxc-exec.exe"
+        (self.root / "alias").mkdir()
+        self.assertEqual(mxc.launcher(alias), [str(target.resolve())])
+        seen: list[list[str]] = []
+
+        class FakeAdapter:
+            def prepare(self, pol, cmd, exe, path):
+                seen.append(list(exe))
+                raise RuntimeError("stop-before-spawn")
+
+        with patch.object(launcher, "get_backend", return_value=FakeAdapter()), \
+                self.assertRaisesRegex(RuntimeError, "stop-before-spawn"):
+            launcher.execute(Policy([str(self.root / "proj")]), Command([sys.executable], str(self.root / "proj"), {}),
+                             {"name": "mxc", "command": [str(alias)]}, self.root / "state")
+        self.assertEqual(seen, [[str(target.resolve())]])
 
 
 class TaskkillTests(unittest.TestCase):

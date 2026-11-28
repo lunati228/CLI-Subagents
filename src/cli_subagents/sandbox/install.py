@@ -482,18 +482,28 @@ def ensure(settings: SandboxSettings, report: Any, dry_run: bool = False) -> Non
 
 
 def _check_configured(path: Path, report: Any) -> None:
+    if not path.is_absolute():
+        report.failed.append(f"Sandbox: the configured [sandbox] path {path} must be an absolute path.")
+        report.add_todo(f"Fix `path` under [sandbox] in {config_path()}, or remove it so csa installs MXC itself.")
+        return
     if not path.is_file():
         report.failed.append(f"Sandbox: the configured [sandbox] path {path} doesn't exist.")
         report.add_todo(f"Fix `path` under [sandbox] in {config_path()}, or remove it so csa installs MXC itself.")
         return
-    ok, problems = _signature_check([path])
+    try:
+        canonical = path.resolve(strict=True)
+    except OSError as exc:
+        report.failed.append(f"Sandbox: cannot resolve the configured [sandbox] path {path}: {exc}.")
+        report.add_todo(f"Fix `path` under [sandbox] in {config_path()}, or remove it so csa installs MXC itself.")
+        return
+    ok, problems = _signature_check([canonical])
     if not ok:
-        report.failed.append(f"Sandbox: the configured {path} isn't validly signed by Microsoft: " + "; ".join(problems))
+        report.failed.append(f"Sandbox: the configured {canonical} isn't validly signed by Microsoft: " + "; ".join(problems))
         report.add_todo(f"Point `path` under [sandbox] in {config_path()} at a signed wxc-exec.exe, or remove it so csa "
                         "installs MXC itself.")
         return
-    report.unchanged.append(f"Sandbox: uses the configured {path} (signature valid); csa doesn't install MXC itself.")
-    _report_probe(path, report)
+    report.unchanged.append(f"Sandbox: uses the configured {canonical} (signature valid); csa doesn't install MXC itself.")
+    _report_probe(canonical, report)
 
 
 def _install(report: Any, dry_run: bool, arch: str) -> None:

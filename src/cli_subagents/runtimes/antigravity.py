@@ -70,9 +70,7 @@ from cli_subagents.runtimes.base import (
     clean_environment,
     parent_server,
 )
-from cli_subagents.runtimes.reviewers import (  # noqa: F401
-    AGY_REVIEW_BUDGET, AGY_REVIEWER_MODEL as REVIEWER_MODEL, CLAUDE_REVIEWER_MODEL, REVIEW_TIMEOUT, build_chain,
-)
+from cli_subagents.runtimes.reviewers import AGY_REVIEW_BUDGET, build_chain
 
 MAX_PROMPT_CHARS = 24_000  # the prompt travels as one command-line argument
 
@@ -93,7 +91,6 @@ GATED_ACCESS = ("read", "edit")
 PRIMARY_FOLDER = "primary"  # homes/antigravity/primary; "primary" can't be an account name
 REVIEWER_FOLDER = ".reviewer"  # homes/antigravity/.reviewer/<account>; account names can't start with a dot
 HOST_IMPORT_ROOT = Path(__file__).resolve().parents[2]  # active csa package import root: readable, never editable by a worker
-# REVIEWER_MODEL, CLAUDE_REVIEWER_MODEL, REVIEW_TIMEOUT and the chain's time budget live in reviewers.py.
 
 WORKER_NOTE = (
     "[You are running as a delegated subagent for another agent session, which will read your "

@@ -131,7 +131,43 @@ def _is_self_server(server: Any) -> bool:
     return command in SELF_COMMANDS or any("cli_subagents" in item for item in args)
 
 
-def config_files(home: Path, cwd: str) -> list[Path]:
+def _norm_project_key(path: str | Path) -> str:
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except OSError:
+        resolved = Path(os.path.abspath(os.path.expanduser(str(path))))
+    return os.path.normcase(os.path.normpath(str(resolved)))
+
+
+def is_project_trusted(home: Path, project_dir: Path) -> bool:
+    """True when `home/config.toml` explicitly trusts `project_dir` (or its nearest configured ancestor)."""
+
+    cfg = home / "config.toml"
+    if not cfg.is_file():
+        return False
+    try:
+        data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return False
+    projects = data.get("projects")
+    if not isinstance(projects, dict):
+        return False
+    target = _norm_project_key(project_dir)
+    best_len = -1
+    best_level: str | None = None
+    for key, entry in projects.items():
+        if not isinstance(entry, dict):
+            continue
+        root = _norm_project_key(str(key)).rstrip("\\/")
+        if target == root or target.startswith(root + os.sep):
+            if len(root) > best_len:
+                best_len = len(root)
+                level = entry.get("trust_level")
+                best_level = str(level) if isinstance(level, str) else None
+    return best_level == "trusted"
+
+
+def config_files(home: Path, cwd: str, *, trusted_only: bool = False) -> list[Path]:
     """The config.toml files a Codex run reads: the account home's, then project ones up to the repository root."""
 
     files = [home / "config.toml"]
@@ -143,7 +179,12 @@ def config_files(home: Path, cwd: str) -> list[Path]:
             break
     else:
         project = project[:1]  # not in a repository: only the folder itself
-    files += [path for path in reversed(project) if not same_path(path.parent, home)]
+    for path in reversed(project):
+        if same_path(path.parent, home):
+            continue
+        if trusted_only and not is_project_trusted(home, path.parent.parent):
+            continue
+        files.append(path)
     return [path for path in files if path.is_file()]
 
 

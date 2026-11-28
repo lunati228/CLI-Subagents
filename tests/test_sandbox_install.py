@@ -260,6 +260,31 @@ class InstallTests(SandboxBase):
         self.assertTrue((foreign / "wxc-exec.exe").is_file())
         self.assertIn(f"removed older MXC versions csa installed: {ours}", "\n".join(report.done))
 
+    def test_clear_leftovers_only_removes_csa_owned_backups_and_staging(self):
+        root = mxc.install_root()
+        foreign_manual = root / "mxc-manual" / "notes.old-2025"
+        foreign_manual.mkdir(parents=True)
+        (foreign_manual / "important.txt").write_text("keep", encoding="utf-8")
+        foreign_unmarked = root / f"mxc-{mxc.VERSION}" / "x64.old-deadbeef"
+        foreign_unmarked.mkdir(parents=True)
+        (foreign_unmarked / "foreign.txt").write_text("keep", encoding="utf-8")
+        foreign_staging = root / ".staging-custom"
+        foreign_staging.mkdir(parents=True)
+        (foreign_staging / "keep.txt").write_text("keep", encoding="utf-8")
+        ours_backup = root / f"mxc-{mxc.VERSION}" / "x64.old-cafebabe"
+        ours_backup.mkdir(parents=True)
+        (ours_backup / install.MARKER).write_text(json.dumps({"version": mxc.VERSION}), encoding="utf-8")
+        ours_staging = root / f".staging-{mxc.VERSION}-1234abcd"
+        ours_staging.mkdir(parents=True)
+        (ours_staging / "tmp.txt").write_text("old", encoding="utf-8")
+        report = self.ensure()
+        self.assert_ok(report)
+        self.assertTrue((foreign_manual / "important.txt").is_file())
+        self.assertTrue((foreign_unmarked / "foreign.txt").is_file())
+        self.assertTrue((foreign_staging / "keep.txt").is_file())
+        self.assertFalse(ours_backup.exists())
+        self.assertFalse(ours_staging.exists())
+
     def test_dry_run_changes_nothing(self):
         before = self.tree()
         with patch.object(mxc, "ASSET_URL", (self.root / "missing.zip").as_uri()):

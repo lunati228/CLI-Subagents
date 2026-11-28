@@ -44,6 +44,11 @@ DOWNLOAD_TIMEOUT = 60
 # A plain file name: no separators, drive letters, streams or dot-only names.
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,126}\.(?:exe|dll)", re.IGNORECASE)
 _RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
+_VERSION_DIR = re.compile(r"mxc-[0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?", re.IGNORECASE)
+_STAGING_DIR = re.compile(r"\.staging-[0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?-[0-9a-f]{8}", re.IGNORECASE)
+_BACKUP_DIR = re.compile(r"(?:x64|arm64)\.old-[0-9a-f]{8}", re.IGNORECASE)
+_PART_FILE = re.compile(r"\." + re.escape(mxc.ASSET_NAME) + r"\.[0-9a-f]{12}\.part", re.IGNORECASE)
+_LEFTOVER_MARKER = ".csa-leftover"
 
 
 class InstallError(Exception):
@@ -355,22 +360,74 @@ def _swap(staging: Path, target: Path) -> None:
         try:
             _remove_tree(aside)
         except OSError:
-            pass  # removed on the next install
+            try:
+                if not is_link(aside) and aside.is_dir() and not (aside / MARKER).exists():
+                    (aside / _LEFTOVER_MARKER).write_text("csa-backup\n", encoding="utf-8")
+            except OSError:
+                pass  # removed on the next install
 
 
 def _clear_leftovers() -> None:
     """Folders and partial downloads an interrupted install left behind (csa's own names only)."""
 
     root = mxc.install_root()
-    leftovers = list(root.glob(".staging-*")) + list(root.glob("mxc-*/*.old-*"))
-    for folder in leftovers:
+    if not root.is_dir() or is_link(root):
+        return
+    try:
+        root_real = root.resolve(strict=True)
+    except OSError:
+        return
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if is_link(entry) or not entry.is_dir():
+            continue
         try:
-            _remove_tree(folder)
+            entry_real = entry.resolve(strict=True)
         except OSError:
-            pass
-    for part in download_dir().glob(f".{mxc.ASSET_NAME}.*.part"):
+            continue
+        if entry_real.parent != root_real:
+            continue
+        if _STAGING_DIR.fullmatch(entry.name):
+            try:
+                _remove_tree(entry)
+            except OSError:
+                pass
+            continue
+        if not _VERSION_DIR.fullmatch(entry.name):
+            continue
         try:
-            part.unlink()
+            children = list(entry.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if is_link(child) or not child.is_dir() or not _BACKUP_DIR.fullmatch(child.name):
+                continue
+            try:
+                child_real = child.resolve(strict=True)
+            except OSError:
+                continue
+            if child_real.parent != entry_real:
+                continue
+            if not isinstance(read_json(child / MARKER), dict) and not (child / _LEFTOVER_MARKER).is_file():
+                continue
+            try:
+                _remove_tree(child)
+            except OSError:
+                pass
+    dl = download_dir()
+    if dl.is_dir() and not is_link(dl):
+        try:
+            dl_real = dl.resolve(strict=True)
+            if dl_real.parent == root_real:
+                for part in dl.iterdir():
+                    if not is_link(part) and part.is_file() and _PART_FILE.fullmatch(part.name):
+                        try:
+                            part.unlink()
+                        except OSError:
+                            pass
         except OSError:
             pass
 

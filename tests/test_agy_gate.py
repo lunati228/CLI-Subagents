@@ -83,6 +83,8 @@ class GateJobTests(AgyHome):
         ])
         record = self.worker_record()
         argv = record["argv"]
+        ctx = json.loads(Path(record["env"]["AGY_REVIEW_CONTEXT"]).read_text(encoding="utf-8"))
+        self.assertEqual(ctx["task"], "task")
         self.assertEqual(argv[argv.index("--mode") + 1], "accept-edits")
         self.assertIn("--sandbox", argv)
         self.assertEqual(Path(record["env"]["HOME"]), self.managed)

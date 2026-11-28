@@ -833,6 +833,7 @@ class AntigravityRuntime:
         data = {
             "version": 1,
             "job": spec.job_id,
+            "task": spec.prompt,
             "access": spec.access,
             "sandbox": sandbox,
             "workspaces": [spec.cwd, *spec.add_dirs],

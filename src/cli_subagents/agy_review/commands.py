@@ -9,8 +9,11 @@ read-only goes to the reviewer; the hard-deny list ends some commands at once.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import re
-from typing import Callable, NamedTuple
+from typing import Callable, Iterable, NamedTuple
+
+from . import paths
 
 # Characters that expand, redirect, chain or start subshells in sh, cmd or PowerShell.
 UNSAFE_CHARS = set("`$%<>;&(){}^!@\r\n")
@@ -107,13 +110,16 @@ GIT_OPTIONS = {
     "ls-tree": ("-r -t -l -z --name-only --name-status --full-name --full-tree", ""),
 }
 
-# Hard denials: (pattern, reason). Matched on the lowercased command with "\" turned into "/".
+# Hard denials: unambiguous credential extraction only. Matched on the lowercased command with "\" -> "/".
 _DENY_PATTERNS: list[tuple[str, str]] = [
     (r"\bcmdkey\b|\bvaultcmd\b|\bsecret-tool\b|get-storedcredential|credential-manager|\bmimikatz\b"
      r"|\bsecurity\s+(find|dump|export)-|\bkeyring\s+get\b|convertfrom-securestring|\bcredwiz\b",
      "it reads the system credential store"),
     (r"\bgh\s+auth\s+(token|status\b.*(-t\b|--show-token))|\bgit\s+credential\b|\bgcloud\s+auth\s+print-",
      "it prints a login token"),
+]
+# Risky patterns sent to the reviewer (never auto-approved, even inside a sandbox).
+_REVIEW_PATTERNS: list[tuple[str, str]] = [
     (r"\bgit\b.*\bpush\b.*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s--mirror\b|\s--delete\b|\s-d\b|\s\+\S)",
      "it force-pushes or deletes remote branches"),
     (r"\b(npm|pnpm|yarn|bun)\s+(publish|unpublish)\b|\byarn\s+npm\s+publish\b|\btwine\s+upload\b"
@@ -121,10 +127,10 @@ _DENY_PATTERNS: list[tuple[str, str]] = [
      r"|\b(docker|podman)\s+push\b|\bgh\s+(release\s+(create|delete|upload)|repo\s+(delete|edit|rename|archive)"
      r"|secret\s+set|pr\s+merge)\b|\b(dotnet\s+)?nuget\s+push\b|\bmvn\b.*\bdeploy\b|\bgradlew?\b.*\bpublish\b"
      r"|\b(vsce|ovsx)\s+publish\b|\bfirebase\s+deploy\b|\bterraform\s+(apply|destroy)\b|\bkubectl\s+(apply|delete|replace)\b",
-     "it publishes or deploys"),
+     "it publishes, deploys or changes remote repositories"),
     (r"\bgit\s+reset\s+--hard\b|\bgit\s+clean\b.*\s-[a-z]*f|\bgit\s+checkout\s+--\s+\.(\s|$)|\bgit\s+restore\s+\.(\s|$)"
      r"|\bgit\s+stash\s+(drop|clear)\b|\bgit\s+(filter-branch|filter-repo)\b|\bgit\s+update-ref\s+-d\b",
-     "it throws away uncommitted or committed work"),
+     "it discards uncommitted or committed work"),
     (r"\bformat(\.com)?\s+[a-z]:|\bdiskpart\b|\bbcdedit\b|\bmkfs\b|\bdd\s+.*of=/dev/|\bshutdown\b|\brestart-computer\b"
      r"|\bstop-computer\b|\bvssadmin\b.*\bdelete\b|\bwbadmin\b.*\bdelete\b|\bcipher\s+/w|\bclear-disk\b|\bformat-volume\b",
      "it can destroy disks or stop the machine"),
@@ -144,6 +150,7 @@ _DENY_PATTERNS: list[tuple[str, str]] = [
      "it runs hidden or downloaded code"),
 ]
 DENY_RES = [(re.compile(pattern), reason) for pattern, reason in _DENY_PATTERNS]
+REVIEW_RES = [(re.compile(pattern), reason) for pattern, reason in _REVIEW_PATTERNS]
 DELETE_COMMANDS = {"rm", "rmdir", "rd", "del", "erase", "remove-item", "ri", "rimraf", "shred", "unlink"}
 # Paths in a command that should make even a sandboxed command go to the reviewer.
 PROTECTED_MARKERS = (
@@ -216,18 +223,24 @@ def unquoted(command: str) -> str:
     return "".join(out)
 
 
-def _match(text: str) -> str | None:
+def _match(text: str, patterns: list[tuple[re.Pattern[str], str]] = DENY_RES) -> str | None:
     text = " " + text.lower().replace("\\", "/") + " "
-    for pattern, reason in DENY_RES:
+    for pattern, reason in patterns:
         if pattern.search(text):
             return reason
     return None
 
 
 def denial(command: str) -> str | None:
-    """A reason this command must never run, or None. Quoted text doesn't count (see `suspicious`)."""
+    """A reason this command must never run (unambiguous credential extraction), or None."""
 
-    return _match(unquoted(command))
+    return _match(unquoted(command), DENY_RES)
+
+
+def review_reason(command: str) -> str | None:
+    """A reason this command must go to the reviewer rather than be auto-approved, or None."""
+
+    return _match(unquoted(command), REVIEW_RES)
 
 
 INTERPRETER_RE = re.compile(
@@ -238,39 +251,179 @@ INTERPRETER_RE = re.compile(
 
 
 def suspicious(command: str) -> str | None:
-    """A deny reason that matches only inside quoted text that an interpreter may run (`bash -c "..."`).
+    """A deny or review reason that matches only inside quoted text that an interpreter may run (`bash -c "..."`).
 
     Quoted text given to other programs (a commit message) is data and doesn't count.
     """
 
-    if denial(command) or not INTERPRETER_RE.search(unquoted(command)):
+    if denial(command) or review_reason(command) or not INTERPRETER_RE.search(unquoted(command)):
         return None
-    return _match(command)
+    return _match(command, DENY_RES) or _match(command, REVIEW_RES)
 
 
 def _flag(word: str) -> bool:
     return word.startswith("-") or (os.name == "nt" and bool(re.fullmatch(r"/[a-zA-Z?]{1,2}", word)))
 
 
-def destructive_delete(command: str, *, cwd: str, inside_workspace: Callable[[str], bool]) -> str | None:
-    """A reason when a delete targets something outside the workspace, or a target that can't be resolved."""
+# PowerShell flags on Remove-Item whose following word is a setting, not a path to delete.
+_DELETE_VALUE_FLAGS = {"-erroraction", "-ea", "-warningaction", "-wa", "-informationaction", "-include", "-exclude", "-filter"}
+_DELETE_PATH_FLAGS = {"-path", "-literalpath"}
+_HOME_TARGET_RE = re.compile(r"^(~|\$home|\$\{home\}|%userprofile%|%home%|\$env:userprofile|\$env:home)([\\/]\*?)?$", re.IGNORECASE)
 
-    segments = tokenize(command) or [command.split()]
-    for words in segments:
+
+def _statements(text: str) -> list[list[str]]:
+    """Split a command at top-level pipes, semicolons, &&, || and newlines into word lists."""
+
+    segments: list[list[str]] = [[]]
+    word: list[str] = []
+    quote = ""
+    started = False
+
+    def end_word() -> None:
+        nonlocal word, started
+        if started:
+            segments[-1].append("".join(word))
+        word, started = [], False
+
+    def end_stmt() -> None:
+        end_word()
+        if segments[-1]:
+            segments.append([])
+
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == quote:
+                quote = ""
+            else:
+                word.append(char)
+            index += 1
+            continue
+        if char in "'\"":
+            quote, started = char, True
+        elif char in "|;\r\n":
+            end_stmt()
+        elif char == "&" and index + 1 < len(text) and text[index + 1] == "&":
+            end_stmt()
+            index += 1
+        elif char.isspace():
+            end_word()
+        else:
+            word.append(char)
+            started = True
+        index += 1
+    end_word()
+    return [seg for seg in segments if seg]
+
+
+def _delete_targets_in(words: list[str]) -> list[str]:
+    """Positional and -Path/-LiteralPath targets of one delete statement."""
+
+    targets: list[str] = []
+    index = 1
+    while index < len(words):
+        word = words[index]
+        index += 1
+        low = word.lower()
+        if low in _DELETE_VALUE_FLAGS:
+            index += 1  # skip its option value
+            continue
+        if low in _DELETE_PATH_FLAGS:
+            if index < len(words):
+                targets.append(words[index])
+                index += 1
+            continue
+        if low.startswith(("-path:", "-literalpath:")):
+            value = word.split(":", 1)[1]
+            if value:
+                targets.append(value)
+            continue
+        if _flag(word):
+            continue
+        targets.append(word)
+    return targets
+
+
+def delete_targets(command: str) -> list[str]:
+    """Every target argument of every delete command in `command`."""
+
+    found: list[str] = []
+    for words in _statements(command):
+        if words and program_name(words[0]) in DELETE_COMMANDS:
+            found.extend(_delete_targets_in(words))
+    return found
+
+
+def _is_home_target(target: str, cwd: str, homes: Iterable[str]) -> bool:
+    cleaned = target.strip().strip("\"'")
+    if _HOME_TARGET_RE.fullmatch(cleaned):
+        return True
+    if any(char in cleaned for char in "$%`") or paths.network_path(cleaned):
+        return False
+    stem = re.split(r"[*?\[]", cleaned, maxsplit=1)[0].strip()
+    if not stem:
+        return False
+    folded_homes = {
+        paths._fold(form).rstrip("/")
+        for h in (*homes, str(Path.home()))
+        if h and not paths.network_path(h)
+        for form in (os.path.normpath(h), paths.resolve(os.path.normpath(h)))
+    }
+    normal = os.path.normpath(os.path.join(cwd, stem))
+    if paths._fold(normal).rstrip("/") in folded_homes:
+        return True
+    if not paths.network_path(normal):
+        resolved = paths.resolve(normal)
+        if paths._fold(resolved).rstrip("/") in folded_homes:
+            return True
+    return False
+
+
+def hard_delete_denial(command: str, *, cwd: str, homes: Iterable[str] = ()) -> str | None:
+    """Hard-deny only deletes at a drive/filesystem root or the home folder itself."""
+
+    for words in _statements(command):
         if not words or program_name(words[0]) not in DELETE_COMMANDS:
             continue
-        targets = [word for word in words[1:] if not _flag(word)]
+        for target in _delete_targets_in(words):
+            if _is_home_target(target, cwd, homes):
+                return "it deletes the home folder"
+            if any(char in target for char in "$%`") or target.startswith("~"):
+                continue
+            stem = re.split(r"[*?\[]", target, maxsplit=1)[0].strip()
+            if stem and re.fullmatch(r"([a-zA-Z]:)?[\\/]*", stem):
+                return "it deletes at a drive or file-system root"
+    return None
+
+
+def delete_review(command: str, *, cwd: str, inside_workspace: Callable[[str], bool]) -> str | None:
+    """Ask the reviewer when a delete targets outside the workspace or an unclear/variable target."""
+
+    for words in _statements(command):
+        if not words or program_name(words[0]) not in DELETE_COMMANDS:
+            continue
+        targets = _delete_targets_in(words)
         if not targets:
             return "it deletes without a clear target"
         for target in targets:
             if any(char in target for char in "$%`") or target.startswith("~"):
-                return "it deletes with a target that isn't resolved yet (a variable or the home folder)"
+                return "it deletes with a target that isn't resolved yet (a variable or under the home folder)"
+            if paths.network_path(target):
+                return "it deletes a network path"
             stem = re.split(r"[*?\[]", target, maxsplit=1)[0].strip()
-            if stem and re.fullmatch(r"([a-zA-Z]:)?[\\/]*", stem):
-                return "it deletes at a drive or file-system root"
             if not inside_workspace(os.path.normpath(os.path.join(cwd, stem or "."))):
                 return "it deletes outside the workspace"
     return None
+
+
+def destructive_delete(command: str, *, cwd: str, inside_workspace: Callable[[str], bool],
+                       homes: Iterable[str] = ()) -> str | None:
+    """Combined delete check (hard denial or outside-workspace review reason)."""
+
+    return hard_delete_denial(command, cwd=cwd, homes=homes) or delete_review(
+        command, cwd=cwd, inside_workspace=inside_workspace
+    )
 
 
 def touches_protected(command: str) -> bool:
@@ -329,7 +482,7 @@ def path_words(command: str, cwd: str | None = None) -> list[str]:
                 for candidate in candidates:
                     if candidate:
                         found.append(candidate)
-                    if cwd and candidate and GLOB_CHARS & set(candidate):
+                    if cwd and candidate and GLOB_CHARS & set(candidate) and not paths.network_path(candidate):
                         found += expand(candidate, cwd)
     return found
 
@@ -577,7 +730,9 @@ def content_read_review(command: str, cwd: str) -> str | None:
         inputs = [] if operands is None else (
             operands.positional if operands.options & {"-e", "--regexp"} else operands.positional[1:]
         )
-        if not inputs or not all(os.path.isfile(os.path.join(cwd, value)) for value in inputs):
+        if not inputs or any(paths.network_path(value) for value in inputs) or not all(
+            os.path.isfile(os.path.join(cwd, value)) for value in inputs
+        ):
             return "ripgrep can search unchecked files recursively; name individual files"
     return None
 

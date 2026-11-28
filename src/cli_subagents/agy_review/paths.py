@@ -133,21 +133,31 @@ def _supplied_parts(path: str, trusted: str | None) -> list[str]:
     return parts
 
 
-def secret_reason(path: str, homes: Iterable[str] = (), trusted: str | None = None) -> str | None:
-    """Why `path` must never be read or written, or None.
+def short_name_reason(path: str, trusted: str | None = None) -> str | None:
+    """Why `path` uses an unresolved DOS 8.3 short name below `trusted`, or None.
 
     `trusted` is the working folder the job was given. Its own spelling may use
-    DOS short names (Windows temp folders such as C:/Users/RUNNER~1/...), so the
-    short-name rule only looks at the components a command supplies below it.
+    DOS short names (Windows temp folders such as C:/Users/RUNNER~1/...), so this
+    only looks at components supplied below it.
     """
+
+    if any(SHORT_NAME_RE.fullmatch(part) for part in _supplied_parts(path, trusted)):
+        return "it uses an ambiguous DOS short filename that may name credentials"
+    return None
+
+
+def short_name_check(normal: str, resolved: str, *, base: str | None) -> str | None:
+    """Short-name check on both normalized and resolved forms (caller skips network paths)."""
+
+    return (short_name_reason(normal, trusted=base)
+            or short_name_reason(resolved, trusted=resolve(base) if base else None))
+
+
+def secret_reason(path: str, homes: Iterable[str] = (), trusted: str | None = None) -> str | None:
+    """Why `path` must never be read or written, or None."""
 
     folded = _security_path(path)
     parts = _parts(path)
-    # Resolving an existing Windows path usually expands its DOS short name.
-    # For unresolved names, volumes with 8.3 disabled, and cross-platform
-    # checks, its target cannot be established safely. Deny the ambiguity.
-    if any(SHORT_NAME_RE.fullmatch(part) for part in _supplied_parts(path, trusted)):
-        return "it uses an ambiguous DOS short filename that may name credentials"
     names = {part.casefold() for part in parts}
     if names & SECRET_DIRS:
         return "it is a credential folder"
@@ -251,7 +261,7 @@ def network_kind(path: str) -> str | None:
 
 
 def check(value: str, *, base: str | None, homes: Iterable[str],
-          trusted: Iterable[str] = ()) -> tuple[str, str, str | None]:
+          trusted: Iterable[str] = (), deny_short_names: bool = False) -> tuple[str, str, str | None]:
     """(normalized, resolved, secret reason or None) for one path argument.
 
     A network or device path outside `base` and the `trusted` folders (the job's
@@ -272,4 +282,6 @@ def check(value: str, *, base: str | None, homes: Iterable[str],
     resolved = resolve(normal)
     reason = (secret_reason(normal, home_list, trusted=base)
               or secret_reason(resolved, home_list, trusted=resolve(base) if base else None))
+    if reason is None and deny_short_names:
+        reason = short_name_check(normal, resolved, base=base)
     return normal, resolved, reason

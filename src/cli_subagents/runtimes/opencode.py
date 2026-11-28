@@ -76,11 +76,170 @@ MODEL_UNAVAILABLE_RE = re.compile(r"Model unavailable: (\S+)")
 VARIANT_UNAVAILABLE_RE = re.compile(r"Variant unavailable for (\S+): (\S+)")
 
 
+def _path_key(path: str | Path) -> str:
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
 def _inside(path: Path, folder: Path) -> bool:
-    return path == folder or folder in path.parents
+    p, f = _path_key(path), _path_key(folder)
+    return p == f or p.startswith(f.rstrip("\\/") + os.sep)
 
 
-def project_context(cwd: str) -> tuple[list[str], list[str]]:
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_resolved(path: Path, allowed_roots: list[Path]) -> Path | None:
+    """Resolve `path` and require it to stay inside `allowed_roots` and out of secret/network locations."""
+
+    from cli_subagents.agy_review import paths as review_paths
+
+    raw = str(path)
+    if review_paths.network_path(raw):
+        return None
+    try:
+        real = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    real_str = str(real)
+    if review_paths.network_path(real_str):
+        return None
+    matching = next((root for root in allowed_roots if _inside(real, root)), None)
+    if matching is None:
+        return None
+    if review_paths.secret_reason(real_str, [str(Path.home())], trusted=str(matching)):
+        return None
+    return real
+
+
+def _safe_dir_markdown_files(directory: Path, allowed_roots: list[Path]) -> list[str] | None:
+    """Verified markdown files inside a project instruction folder, never following links outside `allowed_roots`."""
+
+    root_real = _safe_resolved(directory, allowed_roots)
+    if root_real is None or not _safe_is_dir(directory):
+        return None
+    found: list[str] = []
+    visited = {_path_key(root_real)}
+    try:
+        for current, dirs, files in os.walk(directory, followlinks=False):
+            for name in list(dirs):
+                sub = Path(current) / name
+                real_sub = _safe_resolved(sub, allowed_roots)
+                if real_sub is None or _path_key(real_sub) in visited:
+                    dirs.remove(name)
+                    continue
+                visited.add(_path_key(real_sub))
+            for name in files:
+                if not name.lower().endswith(".md"):
+                    continue
+                candidate = Path(current) / name
+                if _safe_resolved(candidate, allowed_roots) is not None:
+                    found.append(str(candidate))
+    except OSError:
+        return None
+    return sorted(found)
+
+
+def _safe_skill_dir(directory: Path, allowed_roots: list[Path]) -> bool:
+    """True only when `directory` and every entry inside it resolve inside `allowed_roots`."""
+
+    root_real = _safe_resolved(directory, allowed_roots)
+    if root_real is None or not _safe_is_dir(directory):
+        return False
+    visited = {_path_key(root_real)}
+    stack = [directory]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(current.iterdir())
+        except OSError:
+            return False
+        for entry in entries:
+            real_entry = _safe_resolved(entry, allowed_roots)
+            if real_entry is None:
+                return False
+            if _safe_is_dir(entry):
+                key = _path_key(real_entry)
+                if key not in visited:
+                    visited.add(key)
+                    stack.append(entry)
+    return True
+
+
+def _validated_parent_context(
+    parent: dict[str, Any], workspaces: list[str], warnings: list[str]
+) -> tuple[list[str], list[str], list[str]]:
+    """Separate trusted global parent paths from project-controlled paths and validate project targets."""
+
+    allowed_roots = [Path(root).resolve() for root in workspaces]
+    has_global = "global_instructions" in parent or "global_skills" in parent
+    global_inst = {_path_key(item) for item in parent.get("global_instructions") or []}
+    global_skills = {_path_key(item) for item in parent.get("global_skills") or []}
+
+    def is_trusted_global(value: str, global_keys: set[str]) -> bool:
+        if has_global:
+            return _path_key(value) in global_keys
+        lexical = Path(os.path.abspath(value))
+        return not any(_inside(lexical, root) for root in allowed_roots)
+
+    instructions: list[str] = []
+    skills: list[str] = []
+    read_paths: list[str] = []
+    for value in parent.get("instructions") or []:
+        path = Path(value)
+        if is_trusted_global(value, global_inst):
+            selected = str(path / "**" / "*.md") if _safe_is_dir(path) else str(path)
+            if selected not in instructions:
+                instructions.append(selected)
+            read_paths.append(str(path))
+            continue
+        if _safe_is_dir(path):
+            verified = _safe_dir_markdown_files(path, allowed_roots)
+            if verified is None:
+                warnings.append(f"skipped project instruction folder outside permitted roots: {value}")
+                continue
+            for item in verified:
+                if item not in instructions:
+                    instructions.append(item)
+                read_paths.append(item)
+        elif _safe_resolved(path, allowed_roots) is not None:
+            if str(path) not in instructions:
+                instructions.append(str(path))
+            read_paths.append(str(path))
+        else:
+            warnings.append(f"skipped project instruction outside permitted roots: {value}")
+    for value in parent.get("skills") or []:
+        path = Path(value)
+        if is_trusted_global(value, global_skills):
+            skills.append(str(path))
+            read_paths.append(str(path))
+            continue
+        if _safe_skill_dir(path, allowed_roots):
+            skills.append(str(path))
+            read_paths.append(str(path))
+        else:
+            warnings.append(f"skipped project skill folder outside permitted roots: {value}")
+    return instructions, skills, list(dict.fromkeys(read_paths))
+
+
+def project_context(cwd: str, *, workspaces: list[str] | None = None) -> tuple[list[str], list[str]]:
     """AGENTS.md files and project skill folders OpenCode would find on its own.
 
     Turning off project config (OPENCODE_DISABLE_PROJECT_CONFIG) also stops
@@ -89,24 +248,34 @@ def project_context(cwd: str) -> tuple[list[str], list[str]]:
     AGENTS.md is read from the cwd up to the home folder when the cwd is inside
     it, else up to the repository root; like config/discovery.ts, `.claude` and
     `.agents` skill folders come from the cwd and every parent except the
-    global ones in the home folder.
+    global ones in the home folder. Links resolving outside their permitted
+    roots are skipped.
     """
 
     start = Path(cwd).resolve()
     user_home = Path.home().resolve()
-    root = next((folder for folder in (start, *start.parents) if (folder / ".git").exists()), start)
+    root = next((folder for folder in (start, *start.parents) if _safe_exists(folder / ".git")), start)
     stop = user_home if _inside(start, user_home) else root
+    extra_roots = [Path(item).resolve() for item in (workspaces or [])]
     instructions: list[str] = []
     folder = start
     while True:
         candidate = folder / "AGENTS.md"
-        if candidate.is_file():
+        allowed = [root, *extra_roots] if _inside(folder, root) else [folder]
+        if _safe_is_file(candidate) and _safe_resolved(candidate, allowed) is not None:
             instructions.append(str(candidate))
-        if folder == stop or folder.parent == folder or not _inside(folder.parent, stop):
+        if _path_key(folder) == _path_key(stop) or folder.parent == folder or not _inside(folder.parent, stop):
             break
         folder = folder.parent
-    skills = [str(folder / name / "skills") for folder in (start, *start.parents) for name in (".claude", ".agents")
-              if folder != user_home and (folder / name / "skills").is_dir()]
+    skills: list[str] = []
+    for ancestor in (start, *start.parents):
+        if _path_key(ancestor) == _path_key(user_home):
+            continue
+        allowed = [root, *extra_roots] if _inside(ancestor, root) else [ancestor]
+        for name in (".claude", ".agents"):
+            skill_dir = ancestor / name / "skills"
+            if _safe_is_dir(skill_dir) and _safe_skill_dir(skill_dir, allowed):
+                skills.append(str(skill_dir))
     return instructions, skills
 
 
@@ -349,7 +518,8 @@ class OpenCodeRuntime:
         return rules
 
     def _plugin(self, config: RuntimeConfig, spec: JobSpec, model: str | None, variant: str | None,
-                warnings: list[str], env: dict[str, str] | None = None) -> Path:
+                warnings: list[str], env: dict[str, str] | None = None,
+                read_paths: list[str] | None = None) -> Path:
         job = jobs_dir() / spec.job_id
         folder = job / "opencode-plugin"
         make_private_dir(folder)
@@ -393,7 +563,7 @@ class OpenCodeRuntime:
                 **({"sandbox_kind": (spec.sandbox_backend or {}).get("name", "mxc"), "sandbox_network": False, "sandbox_mode": "command",
                     "command_sandbox": command_sandbox, "review_network": "egress"} if spec.sandbox else {}),
                 "workspaces": [spec.cwd, *spec.add_dirs],
-                "read_paths": [*(parent.get("instructions") or []), *(parent.get("skills") or [])],
+                "read_paths": [*(parent.get("instructions") or []), *(parent.get("skills") or [])] if read_paths is None else read_paths,
                 # opencode_review refuses edits to csa's own package (with an editable
                 # install it is the gate's source) but still lets jobs read it.
                 "protected_paths": [str(home())], "write_protected_paths": host_paths,
@@ -485,21 +655,29 @@ class OpenCodeRuntime:
         generated["agents"] = agents
         parent = spec.parent or {}
         instructions = list(generated.get("instructions") or [])
-        for value in parent.get("instructions") or []:
-            path = Path(value)
-            selected = str(path / "**" / "*.md") if path.is_dir() else str(path)
-            if selected not in instructions:
-                instructions.append(selected)
-        skills = [*(generated.get("skills") or []), *(parent.get("skills") or [])]
+        skills = list(generated.get("skills") or [])
+        read_paths: list[str] | None = None
         if guarded:
-            found_instructions, found_skills = project_context(spec.cwd)
+            parent_instructions, parent_skills, read_paths = _validated_parent_context(
+                parent, [spec.cwd, *spec.add_dirs], warnings
+            )
+            instructions += [item for item in parent_instructions if item not in instructions]
+            skills += parent_skills
+            found_instructions, found_skills = project_context(spec.cwd, workspaces=[spec.cwd, *spec.add_dirs])
             instructions += [item for item in found_instructions if item not in instructions]
             skills += found_skills
+        else:
+            for value in parent.get("instructions") or []:
+                path = Path(value)
+                selected = str(path / "**" / "*.md") if _safe_is_dir(path) else str(path)
+                if selected not in instructions:
+                    instructions.append(selected)
+            skills += list(parent.get("skills") or [])
         if instructions:
             generated["instructions"] = instructions
         if skills:
             generated["skills"] = list(dict.fromkeys(skills))
-        plugin = self._plugin(config, spec, model, variant, warnings, env=env)
+        plugin = self._plugin(config, spec, model, variant, warnings, env=env, read_paths=read_paths)
         generated["plugins"] = [*(generated.get("plugins") or []), str(plugin)]
         # Guarded jobs don't get the parent's other MCP servers: the gate denies their tools.
         # Servers from the user's global OpenCode config still start, and are denied the same way.

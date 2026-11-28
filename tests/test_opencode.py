@@ -379,6 +379,80 @@ class LaunchTests(OpenCodeHome):
             instructions, skills = project_context(str(sub))
         self.assertEqual(instructions, [str(sub / "AGENTS.md"), str(repo / "AGENTS.md"), str(self.root / "AGENTS.md")])
 
+    def test_project_instruction_and_skill_links_escaping_roots_are_rejected(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        (repo / ".git").mkdir()
+        outside = self.root / "private-notes.md"
+        outside.write_text("top secret notes", encoding="utf-8")
+        # 1. Project AGENTS.md resolving outside the repo
+        agents_link = repo / "AGENTS.md"
+        agents_link.write_text("placeholder", encoding="utf-8")
+        # 2. Project .claude/rules directory containing one safe file and one escaping link
+        rules_dir = repo / ".claude" / "rules"
+        rules_dir.mkdir(parents=True)
+        good_rule = rules_dir / "good.md"
+        good_rule.write_text("safe rule", encoding="utf-8")
+        evil_rule = rules_dir / "evil.md"
+        evil_rule.write_text("placeholder", encoding="utf-8")
+        # 3. Project .claude/skills containing an escaping SKILL.md
+        evil_skill_dir = repo / ".claude" / "skills"
+        (evil_skill_dir / "leak").mkdir(parents=True)
+        evil_skill_file = evil_skill_dir / "leak" / "SKILL.md"
+        evil_skill_file.write_text("placeholder", encoding="utf-8")
+        # 4. Trusted global instruction file outside the repo
+        global_md = self.root / "global-CLAUDE.md"
+        global_md.write_text("trusted global", encoding="utf-8")
+
+        escaped_targets = {
+            os.path.normcase(os.path.abspath(str(p)))
+            for p in (agents_link, evil_rule, evil_skill_file)
+        }
+        orig_realpath = os.path.realpath
+
+        def fake_realpath(value, *args, **kwargs):
+            if os.path.normcase(os.path.abspath(os.fspath(value))) in escaped_targets:
+                return orig_realpath(str(outside), *args, **kwargs)
+            return orig_realpath(value, *args, **kwargs)
+
+        fake_home = self.root / "fake-home"
+        fake_home.mkdir()
+        with patch.object(Path, "home", return_value=fake_home), patch("os.path.realpath", side_effect=fake_realpath):
+            found_instructions, found_skills = project_context(str(repo))
+            self.assertNotIn(str(agents_link), found_instructions)
+            self.assertNotIn(str(evil_skill_dir), found_skills)
+            launch = self.runtime.launch(
+                self.config,
+                self.account,
+                JobSpec(
+                    job_id="test-opencode",
+                    runtime="opencode",
+                    prompt="task",
+                    cwd=str(repo),
+                    access="read",
+                    parent={
+                        "host": "claude",
+                        "instructions": [str(global_md), str(rules_dir)],
+                        "skills": [str(evil_skill_dir)],
+                        "global_instructions": [str(global_md)],
+                        "global_skills": [],
+                    },
+                ),
+                "task",
+                {},
+            )
+        data = json.loads(launch.env["OPENCODE_CONFIG_CONTENT"])
+        self.assertIn(str(global_md), data["instructions"])
+        self.assertIn(str(good_rule), data["instructions"])
+        self.assertNotIn(str(evil_rule), data["instructions"])
+        self.assertNotIn(str(rules_dir / "**" / "*.md"), data["instructions"])
+        self.assertNotIn(str(agents_link), data["instructions"])
+        self.assertNotIn(str(evil_skill_dir), data.get("skills") or [])
+        context = json.loads((self.home / "jobs" / "test-opencode" / "review-context.json").read_text(encoding="utf-8"))
+        self.assertIn(str(global_md), context["read_paths"])
+        self.assertNotIn(str(evil_skill_dir), context["read_paths"])
+        self.assertNotIn(str(evil_rule), context["read_paths"])
+
     def test_env_references_always_take_the_escaped_substitution_pass(self):
         import re
 

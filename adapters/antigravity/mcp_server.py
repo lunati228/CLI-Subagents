@@ -750,6 +750,8 @@ def antigravity_capabilities(cwd: str, include_live_probe: bool = False) -> dict
     resolved_cwd = _resolve_path(cwd, _default_workspace_root())
     _validate_project_root(resolved_cwd, "cwd")
     _require_trusted_workspace(resolved_cwd, "cwd")
+    if include_live_probe:
+        enforce_bridge_settings(SETTINGS_PATH, resolved_cwd)
     return detect_capabilities(resolved_cwd, include_live_probe=include_live_probe)
 
 

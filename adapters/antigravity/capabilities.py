@@ -6,11 +6,13 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 from agy_pty import clean_terminal_output, run_pty
+from reviewer_client import _write_deny_hook
 
 
 CACHE_TTL_SECONDS = 300
@@ -67,22 +69,29 @@ def _parse_subcommands(help_output: str) -> list[str]:
 
 def _probe_live(cwd: Path, timeout_seconds: int) -> dict[str, Any]:
     prompt = "Reply with exactly: CAPABILITY_OK"
-    direct_exit, direct_raw = _run_subprocess(
-        [_agy_cmd(), "-p", prompt, "--print-timeout", "60s"],
-        cwd,
-        timeout_seconds,
-    )
-    direct_output = clean_terminal_output(direct_raw)
-
-    try:
-        pty_exit, pty_raw = run_pty(
-            [_agy_cmd(), "-p", prompt, "--print-timeout", "60s"],
-            str(cwd),
+    gate_script = Path(__file__).with_name("review_gate.py").resolve()
+    argv = [_agy_cmd(), "--mode=plan", "-p", prompt, "--print-timeout", "60s"]
+    with tempfile.TemporaryDirectory(
+        prefix=".codex-agy-reviewer-", dir=str(cwd.resolve())
+    ) as temp:
+        workspace = Path(temp).resolve()
+        _write_deny_hook(workspace, gate_script)
+        direct_exit, direct_raw = _run_subprocess(
+            argv,
+            workspace,
             timeout_seconds,
         )
-    except Exception as exc:  # pragma: no cover - defensive diagnostics.
-        pty_exit, pty_raw = None, f"{type(exc).__name__}: {exc}"
-    pty_output = clean_terminal_output(pty_raw)
+        direct_output = clean_terminal_output(direct_raw)
+
+        try:
+            pty_exit, pty_raw = run_pty(
+                argv,
+                str(workspace),
+                timeout_seconds,
+            )
+        except Exception as exc:  # pragma: no cover - defensive diagnostics.
+            pty_exit, pty_raw = None, f"{type(exc).__name__}: {exc}"
+        pty_output = clean_terminal_output(pty_raw)
 
     return {
         "direct_stdout": {

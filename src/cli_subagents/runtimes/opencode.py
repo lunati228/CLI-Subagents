@@ -379,7 +379,7 @@ class OpenCodeRuntime:
                                    "policy": grants.to_dict(),
                                    "command_path": next((value for key, value in env.items() if key.upper() == "PATH"), "")}
             context = write_context(job / "review-context.json", {
-                "version": 1, "job": spec.job_id, "access": spec.access, "sandbox": bool(spec.sandbox),
+                "version": 1, "job": spec.job_id, "task": spec.prompt, "access": spec.access, "sandbox": bool(spec.sandbox),
                 **({"sandbox_kind": (spec.sandbox_backend or {}).get("name", "mxc"), "sandbox_network": False, "sandbox_mode": "command",
                     "command_sandbox": command_sandbox, "review_network": "egress"} if spec.sandbox else {}),
                 "workspaces": [spec.cwd, *spec.add_dirs],

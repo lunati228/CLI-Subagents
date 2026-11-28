@@ -19,7 +19,7 @@ import sys
 import time
 from typing import Any, Callable
 
-from . import reviewer, rules, store
+from . import commands, paths, reviewer, rules, store
 from .context import ContextError, load_context
 
 MAX_INPUT = 512 * 1024
@@ -51,6 +51,62 @@ def parse_payload(raw: bytes) -> dict[str, Any]:
     if not isinstance(call.get("args", {}), dict):
         raise ValueError("toolCall.args is not an object")
     return payload
+
+
+def _recent_calls(log_path: str | None) -> list[dict[str, str]]:
+    """Last few tool calls from this job's review log (names, clipped arg summaries, decisions; never outputs)."""
+
+    if not log_path:
+        return []
+    records = [item for item in store.read_log(Path(log_path)) if item.get("tool") and item.get("tool") != "?"]
+    return [
+        {"tool": str(item["tool"]), "summary": str(item.get("summary") or "")[:120], "decision": str(item.get("decision") or "")}
+        for item in records[-reviewer.MAX_HISTORY_CALLS:]
+    ]
+
+
+def _peek_delete_targets(args: dict[str, Any], payload: dict[str, Any], context: dict[str, Any]) -> dict[str, str]:
+    """Read-only top-level peek of literal delete targets before the reviewer decides. Never opens network/secret paths."""
+
+    line = str(args.get("CommandLine") or args.get("Command") or "").strip()
+    targets = commands.delete_targets(line)
+    if not targets:
+        return {}
+    scope = rules.Scope(context, payload)
+    cwd_value = str(args.get("Cwd") or scope.base)
+    cwd, cwd_reason = scope.check(cwd_value)
+    if cwd_reason:
+        return {}
+    info: dict[str, str] = {}
+    isjunction = getattr(os.path, "isjunction", lambda _p: False)
+    for raw in targets[:3]:
+        cleaned = raw.strip().strip("\"'")
+        if not cleaned or any(c in cleaned for c in "$%`*?[") or cleaned.startswith("~") or paths.network_path(cleaned):
+            continue
+        normal = paths.normalize(cleaned, cwd, scope.homes[0] if scope.homes else None)
+        if paths.network_path(normal):
+            continue
+        _resolved, secret = scope.check(cleaned, base=cwd)
+        if secret or scope.short_name(cleaned, base=cwd):
+            continue
+        try:
+            if os.path.islink(normal) or isjunction(normal):
+                info[cleaned] = "symlink or junction (not followed)"
+            elif not os.path.lexists(normal):
+                info[cleaned] = "does not exist"
+            elif os.path.isfile(normal):
+                info[cleaned] = f"file ({os.lstat(normal).st_size} bytes)"
+            elif os.path.isdir(normal):
+                entries = sorted(os.listdir(normal))
+                if not entries:
+                    info[cleaned] = "empty directory"
+                else:
+                    shown = ", ".join(entry[:60] for entry in entries[:15])
+                    more = f" (+{len(entries) - 15} more)" if len(entries) > 15 else ""
+                    info[cleaned] = f"directory ({len(entries)} items): {shown}{more}"[:300]
+        except OSError:
+            continue
+    return info
 
 
 def evaluate(
@@ -100,6 +156,15 @@ def evaluate(
             "workspaces": context.get("workspaces"), "sandboxed": bool(context.get("sandbox")) and not rules._bypass(args)
             if name in rules.COMMAND_TOOLS else None, "why": verdict.why,
         }
+        if context.get("task"):
+            request["task"] = str(context["task"])
+        history = _recent_calls(context.get("log"))
+        if history:
+            request["history"] = history
+        if name in rules.COMMAND_TOOLS:
+            targets = _peek_delete_targets(args, payload, context)
+            if targets:
+                request["delete_targets"] = targets
         if payload.get("artifactDirectoryPath"):
             request["scratch"] = str(payload["artifactDirectoryPath"])
         if name in rules.COMMAND_TOOLS and context.get("review_network"):

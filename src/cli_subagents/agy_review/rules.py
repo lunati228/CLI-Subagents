@@ -66,12 +66,20 @@ class Scope:
     def __init__(self, context: dict[str, Any], payload: dict[str, Any]) -> None:
         listed = [str(item) for item in context.get("workspaces") or [] if item]
         self.workspaces = [os.path.normpath(paths.resolve(item)) for item in listed] + [os.path.normpath(item) for item in listed]
-        self.artifacts = [os.path.normpath(str(payload["artifactDirectoryPath"]))] if payload.get("artifactDirectoryPath") else []
+        art = str(payload["artifactDirectoryPath"]) if payload.get("artifactDirectoryPath") else ""
+        if art and not paths.network_path(art):
+            self.artifacts = list(dict.fromkeys([os.path.normpath(art), os.path.normpath(paths.resolve(art))]))
+        else:
+            self.artifacts = [os.path.normpath(art)] if art else []
         self.read_paths = [os.path.normpath(str(item)) for item in context.get("read_paths") or [] if item]
         self.read_paths += [os.path.normpath(paths.resolve(str(item))) for item in context.get("read_paths") or [] if item]
         self.agent_home = str(context.get("agent_home") or "")
+        self.agent_homes = [
+            home for home in dict.fromkeys([self.agent_home, *(str(item) for item in context.get("agent_homes") or [])])
+            if home
+        ]
         self.user_home = str(context.get("user_home") or "")
-        self.homes = [home for home in (self.agent_home, self.user_home) if home]
+        self.homes = [home for home in dict.fromkeys([*self.agent_homes, self.user_home]) if home]
         self.protected = [os.path.normpath(str(item)) for item in context.get("protected_paths") or [] if item]
         self.write_protected = [os.path.normpath(str(item)) for item in context.get("write_protected_paths") or [] if item]
         self.secrets = [os.path.normpath(paths.resolve(str(item))) for item in context.get("secret_paths") or [] if item]
@@ -91,10 +99,20 @@ class Scope:
             for form in (normal, resolved):
                 # The worker's own home may lie inside a protected folder (CLI Subagents keeps it there);
                 # inside it the normal rules apply: skills and plans are fine, logins and keys are not.
-                if paths.inside_any(form, self.protected) and not (self.agent_home and paths.inside(form, self.agent_home)):
+                if paths.inside_any(form, self.protected) and not paths.inside_any(form, self.agent_homes):
                     reason = "it is CLI Subagents' own state (jobs, other accounts, config)"
                     break
         return resolved, reason
+
+    def short_name(self, value: str, base: str | None = None) -> str | None:
+        """DOS 8.3 short-name review reason (never opens network paths), or None."""
+
+        if paths.network_path(value):
+            return None
+        normal = paths.normalize(value, base or self.base, self.homes[0] if self.homes else None)
+        if paths.network_path(normal):
+            return None
+        return paths.short_name_check(normal, paths.resolve(normal), base=base or self.base)
 
     def readable(self, resolved: str) -> bool:
         return paths.inside_any(resolved, [*self.workspaces, *self.artifacts, *self.read_paths])
@@ -146,11 +164,20 @@ def decide(tool_call: dict[str, Any], payload: dict[str, Any], context: dict[str
         return approve("safe tool", quiet=True)
 
     # Any path argument that names a secret ends the call, whatever the tool (MCP arguments included).
+    short_name: str | None = None
     for value in [*path_args(args), *embedded_paths(args)]:
         _resolved, reason = scope.check(value)
         if reason:
             return deny(f"this path is off limits: {reason}")
+        short_name = short_name or scope.short_name(value)
 
+    verdict = _decide_tool(name, args, scope)
+    if verdict.action == "approve" and short_name:
+        return review(short_name)
+    return verdict
+
+
+def _decide_tool(name: str, args: dict[str, Any], scope: Scope) -> Verdict:
     if name in READ_TOOLS:
         return _read(name, args, scope)
     if name in WRITE_TOOLS:
@@ -164,7 +191,8 @@ def decide(tool_call: dict[str, Any], payload: dict[str, Any], context: dict[str
     if name == "call_mcp_tool":
         server = str(args.get("ServerName") or "")
         if server in scope.trusted_mcp:
-            return approve(f"{server} is CLI Subagents' own channel to the main session")
+            kind = "channel to the main session" if server == "csa-parent" else "MCP server"
+            return approve(f"{server} is CLI Subagents' own {kind}")
         return review("it calls a tool of an MCP server that isn't CLI Subagents' own (server and tool named in the action)")
     if name == "read_resource":
         server = str(args.get("ServerName") or args.get("Server") or "")
@@ -239,39 +267,47 @@ def _command(args: dict[str, Any], scope: Scope) -> Verdict:
     if reason:
         return deny(f"this command is not allowed: {reason}")
     named = commands.path_words(line)
-    # A word that only starts like a network path (\\server\share) is never opened. One that names a
-    # server or device is refused; separators alone (`//`, `'\\'`) name nothing; anything else (a
-    # regular expression such as '\\\.tmp\\') goes to the reviewer.
-    odd_network = False
+    # A word that starts like a network or device path (\\server\share, \\?\...) is never opened.
+    # Separators alone (`//`, `'\\'`) name nothing; any share-like or regex text outside trusted
+    # folders goes to the reviewer instead of hard-denying.
+    share_like = False
+    short_name = scope.short_name(cwd_value)
     for word in named:
         kind = paths.network_kind(word)
-        if kind == "share" and not paths.inside_any(word, [*scope.workspaces, *scope.artifacts, *scope.read_paths]):
-            return deny(f"the command names a path that is off limits: {paths.NETWORK_REASON}")
-        if kind in ("empty", "odd"):
-            odd_network = odd_network or kind == "odd"
+        if kind in ("share", "odd"):
+            if not paths.inside_any(word, [*scope.workspaces, *scope.artifacts, *scope.read_paths]):
+                share_like = True
+            continue
+        if kind == "empty":
             continue
         _resolved, secret = scope.check(word, base=cwd)
         if secret:
             return deny(f"the command names a path that is off limits: {secret}")
+        short_name = short_name or scope.short_name(word, base=cwd)
     # A wildcard that matches a secret file (cat .en*) is not plainly safe: the reviewer decides.
     wildcard_secret = any(scope.check(match, base=cwd)[1] for match in commands.path_words(line, cwd)
                           if match not in named and paths.network_kind(match) is None)
-    reason = commands.destructive_delete(line, cwd=cwd, inside_workspace=scope.deletable)
-    if reason:
-        return deny(f"this command is not allowed: {reason}")
-    suspicious = (commands.suspicious(line)
+    hard_del = commands.hard_delete_denial(line, cwd=cwd, homes=scope.homes)
+    if hard_del:
+        return deny(f"this command is not allowed: {hard_del}")
+    suspicious = (commands.review_reason(line)
+                  or commands.delete_review(line, cwd=cwd, inside_workspace=scope.deletable)
+                  or commands.suspicious(line)
                   or ("a wildcard in it matches a key or secrets file" if wildcard_secret else None)
-                  or ("it contains text that looks like a Windows network path (\\\\server\\share)" if odd_network else None))
+                  or ("it contains text that looks like a Windows network path or device path (\\\\server\\share)" if share_like else None)
+                  or short_name)
 
     def path_ok(value: str) -> bool:
         kind = paths.network_kind(value)
         if kind is not None:
             return kind == "empty"
         resolved, secret = scope.check(value, base=cwd)
-        return secret is None and scope.readable(resolved)
+        return secret is None and scope.short_name(value, base=cwd) is None and scope.readable(resolved)
 
     if not scope.readable(cwd):
         return review("the command runs outside the workspace")
+    if share_like:
+        return review(f"the command looks risky: {suspicious}")
     # Outside agy's sandbox (OpenCode's gate, or sandbox = false) nothing else would stop a
     # recursive search from printing the secrets files the rules refuse to show one by one.
     if scope.access == "read" or not scope.sandbox:

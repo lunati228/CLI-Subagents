@@ -394,8 +394,7 @@ class GateTests(GateBase):
         patch_text = "*** Begin Patch\n*** Add File: a\x0bb.py\n+x\n*** End Patch"
         for tool, args in (
             ("shell", {"command": "rm -rf /"}),
-            ("shell", {"command": "git push --force origin main"}),
-            ("shell", {"command": "npm publish"}),
+            ("shell", {"command": "cmdkey /list"}),
             ("shell", {"command": "cat .env"}),
             ("read", {"path": ".env"}),
             ("write", {"path": str(self.project / ".git" / "hooks" / "pre-commit")}),
@@ -419,18 +418,24 @@ class GateTests(GateBase):
         self.write(access="read")
         self.assertIn("read-only jobs", self.shell("python build.py")["reason"])
         self.assertEqual(self.calls(), 0)
+        # Risky commands like force-push and publish now go to the reviewer (denied when the reviewer refuses).
+        self.write(access="edit", reviewer=self.fake(DENY))
+        for command in ("git push --force origin main", "npm publish"):
+            with self.subTest(reviewed=command):
+                self.assertEqual(self.shell(command)["decision"], "deny")
+        self.assertEqual(self.calls(), 2)
 
-    def test_reviewer_sees_the_action_and_the_sandbox_fact_but_not_the_task(self):
+    def test_reviewer_sees_the_action_task_and_sandbox_fact(self):
         seen = []
 
         def fake_review(config, request):
             seen.append(request)
             return {"decision": "allow", "risk": "low", "reason": "ok"}
 
-        self.write(reviewer=self.fake())
+        self.write(reviewer=self.fake(), task="Push the feature branch")
         with patch.object(reviewer, "review", side_effect=fake_review):
             self.shell("git push origin main")
-            self.write(sandbox=True)
+            self.write(sandbox=True, task="Push the feature branch")
             Path(self.data["cache"]).unlink(missing_ok=True)
             self.shell("git push origin main")
             self.review("webfetch", {"url": "https://example.com/docs"})
@@ -438,9 +443,11 @@ class GateTests(GateBase):
         self.assertEqual(seen[2]["args"]["Url"], "https://example.com/docs")
         self.assertEqual([item["sandboxed"] for item in seen], [False, True, None])
         self.assertEqual(seen[0]["args"]["CommandLine"], "git push origin main")
+        self.assertEqual(seen[0]["task"], "Push the feature branch")
         self.assertIn("isn't plainly read-only", seen[0]["why"])
         prompt = reviewer.build_prompt(seen[1], policy="P")
         self.assertIn('"commands run in an OS sandbox": true', prompt)
+        self.assertIn("<task>\nPush the feature branch\n</task>", prompt)
 
     def test_reviewed_edits_show_their_content_and_new_content_is_reviewed_again(self):
         # Edits to agent instructions, CI workflows, editor and hook config go to the reviewer.

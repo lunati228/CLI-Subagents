@@ -308,7 +308,7 @@ def decide(tool_call: dict[str, Any], payload: dict[str, Any], context: dict[str
 
     def path_ok(value: str) -> bool:
         resolved, secret = scope.check(value, base=cwd)
-        return secret is None and scope.writable(resolved)
+        return secret is None and scope.short_name(value, base=cwd) is None and scope.writable(resolved)
 
     if build.build_or_test(str(args.get("CommandLine") or ""), cwd=cwd, path_ok=path_ok,
                            sandbox_network=context.get("sandbox_network") is not False):

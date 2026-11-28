@@ -13,19 +13,15 @@ call (see build.py). Everything else follows the same rules either way.
 
 from __future__ import annotations
 
-from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
-import re
-import subprocess
 import time
 from typing import Any, Callable
 
 from cli_subagents.agy_review import hook, paths, rules
 from cli_subagents.agy_review.context import load_context
 from cli_subagents.agy_review import store
-from cli_subagents.fsutil import no_window_kwargs
 from cli_subagents.opencode_review import build
 
 
@@ -49,112 +45,6 @@ DENIED_TOOLS = {
 # edits there are refused; reading it stays allowed.
 PACKAGE_DIR = Path(__file__).resolve().parent.parent
 IMPORT_ROOT = PACKAGE_DIR.parent  # a sibling stdlib-name module could shadow imports in the host helper
-# OpenCode's grep runs `rg --hidden` over a folder and returns matching lines
-# without checking read permission per file (v2.1.4 core/src/ripgrep.ts,
-# tool/plugin/grep.ts). Folder searches are walked first and refused when a
-# searched file could hold secrets.
-GREP_SKIP_DIRS = {".git"}  # rg leaves .git out of every search
-GREP_IGNORED_DIRS = ("node_modules",)  # rg searches it unless git ignores it
-GREP_GIT_TIMEOUT = 5
-GREP_FILE_LIMIT = 5000
-COMPLEX_GLOB = re.compile(r"[\[\]{}!\\]")
-# The gate asks git on the host, in a folder the worker chose. The worker can write
-# a folder git takes for a repository (HEAD, config, objects/, refs/ need no .git in
-# the path), and that config's core.fsmonitor would run as a command. Command-line
-# config wins over every config file; bare-repository discovery is refused.
-GIT_SAFE_CONFIG = ("-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit")
-
-
-def _host_git(workspaces: list[str]) -> str | None:
-    """git from an absolute PATH folder outside every workspace, or None.
-
-    A bare name is unsafe here: Windows looks in the current folder first (the
-    hook's, which is the workspace) unless NoDefaultCurrentDirectoryInExePath is
-    set, and PATH can hold workspace folders such as an activated venv.
-    """
-
-    roots = [form for root in workspaces if root for form in (os.path.normpath(root), paths.resolve(root))]
-    names = ("git.exe",) if os.name == "nt" else ("git",)
-    for entry in os.environ.get("PATH", "").split(os.pathsep):
-        folder = entry.strip().strip('"')
-        if not folder or not os.path.isabs(folder):
-            continue
-        if any(paths.inside_any(form, roots) for form in (os.path.normpath(folder), paths.resolve(folder))):
-            continue
-        for name in names:
-            candidate = os.path.join(folder, name)
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
-    return None
-
-
-def _git_ignores(folder: Path, name: str, git: str | None) -> bool:
-    """Whether git ignores `name` in `folder`. Git missing or failing also counts as no."""
-
-    if not git:
-        return False
-    try:
-        result = subprocess.run([git, *GIT_SAFE_CONFIG, "check-ignore", "-q", "--", name], cwd=str(folder),
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                timeout=GREP_GIT_TIMEOUT, **no_window_kwargs())
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0
-
-
-def _skipped_dir(root: str, name: str, cache: dict[str, bool], git: str | None) -> bool:
-    """Whether rg's search leaves this folder out: `.git` always, `node_modules` only when git ignores it.
-
-    rg follows .gitignore, so a node_modules that isn't in it gets searched. The
-    answer is cached per folder for this walk.
-    """
-
-    if name in GREP_SKIP_DIRS:
-        return True
-    if name not in GREP_IGNORED_DIRS:
-        return False
-    folder = os.path.join(root, name)
-    if folder not in cache:
-        cache[folder] = _git_ignores(Path(root), name, git)
-    return cache[folder]
-
-
-def _include_matches(name: str, include: str | None) -> bool:
-    """Whether rg's --glob could select this file name. Unsure means yes."""
-
-    if not include:
-        return True
-    if COMPLEX_GLOB.search(include):
-        return True
-    last = include.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or "*"
-    return fnmatchcase(name.casefold(), last.casefold())
-
-
-def _check_folder_grep(folder: Path, include: str | None, context: dict[str, Any]) -> None:
-    """Raise Denied when a folder grep could return lines of a secrets file."""
-
-    homes = [str(context.get("user_home") or "")]
-    seen = 0
-    skipped: dict[str, bool] = {}
-    git = _host_git([str(item) for item in context.get("workspaces") or []])
-    for root, dirs, files in os.walk(folder):
-        dirs[:] = [item for item in dirs if not _skipped_dir(root, item, skipped, git)]
-        for name in files:
-            if not _include_matches(name, include):
-                continue
-            seen += 1
-            if seen > GREP_FILE_LIMIT:
-                raise Denied(f"CLI Subagents review: this search covers more than {GREP_FILE_LIMIT} files, too many to "
-                             "check for secrets. Narrow it with `path` or an `include` glob such as \"*.py\".")
-            full = os.path.join(root, name)
-            reason = paths.secret_reason(full, homes, trusted=str(folder))
-            if reason is None and any(paths.inside(paths.resolve(full), paths.resolve(str(secret)))
-                                      for secret in context.get("secret_paths") or []):
-                reason = "an agent login or service credential"
-            if reason:
-                relative = os.path.relpath(full, folder)
-                raise Denied(f"CLI Subagents review: this search would also read {relative} ({reason}). Narrow it with "
-                             "an `include` glob that leaves that file out, such as \"*.py\", or a narrower `path`.")
 
 
 # String.prototype.trim's set (WhiteSpace and LineTerminator). Python's strip()
@@ -207,6 +97,8 @@ def _refuse_network(value: str, context: dict[str, Any], target: str | None = No
     for form in (value, *(item for item in (target,) if item)):
         if paths.network_path(form) and not paths.inside_any(form, trusted):
             raise Denied(f"CLI Subagents review: denied, {paths.NETWORK_REASON}.")
+        if paths.link_targets_network(form, trusted=trusted):
+            raise Denied(f"CLI Subagents review: denied, {paths.NETWORK_REASON}.")
 
 
 def translate(event: dict[str, Any], context: dict[str, Any]) -> list[dict[str, Any]]:
@@ -244,15 +136,15 @@ def translate(event: dict[str, Any], context: dict[str, Any]) -> list[dict[str, 
     if name == "grep":
         if not isinstance(args.get("pattern"), str) or not args["pattern"].strip():
             raise ValueError("grep requires a pattern")
-        target = Path(str(path or base))
+        if not isinstance(path, str) or not path.strip():
+            raise Denied("CLI Subagents review: grep requires one existing file. Use glob to find files.")
+        target = Path(path)
         if not target.is_absolute():
             target = Path(base) / target
-        _refuse_network(str(path or base), context, str(target))
-        # A folder search is allowed inside the workspace when no searched file can hold secrets.
-        if target.is_dir():
-            include = args.get("include")
-            _check_folder_grep(target, include if isinstance(include, str) and include.strip() else None, context)
-            return [_call("find_by_name", {**args, "SearchDirectory": str(target)})]
+        _refuse_network(path, context, str(target))
+        # OpenCode traverses a folder after this hook returns and does not authorize each file.
+        if not target.is_file():
+            raise Denied("CLI Subagents review: grep requires one existing file. Use glob to find files.")
         return [_call("grep_search", {**args, "SearchPath": str(target)})]
     # What an edit writes goes along as CodeContent (a content key the path rules skip): a
     # reviewer judges the change itself, and a cached verdict covers only the same content.
@@ -308,7 +200,7 @@ def decide(tool_call: dict[str, Any], payload: dict[str, Any], context: dict[str
 
     def path_ok(value: str) -> bool:
         resolved, secret = scope.check(value, base=cwd)
-        return secret is None and scope.writable(resolved)
+        return secret is None and scope.short_name(value, base=cwd) is None and scope.writable(resolved)
 
     if build.build_or_test(str(args.get("CommandLine") or ""), cwd=cwd, path_ok=path_ok,
                            sandbox_network=context.get("sandbox_network") is not False):

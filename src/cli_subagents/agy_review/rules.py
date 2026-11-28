@@ -66,15 +66,40 @@ class Scope:
     def __init__(self, context: dict[str, Any], payload: dict[str, Any]) -> None:
         listed = [str(item) for item in context.get("workspaces") or [] if item]
         self.workspaces = [os.path.normpath(paths.resolve(item)) for item in listed] + [os.path.normpath(item) for item in listed]
-        self.artifacts = [os.path.normpath(str(payload["artifactDirectoryPath"]))] if payload.get("artifactDirectoryPath") else []
+        art = str(payload["artifactDirectoryPath"]) if payload.get("artifactDirectoryPath") else ""
+        if art and not paths.network_path(art):
+            self.artifacts = list(dict.fromkeys([os.path.normpath(art), os.path.normpath(paths.resolve(art))]))
+        else:
+            self.artifacts = [os.path.normpath(art)] if art else []
         self.read_paths = [os.path.normpath(str(item)) for item in context.get("read_paths") or [] if item]
         self.read_paths += [os.path.normpath(paths.resolve(str(item))) for item in context.get("read_paths") or [] if item]
         self.agent_home = str(context.get("agent_home") or "")
+        raw_agent_homes = [
+            home for home in dict.fromkeys([self.agent_home, *(str(item) for item in context.get("agent_homes") or [])])
+            if home
+        ]
+        self.agent_homes = list(dict.fromkeys(
+            form for home in raw_agent_homes
+            for form in (os.path.normpath(home), os.path.normpath(paths.resolve(home)))
+        ))
         self.user_home = str(context.get("user_home") or "")
-        self.homes = [home for home in (self.agent_home, self.user_home) if home]
-        self.protected = [os.path.normpath(str(item)) for item in context.get("protected_paths") or [] if item]
-        self.write_protected = [os.path.normpath(str(item)) for item in context.get("write_protected_paths") or [] if item]
-        self.secrets = [os.path.normpath(paths.resolve(str(item))) for item in context.get("secret_paths") or [] if item]
+        self.homes = list(dict.fromkeys(
+            form for home in [*raw_agent_homes, self.user_home] if home
+            for form in (os.path.normpath(home), os.path.normpath(paths.resolve(home)))
+        ))
+        self.protected = list(dict.fromkeys(
+            form for item in context.get("protected_paths") or [] if item
+            for form in (os.path.normpath(str(item)), os.path.normpath(paths.resolve(str(item))))
+        ))
+        self.write_protected = list(dict.fromkeys(
+            form for item in context.get("write_protected_paths") or [] if item
+            for form in (os.path.normpath(str(item)), os.path.normpath(paths.resolve(str(item))))
+        ))
+        self.secrets = list(dict.fromkeys(
+            form for item in context.get("secret_paths") or [] if item
+            for form in (os.path.normpath(str(item)), os.path.normpath(paths.resolve(str(item))))
+        ))
+        self.gitdirs = paths.gitdir_roots(listed)
         self.access = str(context.get("access") or "read")
         self.sandbox = bool(context.get("sandbox"))
         self.trusted_mcp = {str(item) for item in context.get("trusted_mcp_servers") or []}
@@ -91,10 +116,22 @@ class Scope:
             for form in (normal, resolved):
                 # The worker's own home may lie inside a protected folder (CLI Subagents keeps it there);
                 # inside it the normal rules apply: skills and plans are fine, logins and keys are not.
-                if paths.inside_any(form, self.protected) and not (self.agent_home and paths.inside(form, self.agent_home)):
-                    reason = "it is CLI Subagents' own state (jobs, other accounts, config)"
+                if paths.inside_any(form, self.protected) and not paths.inside_any(form, self.agent_homes):
+                    reason = "it is private runtime state (jobs, other accounts, configuration)"
                     break
         return resolved, reason
+
+    def short_name(self, value: str, base: str | None = None) -> str | None:
+        """DOS 8.3 short-name review reason (never opens network paths), or None."""
+
+        trusted = [*self.workspaces, *self.artifacts, *self.read_paths]
+        if paths.network_path(value):
+            return None
+        raw = paths._join_raw(value, base or self.base, self.homes[0] if self.homes else None)
+        normal = os.path.normpath(raw)
+        if paths.network_path(raw) or paths.network_path(normal) or paths.link_targets_network(raw, trusted=trusted):
+            return None
+        return paths.short_name_check(normal, paths.resolve(raw), base=base or self.base)
 
     def readable(self, resolved: str) -> bool:
         return paths.inside_any(resolved, [*self.workspaces, *self.artifacts, *self.read_paths])
@@ -146,11 +183,20 @@ def decide(tool_call: dict[str, Any], payload: dict[str, Any], context: dict[str
         return approve("safe tool", quiet=True)
 
     # Any path argument that names a secret ends the call, whatever the tool (MCP arguments included).
+    short_name: str | None = None
     for value in [*path_args(args), *embedded_paths(args)]:
         _resolved, reason = scope.check(value)
         if reason:
             return deny(f"this path is off limits: {reason}")
+        short_name = short_name or scope.short_name(value)
 
+    verdict = _decide_tool(name, args, scope)
+    if verdict.action == "approve" and short_name:
+        return review(short_name)
+    return verdict
+
+
+def _decide_tool(name: str, args: dict[str, Any], scope: Scope) -> Verdict:
     if name in READ_TOOLS:
         return _read(name, args, scope)
     if name in WRITE_TOOLS:
@@ -164,8 +210,8 @@ def decide(tool_call: dict[str, Any], payload: dict[str, Any], context: dict[str
     if name == "call_mcp_tool":
         server = str(args.get("ServerName") or "")
         if server in scope.trusted_mcp:
-            return approve(f"{server} is CLI Subagents' own channel to the main session")
-        return review("it calls a tool of an MCP server that isn't CLI Subagents' own (server and tool named in the action)")
+            return approve("the MCP server is trusted for this job")
+        return review("it calls a tool from an MCP server that requires review")
     if name == "read_resource":
         server = str(args.get("ServerName") or args.get("Server") or "")
         if server in scope.trusted_mcp:
@@ -209,11 +255,18 @@ def _write(name: str, args: dict[str, Any], scope: Scope) -> Verdict:
         resolved, _reason = scope.check(value)
         if scope.in_artifacts(resolved):
             continue  # agy's own plan and task files for this conversation
-        protection = paths.write_protection(resolved) or paths.write_protection(paths.normalize(value, scope.base))
+        normal = paths.normalize(value, scope.base)
+        protection = (
+            paths.write_protection(resolved)
+            or paths.write_protection(normal)
+            or paths.relocated_gitdir_reason(resolved)
+        )
         if protection:
             return deny(f"edits here are not allowed: {protection}")
-        if any(paths.inside_any(form, scope.write_protected) for form in (resolved, paths.normalize(value, scope.base))):
-            return deny("edits here are not allowed: it is code CLI Subagents or its tools run on your machine")
+        if any(paths.inside_any(form, scope.gitdirs) for form in (resolved, normal)):
+            return deny("edits here are not allowed: it is inside a Git metadata directory (gitdir or commondir)")
+        if any(paths.inside_any(form, scope.write_protected) for form in (resolved, normal)):
+            return deny("edits here are not allowed: the host or its tools run this code")
         if scope.access != "edit":
             return deny("this is a read-only job; it may not change files")
         if not scope.writable(resolved):
@@ -239,46 +292,57 @@ def _command(args: dict[str, Any], scope: Scope) -> Verdict:
     if reason:
         return deny(f"this command is not allowed: {reason}")
     named = commands.path_words(line)
-    # A word that only starts like a network path (\\server\share) is never opened. One that names a
-    # server or device is refused; separators alone (`//`, `'\\'`) name nothing; anything else (a
-    # regular expression such as '\\\.tmp\\') goes to the reviewer.
-    odd_network = False
+    # A word that starts like a network or device path (\\server\share, \\?\...) is never opened.
+    # Separators alone (`//`, `'\\'`) name nothing; any share-like or regex text outside trusted
+    # folders goes to the reviewer instead of hard-denying.
+    share_like = False
+    short_name = scope.short_name(cwd_value)
     for word in named:
         kind = paths.network_kind(word)
-        if kind == "share" and not paths.inside_any(word, [*scope.workspaces, *scope.artifacts, *scope.read_paths]):
-            return deny(f"the command names a path that is off limits: {paths.NETWORK_REASON}")
-        if kind in ("empty", "odd"):
-            odd_network = odd_network or kind == "odd"
+        if kind in ("share", "odd"):
+            if not paths.inside_any(word, [*scope.workspaces, *scope.artifacts, *scope.read_paths]):
+                share_like = True
+            continue
+        if kind == "empty":
             continue
         _resolved, secret = scope.check(word, base=cwd)
         if secret:
             return deny(f"the command names a path that is off limits: {secret}")
+        short_name = short_name or scope.short_name(word, base=cwd)
     # A wildcard that matches a secret file (cat .en*) is not plainly safe: the reviewer decides.
     wildcard_secret = any(scope.check(match, base=cwd)[1] for match in commands.path_words(line, cwd)
                           if match not in named and paths.network_kind(match) is None)
-    reason = commands.destructive_delete(line, cwd=cwd, inside_workspace=scope.deletable)
-    if reason:
-        return deny(f"this command is not allowed: {reason}")
-    suspicious = (commands.suspicious(line)
+    hard_del = commands.hard_delete_denial(line, cwd=cwd, homes=scope.homes)
+    if hard_del:
+        return deny(f"this command is not allowed: {hard_del}")
+    suspicious = (commands.review_reason(line)
+                  or commands.delete_review(line, cwd=cwd, inside_workspace=scope.deletable)
+                  or commands.suspicious(line)
                   or ("a wildcard in it matches a key or secrets file" if wildcard_secret else None)
-                  or ("it contains text that looks like a Windows network path (\\\\server\\share)" if odd_network else None))
+                  or ("it contains text that looks like a Windows network path or device path (\\\\server\\share)" if share_like else None)
+                  or short_name)
 
     def path_ok(value: str) -> bool:
         kind = paths.network_kind(value)
         if kind is not None:
             return kind == "empty"
         resolved, secret = scope.check(value, base=cwd)
-        return secret is None and scope.readable(resolved)
+        return secret is None and scope.short_name(value, base=cwd) is None and scope.readable(resolved)
 
     if not scope.readable(cwd):
         return review("the command runs outside the workspace")
+    if share_like:
+        return review(f"the command looks risky: {suspicious}")
+    sandboxed = scope.sandbox and not _bypass(args)
+    if _bypass(args) and scope.sandbox:
+        return review("the agent asks to run this command outside the sandbox")
     # Outside agy's sandbox (OpenCode's gate, or sandbox = false) nothing else would stop a
     # recursive search from printing the secrets files the rules refuse to show one by one.
-    if scope.access == "read" or not scope.sandbox:
+    if scope.access == "read" or not sandboxed:
         broad_read = commands.content_read_review(line, cwd)
         if broad_read:
             return review(broad_read)
-    if not suspicious and commands.read_only(line, cwd=cwd, path_ok=path_ok):
+    if not suspicious and commands.read_only(line, cwd=cwd, path_ok=path_ok, workspaces=scope.workspaces):
         return approve("read-only command")
     # A sandbox may allow writes to the workspace, including .git/hooks and
     # agent settings that execute later outside it. Never use sandboxing as a
@@ -286,15 +350,14 @@ def _command(args: dict[str, Any], scope: Scope) -> Verdict:
     # a protected path dynamically so touches_protected cannot see it.
     if scope.access == "read":
         return review("the command isn't plainly read-only and this is a read-only job")
-    sandboxed = scope.sandbox and not _bypass(args)
     if sandboxed and scope.access == "edit" and not suspicious:
         if not scope.writable(cwd):
             return review("the command runs outside the workspace")
+        if any(paths.inside(wp, ws) or paths.inside(ws, wp) for wp in scope.write_protected for ws in scope.workspaces):
+            return review("a write-protected host folder overlaps the workspace, which the sandbox doesn't protect")
         if commands.touches_protected(_without_folders(line, scope.artifacts)):
             return review("the command names git internals, hooks or agent settings, which the sandbox doesn't protect")
         return approve("runs in agy's sandbox (no network, writes only to the workspace and temp folders)")
-    if _bypass(args) and scope.sandbox:
-        return review("the agent asks to run this command outside the sandbox")
     if suspicious:
         return review(f"the command looks risky: {suspicious}")
     return review("the command isn't plainly read-only" + ("" if scope.access == "edit" else " and this is a read-only job"))

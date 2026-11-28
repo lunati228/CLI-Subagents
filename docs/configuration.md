@@ -39,20 +39,28 @@ Antigravity and OpenCode `read` and `edit` jobs run behind csa's review gate. Fi
 
 The reviewers are tried in order. csa asks the next one only when the previous one gave no verdict: a usage limit, a missing login, binary or account, an error, a timeout or an answer that isn't the expected JSON. A verdict ends the chain. A denial is final, and so is an approval rated high or critical risk, which counts as a denial. When no reviewer gives a verdict, the action is denied. Each reviewer gets an even share of the time left for that check: 80 seconds per check for Antigravity (agy gives its hook 90) and 240 seconds per tool call for OpenCode (its plugin waits 300). Each reviewer is also capped at its own `timeout`, 75 seconds by default. The job's `review.jsonl` records which reviewer decided and why the ones before it didn't. The per-job decision cache remembers which reviewer gave each answer.
 
-The default chain is Claude Haiku first, then Gemini 4 Hydrogen (low) through Antigravity. If a default reviewer's CLI isn't installed or set up, csa leaves it out without a warning. `csa doctor --runtime antigravity` and `--runtime opencode` list each reviewer as ready or skipped, with the reason. The same chain written out:
+The default chain is Claude Haiku at medium effort, then GPT-6 Luna at medium effort on `codex-2`, then GPT-6 Luna at medium effort on the primary Codex account. If a default reviewer's CLI isn't installed or set up, csa leaves it out without a warning. `csa doctor --runtime antigravity` and `--runtime opencode` list each reviewer as ready or skipped, with the reason. The same chain written out:
 
 ```toml
 [[review.reviewers]]          # shared by the Antigravity and OpenCode gates
 provider = "claude"           # "claude", "antigravity" or "codex"
-model = "haiku"               # optional; defaults: haiku, gemini-4-hydrogen-low, Codex's own default model
+model = "haiku"               # optional; non-Claude providers use their CLI model when omitted
 # account = "max-2"           # optional: an account of that provider (default: the primary)
 # timeout = 40                # optional: seconds for this reviewer (default 75, cut to its share of the time left)
-# effort = "medium"           # optional, claude and codex only: reasoning level (default: claude's CLI default, codex low).
-#                             # Antigravity reviewers take it from the model ID, e.g. gemini-4-hydrogen-medium
+effort = "medium"             # optional, claude and codex only: reasoning level (default: claude's CLI default, codex low).
+#                             # Antigravity reviewers take the effort from the model ID
 
 [[review.reviewers]]
-provider = "antigravity"
-model = "gemini-4-hydrogen-low"
+provider = "codex"
+model = "gpt-6-luna"
+account = "codex-2"
+effort = "medium"
+
+[[review.reviewers]]
+provider = "codex"
+model = "gpt-6-luna"
+account = "primary"
+effort = "medium"
 ```
 
 To give one gate its own chain, put the tables under that runtime instead, for example `[[opencode.reviewers]]`. Per-runtime tables replace the shared list for that gate. `reviewers = []` under `[review]` or a runtime turns the reviewers off. Only the fixed rules decide then, and everything they would hand to a reviewer is denied.
@@ -63,7 +71,7 @@ What each provider runs:
 
 - `claude`: `claude -p` with no tools (`--tools ""`), no MCP servers (`--strict-mcp-config`), no slash commands and hooks off, on the named Claude account.
 - `antigravity`: `agy --mode plan` from a bare reviewer folder whose gate hook denies the reviewer every tool. Without `account`, it runs on the Antigravity job's own account, or on your primary Antigravity account for OpenCode jobs. An account whose login is a token file in your home folder can't run from such a folder and is skipped.
-- `codex`: `codex exec --json --ephemeral --ignore-user-config --ignore-rules -s read-only -c approval_policy="never"` with web search, MCP servers, the shell tool (`features.shell_tool` and `features.unified_exec`), subagents, apps, plugins, browser and computer use, image tools and hooks turned off. Reasoning effort is low, and it runs in the job's empty reviewer folder. These flags were checked with `codex exec --help` and `codex features list` on codex-cli 0.162.1. Codex has no switch that removes every tool, so csa also discards any answer that comes with a tool event (command, file change, MCP or web search) and moves to the next reviewer. The read-only sandbox with approvals off is the backstop if a later Codex version renames a feature. Set `model`; otherwise Codex uses its own default model.
+- `codex`: `codex exec --json --ephemeral --ignore-user-config --ignore-rules -s read-only -c approval_policy="never"` with web search, MCP servers, the shell tool (`features.shell_tool` and `features.unified_exec`), subagents, apps, plugins, browser and computer use, image tools and hooks turned off. It runs in the job's empty reviewer folder. An entry without an explicit effort uses low. These flags were checked with `codex exec --help` and `codex features list` on codex-cli 0.162.1. Codex has no switch that removes every tool, so csa also discards any answer that comes with a tool event (command, file change, MCP or web search) and moves to the next reviewer. The read-only sandbox with approvals off is the backstop if a later Codex version renames a feature. Set `model`; otherwise Codex uses its own default model.
 
 OpenCode can't be a reviewer: its free models' data terms allow use of the content, and an OpenCode worker would be judged by its own provider.
 

@@ -152,6 +152,7 @@ def _create_job(
     resume_session = None
     resume_account = None
     if resume_job:
+        resume_job = latest_continuation(resume_job)
         previous = read_status(resume_job)
         closed = read_json(job_dir(resume_job) / "inbox-closed.json", {}) or {}
         if previous.get("state") in ACTIVE_STATES:
@@ -260,7 +261,43 @@ def _create_job(
         # The runner owns status.json; the launcher only leaves its PID beside it.
         write_text(folder / "runner.pid", str(pid))
         status["runner_pid"] = pid
+        if resume_job:
+            record_continuation(resume_job, spec.job_id)
     return status
+
+
+def record_continuation(parent_job_id: str, child_job_id: str) -> None:
+    """Link a superseded job to its latest continuation so later resumes follow the chain."""
+
+    try:
+        parent_folder = job_dir(parent_job_id)
+        if parent_folder.is_dir():
+            write_json(parent_folder / "continued-by.json", {"job_id": child_job_id})
+    except (ValueError, OSError):
+        pass
+
+
+def latest_continuation(job_id: str) -> str:
+    """Follow recorded continuations to the latest started or completed job for this conversation."""
+
+    current = job_id
+    seen = {current}
+    while True:
+        try:
+            nxt = (read_json(job_dir(current) / "continued-by.json", {}) or {}).get("job_id")
+        except ValueError:
+            return current
+        if not isinstance(nxt, str) or not nxt or nxt in seen:
+            return current
+        try:
+            nxt_status = read_status(nxt)
+        except ValueError:
+            return current
+        # Ignore an unstarted stub (start=False) that never acquired a runner or ran.
+        if nxt_status.get("state") == "queued" and not (nxt_status.get("runner_pid") or _runner_pid(job_dir(nxt))):
+            return current
+        seen.add(nxt)
+        current = nxt
 
 
 def _runner_env() -> dict[str, str]:

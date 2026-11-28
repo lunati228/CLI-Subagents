@@ -165,11 +165,14 @@ GOOGLE_LOGIN_ENV = (
 # Login files agy writes in an SSH-style session, relative to the account folder. The first
 # name is the one caam and a community skill report; the others are fallbacks. Any file whose
 # name contains "oauth-token" in .gemini/antigravity-cli (or one folder below) counts too.
-LOGIN_FILES = (
+TOKEN_LOGIN_FILES = (
     ".gemini/antigravity-cli/antigravity-oauth-token",
     ".gemini/oauth_creds.json",
+)
+LEGACY_LOGIN_FILES = (
     ".gemini/google_accounts.json",
 )
+LOGIN_FILES = TOKEN_LOGIN_FILES + LEGACY_LOGIN_FILES
 TOKEN_MARK = "oauth-token"
 
 # The shared setup, relative to the primary ~/.gemini, synced as three folders so each
@@ -261,10 +264,32 @@ def _link_folder(target: Path, link: Path) -> bool:
         return False
 
 
-def has_file_login(home: Path) -> bool:
+def _inside_account_root(path: Path, root: Path) -> bool:
+    """True when `path` stays inside `root` with no linked ancestor between `root` and `path`."""
+
+    resolved_root = root.resolve()
+    cur = path
+    while True:
+        if same_path(cur, root):
+            break
+        if is_link(cur):
+            return False
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+    try:
+        resolved = path.resolve()
+        return same_path(resolved, resolved_root) or resolved.is_relative_to(resolved_root)
+    except OSError:
+        return False
+
+
+def has_file_login(home: Path, *, include_legacy: bool = True) -> bool:
     """True when agy's login file exists under `home` (checked by name only, never read)."""
 
-    if any((home / name).is_file() for name in LOGIN_FILES):
+    candidates = LOGIN_FILES if include_legacy else TOKEN_LOGIN_FILES
+    if any((home / name).is_file() for name in candidates):
         return True
     cli = home / ".gemini" / "antigravity-cli"
     try:
@@ -453,7 +478,7 @@ class AntigravityRuntime:
 
         if not account.is_primary:
             return Path(account.home).expanduser()
-        if has_file_login(gemini_root(config).parent):
+        if has_file_login(gemini_root(config).parent, include_legacy=False):
             return None
         return homes_dir() / "antigravity" / PRIMARY_FOLDER
 
@@ -551,15 +576,6 @@ class AntigravityRuntime:
 
     def _plans(self, root: Path, report: dict[str, Any], primary: bool = False) -> list[tuple[str, sync.SyncPlan]]:
         files = {"config": list(CONFIG_FILES), "antigravity-cli": list(CLI_FILES)}
-        for (folder, name), key in IDENTITY_KEYS.items():
-            source = root / folder / name
-            if not source.is_file():
-                continue
-            reason = None if primary else _identity_reason(source, key)
-            if reason:
-                report["warnings"].append(f"{folder}/{name} {reason}; not shared with extra Antigravity accounts")
-            else:
-                files[folder].append(name)
         try:
             # This tool's own plugin stays out: workers must not start subagents of their own.
             own = frozenset(
@@ -580,6 +596,34 @@ class AntigravityRuntime:
             ),
         ]
 
+    def _sync_identity_files(self, root: Path, gemini: Path, account: Account, report: dict[str, Any]) -> None:
+        """Copy identity-sensitive config files instead of hard-linking, and remove them if they become excluded."""
+
+        home = gemini.parent
+        for (folder, name), key in IDENTITY_KEYS.items():
+            source = root / folder / name
+            dest = gemini / folder / name
+            if not _inside_account_root(dest, home):
+                report["conflicts"].append(f"{folder}/{name}: is a link in the account folder, left in place")
+                continue
+            if not source.is_file():
+                continue
+            reason = None if account.is_primary else _identity_reason(source, key)
+            if reason:
+                report["warnings"].append(f"{folder}/{name} {reason}; not shared with extra Antigravity accounts")
+                if dest.is_file() and not is_link(dest):
+                    dest.unlink(missing_ok=True)
+                continue
+            try:
+                content = source.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if dest.is_file() and os.path.samefile(source, dest):
+                # Break any legacy hard-link by replacing atomically with an independent copy.
+                write_text(dest, content)
+                continue
+            self._write_generated(dest, content, report, root=home)
+
     def prepare(self, config: RuntimeConfig, account: Account, spec: JobSpec) -> dict[str, Any]:
         report = sync.new_report()
         home = self.worker_home(config, account)
@@ -595,12 +639,18 @@ class AntigravityRuntime:
         with file_lock(state_dir() / "sync" / f"antigravity-{account.name}.lock", timeout=30):
             make_private_dir(home)  # holds the account's login file (extra accounts)
             gemini = home / ".gemini"
+            for check_dir in (gemini, gemini / "config", gemini / "antigravity-cli"):
+                if not _inside_account_root(check_dir, home):
+                    raise RuntimeError(
+                        f"Antigravity account folder {home} contains a linked .gemini path redirecting outside it"
+                    )
             for folder, plan in self._plans(root, report, primary=account.is_primary):
                 part = sync.new_report()
                 sync.sync(root / folder if folder else root, gemini / folder if folder else gemini, plan, part)
                 prefix = f"{folder}/" if folder else ""
                 for key, values in part.items():
                     report[key] += [value if key in ("conflicts", "warnings") else prefix + value for value in values]
+            self._sync_identity_files(root, gemini, account, report)
             report["review_gate"] = self._write_hooks(root, gemini, report)
             self._write_settings(root, gemini, account, report)
             report["parent_channel"] = self._write_mcp_config(config, root, gemini, spec, report, account)
@@ -611,14 +661,16 @@ class AntigravityRuntime:
                     report["reviewer_home"] = str(reviewer_home)
         return report
 
-    def _write_generated(self, path: Path, content: str, report: dict[str, Any], same: Any = None) -> bool:
+    def _write_generated(
+        self, path: Path, content: str, report: dict[str, Any], same: Any = None, *, root: Path | None = None
+    ) -> bool:
         """Write a file this adapter owns in a worker folder; keep one copy of what was there first.
 
         `same(current_text)` may say that a different text means the same (agy rewrites settings.json).
         """
 
         relative = "/".join(path.parts[-2:])
-        if is_link(path) or is_link(path.parent):
+        if is_link(path) or is_link(path.parent) or (root is not None and not _inside_account_root(path, root)):
             report["conflicts"].append(f"{relative}: is a link in the account folder, left in place")
             return False
         current = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else None
@@ -648,7 +700,9 @@ class AntigravityRuntime:
             content, gate = user, False
         else:
             content, gate = agy_review.merged_hooks(user, command), True
-        written = self._write_generated(gemini / "config" / "hooks.json", json.dumps(content, indent=2) + "\n", report)
+        written = self._write_generated(
+            gemini / "config" / "hooks.json", json.dumps(content, indent=2) + "\n", report, root=gemini.parent
+        )
         return gate and written
 
     def _write_settings(self, root: Path, gemini: Path, account: Account, report: dict[str, Any]) -> None:
@@ -670,7 +724,11 @@ class AntigravityRuntime:
         wanted = agy_review.gated_settings(user)
         content = json.dumps(wanted, indent=2) + "\n"
         self._write_generated(
-            gemini / "antigravity-cli" / "settings.json", content, report, same=lambda text: _same_settings(text, wanted)
+            gemini / "antigravity-cli" / "settings.json",
+            content,
+            report,
+            same=lambda text: _same_settings(text, wanted),
+            root=gemini.parent,
         )
 
     def _prepare_reviewer_home(self, account: Account, worker: Path, report: dict[str, Any]) -> Path | None:
@@ -685,7 +743,13 @@ class AntigravityRuntime:
         cli = gemini / "antigravity-cli"
         if account.is_primary:
             make_private_dir(cli)
-            self._write_generated(cli / "settings.json", "{}\n", report, same=lambda text: _same_settings(text, {}))
+            if not self._write_generated(
+                cli / "settings.json", "{}\n", report, same=lambda text: _same_settings(text, {}), root=folder
+            ):
+                report["warnings"].append(
+                    f"could not write reviewer settings for {account.name}; not using reviewer folder"
+                )
+                return None
         else:
             target = worker / ".gemini" / "antigravity-cli"
             make_private_dir(target)
@@ -701,8 +765,23 @@ class AntigravityRuntime:
             command = agy_review.hook_command(python_executable())
         except ValueError:
             return None
-        self._write_generated(gemini / "config" / "hooks.json", json.dumps(agy_review.merged_hooks({}, command), indent=2) + "\n", report)
-        self._write_generated(gemini / "config" / "mcp_config.json", json.dumps({"mcpServers": {}}) + "\n", report)
+        hooks_ok = self._write_generated(
+            gemini / "config" / "hooks.json",
+            json.dumps(agy_review.merged_hooks({}, command), indent=2) + "\n",
+            report,
+            root=folder,
+        )
+        mcp_ok = self._write_generated(
+            gemini / "config" / "mcp_config.json",
+            json.dumps({"mcpServers": {}}) + "\n",
+            report,
+            root=folder,
+        )
+        if not (hooks_ok and mcp_ok):
+            report["warnings"].append(
+                f"could not write reviewer hooks/MCP config for {account.name}; not using reviewer folder"
+            )
+            return None
         return folder
 
     def _parent_mcp_servers(self, config: RuntimeConfig, spec: JobSpec, report: dict[str, Any]) -> dict[str, Any]:
@@ -747,7 +826,11 @@ class AntigravityRuntime:
             data = {}
         servers = data.get("mcpServers")
         servers = servers if isinstance(servers, dict) else {}
-        shared = {name: server for name, server in servers.items() if not _is_self_server(name, server)}
+        shared = {
+            name: server
+            for name, server in servers.items()
+            if name != PARENT_SERVER and not _is_self_server(name, server)
+        }
         for name, server in self._parent_mcp_servers(config, spec, report).items():
             if name not in shared and not _is_self_server(name, server) and name != PARENT_SERVER:
                 shared[name] = server  # your own Gemini servers win on a name clash
@@ -758,7 +841,7 @@ class AntigravityRuntime:
         content = json.dumps({**data, "mcpServers": shared}, indent=2) + "\n"
 
         destination = gemini / "config" / "mcp_config.json"
-        if is_link(destination) or is_link(destination.parent):
+        if is_link(destination) or is_link(destination.parent) or not _inside_account_root(destination, gemini.parent):
             report["conflicts"].append("config/mcp_config.json: is a link in the account folder, left in place")
             return False
         current = destination.read_text(encoding="utf-8") if destination.is_file() else None
@@ -843,7 +926,7 @@ class AntigravityRuntime:
             "write_protected_paths": [str(Path(HOST_IMPORT_ROOT).resolve())],
             "agent_home": str(home),
             "user_home": str(root.parent),
-            "trusted_mcp_servers": [PARENT_SERVER],
+            "trusted_mcp_servers": [PARENT_SERVER] if setup.get("parent_channel") else [],
             "reviewers": self._reviewer_chain(config, job, warnings, setup.get("reviewer_home")),
             "review_budget": AGY_REVIEW_BUDGET,
             "log": str(job / "review.jsonl"),

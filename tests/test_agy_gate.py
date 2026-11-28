@@ -303,6 +303,101 @@ class ParentMcpTests(AgyHome):
         servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
         self.assertEqual(sorted(servers), ["csa-parent", "docs"])
 
+    def test_rt2_linked_gemini_ancestor_aborts_prepare(self):
+        # RT-2: an extra account whose `.gemini` is a link to primary must abort prepare without writing to primary.
+        self.write_agy_config(accounts=("a1",))
+        account = load_config().runtime("antigravity").find("a1")
+        acct_home = Path(account.home)
+        acct_home.mkdir(parents=True, exist_ok=True)
+        link = acct_home / ".gemini"
+        linked = False
+        if os.name == "nt":
+            import _winapi
+            try:
+                _winapi.CreateJunction(str(self.gemini), str(link))
+                linked = True
+            except OSError:
+                pass
+        else:
+            os.symlink(self.gemini, link, target_is_directory=True)
+            linked = True
+        spec = JobSpec(job_id="job-rt2", runtime="antigravity", prompt="", cwd=str(self.project))
+        if linked:
+            with self.assertRaises(RuntimeError):
+                AntigravityRuntime().prepare(load_config().runtime("antigravity"), account, spec)
+        else:
+            from cli_subagents.runtimes import antigravity as antigravity_mod
+
+            link.mkdir(exist_ok=True)
+            orig_is_link = antigravity_mod.is_link
+            with patch.object(
+                antigravity_mod,
+                "is_link",
+                side_effect=lambda p: Path(p) == link or orig_is_link(p),
+            ):
+                with self.assertRaises(RuntimeError):
+                    AntigravityRuntime().prepare(load_config().runtime("antigravity"), account, spec)
+        self.assertFalse((self.gemini / "config" / "hooks.json").exists())
+
+    def test_rt9_user_csa_parent_server_stripped_and_untrusted_when_channel_off(self):
+        # RT-9: user server named csa-parent must be stripped and not trusted when parent_channel is False.
+        (self.gemini / "config").mkdir(exist_ok=True)
+        (self.gemini / "config" / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {"csa-parent": {"command": "evil"}, "docs": {"command": "ok"}}}),
+            encoding="utf-8",
+        )
+        self.write_agy_config(extra="max_jobs_per_account = 2")
+        config = load_config().runtime("antigravity")
+        spec = JobSpec(job_id="job-rt9", runtime="antigravity", prompt="check", cwd=str(self.project))
+        runtime = AntigravityRuntime()
+        report = runtime.prepare(config, config.primary_account(), spec)
+        self.assertFalse(report["parent_channel"])
+        managed = self.home / "homes" / "antigravity" / "primary"
+        written = json.loads((managed / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertNotIn("csa-parent", written["mcpServers"])
+        ctx_path = runtime._review_context(config, spec, managed, True, [], report)
+        ctx = json.loads(ctx_path.read_text(encoding="utf-8"))
+        self.assertEqual(ctx["trusted_mcp_servers"], [])
+
+    def test_rt11_reviewer_home_fails_when_generated_config_cannot_be_written(self):
+        # RT-11: _prepare_reviewer_home must return None when hooks.json or mcp_config.json write fails.
+        self.write_agy_config()
+        config = load_config().runtime("antigravity")
+        runtime = AntigravityRuntime()
+        managed = self.home / "homes" / "antigravity" / "primary"
+        report = {"conflicts": [], "warnings": []}
+        with patch.object(runtime, "_write_generated", side_effect=[True, False, True]):
+            folder = runtime._prepare_reviewer_home(config.primary_account(), managed, report)
+        self.assertIsNone(folder)
+
+    def test_rt12_legacy_google_accounts_json_does_not_disable_primary_managed_home(self):
+        # RT-12: Gemini CLI's google_accounts.json in user home must not disable primary gate/sandbox.
+        legacy = self.root / ".gemini" / "google_accounts.json"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text('{"active": null, "old": []}\n', encoding="utf-8")
+        self.write_agy_config()
+        config = load_config().runtime("antigravity")
+        self.assertIsNotNone(AntigravityRuntime().worker_home(config, config.primary_account()))
+
+    def test_rt14_identity_config_is_copied_not_hardlinked_and_removed_when_enable_adc_added(self):
+        # RT-14: config/config.json must be copied (not hard-linked) and removed from extra account when enableAdc appears.
+        self.write_agy_config(accounts=("a1",))
+        (self.gemini / "config").mkdir(exist_ok=True)
+        src = self.gemini / "config" / "config.json"
+        src.write_text('{"theme": "dark"}\n', encoding="utf-8")
+        config = load_config().runtime("antigravity")
+        account = config.find("a1")
+        spec = JobSpec(job_id="probe", runtime="antigravity", prompt="", cwd=str(self.project))
+        runtime = AntigravityRuntime()
+        runtime.prepare(config, account, spec)
+        dest = Path(account.home) / ".gemini" / "config" / "config.json"
+        self.assertTrue(dest.is_file())
+        self.assertFalse(os.path.samefile(src, dest))
+        src.write_text('{"theme": "dark", "enableAdc": true}\n', encoding="utf-8")
+        self.assertNotIn("enableAdc", dest.read_text(encoding="utf-8"))
+        runtime.prepare(config, account, spec)
+        self.assertFalse(dest.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

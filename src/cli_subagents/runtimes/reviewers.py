@@ -12,7 +12,9 @@ configured, the job gets a warning.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import shutil
 from typing import Any, Callable, Iterable
 
 from cli_subagents.config import DEFAULT_REVIEWERS, ReviewerEntry, RuntimeConfig, load_config
@@ -35,6 +37,30 @@ class Unavailable(Exception):
     """This reviewer can't run here (CLI missing, account unknown, login not usable)."""
 
 
+def _canonical_command(command: list[str]) -> list[str]:
+    """Use the canonical resolved path for host reviewer executables so pinning and launch match."""
+
+    if not command:
+        raise Unavailable("reviewer executable is empty")
+    result = list(command)
+    first = result[0]
+    if not os.path.isabs(first):
+        found = shutil.which(first)
+        if not found:
+            raise Unavailable(f"cannot resolve reviewer executable '{first}'")
+        first = found
+    try:
+        result[0] = str(Path(first).resolve())
+    except OSError:
+        result[0] = first
+    if len(result) > 1 and os.path.isabs(result[1]) and Path(result[1]).is_file():
+        try:
+            result[1] = str(Path(result[1]).resolve())
+        except OSError:
+            pass
+    return result
+
+
 def label(entry: ReviewerEntry) -> str:
     text = entry.provider + (f" {entry.model}" if entry.model else "")
     return text + (f" (account {entry.account})" if entry.account else "")
@@ -54,6 +80,7 @@ def _claude(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, uns
         raise Unavailable("the claude CLI isn't installed")
     if dry:
         return {}
+    command = _canonical_command(command)
     env = {key: value for key, value in runtime.account_env(claude_config, account).items() if key == "CLAUDE_CONFIG_DIR"}
     if home:
         env.update(HOME=home, USERPROFILE=home)
@@ -74,7 +101,7 @@ def _agy(entry: ReviewerEntry, base: dict[str, Any], *, own: OwnAgy | None, dry:
         if not command:
             raise Unavailable("the agy CLI isn't installed")
         env = {"HOME": folder, "USERPROFILE": folder} if folder else {}
-        return {} if dry else {**base, "command": command, "model": model, "env": env}
+        return {} if dry else {**base, "command": _canonical_command(command), "model": model, "env": env}
     from cli_subagents.runtimes.antigravity import AntigravityRuntime
 
     agy_config = load_config().runtime("antigravity")
@@ -92,7 +119,7 @@ def _agy(entry: ReviewerEntry, base: dict[str, Any], *, own: OwnAgy | None, dry:
     folder = runtime.standalone_reviewer_home(agy_config, account, warnings)
     if folder is None:
         raise Unavailable("its reviewer folder could not be prepared")
-    return {**base, "command": command, "model": model, "env": {"HOME": str(folder), "USERPROFILE": str(folder)}}
+    return {**base, "command": _canonical_command(command), "model": model, "env": {"HOME": str(folder), "USERPROFILE": str(folder)}}
 
 
 def _codex(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unset_env: Iterable[str],
@@ -114,7 +141,7 @@ def _codex(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unse
     env = {"CODEX_HOME": str(Path(account.home).expanduser())}
     if home:
         env.update(HOME=home, USERPROFILE=home)
-    result = {**base, "command": command, "args": runtime._auth_args(account), "env": env}
+    result = {**base, "command": _canonical_command(command), "args": runtime._auth_args(account), "env": env}
     if entry.model:
         result["model"] = entry.model
     if entry.effort:

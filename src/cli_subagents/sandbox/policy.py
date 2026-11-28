@@ -324,9 +324,26 @@ def package_dir() -> str:
     return _real(Path(cli_subagents.__file__).resolve().parents[1])
 
 
+def canonical_executable(executable: list[str]) -> list[str]:
+    """Require an absolute host executable and resolve links on the program and script."""
+
+    if not executable or not isinstance(executable[0], str) or not executable[0]:
+        raise PolicyError("host executable command must be non-empty")
+    if not os.path.isabs(executable[0]):
+        raise PolicyError(f"host executable path must be absolute: {executable[0]}")
+    result = list(executable)
+    for index in range(min(2, len(result))):
+        item = result[index]
+        if os.path.isabs(item) and Path(item).is_file():
+            result[index] = _real(item)
+    return result
+
+
 def host_paths(executable: list[str]) -> list[str]:
     """Code used outside containment must stay trusted across command launches."""
 
+    if executable and not os.path.isabs(executable[0]):
+        raise PolicyError(f"host executable path must be absolute: {executable[0]}")
     programs = [str(Path(item).resolve().parent) for item in executable[:2]
                 if os.path.isabs(item) and Path(item).is_file()]
     return _unique([package_dir(), *python_dirs(), *programs])

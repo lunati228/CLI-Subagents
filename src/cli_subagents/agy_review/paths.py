@@ -117,7 +117,9 @@ def _parts(path: str) -> list[str]:
     return [part for part in _security_path(path).split("/") if part]
 
 
-SHORT_NAME_RE = re.compile(r"[^/]*~[0-9]+(?:\.[^/]*)?")
+# A DOS 8.3 short name: 1-6 characters, ~ and a number, at most a 3-character extension (PROGRA~1,
+# SERVER~1.PEM). Text such as "~0.96" in a comment of an inline script is not one.
+SHORT_NAME_RE = re.compile(r"[^/~.\s]{1,6}~[0-9]{1,6}(?:\.[^/.\s]{0,3})?")
 
 
 def _supplied_parts(path: str, trusted: str | None) -> list[str]:

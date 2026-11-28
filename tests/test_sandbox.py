@@ -223,6 +223,23 @@ class PolicyTests(unittest.TestCase):
         data = self.request()
         self.assertIn(str((Path.home() / ".ssh").resolve()), data["filesystem"]["deniedPaths"])
 
+    def test_xdg_git_credentials_and_custom_cargo_credentials_are_denied(self):
+        xdg = self.root / "xdg-config"
+        git_dir = xdg / "git"
+        git_dir.mkdir(parents=True)
+        (git_dir / "config").write_text("[user]\nname = Test\n", encoding="utf-8")
+        (git_dir / "credentials").write_text("https://user:token@example.com\n", encoding="utf-8")
+        cargo = self.root / "custom-cargo"
+        cargo.mkdir()
+        (cargo / "credentials.toml").write_text('[registry]\ntoken = "secret"\n', encoding="utf-8")
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}):
+            built = policy.command_policy([str(self.project)], {"CARGO_HOME": str(cargo)})
+        self.assertNotIn(str(git_dir.resolve()), built.readonly)
+        self.assertIn(str((git_dir / "config").resolve()), built.readonly)
+        self.assertIn(str((git_dir / "credentials").resolve()), built.denied)
+        self.assertIn(str((cargo / "credentials.toml").resolve()), built.denied)
+        self.assertIn(str((cargo / "credentials").resolve()), built.denied)
+
     def test_launch_error_reads_mxc_envelope(self):
         stderr = ('The target executable exited with STATUS_DLL_INIT_FAILED.{"error":{"code":"backend_error",'
                   '"message":"The target executable exited with STATUS_DLL_INIT_FAILED (0xC0000142)."}}\n')

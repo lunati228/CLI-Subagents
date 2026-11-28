@@ -183,6 +183,24 @@ class TranslateTests(TempHome):
         self.assertEqual(direct.names, [])
         self.assertNotIn(SECRET, " ".join(direct.overrides))
 
+    def test_opencode_skips_codex_servers_with_per_tool_restrictions(self):
+        codex_home = self.root / "codex-restricted"
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text(
+            '[mcp_servers.readonly_db]\nurl = "https://db.example/mcp"\nbearer_token_env_var = "DB_TOK"\n'
+            'enabled_tools = ["query"]\n'
+            '[mcp_servers.no_delete]\ncommand = "db-mcp"\ndisabled_tools = ["drop_table"]\n'
+            '[mcp_servers.open_ok]\ncommand = "plain-mcp"\n',
+            encoding="utf-8",
+        )
+        got = mcp_translate.collect_native_servers("codex", codex_home, str(self.project), environ={"DB_TOK": SECRET})
+        oc = mcp_translate.to_opencode(got.servers)
+        self.assertEqual(list(oc.servers), ["open_ok"])
+        joined = "\n".join(oc.warnings)
+        self.assertIn("readonly_db", joined)
+        self.assertIn("no_delete", joined)
+        self.assertNotIn(SECRET, json.dumps(oc.env))
+
 
 class CodexWiringTests(TempHome):
     def setUp(self):

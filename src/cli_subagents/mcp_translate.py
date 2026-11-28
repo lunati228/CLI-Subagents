@@ -537,6 +537,12 @@ def to_opencode(servers: dict[str, dict[str, Any]]) -> OpenCodeServers:
 
     out = OpenCodeServers()
     for index, (name, server) in enumerate(servers.items()):
+        if server.get("enabled_tools") is not None or bool(server.get("disabled_tools")):
+            out.warnings.append(
+                f"MCP server '{name}' not shared with OpenCode: per-tool restrictions "
+                "(enabled_tools/disabled_tools) cannot be enforced in OpenCode"
+            )
+            continue
         transport = _transport(server)
         entry: dict[str, Any] = {"codemode": False}
         values: dict[str, str] = {}

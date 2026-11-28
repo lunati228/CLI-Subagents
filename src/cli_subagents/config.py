@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import json
@@ -10,9 +11,9 @@ import os
 from pathlib import Path
 import re
 import tomllib
-from typing import Any
+from typing import Any, Iterator
 
-from cli_subagents.fsutil import write_private, write_text
+from cli_subagents.fsutil import file_lock, write_private, write_text
 
 RUNTIMES = ("claude", "codex", "antigravity", "opencode")
 # Runtimes whose extra accounts are "use at your own risk" (Antigravity: Google's FAQ says
@@ -776,6 +777,16 @@ def dump_config(config: Config) -> str:
 # save_config keeps the file it replaces as config.toml.<YYYYMMDD-HHMMSS-micro>.bak beside it.
 CONFIG_BACKUPS = 5
 BACKUP_STAMP_RE = re.compile(r"\d{8}-\d{6}-\d{6}")
+
+
+@contextlib.contextmanager
+def config_lock(path: Path | None = None) -> Iterator[None]:
+    """Serialize load-mutate-save transactions on config.toml across concurrent csa commands."""
+
+    target = path or config_path()
+    lock_path = state_dir() / "config.lock" if path is None else target.with_name(f".{target.name}.lock")
+    with file_lock(lock_path, timeout=30):
+        yield
 
 
 def save_config(config: Config, path: Path | None = None) -> None:

@@ -313,6 +313,40 @@ class LaunchTests(OpenCodeHome):
         # Reads of csa's own package stay allowed; opencode_review refuses edits there.
         self.assertNotIn(str(Path(cli_subagents.__file__).resolve().parent), context["protected_paths"])
 
+    def test_opencode_db_and_journals_are_protected_in_gate_and_sandbox(self):
+        from cli_subagents.sandbox import policy
+
+        db_inside = self.project / "state" / "opencode.db"
+        db_inside.parent.mkdir(parents=True, exist_ok=True)
+        db_inside.write_text("sqlite", encoding="utf-8")
+        wal_inside = self.project / "state" / "opencode.db-wal"
+        wal_inside.write_text("wal", encoding="utf-8")
+        default_db = Path(os.environ["XDG_DATA_HOME"]) / "opencode" / "opencode.db"
+        with patch.dict(os.environ, {"OPENCODE_DB": "state/opencode.db"}):
+            launch = self.launch(access="edit")
+            context_path = self.home / "jobs" / "test-opencode" / "review-context.json"
+            context = json.loads(context_path.read_text(encoding="utf-8"))
+            secrets_resolved = {os.path.normcase(str(Path(item).resolve())) for item in context["secret_paths"]}
+            for target in (
+                db_inside,
+                Path(f"{db_inside}-wal"),
+                Path(f"{db_inside}-shm"),
+                Path(f"{db_inside}-journal"),
+                default_db,
+                Path(f"{default_db}-wal"),
+            ):
+                self.assertIn(os.path.normcase(str(target.resolve())), secrets_resolved)
+            # Host file tools writing or reading OPENCODE_DB or its WAL inside the workspace must be denied.
+            for tool, target in (("write", db_inside), ("edit", wal_inside), ("read", db_inside)):
+                payload = json.dumps({"tool": tool, "input": {"path": str(target), "content": "x"}}).encode("utf-8")
+                verdict = opencode_review.run(payload, context_path)
+                self.assertEqual(verdict["decision"], "deny", (tool, target, verdict))
+            # Command sandbox policy must also deny OPENCODE_DB and its journal files.
+            grants = policy.command_policy([str(self.project)], launch.env)
+            denied_resolved = {os.path.normcase(str(Path(item).resolve())) for item in grants.denied}
+            for target in (db_inside, Path(f"{db_inside}-wal"), Path(f"{db_inside}-shm"), Path(f"{db_inside}-journal")):
+                self.assertIn(os.path.normcase(str(target.resolve())), denied_resolved)
+
     def test_project_agents_files_and_skill_folders_are_listed_explicitly(self):
         repo = self.root / "repo"
         sub = repo / "pkg" / "sub"

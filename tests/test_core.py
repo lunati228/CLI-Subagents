@@ -290,7 +290,7 @@ class JobTests(TempHome):
         first_argv, second = self.records()[0]["argv"], self.records()[1]
         session = first_argv[first_argv.index("--session-id") + 1]
         self.assertEqual(second["argv"][second["argv"].index("--resume") + 1], session)
-        self.assertIn("usage limit", second["stdin"])
+        self.assertEqual(second["stdin"].strip(), "Continue where you stopped.")
         self.assertEqual(status["session_id"], session)
         self.assertTrue(list((self.root / "homes" / "a2" / "projects").glob(f"*/{session}.jsonl")))
         self.assertTrue(list((self.root / "homes" / "a1" / "projects").glob(f"*/{session}.jsonl")))

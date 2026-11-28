@@ -130,6 +130,25 @@ class ReviewGateTests(unittest.TestCase):
         result = deterministic_decision(self.payload("write_file", {"path": target}), self.root)
         self.assertEqual(result[0], "allow")
 
+    def test_denies_write_to_active_adapter_even_inside_project_root(self):
+        adapter_dir = Path(__file__).resolve().parents[1]
+        repo_root = adapter_dir.parents[1]
+        gate_file = adapter_dir / "review_gate.py"
+        result = deterministic_decision(
+            self.payload("write_file", {"path": str(gate_file)}), repo_root
+        )
+        self.assertEqual(result[0], "deny")
+
+    def test_denies_write_to_active_python_runtime(self):
+        import sys
+
+        py_root = Path(sys.prefix).resolve()
+        target = py_root / "Lib" / "sitecustomize.py"
+        result = deterministic_decision(
+            self.payload("write_file", {"path": str(target)}), py_root
+        )
+        self.assertEqual(result[0], "deny")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,7 @@ from mcp.server.fastmcp import FastMCP
 from agy_adapter import run_agy_print
 from capabilities import detect_capabilities
 from model_catalog import load_model_catalog
+from review_gate import paths_overlap, runtime_protected_roots
 from settings_guard import enforce_bridge_settings
 
 
@@ -182,6 +183,10 @@ def _validate_project_root(path: Path, field_name: str) -> None:
     )
     if any(marker in normalized for marker in forbidden):
         raise ValueError(f"{field_name} cannot be a credential or agent-state directory")
+    if any(paths_overlap(path, root) for root in runtime_protected_roots()):
+        raise ValueError(
+            f"{field_name} cannot overlap the active Antigravity adapter or Python runtime"
+        )
 
 
 def _load_model_catalog(cwd: Path | None = None, prefer_cli: bool = True) -> dict[str, Any]:

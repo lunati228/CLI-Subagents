@@ -456,6 +456,15 @@ class RulesTests(TempCase):
         self.assertEqual(self.decide("run_command", args, access="read").action, "review")
         self.assertEqual(self.decide("run_command", {**args, "BypassSandbox": True}).action, "review")
         self.assertEqual(self.decide("run_command", {**args, "BypassSandbox": "true"}).action, "review")
+        # GATE-5: BypassSandbox must require review even for read-only / broad-read commands.
+        self.assertEqual(
+            self.decide("run_command", {"CommandLine": "rg pattern .", "Cwd": str(self.ws), "BypassSandbox": True}).action,
+            "review",
+        )
+        self.assertEqual(
+            self.decide("run_command", {"CommandLine": "git status", "Cwd": str(self.ws), "BypassSandbox": True}).action,
+            "review",
+        )
 
     def test_run_command_touching_git_hooks_goes_to_review(self) -> None:
         args = {"CommandLine": "Set-Content .git\\hooks\\pre-commit x", "Cwd": str(self.ws)}

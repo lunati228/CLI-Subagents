@@ -392,13 +392,22 @@ def _declare_in_settings(primary: Path, report: Report, why: str | None) -> None
     report.add_todo("Restart Claude Code so it installs the cli-subagents plugin from its settings (a restart, not /reload-plugins).")
 
 
-def claude_sandbox_hooks() -> dict[str, list[dict[str, Any]]]:
-    """Opt-in user hooks. The command/args pair identifies csa's own hooks."""
+_CLAUDE_SANDBOX_ACTIONS = ("claude-sandbox", "claude-sandbox-start", "claude-sandbox-end")
 
+
+def claude_sandbox_hooks() -> dict[str, list[dict[str, Any]]]:
+    """Opt-in user hooks. The command/args pair identifies csa's own hooks and pins csa's home."""
+
+    from cli_subagents.config import home as csa_home
+
+    pinned_home = str(csa_home().expanduser().resolve())
     definitions = {}
     for event, action in (("PreToolUse", "claude-sandbox"), ("SessionStart", "claude-sandbox-start"),
                           ("SessionEnd", "claude-sandbox-end")):
-        hook: dict[str, Any] = {"type": "command", "command": "csa", "args": ["hook", action], "timeout": 60}
+        hook: dict[str, Any] = {
+            "type": "command", "command": "csa",
+            "args": ["--home", pinned_home, "hook", action], "timeout": 60,
+        }
         if event != "SessionEnd":
             hook["onFailure"] = "block"
         group: dict[str, Any] = {"hooks": [hook]}
@@ -410,9 +419,15 @@ def claude_sandbox_hooks() -> dict[str, list[dict[str, Any]]]:
 
 
 def _is_claude_sandbox_hook(hook: Any) -> bool:
-    return (isinstance(hook, dict) and hook.get("command") == "csa"
-            and hook.get("args") in (["hook", "claude-sandbox"], ["hook", "claude-sandbox-start"],
-                                     ["hook", "claude-sandbox-end"]))
+    if not isinstance(hook, dict) or hook.get("command") != "csa":
+        return False
+    args = hook.get("args")
+    if not isinstance(args, list):
+        return False
+    if len(args) == 2 and args[0] == "hook" and args[1] in _CLAUDE_SANDBOX_ACTIONS:
+        return True
+    return (len(args) == 4 and args[0] == "--home" and isinstance(args[1], str) and bool(args[1])
+            and args[2] == "hook" and args[3] in _CLAUDE_SANDBOX_ACTIONS)
 
 
 def _split_claude_sandbox_hooks(data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:

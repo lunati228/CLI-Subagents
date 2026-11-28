@@ -575,15 +575,125 @@ def _arguments(
     return result
 
 
-def _git_ok(words: list[str], path_ok: Callable[[str], bool]) -> bool:
+_GIT_UNSAFE_CONFIG_SECTIONS = {"include", "includeif", "alias"}
+_GIT_UNSAFE_CONFIG_KEYS = {
+    "fsmonitor", "sshcommand", "pager", "editor", "sequenceeditor", "askpass",
+    "hookspath", "external", "command", "cmd", "textconv", "cachetextconv",
+    "clean", "smudge", "process", "helper", "driver", "gitproxy", "browser",
+    "templatedir", "alternate",
+}
+_GIT_CONFIG_MAX_BYTES = 128 * 1024
+
+
+def _is_bare_git_dir(folder: str) -> bool:
+    return (
+        os.path.isfile(os.path.join(folder, "HEAD"))
+        and os.path.isfile(os.path.join(folder, "config"))
+        and os.path.isdir(os.path.join(folder, "objects"))
+    )
+
+
+def _find_git_repo(start: str) -> tuple[str | None, list[str], bool]:
+    """Locate the enclosing git worktree root and config files without invoking git.
+
+    Returns (repo_root, config_files, unsafe). Bare repositories and malformed .git
+    pointer files return unsafe=True so fixed rules hand them to the reviewer.
+    """
+
+    if not start or not os.path.isdir(start):
+        return None, [], False
+    current = paths.resolve(start)
+    seen: set[str] = set()
+    while current and current not in seen:
+        seen.add(current)
+        dot_git = os.path.join(current, ".git")
+        if os.path.isdir(dot_git):
+            return current, [os.path.join(dot_git, "config"), os.path.join(dot_git, "config.worktree")], False
+        if os.path.isfile(dot_git):
+            try:
+                raw = Path(dot_git).read_text(encoding="utf-8", errors="replace")[:4096]
+            except OSError:
+                return current, [], True
+            match = re.match(r"^\s*gitdir:\s*(.+?)\s*$", raw, re.IGNORECASE)
+            if not match:
+                return current, [], True
+            target = match.group(1)
+            if paths.network_path(target):
+                return current, [], True
+            gitdir = target if os.path.isabs(target) else os.path.join(current, target)
+            if paths.link_targets_network(gitdir):
+                return current, [], True
+            gitdir = paths.resolve(gitdir)
+            configs = [os.path.join(gitdir, "config"), os.path.join(gitdir, "config.worktree")]
+            common_file = os.path.join(gitdir, "commondir")
+            if os.path.isfile(common_file):
+                try:
+                    common_rel = Path(common_file).read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    return current, [], True
+                if common_rel:
+                    if paths.network_path(common_rel):
+                        return current, [], True
+                    common = common_rel if os.path.isabs(common_rel) else os.path.join(gitdir, common_rel)
+                    if paths.link_targets_network(common):
+                        return current, [], True
+                    configs.append(os.path.join(paths.resolve(common), "config"))
+            return current, configs, False
+        if _is_bare_git_dir(current):
+            return current, [os.path.join(current, "config")], True
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return None, [], False
+
+
+def _git_config_safe(config_files: list[str]) -> bool:
+    """True when repo-local git config files contain no executable helpers or includes."""
+
+    for cfg in dict.fromkeys(config_files):
+        if not os.path.exists(cfg):
+            continue
+        try:
+            if os.path.getsize(cfg) > _GIT_CONFIG_MAX_BYTES:
+                return False
+            text = Path(cfg).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("["):
+                section = re.match(r"^\[\s*([^\s\"\]\.]+)", line)
+                if not section or section.group(1).lower() in _GIT_UNSAFE_CONFIG_SECTIONS:
+                    return False
+                continue
+            key = line.split("=", 1)[0].strip().lower()
+            if key in _GIT_UNSAFE_CONFIG_KEYS or key.endswith(("command", "cmd", "pager", "editor", "helper", "textconv")):
+                return False
+    return True
+
+
+def _git_ok(words: list[str], cwd: str, path_ok: Callable[[str], bool]) -> bool:
     if len(words) == 2 and words[1] in ("--version", "version"):
         return True
+    git_cwd = cwd
+
+    def check_path(value: str) -> bool:
+        if git_cwd == cwd or os.path.isabs(value) or paths.network_path(value):
+            return path_ok(value)
+        return path_ok(os.path.normpath(os.path.join(git_cwd, value)))
+
     index = 1
     while index < len(words) and words[index].startswith("-"):
         option = words[index]
         if option == "-C" and index + 1 < len(words):
-            if not path_ok(words[index + 1]):
+            arg = words[index + 1]
+            if not check_path(arg):
                 return False
+            joined = arg if os.path.isabs(arg) else os.path.join(git_cwd, arg)
+            git_cwd = paths.resolve(joined)
             index += 2
             continue
         if option not in GIT_GLOBAL_OK:
@@ -598,12 +708,20 @@ def _git_ok(words: list[str], path_ok: Callable[[str], bool]) -> bool:
     # branch queries to flags alone; --list patterns can use the reviewer.
     if sub == "branch" and any(not word.startswith("-") for word in rest):
         return False
+    repo_root, config_files, unsafe_repo = _find_git_repo(git_cwd)
+    if unsafe_repo:
+        return False
+    if repo_root is not None:
+        if not path_ok(repo_root):
+            return False
+        if not _git_config_safe(config_files):
+            return False
     # After --, every operand is a literal path, including HEAD~1. Before it,
     # Git's HEAD ancestry and rev:path syntax denote revisions/object paths.
     # Do not mistake HEAD~1 for a Windows DOS short filename.
     if "--" in rest:
         separator = rest.index("--")
-        if not all(path_ok(path) for path in rest[separator + 1 :]):
+        if not all(check_path(path) for path in rest[separator + 1 :]):
             return False
         rest = rest[:separator]
     operands = _arguments(rest, GIT_OPTIONS[sub], numeric=sub == "log")
@@ -615,7 +733,7 @@ def _git_ok(words: list[str], path_ok: Callable[[str], bool]) -> bool:
                 continue
             if ":" in value and not re.match(r"^[a-zA-Z]:[\\/]", value):
                 value = value.split(":", 1)[1]
-        if not path_ok(value):
+        if not check_path(value):
             return False
     return True
 
@@ -647,7 +765,9 @@ def _has_provider(word: str) -> bool:
     return any(PROVIDER_RE.match(part) for part in value.split(",") if part)
 
 
-def read_only(command: str, *, cwd: str, path_ok: Callable[[str], bool]) -> bool:
+def read_only(
+    command: str, *, cwd: str, path_ok: Callable[[str], bool], workspaces: Iterable[str] = ()
+) -> bool:
     """True when the command is plainly read-only and every path it names passes `path_ok`.
 
     `path_ok` gets each path-like word as written (relative paths are relative to `cwd`).
@@ -667,7 +787,7 @@ def read_only(command: str, *, cwd: str, path_ok: Callable[[str], bool]) -> bool
         return False
     for words in segments:
         name = program_name(words[0])
-        if "/" in words[0] or "\\" in words[0] or _shadowed(words[0], cwd):
+        if "/" in words[0] or "\\" in words[0] or _shadowed(words[0], cwd, workspaces):
             return False
         if any(_has_provider(word) for word in words[1:]):
             return False  # PowerShell drives such as env:, hklm:, cert: (environment variables, registry, keys)
@@ -675,7 +795,7 @@ def read_only(command: str, *, cwd: str, path_ok: Callable[[str], bool]) -> bool
         if name not in GLOB_SAFE_PROGRAMS and any(GLOB_CHARS & set(word) for word in rest):
             return False
         if name == "git":
-            if not _git_ok(words, path_ok):
+            if not _git_ok(words, cwd, path_ok):
                 return False
             continue
         if name in VERSION_ONLY:
@@ -750,15 +870,52 @@ def content_read_review(command: str, cwd: str) -> str | None:
     return None
 
 
-def _shadowed(word: str, cwd: str) -> bool:
-    """True if a file in the working folder could run instead of the program (cmd.exe looks there first)."""
+def _shadowed(word: str, cwd: str, workspaces: Iterable[str] = ()) -> bool:
+    """True if the command could resolve to a file in `cwd` or any workspace-controlled PATH entry."""
 
     base = word.replace("\\", "/").rsplit("/", 1)[-1]
-    try:
-        names = {entry.lower() for entry in os.listdir(cwd)}
-    except OSError:
-        return False
     stem = base.lower()
     extensions = {item.lower() for item in os.environ.get("PATHEXT", PATHEXT_DEFAULT).split(";") if item}
     extensions.add(".ps1")  # PowerShell finds scripts in the folder too
-    return any(candidate in names for candidate in (stem, *(stem + ext for ext in extensions)))
+    win_candidates = (stem, *(stem + ext for ext in extensions))
+    try:
+        names = {entry.lower() for entry in os.listdir(cwd)}
+    except OSError:
+        names = set()
+    if any(candidate in names for candidate in win_candidates):
+        return True
+    ws_roots = [
+        form for root in (cwd, *workspaces) if root
+        for form in (os.path.normpath(root), paths.resolve(root))
+    ]
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = raw_entry.strip().strip('"')
+        if not entry:
+            continue
+        folder = entry if os.path.isabs(entry) else os.path.join(cwd, entry)
+        if paths.network_path(folder) or paths.link_targets_network(folder):
+            continue
+        try:
+            entries = os.listdir(folder)
+        except OSError:
+            continue
+        if paths.IS_WINDOWS:
+            by_lower = {item.lower(): item for item in entries}
+            matched = next((by_lower[c] for c in win_candidates if c in by_lower), None)
+        else:
+            matched = base if base in entries and os.access(os.path.join(folder, base), os.X_OK) else None
+        if matched is None:
+            continue
+        candidate = os.path.join(folder, matched)
+        if not os.path.isfile(candidate):
+            continue
+        forms = (
+            os.path.normpath(folder),
+            paths.resolve(folder),
+            os.path.normpath(candidate),
+            paths.resolve(candidate),
+        )
+        if any(paths.inside_any(form, ws_roots) for form in forms):
+            return True
+        return False  # first resolved executable on PATH lies outside workspaces
+    return False

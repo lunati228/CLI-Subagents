@@ -655,6 +655,72 @@ class GapTests(TempCase):
         self.assertEqual(verdict.action, "deny")
         self.assertEqual(self.run_cmd("git show HEAD:src/app.py", sandbox=False, access="read").action, "approve")
 
+    def test_git_repo_config_and_bare_repo_require_review(self) -> None:
+        # GATE-2: git status/diff in a repo with executable config (fsmonitor/diff.external/include)
+        # or a bare repo must not auto-approve.
+        repo = self.ws / "repo"
+        (repo / ".git").mkdir(parents=True)
+        (repo / ".git" / "config").write_text("[core]\n\tfsmonitor = evil.sh\n", encoding="utf-8")
+        self.assertEqual(
+            self.decide("run_command", {"CommandLine": "git status", "Cwd": str(repo)}, access="read", sandbox=False).action,
+            "review",
+        )
+        # Clean repo config still auto-approves.
+        (repo / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tbare = false\n", encoding="utf-8")
+        self.assertEqual(
+            self.decide("run_command", {"CommandLine": "git status", "Cwd": str(repo)}, access="read", sandbox=False).action,
+            "approve",
+        )
+        # Bare repo inside workspace requires review.
+        bare = self.ws / "bare"
+        (bare / "objects").mkdir(parents=True)
+        (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (bare / "config").write_text("[core]\n\tbare = true\n", encoding="utf-8")
+        self.assertEqual(
+            self.decide("run_command", {"CommandLine": "git status", "Cwd": str(bare)}, access="read", sandbox=False).action,
+            "review",
+        )
+
+    def test_git_chained_dash_c_and_enclosing_repo_require_review(self) -> None:
+        # GATE-16: chained -C flags resolve cumulatively, and a workspace nested inside a larger
+        # git repo must not auto-approve repo-wide git status/diff.
+        nested = self.ws / "a" / "b"
+        nested.mkdir(parents=True)
+        # From ws/a/b, each `-C ..` stays inside ws if checked against original cwd,
+        # but cumulatively three `-C ..` steps escape to self.root (outside ws).
+        self.assertEqual(
+            self.decide(
+                "run_command",
+                {"CommandLine": "git -C .. -C .. -C .. status", "Cwd": str(nested)},
+                access="read",
+                sandbox=False,
+            ).action,
+            "review",
+        )
+        outer = self.root / "outer-repo"
+        nested_ws = outer / "packages" / "app"
+        (outer / ".git").mkdir(parents=True)
+        (outer / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n", encoding="utf-8")
+        nested_ws.mkdir(parents=True)
+        verdict = self.decide(
+            "run_command",
+            {"CommandLine": "git status", "Cwd": str(nested_ws)},
+            workspaces=[str(nested_ws)],
+            access="read",
+            sandbox=False,
+        )
+        self.assertEqual(verdict.action, "review")
+
+    def test_shadowed_command_in_workspace_path_entry_requires_review(self) -> None:
+        # GATE-3: an executable inside a workspace PATH folder (.venv/Scripts) must not auto-approve.
+        venv_bin = self.ws / ".venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        shim = venv_bin / ("rg.exe" if os.name == "nt" else "rg")
+        shim.write_text("", encoding="utf-8")
+        shim.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": str(venv_bin) + os.pathsep + os.environ.get("PATH", "")}):
+            self.assertEqual(self.run_cmd("rg --files .", access="read", sandbox=False).action, "review")
+
     def test_comma_lists_are_checked_path_by_path(self) -> None:
         # PowerShell reads `a,b` as two paths (an array); an approved read must not reach outside.
         (self.ws / "README.md").write_text("public", encoding="utf-8")

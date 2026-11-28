@@ -335,7 +335,7 @@ def _command(args: dict[str, Any], scope: Scope) -> Verdict:
         broad_read = commands.content_read_review(line, cwd)
         if broad_read:
             return review(broad_read)
-    if not suspicious and commands.read_only(line, cwd=cwd, path_ok=path_ok):
+    if not suspicious and commands.read_only(line, cwd=cwd, path_ok=path_ok, workspaces=scope.workspaces):
         return approve("read-only command")
     # A sandbox may allow writes to the workspace, including .git/hooks and
     # agent settings that execute later outside it. Never use sandboxing as a

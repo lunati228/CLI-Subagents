@@ -640,6 +640,13 @@ def each_part(path_ok: Callable[[str], bool]) -> Callable[[str], bool]:
     return check
 
 
+def _has_provider(word: str) -> bool:
+    """True when a word (or any comma-separated PowerShell array member) names a PowerShell provider."""
+
+    value = _option_value(word) if word.startswith("-") else word
+    return any(PROVIDER_RE.match(part) for part in value.split(",") if part)
+
+
 def read_only(command: str, *, cwd: str, path_ok: Callable[[str], bool]) -> bool:
     """True when the command is plainly read-only and every path it names passes `path_ok`.
 
@@ -662,7 +669,7 @@ def read_only(command: str, *, cwd: str, path_ok: Callable[[str], bool]) -> bool
         name = program_name(words[0])
         if "/" in words[0] or "\\" in words[0] or _shadowed(words[0], cwd):
             return False
-        if any(PROVIDER_RE.match(_option_value(word) if word.startswith("-") else word) for word in words[1:]):
+        if any(_has_provider(word) for word in words[1:]):
             return False  # PowerShell drives such as env:, hklm:, cert: (environment variables, registry, keys)
         rest = words[1:]
         if name not in GLOB_SAFE_PROGRAMS and any(GLOB_CHARS & set(word) for word in rest):
@@ -682,8 +689,12 @@ def read_only(command: str, *, cwd: str, path_ok: Callable[[str], bool]) -> bool
         name = ALIASES.get(name, name)
         powershell = name in PS_OPTIONS
         spec = PS_OPTIONS[name] if powershell else READ_OPTIONS.get(name, ("", ""))
+        if name == "find" and "--" in rest:
+            return False  # GNU find still parses predicates (-delete, -exec) after --
         operands = _arguments(rest, spec, powershell=powershell, numeric=name in ("head", "tail"))
         if operands is None:
+            return False
+        if name == "find" and any(value.startswith(("-", "!", "(", ")", ",")) for value in operands.positional):
             return False
         if name == "certutil" and (len(rest) not in (2, 3) or rest[0].lower() != "-hashfile"):
             return False
@@ -723,8 +734,10 @@ def content_read_review(command: str, cwd: str) -> str | None:
             return "a recursive content reader can reach unchecked key or secrets files"
     if name == "findstr" and any(word.lower() == "/s" for word in rest):
         return "a recursive content reader can reach unchecked key or secrets files"
-    if name == "rg" and "--files" not in rest:
+    if name == "rg":
         operands = _arguments(rest, READ_OPTIONS["rg"])
+        if operands is not None and "--files" in operands.options:
+            return None
         # Ripgrep recurses by default. Only the simple pattern + explicitly
         # named regular files form has a bounded set of content inputs.
         inputs = [] if operands is None else (

@@ -208,6 +208,90 @@ def write_protection(path: str) -> str | None:
     return None
 
 
+_GIT_HEAD_RE = re.compile(r"^(ref:\s+\S+|[0-9a-f]{40,64})$", re.IGNORECASE)
+
+
+def _looks_like_gitdir(folder: str) -> bool:
+    """True if `folder` holds live Git metadata (gitdir, worktree gitdir, or bare repo)."""
+
+    head_path = os.path.join(folder, "HEAD")
+    if not os.path.isfile(head_path):
+        return False
+    has_meta = (
+        os.path.isfile(os.path.join(folder, "commondir"))
+        or (os.path.isfile(os.path.join(folder, "config")) and os.path.isdir(os.path.join(folder, "objects")))
+    )
+    if not has_meta:
+        return False
+    try:
+        first_line = Path(head_path).read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return False
+    return bool(_GIT_HEAD_RE.match(first_line))
+
+
+def relocated_gitdir_reason(path: str) -> str | None:
+    """Deny writes inside a relocated Git metadata directory (gitdir / commondir / bare repo)."""
+
+    if not path or network_path(path) or link_targets_network(path):
+        return None
+    current = os.path.dirname(os.path.normpath(path))
+    seen: set[str] = set()
+    while current and current not in seen:
+        seen.add(current)
+        if os.path.isdir(current) and _looks_like_gitdir(current):
+            return "it is inside a Git metadata directory (gitdir or commondir)"
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return None
+
+
+def gitdir_roots(folders: Iterable[str]) -> list[str]:
+    """Discover relocated gitdir and commondir paths referenced by `.git` files under/above `folders`."""
+
+    found: list[str] = []
+    for folder in folders:
+        if not folder or network_path(folder) or link_targets_network(folder):
+            continue
+        current = resolve(folder) if os.path.isdir(folder) else ""
+        seen: set[str] = set()
+        while current and current not in seen:
+            seen.add(current)
+            dot_git = os.path.join(current, ".git")
+            if os.path.isdir(dot_git):
+                break
+            if os.path.isfile(dot_git):
+                try:
+                    raw = Path(dot_git).read_text(encoding="utf-8", errors="replace")[:4096]
+                except OSError:
+                    break
+                match = re.match(r"^\s*gitdir:\s*(.+?)\s*$", raw, re.IGNORECASE)
+                if match:
+                    target = match.group(1)
+                    if not network_path(target):
+                        gitdir = target if os.path.isabs(target) else os.path.join(current, target)
+                        if not link_targets_network(gitdir):
+                            found.extend((os.path.normpath(gitdir), os.path.normpath(resolve(gitdir))))
+                            common_file = os.path.join(resolve(gitdir), "commondir")
+                            if os.path.isfile(common_file):
+                                try:
+                                    rel = Path(common_file).read_text(encoding="utf-8", errors="replace").strip()
+                                except OSError:
+                                    rel = ""
+                                if rel and not network_path(rel):
+                                    common = rel if os.path.isabs(rel) else os.path.join(resolve(gitdir), rel)
+                                    if not link_targets_network(common):
+                                        found.extend((os.path.normpath(common), os.path.normpath(resolve(common))))
+                break
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+    return list(dict.fromkeys(found))
+
+
 def needs_review_for_write(path: str) -> str | None:
     """Why an edit inside the workspace should still go to the reviewer, or None."""
 

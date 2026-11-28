@@ -512,6 +512,28 @@ class CoreHardeningTests(RobustnessBase):
         self.assertEqual(done["state"], "done", done)
         self.assertFalse(marker.exists(), "detached runner imported project-local cli_subagents package")
 
+    def test_nested_helper_must_stay_within_parent_authorized_roots(self):
+        config = load_config()
+        config.max_depth = 2
+        save_config(config)
+        sibling = self.root / "sibling-project"
+        sibling.mkdir()
+        sub = self.project / "sub"
+        sub.mkdir()
+        parent = jobs.create_job(runtime="codex", prompt="parent", cwd=str(self.project), access="edit", start=False)
+        with patch.dict(os.environ, {"CLI_SUBAGENTS_DEPTH": "1", "CLI_SUBAGENTS_JOB_ID": parent["job_id"]}):
+            with self.assertRaisesRegex(ValueError, "parent"):
+                jobs.create_job(runtime="codex", prompt="escape cwd", cwd=str(sibling), access="edit", start=False)
+            with self.assertRaisesRegex(ValueError, "parent"):
+                jobs.create_job(runtime="codex", prompt="escape add_dirs", cwd=str(self.project),
+                                add_dirs=[str(sibling)], access="edit", start=False)
+            child = jobs.create_job(runtime="codex", prompt="sub task", cwd=str(sub), access="edit", start=False)
+            self.assertEqual(Path(child["cwd"]), sub.resolve())
+        with patch.dict(os.environ, {"CLI_SUBAGENTS_DEPTH": "1"}, clear=False):
+            os.environ.pop("CLI_SUBAGENTS_JOB_ID", None)
+            with self.assertRaisesRegex(ValueError, "parent"):
+                jobs.create_job(runtime="codex", prompt="missing parent", cwd=str(self.project), access="read", start=False)
+
 
 if __name__ == "__main__":
     unittest.main()

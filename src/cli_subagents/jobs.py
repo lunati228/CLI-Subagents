@@ -105,25 +105,49 @@ def _create_job(
         raise ValueError("prompt is empty")
     if access not in ACCESS_LEVELS:
         raise ValueError(f"access must be one of {ACCESS_LEVELS}")
-    parent_job = os.environ.get("CLI_SUBAGENTS_JOB_ID") if depth else None
-    if parent_job:
-        parent_access = (read_json(job_dir(parent_job) / "spec.json", {}) or {}).get("access")
-        if parent_access in ACCESS_LEVELS and ACCESS_LEVELS.index(access) > ACCESS_LEVELS.index(parent_access):
-            raise ValueError(f"a worker with access={parent_access} can't start a helper with access={access}")
     path = Path(cwd).expanduser()
     if not path.is_absolute() or not path.is_dir():
         raise ValueError("cwd must be an existing absolute directory")
-    if path.resolve() == Path(path.anchor).resolve() or path.resolve() == Path.home().resolve():
+    resolved_cwd = path.resolve()
+    if resolved_cwd == Path(path.anchor).resolve() or resolved_cwd == Path.home().resolve():
         raise ValueError("cwd cannot be a drive root or your home folder; use a project folder")
     timeout_seconds = int(timeout_seconds)
     if not 30 <= timeout_seconds <= 6 * 3600:
         raise ValueError("timeout_seconds must be between 30 and 21600")
     directories = []
+    resolved_dirs: list[Path] = []
     for item in add_dirs or []:
         directory = Path(item).expanduser()
         if not directory.is_absolute() or not directory.is_dir():
             raise ValueError(f"add_dirs entry is not an existing absolute folder: {item}")
-        directories.append(str(directory))
+        resolved_dir = directory.resolve()
+        directories.append(str(resolved_dir))
+        resolved_dirs.append(resolved_dir)
+    if depth:
+        parent_job = os.environ.get("CLI_SUBAGENTS_JOB_ID")
+        if not parent_job:
+            raise ValueError("nested helper cannot start without a parent job specification")
+        parent_spec = read_json(job_dir(parent_job) / "spec.json")
+        if not isinstance(parent_spec, dict):
+            raise ValueError("nested helper cannot start: parent job specification is unavailable")
+        parent_access = parent_spec.get("access")
+        parent_cwd = parent_spec.get("cwd")
+        if parent_access not in ACCESS_LEVELS or not isinstance(parent_cwd, str) or not parent_cwd:
+            raise ValueError("nested helper cannot start: parent job specification is incomplete")
+        if ACCESS_LEVELS.index(access) > ACCESS_LEVELS.index(parent_access):
+            raise ValueError(f"a worker with access={parent_access} can't start a helper with access={access}")
+        parent_raw_roots = [parent_cwd, *(parent_spec.get("add_dirs") or [])]
+        parent_roots: list[Path] = []
+        for entry in parent_raw_roots:
+            if not isinstance(entry, str) or not entry:
+                raise ValueError("nested helper cannot start: parent job roots are invalid")
+            parent_roots.append(Path(entry).expanduser().resolve())
+        if parent_access != "full":
+            for requested in (resolved_cwd, *resolved_dirs):
+                if not any(requested == root or requested.is_relative_to(root) for root in parent_roots):
+                    raise ValueError(
+                        f"a nested helper cannot access {requested}: it is outside the parent job's authorized folders"
+                    )
 
     resume_session = None
     resume_account = None

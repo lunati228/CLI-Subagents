@@ -231,8 +231,10 @@ def reviewer_env(config: dict[str, Any], base: dict[str, str] | None = None) -> 
     env = dict(os.environ if base is None else base)
     env.pop(CONTEXT_ENV, None)
     env[ROLE_ENV] = "reviewer"
-    for key in config.get("unset_env") or []:
-        env.pop(str(key), None)
+    unset = {str(key).upper() for key in config.get("unset_env") or []}
+    for key in list(env):
+        if key.upper() in unset:
+            del env[key]
     env.update({str(key): str(value) for key, value in (config.get("env") or {}).items()})
     return env
 

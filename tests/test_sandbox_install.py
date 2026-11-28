@@ -476,6 +476,32 @@ class DoctorTests(SandboxBase):
         self.assertIn("OpenCode shell commands run in csa's MXC sandbox;", out)
         self.assertNotIn("OpenCode has no OS sandbox", out)
 
+    def test_tampered_or_unsigned_binary_is_never_probed_by_doctor_or_ready(self):
+        from cli_subagents.sandbox.backends.mxc import MxcBackend
+
+        self.assert_ok(self.ensure())
+        os.environ.pop(mxc.COMMAND_ENV)
+        (mxc.install_dir(mxc.VERSION) / "mxc.dll").write_bytes(b"tampered")
+        with patch.object(mxc, "support", return_value=(True, "Windows build 26300.9711")), \
+                patch.object(mxc, "probe", side_effect=AssertionError("must not probe tampered binary")):
+            info = install.status(SandboxSettings())
+            self.assertIsNone(info["probe"])
+            self.assertTrue(any("mxc.dll was changed" in p for p in info["problems"]), info)
+            with self.assertRaisesRegex(mxc.MxcError, "mxc.dll was changed|verify"):
+                MxcBackend().ready(SandboxSettings())
+        # Configured path with invalid signature must also stop before probing.
+        custom = self.root / "own" / "wxc-exec.exe"
+        custom.parent.mkdir()
+        custom.write_bytes(b"unsigned")
+        self.bad_signatures = {"wxc-exec.exe"}
+        with patch.object(mxc, "support", return_value=(True, "Windows build 26300.9711")), \
+                patch.object(mxc, "probe", side_effect=AssertionError("must not probe unsigned binary")):
+            info = install.status(SandboxSettings(path=custom))
+            self.assertIsNone(info["probe"])
+            self.assertTrue(any("isn't validly signed" in p for p in info["problems"]), info)
+            with self.assertRaisesRegex(mxc.MxcError, "signed"):
+                MxcBackend().ready(SandboxSettings(path=custom))
+
 
 if __name__ == "__main__":
     unittest.main()

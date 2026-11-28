@@ -66,8 +66,8 @@ class SelfServerTests(unittest.TestCase):
         for name in ("cli-subagents", "nested"):
             self.assertIn(f'mcp_servers.{name}.env.CLI_SUBAGENTS_DEPTH="1"', pairs)
             self.assertIn(f'mcp_servers.{name}.env.CLI_SUBAGENTS_JOB_ID="job-1"', pairs)
-            # Headless workers can't approve tool calls; csa's tools are pre-approved like csa_parent's.
-            self.assertIn(f'mcp_servers.{name}.default_tools_approval_mode="approve"', pairs)
+            # Headless workers can't approve tool calls; approve only csa's explicit job tools.
+            self.assertNotIn(f'mcp_servers.{name}.default_tools_approval_mode="approve"', pairs)
             self.assertIn(f'mcp_servers.{name}.tools.subagent_start.approval_mode="approve"', pairs)
         # Defined servers keep their own command; nothing is stubbed for them.
         self.assertFalse(any(".command=" in pair or ".args=" in pair for pair in pairs))
@@ -85,6 +85,31 @@ class SelfServerTests(unittest.TestCase):
     def test_dotted_self_server_name_is_refused(self):
         with self.assertRaisesRegex(RuntimeError, "rename"):
             self.overrides('[mcp_servers."csa.main"]\ncommand = "csa"\n')
+
+    def test_unrelated_server_with_cli_subagents_substring_is_not_disabled_or_approved(self):
+        text = (
+            CONFIG
+            + '\n[mcp_servers.docs_script]\ncommand = "python"\nargs = ["/work/cli_subagents_docs/server.py"]\n'
+            + '\n[mcp_servers.docs_mod]\ncommand = "python"\nargs = ["-m", "cli_subagents_docs"]\n'
+            + '\n[mcp_servers.node_docs]\ncommand = "node"\nargs = ["server.js", "--root", "/src/cli_subagents"]\n'
+        )
+        # Non-delegating worker must leave unrelated servers untouched.
+        disabled_args = self.overrides(text)
+        disabled_pairs = [disabled_args[i + 1] for i in range(0, len(disabled_args), 2)]
+        for unrelated in ("docs_script", "docs_mod", "node_docs"):
+            self.assertFalse(any(unrelated in pair for pair in disabled_pairs), disabled_pairs)
+        # Delegating worker must neither pass delegate env nor approve unrelated servers,
+        # and must approve only CSA's explicit JOB_TOOLS (not blanket default_tools_approval_mode).
+        env = {"CLI_SUBAGENTS_DEPTH": "1", "CLI_SUBAGENTS_JOB_ID": "job-1"}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.toml"
+            path.write_text(text, encoding="utf-8")
+            delegating_args = self_server_overrides([path], env)
+        delegating_pairs = [delegating_args[i + 1] for i in range(0, len(delegating_args), 2)]
+        for unrelated in ("docs_script", "docs_mod", "node_docs"):
+            self.assertFalse(any(unrelated in pair for pair in delegating_pairs), delegating_pairs)
+        self.assertFalse(any("default_tools_approval_mode" in pair for pair in delegating_pairs), delegating_pairs)
+        self.assertIn('mcp_servers.cli-subagents.tools.subagent_start.approval_mode="approve"', delegating_pairs)
 
 
 class ParserTests(unittest.TestCase):

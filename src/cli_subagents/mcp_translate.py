@@ -99,8 +99,50 @@ def _expand(
     return value
 
 
+PYTHON_BIN_RE = re.compile(r"^py(?:thon(?:\d+(?:\.\d+)*)?w?)?(?:\.exe)?$", re.IGNORECASE)
+PYTHON_OPT_WITH_ARG = {"-W", "-X", "--check-hash-based-pycs"}
+CSA_MODULES = {"cli_subagents", "cli_subagents.cli", "cli_subagents.__main__", "cli_subagents.mcp_server"}
+
+
+def is_csa_command(command: str, args: list[str]) -> bool:
+    """True when `(command, args)` invokes CLI Subagents' own executable or Python MCP entry point."""
+
+    cmd = Path(command).name.lower()
+    if cmd in SELF_COMMANDS:
+        return True
+    if PYTHON_BIN_RE.fullmatch(cmd):
+        index = 0
+        while index < len(args):
+            token = args[index]
+            if token == "-m":
+                if index + 1 >= len(args):
+                    return False
+                module = args[index + 1]
+                rest = args[index + 2:]
+                if module == "cli_subagents.mcp_server":
+                    return True
+                return module in CSA_MODULES and (not rest or rest[0] == "mcp")
+            if token.startswith("-m") and len(token) > 2:
+                module = token[2:]
+                rest = args[index + 1:]
+                if module == "cli_subagents.mcp_server":
+                    return True
+                return module in CSA_MODULES and (not rest or rest[0] == "mcp")
+            if token in ("-c", "--"):
+                return False
+            if token in PYTHON_OPT_WITH_ARG:
+                index += 2
+                continue
+            if token.startswith("-"):
+                index += 1
+                continue
+            parts = [part.lower() for part in Path(token).parts]
+            return len(parts) >= 2 and parts[-2] == "cli_subagents" and parts[-1] in ("__main__.py", "mcp_server.py")
+    return False
+
+
 def _is_self(name: str, server: dict[str, Any]) -> bool:
-    command = Path(str(server.get("command") or "")).name.lower()
+    command = str(server.get("command") or "")
     args = server.get("args")
     args = [str(item) for item in args] if isinstance(args, list) else []
     normalized = _safe_name(name).lower()
@@ -110,8 +152,7 @@ def _is_self(name: str, server: dict[str, Any]) -> bool:
         or normalized in SELF_NAMES
         or lower.endswith(":cli-subagents")
         or normalized.endswith("_cli_subagents")
-        or command in SELF_COMMANDS
-        or any("cli_subagents" in item for item in args)
+        or is_csa_command(command, args)
     )
 
 

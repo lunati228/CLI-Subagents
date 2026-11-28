@@ -154,6 +154,35 @@ class TranslateTests(TempHome):
         self.assertEqual(out.names, ["ok"])
         self.assertNotIn("csa_parent", " ".join(out.overrides))
 
+    def test_stdio_header_query_and_expanded_env_args_never_leak_to_codex_argv(self):
+        state = {
+            "mcpServers": {
+                "bridge": {"command": "npx", "args": ["mcp-remote", "https://api.example/mcp", "--header", "Authorization: Bearer ${MY_TOK}"]},
+                "qbridge": {"command": "npx", "args": ["mcp-remote", "https://api.example/mcp?key=${OPAQUE_VAR}"]},
+                "opaque": {"command": "npx", "args": ["tool", "--custom", "${OPAQUE_VAR}"]},
+                "safe": {"command": "npx", "args": ["-y", "safe-server"]},
+            }
+        }
+        (self.primary / ".claude.json").write_text(json.dumps(state), encoding="utf-8")
+        got = mcp_translate.collect_servers(self.primary, str(self.project), environ={"MY_TOK": SECRET, "OPAQUE_VAR": "opaque-secret-99"})
+        out = mcp_translate.to_codex(got.servers, set(), {}, expanded_arg_vars=got.expanded_arg_vars)
+        self.assertEqual(out.names, ["safe"])
+        joined = " ".join(out.overrides)
+        self.assertNotIn(SECRET, joined)
+        self.assertNotIn("opaque-secret-99", joined)
+        # Direct to_codex call (without collect_servers) must also catch --header / -H and query URLs.
+        direct = mcp_translate.to_codex(
+            {
+                "h1": {"command": "npx", "args": ["mcp-remote", "--header", f"X-Api-Key: {SECRET}"]},
+                "h2": {"command": "npx", "args": ["mcp-remote", "-H", f"Authorization: Bearer {SECRET}"]},
+                "q1": {"command": "npx", "args": ["mcp-remote", f"https://api.example/mcp?k={SECRET}"]},
+            },
+            set(),
+            {},
+        )
+        self.assertEqual(direct.names, [])
+        self.assertNotIn(SECRET, " ".join(direct.overrides))
+
 
 class CodexWiringTests(TempHome):
     def setUp(self):

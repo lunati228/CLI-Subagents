@@ -283,7 +283,7 @@ def parent_mcp(config: RuntimeConfig, spec: JobSpec, files: list[Path], env: dic
         result.warnings.append(f"could not read the Claude session's MCP servers: {type(exc).__name__}")
         return result
     taken = configured_server_names(files) | {PLUGIN_SERVER, "csa_parent", "csa-parent"}
-    result = mcp_translate.to_codex(collected.servers, taken, env)
+    result = mcp_translate.to_codex(collected.servers, taken, env, expanded_arg_vars=collected.expanded_arg_vars)
     result.warnings = [*collected.warnings, *result.warnings]
     return result
 

@@ -114,6 +114,9 @@ READ_ONLY_TOOLS = (
     "Bash(ls:*)", "Bash(wc:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(grep:*)", "Bash(rg:*)",
     "PowerShell(Get-ChildItem:*)", "PowerShell(Get-Content:*)", "PowerShell(Measure-Object:*)",
 )
+# Mutating file tools are explicitly disallowed for read-only workers even if the user's
+# settings preapprove them.
+READ_DISALLOWED_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 # A read worker also gets a PreToolUse guard: these prefix rules alone cannot
 # exclude options that write files or execute programs (git diff --output, rg --pre).
 
@@ -563,13 +566,18 @@ class ClaudeRuntime:
         nested = spec.depth >= 2
         read_tools = [tool for tool in (READ_ONLY_TOOLS if spec.access == "read" else ()) if not (nested and tool in NATIVE_AGENT_TOOLS)]
         allowed = [f"mcp__{PARENT_SERVER}", *read_tools]
+        disallowed: list[str] = []
         if spec.can_delegate:
             # The depth counter in the environment stops the helpers from going further.
             # Bash(csa:*) goes in the job settings: unquoted in this list, cmd.exe would
             # misread its parentheses when the binary is claude.cmd.
             allowed += SELF_TOOLS.split(",")
         else:
-            argv += ["--disallowedTools", ",".join([SELF_TOOLS, *(NATIVE_AGENT_TOOLS if nested else ())])]
+            disallowed += [SELF_TOOLS, *(NATIVE_AGENT_TOOLS if nested else ())]
+        if spec.access == "read":
+            disallowed += list(READ_DISALLOWED_TOOLS)
+        if disallowed:
+            argv += ["--disallowedTools", ",".join(disallowed)]
         argv += [
             "--allowedTools", ",".join(allowed),
             "--append-system-prompt",
@@ -618,6 +626,18 @@ class ClaudeRuntime:
             # A primary account/project can disable hooks too. The job overlay
             # must keep this enforcement hook enabled.
             settings["disableAllHooks"] = False
+            # Drop inherited permissions.allow grants (e.g. Edit/Write/Bash(*)) and
+            # deny mutating file tools regardless of primary settings.
+            permissions = settings.get("permissions")
+            permissions = dict(permissions) if isinstance(permissions, dict) else {}
+            permissions.pop("allow", None)
+            existing_deny = permissions.get("deny")
+            deny_list = list(existing_deny) if isinstance(existing_deny, list) else []
+            for tool in READ_DISALLOWED_TOOLS:
+                if tool not in deny_list:
+                    deny_list.append(tool)
+            permissions["deny"] = deny_list
+            settings["permissions"] = permissions
         if can_delegate:
             # The relay agents start helpers with `csa run`.
             permissions = settings.get("permissions")

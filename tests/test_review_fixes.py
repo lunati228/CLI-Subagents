@@ -71,6 +71,29 @@ class SyncSafetyTests(TempHome):
         self.run_sync()
         self.assertEqual((target_dir / "mine.txt").read_text(), "mine")
 
+    def test_same_length_same_mtime_edit_in_copied_dir_is_not_deleted(self):
+        import shutil
+        from unittest.mock import patch
+
+        src_file = self.primary / "skills" / "alpha" / "SKILL.md"
+        src_file.write_text("hello", encoding="utf-8")
+
+        def copy_fallback(source, destination):
+            shutil.copytree(source, destination)
+            return "copy"
+
+        with patch.object(sync, "make_dir_link", side_effect=copy_fallback):
+            self.run_sync()
+        dst_file = self.target / "skills" / "alpha" / "SKILL.md"
+        st = dst_file.stat()
+        dst_file.write_text("world", encoding="utf-8")
+        os.utime(dst_file, (st.st_atime, st.st_mtime))
+        shutil.rmtree(self.primary / "skills" / "alpha")
+        report = self.run_sync()
+        self.assertTrue(dst_file.is_file(), "local same-length same-mtime edit was deleted")
+        self.assertEqual(dst_file.read_text(encoding="utf-8"), "world")
+        self.assertTrue(any("skills/alpha" in c for c in report["conflicts"]), report["conflicts"])
+
 
 class ClassificationTests(unittest.TestCase):
     def test_max_turns_wins_over_words_in_the_answer(self):

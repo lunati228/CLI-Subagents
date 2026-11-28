@@ -426,13 +426,48 @@ def host_paths(executable: list[str]) -> list[str]:
     return _unique([package_dir(), *python_dirs(), *programs])
 
 
-def git_config_paths() -> list[str]:
-    """The user's git config files, so git inside the sandbox behaves as outside (read-only)."""
+def _env_lookup(env: dict[str, str], name: str) -> str | None:
+    for key, value in env.items():
+        if key.upper() == name.upper():
+            return value
+    return None
+
+
+def git_config_paths(env: dict[str, str] | None = None) -> list[str]:
+    """The user's git config files (never git/credentials), so git behaves as outside (read-only)."""
 
     user = Path.home()
-    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or user / ".config")
-    found = [user / ".gitconfig", xdg / "git"]
-    return [_real(path) for path in found if path.exists()]
+    xdg_candidates = [user / ".config"]
+    for value in (os.environ.get("XDG_CONFIG_HOME"), _env_lookup(env, "XDG_CONFIG_HOME") if env else None):
+        if value and value.strip():
+            xdg_candidates.append(Path(os.path.expandvars(value.strip())).expanduser())
+    found: list[Path] = [user / ".gitconfig"]
+    for xdg in xdg_candidates:
+        for name in ("config", "ignore", "attributes"):
+            found.append(xdg / "git" / name)
+    return _unique(_real(path) for path in found if path.is_file())
+
+
+def _toolchain_credential_denials(env: dict[str, str]) -> list[str]:
+    """Credential stores inside effective Git and Cargo folders."""
+
+    user = Path.home()
+    denials: list[Path] = [
+        user / ".git-credentials",
+        user / ".config" / "git" / "credentials",
+        user / ".cargo" / "credentials",
+        user / ".cargo" / "credentials.toml",
+    ]
+    for source in (os.environ, env):
+        xdg = _env_lookup(dict(source), "XDG_CONFIG_HOME")
+        if xdg and xdg.strip():
+            denials.append(Path(os.path.expandvars(xdg.strip())).expanduser() / "git" / "credentials")
+        cargo = _env_lookup(dict(source), "CARGO_HOME")
+        if cargo and cargo.strip():
+            cargo_root = Path(os.path.expandvars(cargo.strip())).expanduser()
+            denials.append(cargo_root / "credentials")
+            denials.append(cargo_root / "credentials.toml")
+    return _unique(_real(path) for path in denials)
 
 
 def resolve_program(argv: list[str], env: dict[str, str]) -> list[str]:
@@ -461,7 +496,7 @@ def command_policy(workspaces: list[str], env: dict[str, str], *,
     roots = verify_workspaces(workspaces, expected_ids) if expected_ids is not None else [check_workspace(root) for root in workspaces]
     identities = workspace_identities(roots)
     denied = [*private_roots(), *(str(Path.home() / name) for name in HOME_SECRETS),
-              str(Path.home() / ".cargo" / "credentials"), str(Path.home() / ".cargo" / "credentials.toml")]
+              *_toolchain_credential_denials(env)]
     git_paths = []
     seen = 0
     protected = {_key(name) for name in PROTECTED_NAMES}
@@ -497,7 +532,7 @@ def command_policy(workspaces: list[str], env: dict[str, str], *,
                         name.lower() not in PUBLIC_CA_BUNDLES
                         or secret_reason(folder, [str(Path.home())], trusted=root)):
                     denied.append(path)
-    return Policy(roots, readonly=_unique([*toolchain_dirs(env), *python_dirs(), *git_config_paths(),
+    return Policy(roots, readonly=_unique([*toolchain_dirs(env), *python_dirs(), *git_config_paths(env),
                                           *enclosing_git_dir(roots[0])]),
                   denied=_unique(denied), pinned=_unique([*host_paths([]), *git_paths]),
                   protected_names=list(PROTECTED_NAMES), workspace_ids=identities)

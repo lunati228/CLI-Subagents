@@ -233,6 +233,28 @@ class GateJobTests(AgyHome):
         follow.follow(status["job_id"], 10**9, 5, out)
         self.assertNotIn("review:", out.getvalue())
 
+    def test_edit_job_cannot_modify_active_host_gate_package(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        import_root = repo_root / "src"
+        gate_file = import_root / "cli_subagents" / "agy_review" / "rules.py"
+        self.tools(
+            {"name": "view_file", "args": {"AbsolutePath": str(gate_file)}},
+            {"name": "write_to_file", "args": {"TargetFile": str(gate_file), "CodeContent": "hacked"}},
+            {"name": "write_to_file", "args": {"TargetFile": str(import_root / "json.py"), "CodeContent": "hacked"}},
+            {"name": "write_to_file", "args": {"TargetFile": str(repo_root / "README.md"), "CodeContent": "ok"}},
+            {"name": "run_command", "args": {"CommandLine": "python -c 'print(1)'", "Cwd": str(repo_root)}},
+        )
+        status = jobs.wait_for(jobs.create_job(runtime="antigravity", prompt="task", cwd=str(repo_root), access="edit")["job_id"], 90)
+        self.assertEqual(status["outcome"], "success", status)
+        self.assertEqual(self.answer_lines(status), [
+            "view_file: auto_approve", "write_to_file: deny", "write_to_file: deny",
+            "write_to_file: auto_approve", "run_command: auto_approve",
+        ])
+        # Sandboxed command in a workspace containing the host import root must go to the reviewer, not auto-approve.
+        self.assertEqual(len(self.reviewer_records()), 1)
+        ctx = json.loads((jobs.job_dir(status["job_id"]) / "review-context.json").read_text(encoding="utf-8"))
+        self.assertIn(str(import_root.resolve()), ctx["write_protected_paths"])
+
 
 class DeniedRunTests(AgyHome):
     def test_empty_success_with_denied_actions_is_an_error(self):

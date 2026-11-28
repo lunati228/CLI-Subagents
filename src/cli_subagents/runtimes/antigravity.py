@@ -90,6 +90,7 @@ VALID_MODES = ("plan", "accept-edits", "auto")
 GATED_ACCESS = ("read", "edit")
 PRIMARY_FOLDER = "primary"  # homes/antigravity/primary; "primary" can't be an account name
 REVIEWER_FOLDER = ".reviewer"  # homes/antigravity/.reviewer/<account>; account names can't start with a dot
+HOST_IMPORT_ROOT = Path(__file__).resolve().parents[2]  # active csa package import root: readable, never editable by a worker
 # REVIEWER_MODEL, CLAUDE_REVIEWER_MODEL, REVIEW_TIMEOUT and the chain's time budget live in reviewers.py.
 
 WORKER_NOTE = (
@@ -839,6 +840,7 @@ class AntigravityRuntime:
             "workspaces": [spec.cwd, *spec.add_dirs],
             "read_paths": read_paths,
             "protected_paths": [str(csa_home())],
+            "write_protected_paths": [str(Path(HOST_IMPORT_ROOT).resolve())],
             "agent_home": str(home),
             "user_home": str(root.parent),
             "trusted_mcp_servers": [PARENT_SERVER],

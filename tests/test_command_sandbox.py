@@ -45,6 +45,18 @@ class ModelAndBackendTests(TempHome):
         for target in (nested / ".git", linked / ".git", gitdir, common):
             self.assertIn(str(target), data["filesystem"]["readonlyPaths"])
 
+    def test_nested_agent_config_files_are_pinned_read_only(self):
+        app = self.project / "packages" / "app"
+        app.mkdir(parents=True)
+        configs = [app / ".mcp.json", app / "opencode.json", app / "opencode.jsonc"]
+        for item in configs:
+            item.write_text("{}", encoding="utf-8")
+        value = policy.command_policy([str(self.project)], {})
+        data = get_backend("mxc").request(value, Command([sys.executable], str(self.project), {}))
+        for item in configs:
+            self.assertIn(str(item), value.pinned)
+            self.assertIn(str(item), data["filesystem"]["readonlyPaths"])
+
     def test_scan_skips_in_workspace_reparse_points_on_python_311(self):
         from types import SimpleNamespace
         link = self.project / "loop"

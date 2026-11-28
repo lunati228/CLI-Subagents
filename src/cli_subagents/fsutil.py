@@ -80,12 +80,22 @@ def temp_sibling(path: Path) -> Path:
     return path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
 
 
-def copy_exclusive(source: Path, destination: Path) -> None:
+def copy_exclusive(source: Path, destination: Path, *, private: bool = False) -> None:
     """Copy a file to a path that must not exist yet (O_EXCL: never follows a link)."""
 
+    if private:
+        mode = 0o600
+    else:
+        try:
+            mode = stat.S_IMODE(source.stat().st_mode) & 0o666
+        except OSError:
+            mode = 0o600
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    descriptor = os.open(destination, flags, 0o666)
+    descriptor = os.open(destination, flags, mode)
     try:
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.fchmod(descriptor, mode)
         with os.fdopen(descriptor, "wb") as target, source.open("rb") as origin:
             shutil.copyfileobj(origin, target)
     except BaseException:
@@ -94,14 +104,14 @@ def copy_exclusive(source: Path, destination: Path) -> None:
         raise
 
 
-def replace_with_copy(source: Path, destination: Path) -> None:
+def replace_with_copy(source: Path, destination: Path, *, private: bool = False) -> None:
     """Put a copy of `source` at `destination` via a fresh temporary file and a rename.
 
     A link already at `destination` is replaced, never written through.
     """
 
     temporary = temp_sibling(destination)
-    copy_exclusive(source, temporary)
+    copy_exclusive(source, temporary, private=private)
     try:
         os.replace(temporary, destination)
     finally:

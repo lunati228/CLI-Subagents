@@ -212,7 +212,7 @@ def _install_codex_agents(primary: Path, report: Report) -> None:
                 if previous is not None and not ours:
                     # The backup must not end in .toml: Codex discovers those recursively.
                     backup = target.with_name(f"{name}.csa-backup-{time.time_ns()}")
-                    copy_exclusive(target, backup)
+                    copy_exclusive(target, backup, private=True)
                 write_private(target, content)
                 note = f"; backup at {backup}" if backup else ""
                 report.done.append(f"Codex: installed relay agent {target.stem} at {target}{note}")
@@ -257,7 +257,7 @@ def _install_antigravity_agents(config: Config, report: Report) -> None:
                 if previous is not None and not ours:
                     # Backups must not be Markdown files: the plugin scans those for agents.
                     backup = target.with_name(f"{target.name}.csa-backup-{time.time_ns()}")
-                    copy_exclusive(target, backup)
+                    copy_exclusive(target, backup, private=True)
                 write_private(target, content)
                 note = f"; backup at {backup}" if backup else ""
                 report.done.append(f"Antigravity: installed {label} at {target}{note}")

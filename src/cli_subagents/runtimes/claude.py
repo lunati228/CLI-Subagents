@@ -409,7 +409,7 @@ class ClaudeRuntime:
         try:
             destination.mkdir(parents=True, exist_ok=True)
             # Fresh temporary file plus rename: never writes through a link or a hard link.
-            replace_with_copy(transcript, destination / transcript.name)
+            replace_with_copy(transcript, destination / transcript.name, private=True)
             sidecar = transcript.parent / session_id  # subagent transcripts and tool results
             if sidecar.is_dir() and not is_link(sidecar) and not os.path.lexists(destination / session_id):
                 shutil.copytree(sidecar, destination / session_id, symlinks=True)

@@ -635,7 +635,7 @@ class CodexRuntime:
             # First run on a folder that already had its own config: keep a copy.
             backup = home / "config.toml.before-cli-subagents"
             if not os.path.lexists(backup):  # a dangling link counts as taken: never write through it
-                copy_exclusive(destination, backup)
+                copy_exclusive(destination, backup, private=True)
                 report["warnings"].append(f"kept the account's previous config.toml as {backup.name}")
         write_text(destination, content)
         write_text(marker, "config.toml is generated from the primary setup on every run\n")

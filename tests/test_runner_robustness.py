@@ -581,6 +581,39 @@ class CoreHardeningTests(RobustnessBase):
             r3.run()
         self.assertIn('{"turn":2}', t2.read_text(encoding="utf-8"))
 
+    def test_copy_exclusive_and_transcript_transfer_preserve_private_permissions(self):
+        from types import SimpleNamespace
+        from cli_subagents import fsutil
+        from cli_subagents.runtimes.claude import ClaudeRuntime, _project_dir_name
+
+        src = self.root / "secret.toml"
+        src.write_text("token = 'x'\n", encoding="utf-8")
+        dst = self.root / "secret.bak"
+        modes: list[int] = []
+        real_open = os.open
+
+        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+            modes.append(mode)
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        with patch.object(fsutil.os, "open", side_effect=spy_open), \
+                patch.object(Path, "stat", return_value=SimpleNamespace(st_mode=0o100600)):
+            fsutil.copy_exclusive(src, dst)
+        self.assertEqual(modes[-1], 0o600)
+
+        # Claude transcript transfer must create the destination with 0o600.
+        config = load_config()
+        a1 = config.runtime("claude").find("a1")
+        a2 = config.runtime("claude").find("a2")
+        sess = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        t1 = a1.home / "projects" / _project_dir_name(str(self.project)) / f"{sess}.jsonl"
+        t1.parent.mkdir(parents=True, exist_ok=True)
+        t1.write_text('{"turn":1}\n', encoding="utf-8")
+        modes.clear()
+        with patch.object(fsutil.os, "open", side_effect=spy_open):
+            self.assertTrue(ClaudeRuntime().transfer_session(a1, a2, sess, str(self.project)))
+        self.assertEqual(modes[-1], 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

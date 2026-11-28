@@ -108,6 +108,52 @@ def container_roots() -> list[str]:
     return _unique(_real(root) for root in roots)
 
 
+def directory_identity(path: str) -> str:
+    """Stable volume+index identity of a plain directory, rejecting links and reparse points."""
+
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise PolicyError(f"approved workspace {path} is no longer accessible: {exc}") from exc
+    if getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or Path(path).is_symlink():
+        raise PolicyError(f"approved workspace {path} became a link or junction")
+    if not stat.S_ISDIR(st.st_mode):
+        raise PolicyError(f"approved workspace {path} is no longer a directory")
+    return f"{st.st_dev}:{st.st_ino}" if st.st_ino else ""
+
+
+def workspace_identities(roots: Iterable[str]) -> dict[str, str]:
+    """Capture canonical directory identities for existing approved workspace roots."""
+
+    result: dict[str, str] = {}
+    for root in _unique(roots):
+        if os.path.lexists(root):
+            identity = directory_identity(root)
+            if identity:
+                result[root] = identity
+    return result
+
+
+def verify_workspaces(workspaces: list[str], workspace_ids: dict[str, str] | None = None) -> list[str]:
+    """Confirm stored workspace roots still point to the same canonical directories."""
+
+    expected_by_key = {_key(k): v for k, v in (workspace_ids or {}).items() if v}
+    verified: list[str] = []
+    for root in _unique(workspaces):
+        if os.path.lexists(root):
+            current_id = directory_identity(root)
+            real = _real(root)
+            if _key(real) != _key(root):
+                raise PolicyError(f"approved workspace {root} changed canonical path to {real}")
+            expected = expected_by_key.get(_key(root))
+            if expected and current_id and current_id != expected:
+                raise PolicyError(f"approved workspace {root} changed directory identity")
+        elif _key(root) in expected_by_key:
+            raise PolicyError(f"approved workspace {root} no longer exists")
+        verified.append(check_workspace(root))
+    return verified
+
+
 def check_workspace(path: str) -> str:
     """The resolved workspace, or PolicyError when making it writable would expose settings or the profile."""
 
@@ -375,12 +421,14 @@ def resolve_program(argv: list[str], env: dict[str, str]) -> list[str]:
 
 
 
-def command_policy(workspaces: list[str], env: dict[str, str]) -> Policy:
+def command_policy(workspaces: list[str], env: dict[str, str], *,
+                   expected_ids: dict[str, str] | None = None) -> Policy:
     """Least-privilege base policy; command containers never get agent state."""
 
     from cli_subagents.agy_review.paths import HOME_SECRETS, secret_reason
 
-    roots = [check_workspace(root) for root in workspaces]
+    roots = verify_workspaces(workspaces, expected_ids) if expected_ids is not None else [check_workspace(root) for root in workspaces]
+    identities = workspace_identities(roots)
     denied = [*private_roots(), *(str(Path.home() / name) for name in HOME_SECRETS),
               str(Path.home() / ".cargo" / "credentials"), str(Path.home() / ".cargo" / "credentials.toml")]
     git_paths = []
@@ -421,7 +469,7 @@ def command_policy(workspaces: list[str], env: dict[str, str]) -> Policy:
     return Policy(roots, readonly=_unique([*toolchain_dirs(env), *python_dirs(), *git_config_paths(),
                                           *enclosing_git_dir(roots[0])]),
                   denied=_unique(denied), pinned=_unique([*host_paths([]), *git_paths]),
-                  protected_names=list(PROTECTED_NAMES))
+                  protected_names=list(PROTECTED_NAMES), workspace_ids=identities)
 
 
 def host_environment(env: dict[str, str], workspaces: list[str]) -> dict[str, str]:

@@ -41,6 +41,7 @@ def prepare(event: dict[str, Any], context_path: Path) -> dict[str, str]:
     # Resolving \\server\share would connect to that server from the host first.
     if network_path(cwd) and not inside_any(os.path.normpath(cwd), base_policy.workspaces):
         raise PolicyError("shell cwd is a network or device path outside the writable workspaces")
+    policy.verify_workspaces(base_policy.workspaces, base_policy.workspace_ids)
     cwd = policy._real(cwd)
     if not any(policy._inside(cwd, root) for root in base_policy.workspaces):
         raise PolicyError("shell cwd is outside the writable workspaces")

@@ -14,7 +14,7 @@ from cli_subagents.sandbox import mxc
 from cli_subagents.sandbox.mxc import POLICY_VERSION
 from cli_subagents.sandbox.policy import (
     _unique, _real, _inside, _is_root, check_workspace, protections,
-    HIDDEN_HOME_DIRS, resolve_program,
+    HIDDEN_HOME_DIRS, resolve_program, verify_workspaces,
 )
 
 DROP_ENV = ("TMPDIR",)
@@ -144,7 +144,8 @@ class MxcBackend:
     def request(self, policy: Policy, command: Command) -> dict[str, Any]:
         if command.network == Network.PROXY:
             raise PolicyError("MXC proxy policy is not implemented")
-        if not any(_inside(_real(command.cwd), _real(root)) for root in policy.workspaces):
+        verified_workspaces = verify_workspaces(policy.workspaces, policy.workspace_ids)
+        if not any(_inside(_real(command.cwd), root) for root in verified_workspaces):
             raise PolicyError("command cwd is outside the writable workspaces")
         env = dict(command.env)
         # Required by PSEC when no default user environment is inherited. MXC

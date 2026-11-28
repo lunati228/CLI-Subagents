@@ -105,6 +105,19 @@ class Scope:
     def in_artifacts(self, resolved: str) -> bool:
         return paths.inside_any(resolved, self.artifacts)
 
+    def deletable(self, path: str) -> bool:
+        """Inside a workspace, or below the worker's own scratch folder (its notes and scripts).
+
+        The scratch folder itself is agy's live conversation state, so deleting it stays outside.
+        """
+
+        if self.writable(path):
+            return True
+        def fold(value: str) -> str:
+            return paths._fold(os.path.normpath(value)).rstrip("/")
+
+        return any(root and paths.inside(path, root) and fold(path) != fold(root) for root in self.artifacts)
+
 
 def path_args(args: dict[str, Any]) -> list[str]:
     found: list[str] = []
@@ -243,7 +256,7 @@ def _command(args: dict[str, Any], scope: Scope) -> Verdict:
     # A wildcard that matches a secret file (cat .en*) is not plainly safe: the reviewer decides.
     wildcard_secret = any(scope.check(match, base=cwd)[1] for match in commands.path_words(line, cwd)
                           if match not in named and paths.network_kind(match) is None)
-    reason = commands.destructive_delete(line, cwd=cwd, inside_workspace=scope.writable)
+    reason = commands.destructive_delete(line, cwd=cwd, inside_workspace=scope.deletable)
     if reason:
         return deny(f"this command is not allowed: {reason}")
     suspicious = (commands.suspicious(line)

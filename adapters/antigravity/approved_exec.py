@@ -21,47 +21,70 @@ from broker_security import (
 )
 
 
-SENSITIVE_ENV_EXACT = {
-    "ANTHROPIC_API_KEY",
-    "AZURE_CLIENT_SECRET",
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
-    "GOOGLE_API_KEY",
-    "NPM_TOKEN",
-    "OPENAI_API_KEY",
-    "PYPI_TOKEN",
+ALLOWED_ENV_KEYS = {
+    "ALLUSERSPROFILE",
+    "APPDATA",
+    "CARGO_HOME",
+    "CI",
+    "COLORTERM",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "COMSPEC",
+    "CONDA_PREFIX",
+    "DOTNET_ROOT",
+    "GOPATH",
+    "GOROOT",
+    "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "JAVA_HOME",
+    "LANG",
+    "LC_ALL",
+    "LOCALAPPDATA",
+    "NO_COLOR",
+    "NODE_ENV",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PATH",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PSMODULEPATH",
+    "PUBLIC",
+    "PYTHONPATH",
+    "PYTHONUTF8",
+    "RUSTUP_HOME",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TERM",
+    "TMP",
+    "USERPROFILE",
+    "VIRTUAL_ENV",
+    "WINDIR",
 }
-SENSITIVE_ENV_PREFIXES = ("AWS_", "AZURE_", "GCP_", "GOOGLE_CLOUD_")
-SENSITIVE_ENV_SUFFIXES = (
-    "_API_KEY",
-    "_ACCESS_TOKEN",
-    "_AUTH_TOKEN",
-    "_PASSWORD",
-    "_PRIVATE_KEY",
-    "_SECRET",
-    "_TOKEN",
-)
 
 
 def sanitized_environment() -> dict[str, str]:
-    result: dict[str, str] = {}
-    for key, value in os.environ.items():
-        upper = key.upper()
-        if upper in SENSITIVE_ENV_EXACT:
-            continue
-        if upper.startswith(SENSITIVE_ENV_PREFIXES) or upper.endswith(SENSITIVE_ENV_SUFFIXES):
-            continue
-        if upper.startswith("ANTIGRAVITY_BRIDGE_"):
-            continue
-        result[key] = value
-    return result
+    """Build a minimal allowlisted environment so unrelated secrets never reach approved commands."""
+
+    return {key: value for key, value in os.environ.items() if key.upper() in ALLOWED_ENV_KEYS}
+
+
+def _windows_taskkill() -> str:
+    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
 
 
 def run_approved_command(command: str, cwd: str, timeout_seconds: int) -> int:
+    env = sanitized_environment()
     kwargs = {
         "cwd": cwd,
         "shell": True,
-        "env": sanitized_environment(),
+        "env": env,
     }
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -73,9 +96,10 @@ def run_approved_command(command: str, cwd: str, timeout_seconds: int) -> int:
     except subprocess.TimeoutExpired:
         if os.name == "nt":
             subprocess.run(
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                [_windows_taskkill(), "/PID", str(process.pid), "/T", "/F"],
                 capture_output=True,
                 check=False,
+                env=env,
                 timeout=15,
             )
         else:
@@ -110,6 +134,8 @@ def main() -> int:
         request = parse_request(
             raw, project_root=project_root, request_dir=request_dir
         )
+        if request["cwd"] != approval["cwd"]:
+            raise ValueError("command request cwd target changed after review")
         request_path.unlink()
         return run_approved_command(
             request["command"],

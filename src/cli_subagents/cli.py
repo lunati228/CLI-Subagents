@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import io
 import json
 import os
@@ -603,10 +604,14 @@ def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
             print(f"Every {args.runtime} account is cooling down after a usage limit.")
             return 1
         account = ranked[0]
-    setup = runtime.prepare(runtime_config, account, _probe_spec(args.runtime))
-    argv, env = runtime.interactive(runtime_config, account, setup)
-    print(f"Starting {args.runtime} on account '{account.name}'", file=sys.stderr)
-    return subprocess.call([*argv, *extra], env=env)
+    spec = _probe_spec(args.runtime)
+    prepare_attempt = getattr(runtime, "prepare_attempt", None)
+    preparation = (prepare_attempt(runtime_config, account, spec) if prepare_attempt
+                   else nullcontext(runtime.prepare(runtime_config, account, spec)))
+    with preparation as setup:
+        argv, env = runtime.interactive(runtime_config, account, setup)
+        print(f"Starting {args.runtime} on account '{account.name}'", file=sys.stderr)
+        return subprocess.call([*argv, *extra], env=env)
 
 
 # Entry point -----------------------------------------------------------------

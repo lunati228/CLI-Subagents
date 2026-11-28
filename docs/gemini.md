@@ -63,7 +63,7 @@ The whole generated prompt travels as a command-line argument and is limited to 
 
 ## Messages
 
-Workers get `message_parent`, `ask_parent` and `check_parent_messages` from a `csa-parent` MCP server, which CLI Subagents writes into the `config/mcp_config.json` of the folder the worker runs in, with the job's id, before each job. `agy` has no flag for an MCP server added for one run, so workers normally run in folders CLI Subagents manages: your primary account in `~/.cli-subagents/homes/antigravity/primary` (its login stays in the OS keyring, which `agy` finds from any folder), an extra account in its own folder. Your own `~/.gemini` is left alone. The parent channel requires an effective account cap of exactly 1: account `max_jobs` (or `primary_max_jobs` for the primary), then the plan preset, then `max_jobs_per_account`. A higher cap gets no channel, because two jobs could then start from the same file. The primary file-login fallback also has no parent channel; see [Limits](#limits-1).
+Workers get `message_parent`, `ask_parent` and `check_parent_messages` from a `csa-parent` MCP server, which CLI Subagents writes into the `config/mcp_config.json` of the folder the worker runs in, with the job's id, before each job. `agy` has no flag for an MCP server added for one run, so workers normally run in folders CLI Subagents manages: your primary account in `~/.cli-subagents/homes/antigravity/primary` (its login stays in the OS keyring, which `agy` finds from any folder), an extra account in its own folder. Your own `~/.gemini` is left alone. The parent channel requires an effective account cap of exactly 1: account `max_jobs` (or `primary_max_jobs` for the primary), then the plan preset, then `max_jobs_per_account`. A higher cap gets no channel. A worker or interactive session holds the managed home's configuration lock until it exits. Another launch or account sync waits up to 30 seconds for that home. The primary file-login fallback also has no parent channel; see [Limits](#limits-1).
 
 Jobs started from Claude Code also get that session's MCP servers in the same file (`share_parent_mcp = true`, the default). Your own Gemini servers win when a name appears in both.
 
@@ -173,7 +173,7 @@ The older `reviewer` (`"agy"`, `"claude"`, `"codex"` or `"off"`), `reviewer_mode
 ### Limits
 
 - `access: "full"` skips the gate and the sandbox.
-- If your primary account's login is a token file in your home folder (`agy` does that when it finds no keyring, as on many Linux servers), its jobs keep running in your real home without the gate, the parent channel or `--sandbox`. Extra accounts always use the gate for read and edit jobs.
+- If your primary account's login is a token file in your home folder (`agy` does that when it finds no keyring, as on many Linux servers), its jobs keep running in your real home without the gate or parent channel. Edit jobs still request `--sandbox` when enabled. Managed read and edit jobs stop before launch if the gate could not be installed.
 - In edit jobs, broad content searches can still show lines from secret files. Read jobs send these searches to review; the reviewer must assess whether their scope excludes secrets.
 - MCP servers that need their own OAuth login are signed in per folder, so they may ask again in a worker folder.
 - `csa launch` on an extra account opens `agy` in a folder that has the gate's hook; outside a job the hook stays out of the way and `agy` asks you as usual.

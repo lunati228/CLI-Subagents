@@ -29,13 +29,15 @@ folders without network unless the reviewer lets one out. Full jobs skip both.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any
+from typing import Any, Iterator
 
 from cli_subagents import agy_review, mcp_translate, plans, sync
 from cli_subagents.agy_review import store as review_store
@@ -628,6 +630,12 @@ class AntigravityRuntime:
             self._write_generated(dest, content, report, root=home)
 
     def prepare(self, config: RuntimeConfig, account: Account, spec: JobSpec) -> dict[str, Any]:
+        with self.prepare_attempt(config, account, spec) as report:
+            return report
+
+    @contextmanager
+    def prepare_attempt(self, config: RuntimeConfig, account: Account, spec: JobSpec) -> Iterator[dict[str, Any]]:
+        """Keep the shared configuration stable until the worker has exited."""
         report = sync.new_report()
         home = self.worker_home(config, account)
         if home is None:
@@ -635,11 +643,14 @@ class AntigravityRuntime:
                 "your primary Antigravity login is a token file in your home folder, so its jobs run there "
                 "without the review gate and without the parent channel"
             )
-            return report
+            yield report
+            return
         root = gemini_root(config)
         if same_path(home, root.parent) or same_path(home, Path.home()):
             raise RuntimeError(f"{home} is your own home folder; an extra Antigravity account needs its own folder")
-        with file_lock(state_dir() / "sync" / f"antigravity-{account.name}.lock", timeout=30):
+        physical_home = os.path.normcase(str(home.resolve()))
+        lock_id = hashlib.sha256(os.fsencode(physical_home)).hexdigest()
+        with file_lock(state_dir() / "sync" / f"antigravity-home-{lock_id}.lock", timeout=30):
             make_private_dir(home)  # holds the account's login file (extra accounts)
             gemini = home / ".gemini"
             for check_dir in (gemini, gemini / "config", gemini / "antigravity-cli"):
@@ -662,7 +673,7 @@ class AntigravityRuntime:
                 reviewer_home = self._prepare_reviewer_home(account, home, report)
                 if reviewer_home is not None:
                     report["reviewer_home"] = str(reviewer_home)
-        return report
+            yield report
 
     def _write_generated(
         self, path: Path, content: str, report: dict[str, Any], same: Any = None, *, root: Path | None = None
@@ -815,9 +826,8 @@ class AntigravityRuntime:
 
         agy has no flag for per-run MCP servers, and whether it passes its environment on to
         MCP servers is unverified, so the job id is written into the file. The file is
-        rewritten for every job while that job holds the account's slot; with one slot per
-        account (the default) no other job starts from it in between. With more slots the
-        channel is left out. Returns True when the worker gets the channel.
+        rewritten under the worker home's lock, which is held until that worker exits.
+        The channel is configured for single-slot accounts. Returns True when installed.
         """
 
         source = root / "config" / "mcp_config.json"

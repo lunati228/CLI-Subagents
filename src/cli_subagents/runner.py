@@ -45,24 +45,13 @@ STDERR_WINDOW = 8000  # characters of recent stderr a runtime's check_stderr see
 EARLY_STOP = "early_stop"
 FINAL_STATUS_RETRY_SECONDS = 5.0
 
-CONTINUE_NOTE = (
-    "Note from CLI Subagents: the account this conversation ran on reached its usage limit, so the "
-    "conversation moved to another account. Continue the task from where you stopped. Check the "
-    "current state of the files before redoing anything that may already be done."
-)
-
-CAPACITY_CONTINUE_NOTE = (
-    "Note from CLI Subagents: the model was temporarily at capacity. Continue the task from where "
-    "you stopped. Check the current state of the files before redoing anything that may already be done."
-)
+CONTINUE_NOTE = "Continue where you stopped."
+CAPACITY_CONTINUE_NOTE = CONTINUE_NOTE
 
 
-def handoff_prompt(original: str, previous: AttemptResult, account: str) -> str:
+def handoff_prompt(original: str, previous: AttemptResult) -> str:
     partial = (previous.text or "").strip()
-    note = (
-        "Note from CLI Subagents: an earlier attempt at this task ran on another account "
-        f"({account}) and stopped because that account reached its usage limit."
-    )
+    note = "An earlier attempt at this task stopped before finishing."
     if partial:
         note += f" Its last output was:\n\n<previous_output>\n{partial[-4000:]}\n</previous_output>\n"
     note += (
@@ -84,10 +73,11 @@ class Runner:
         self.pool = quota.pool_for(self.runtime_config, self.spec.model)
         # The whole job, failovers and queueing included, ends by this time.
         self.queue_seconds = CONTINUATION_QUEUE_SECONDS if self.spec.resume_session else QUEUE_TIMEOUT_SECONDS
+        self.switching_resume_model = self.spec.resume_from_model is not None
         self.resume_cache_until = 0.0
         if (self.spec.runtime == "antigravity" and self.spec.resume_session and self.spec.resume_account
                 and not self.spec.account and self.runtime_config.failover == "on-limit"
-                and self.spec.resume_activity_at is not None):
+                and self.spec.resume_activity_at is not None and not self.switching_resume_model):
             model = (self.spec.model or self.runtime_config.default_model or "").lower()
             minutes = (self.runtime_config.opus_resume_cache_minutes if model.startswith("claude-opus-")
                        else self.runtime_config.resume_cache_minutes)
@@ -142,9 +132,14 @@ class Runner:
         return "\n".join(notes) or None
 
     def finish(self, outcome: str, message: str = "", result: AttemptResult | None = None) -> int:
+        session = result.session_id if result else None
+        owner = self.attempts[-1]["account"] if self.attempts else self.spec.resume_account
+        resume_model = None
+        if self.switching_resume_model and outcome in (ERROR, AUTH, NO_ACCOUNT, BUDGET):
+            session, owner = self.spec.resume_session, self.spec.resume_account
+            resume_model = self.spec.resume_from_model
         messages.close_or_continue(
-            self.job_id, result.session_id if result else None,
-            self.attempts[-1]["account"] if self.attempts else self.spec.resume_account,
+            self.job_id, session, owner, resume_model=resume_model,
         )
         text = result.text if result else ""
         # The inbox is closed now: whatever the worker never got is reported, in the warnings
@@ -161,7 +156,7 @@ class Runner:
             outcome=outcome,
             message=message,
             finished_at=time.time(),
-            session_id=result.session_id if result else None,
+            session_id=session,
             cost_usd=total_cost,
             child_pid=None,
             child_started=None,
@@ -215,7 +210,7 @@ class Runner:
 
     def run(self) -> int:
         self.status(state="starting", started_at=time.time())
-        prompt = self.spec.prompt
+        prompt = f"{CONTINUE_NOTE}\n\n{self.spec.prompt}" if self.switching_resume_model else self.spec.prompt
         # The task as a fresh start must see it: the prompt plus every follow-up already
         # taken from the inbox, so a restart on another account doesn't drop them.
         task = self.spec.prompt
@@ -250,11 +245,20 @@ class Runner:
                         and self.spec.runtime == "antigravity"):
                     reason = "owner reached its usage limit" if last and last.outcome == USAGE_LIMIT else "account selected"
                     self._log_resume_decision(f"moving to {lease.account.name}: {reason}")
-                fallback = handoff_prompt(task, last, owner or "another account") if last else self.spec.prompt
+                fallback = handoff_prompt(task, last) if last else self.spec.prompt
                 last = self._attempt_with_capacity_retries(lease, prompt, session, owner, fallback)
             finally:
                 lease.release()
 
+            if self.switching_resume_model:
+                failure = last.message if last.outcome == ERROR else None
+                if last.outcome == SUCCESS and last.session_id != self.spec.resume_session:
+                    failure = "agy returned a different conversation ID"
+                if failure is not None:
+                    return self.finish(ERROR, f"could not resume the Antigravity conversation with model "
+                                              f"{self.spec.model}: {failure}. The original resume point was kept.", last)
+                if last.outcome == SUCCESS:
+                    self.switching_resume_model = False
             if last.outcome == SUCCESS:
                 pending = messages.close_or_continue(
                     self.job_id, last.session_id, lease.account.name,
@@ -307,7 +311,7 @@ class Runner:
                 session, owner, prompt = last.session_id, lease.account.name, CONTINUE_NOTE
             else:
                 session, owner = None, None
-                prompt = handoff_prompt(task, last, lease.account.name)
+                prompt = handoff_prompt(task, last)
             self.warnings.append(f"{lease.account.name} hit its usage limit; continuing on another account")
 
     def _attempt_with_capacity_retries(
@@ -398,7 +402,7 @@ class Runner:
         if lease is not None or (reset is None and not busy):
             return lease, None, "owner is unavailable"
         if time.time() >= self.resume_cache_until:
-            return None, None, "cache already cold"
+            return None, None, "model changed" if self.switching_resume_model else "cache already cold"
         if reset is None:
             return None, ("slot", self.resume_cache_until), ""
         if reset < self.resume_cache_until:
@@ -518,6 +522,10 @@ class Runner:
             moved = bool(source) and transfer is not None and transfer(source, account, session, self.spec.cwd)
             if moved:
                 attempt["continued_from"] = owner
+            elif self.switching_resume_model:
+                message = f"could not copy the conversation from {owner} to {account.name}"
+                attempt.update(ended_at=time.time(), outcome=ERROR, message=message)
+                return AttemptResult(ERROR, message=message, session_id=session, before_start=True)
             else:
                 self.warnings.append(f"could not move the session from {owner}; starting a new one with a summary")
                 session, prompt = None, fallback_prompt or prompt

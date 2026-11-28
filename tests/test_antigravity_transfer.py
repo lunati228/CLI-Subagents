@@ -1,5 +1,6 @@
 """Cross-account resume for Antigravity: transfer_session copies a conversation to another account."""
 
+from argparse import Namespace
 import io
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ from unittest.mock import Mock, patch
 from helpers import TempHome
 from test_antigravity import AgyHome
 
-from cli_subagents import accounts, jobs, limits, runner as runner_module
+from cli_subagents import accounts, cli, jobs, limits, relay_input, runner as runner_module, tools
 from cli_subagents.config import Account, QuotaPool, load_config, save_config
 from cli_subagents.follow import follow
 from cli_subagents.fsutil import is_link
@@ -21,6 +22,7 @@ from cli_subagents.runtimes.antigravity import AntigravityRuntime
 SESSION = "6f1c2a7e-0b5d-4e8a-9c3f-2d4b6a8e0f13"
 CLI = Path(".gemini") / "antigravity-cli"
 OPUS = "claude-opus-4-8"
+GEMINI = "gemini-4-neon-high"
 
 
 def write(path, text):
@@ -287,6 +289,18 @@ class CrossAccountResumeTests(AgyHome):
     def folder(self, name):
         return self.homes / name / CLI
 
+    def cap_opus(self):
+        config = load_config()
+        config.runtime("antigravity").pools = [QuotaPool("opus", ["claude-opus-*"], per_account=1, total=1)]
+        save_config(config)
+        return config
+
+    def relay_resume(self, job, model):
+        path = relay_input.fresh_path()
+        write(path, f"resume={job}\nmodel={model}\n\nkeep going")
+        args = Namespace(runtime="antigravity", relay_file=str(path), prompt=None)
+        return cli._start(args)["job_id"]
+
     def prior_job(self, age_minutes=0, model=None):
         first = self.run_job(account="a1", model=model)
         self.assertEqual((first["outcome"], first["account"]), ("success", "a1"), first)
@@ -407,20 +421,87 @@ class CrossAccountResumeTests(AgyHome):
         self.assertEqual(jobs.read_spec(status["job_id"]).model, OPUS)
 
     def test_third_party_quota_cools_the_opus_pool_on_both_accounts(self):
-        config = load_config()
-        config.runtime("antigravity").pools = [QuotaPool("opus", ["claude-opus-*"])]
-        save_config(config)
+        config = self.cap_opus()
+        seed(self.folder("a1"))
         os.environ["FAKE_AGY_SCENARIO"] = "third_party_quota"
         before = time.time()
         status = self.run_job(model=OPUS)
         self.assertEqual(status["outcome"], "usage_limit", status)
         self.assertEqual([attempt["account"] for attempt in status["attempts"]], ["a1", "a2"])
+        self.assertEqual([attempt["outcome"] for attempt in status["attempts"]], ["usage_limit", "usage_limit"])
+        self.assertEqual(status["attempts"][1].get("continued_from"), "a1")
+        self.assertEqual(jobs.resume_point(status["job_id"]), (SESSION, "a2"))
         for record in accounts.load_usage("antigravity").values():
             self.assertIsNone(accounts.cooldown_until(record))
             self.assertAlmostEqual(accounts.pool_cooldown_until(record, "opus"), before + (147 * 60 + 42) * 60, delta=10)
         with self.assertRaisesRegex(limits.LimitError, "usage limit until"):
             limits.admit(config, "antigravity", model=OPUS)
         self.assertIsNotNone(limits.admit(config, "antigravity", model="gemini-test").account)
+
+    def test_explicit_gemini_model_resumes_opus_after_both_accounts_hit_quota(self):
+        self.cap_opus()
+        seed(self.folder("a1"))
+        with patch.dict(os.environ, FAKE_AGY_SCENARIO="third_party_quota"):
+            first = self.run_job(model=OPUS)
+        self.assertEqual(first["outcome"], "usage_limit", first)
+        with self.assertRaisesRegex(limits.LimitError, "usage limit until"):
+            limits.admit(load_config(), "antigravity", model=OPUS)
+        second = jobs.wait_for(self.relay_resume(first["job_id"], GEMINI), 90)
+        self.assertEqual((second["outcome"], second["account"], second["session_id"]), ("success", "a2", SESSION))
+        argv = self.records()[-1]["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], GEMINI)
+        self.assertEqual(argv[argv.index("--conversation") + 1], SESSION)
+        self.assertTrue(argv[-1].endswith("Continue where you stopped.\n\nkeep going"))
+
+    def test_explicit_same_model_resume_has_no_model_switch_note(self):
+        first = self.prior_job(model=OPUS)
+        second = jobs.wait_for(self.relay_resume(first, OPUS), 90)
+        self.assertEqual((second["outcome"], second["session_id"]), ("success", SESSION))
+        prompt = self.records()[-1]["argv"][-1]
+        self.assertTrue(prompt.endswith("keep going"))
+        self.assertNotIn("Continue where you stopped.", prompt)
+
+    def test_relay_refuses_a_model_change_for_an_active_antigravity_job(self):
+        pending = jobs.create_job(runtime="antigravity", prompt="task", cwd=str(self.project), model=OPUS, start=False)
+        with self.assertRaisesRegex(ValueError, "stopped Antigravity job"):
+            self.relay_resume(pending["job_id"], GEMINI)
+
+    def test_rejected_model_switch_preserves_the_original_resume_point_and_model(self):
+        first = self.prior_job(model=OPUS)
+        database = self.folder("a1") / "conversations" / f"{SESSION}.db"
+        original = database.read_bytes()
+        with patch.dict(os.environ, FAKE_AGY_SCENARIO="reject_model_resume"):
+            refused = self.run_job(resume_job=first, model=GEMINI)
+        self.assertEqual(refused["outcome"], "error", refused)
+        self.assertIn(f"could not resume the Antigravity conversation with model {GEMINI}", refused["message"])
+        self.assertIn("cannot load Opus thinking blocks", refused["message"])
+        self.assertEqual(jobs.resume_point(refused["job_id"]), (SESSION, "a1"))
+        self.assertEqual(database.read_bytes(), original)
+        continued = tools.continue_job(refused["job_id"], "keep going")
+        retry = jobs.wait_for(continued["new_job"]["job_id"], 90)
+        self.assertEqual((retry["outcome"], retry["session_id"]), ("success", SESSION))
+        argv = self.records()[-1]["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], OPUS)
+
+    def test_model_switch_transfer_failure_keeps_owner_and_does_not_start_fresh(self):
+        first = self.prior_job(model=OPUS)
+        destination = self.folder("a2") / "conversations" / f"{SESSION}.db"
+        destination.mkdir(parents=True)
+        launches = len(self.records())
+        refused = self.run_job(resume_job=first, model=GEMINI, account="a2")
+        self.assertEqual(refused["outcome"], "error", refused)
+        self.assertIn("could not copy the conversation from a1 to a2", refused["message"])
+        self.assertEqual(jobs.resume_point(refused["job_id"]), (SESSION, "a1"))
+        self.assertEqual(len(self.records()), launches)
+        self.assertTrue((self.folder("a1") / "conversations" / f"{SESSION}.db").is_file())
+
+    def test_model_switch_cannot_report_success_on_a_different_conversation(self):
+        first = self.prior_job(model=OPUS)
+        with patch.dict(os.environ, FAKE_AGY_SCENARIO="replace_model_resume"):
+            refused = self.run_job(resume_job=first, model=GEMINI)
+        self.assertEqual(refused["outcome"], "error", refused)
+        self.assertIn("agy returned a different conversation ID", refused["message"])
+        self.assertEqual(jobs.resume_point(refused["job_id"]), (SESSION, "a1"))
 
     def test_cache_window_settings_round_trip(self):
         config = load_config()
@@ -433,16 +514,20 @@ class CrossAccountResumeTests(AgyHome):
         self.assertEqual((agy.resume_cache_minutes, agy.opus_resume_cache_minutes), (0, 10))
 
     def test_failover_continues_the_same_conversation(self):
+        self.cap_opus()
         seed(self.folder("a1"))
         os.environ["FAKE_AGY_LIMITED"] = "a1"
-        status = self.run_job()
+        status = self.run_job(model=OPUS)
         self.assertEqual((status["outcome"], status["account"]), ("success", "a2"), status)
         self.assertEqual([attempt["account"] for attempt in status["attempts"]], ["a1", "a2"])
+        self.assertEqual([attempt["outcome"] for attempt in status["attempts"]], ["usage_limit", "success"])
         self.assertEqual(status["attempts"][1].get("continued_from"), "a1", status)
+        self.assertEqual(status["session_id"], SESSION)
         argv = self.records()[-1]["argv"]
         self.assertEqual(argv[argv.index("--conversation") + 1], SESSION)
-        self.assertNotIn("half done on a1", argv[-1])  # the conversation itself carries the work
-        self.assertTrue((self.folder("a2") / "conversations" / f"{SESSION}.db").is_file())
+        self.assertTrue(argv[-1].endswith("Continue where you stopped."))
+        target = self.folder("a2") / "conversations" / f"{SESSION}.db"
+        self.assertEqual(target.read_text(encoding="utf-8"), "memory: the code word is heron")
 
 
 if __name__ == "__main__":

@@ -139,3 +139,58 @@ Ran 108 tests in 166.719s
 
 OK
 ```
+
+## Mid-job failover and explicit model switching
+
+The failover fixtures now use an Opus pool with `per_account = 1` and
+`total = 1`. `test_failover_continues_the_same_conversation` verifies that
+an Opus job which hits quota on a1 moves its conversation to a2, keeps the
+same ID and sends `CONTINUE_NOTE`. The second attempt succeeds when a2 has
+room. `test_third_party_quota_cools_the_opus_pool_on_both_accounts` verifies
+that the same job can complete both attempts under that cap and ends with
+`usage_limit` when both accounts report quota exhaustion.
+
+The direct job API and the Antigravity launcher already accepted an explicit
+model alongside the conversation ID. The `resume=JOB` relay blocked
+`model=NAME` before reaching that path. The relay now allows this option for
+stopped Antigravity jobs, and `test_explicit_gemini_model_resumes_opus_after_both_accounts_hit_quota`
+checks the actual relay payload and both CLI arguments with fake `agy`.
+`test_relay_refuses_a_model_change_for_an_active_antigravity_job` covers the
+running-job restriction. Resumes without a model option inherit the saved model.
+
+The failure fixtures cover a CLI refusal, a failed account copy, and a CLI
+that reports success with a different conversation ID. Each retains the
+original resume point. The refusal test also verifies that an ordinary
+follow-up retries with the original Opus model. The transfer-failure test
+checks that no worker starts a new conversation. Real compatibility still
+needs one live Opus-to-Gemini resume with thinking blocks in the existing
+conversation. A fake can test csa's arguments and recovery, but it cannot
+show whether `agy` and Gemini can read those Opus turns.
+
+The changed fixture hashes for these tests are shown below.
+
+```text
+9138a06da4480f6ee043e6aa0e8095826a17995ba6895e8832b4c2d718706605  tests/test_antigravity_transfer.py
+8c0dc51738b08c8e82813c7817a5409e736770d97a20c9fbc26b6b50ce569032  tests/fake_agy.py
+```
+
+The pre-merge native run covered the transfer, relay, quota, capacity,
+follow, messages and running-job continuation tests. It preceded the final
+prompt wording change.
+
+```powershell
+python -m unittest test_antigravity_transfer test_antigravity test_quota_pools test_capacity test_always_resume test_follow test_messages test_runner_robustness.ContinuationAccountTests
+```
+
+```text
+----------------------------------------------------------------------
+Ran 158 tests in 145.992s
+
+OK
+```
+
+Same-conversation failover, capacity retries and explicit model switches use
+the worker instruction `Continue where you stopped.` A model switch puts it
+before the manager's follow-up. `test_explicit_same_model_resume_has_no_model_switch_note`
+covers resuming with the same model. Fresh-conversation handoffs retain the
+previous output and ask the worker to check the files before redoing work.

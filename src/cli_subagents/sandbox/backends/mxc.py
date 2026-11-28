@@ -121,10 +121,17 @@ class MxcBackend:
 
     def ready(self, settings: Any) -> BackendInfo:
         hint = "or set [sandbox] enabled = false in ~/.cli-subagents/config.toml to run commands without it"
-        command = mxc.launcher(settings.path)
-        if not os.environ.get(mxc.COMMAND_ENV) and not Path(command[0]).is_file():
-            raise mxc.MxcError(f"the sandbox is on but MXC {mxc.VERSION} isn't installed ({command[0]}). "
-                               f"Run `csa setup` to install it, {hint}")
+        if os.environ.get(mxc.COMMAND_ENV):
+            command = mxc.launcher(settings.path)
+        else:
+            from cli_subagents.sandbox.install import verify_executable
+
+            verified = verify_executable(settings)
+            if not verified["ok"]:
+                detail = "; ".join(verified["problems"]) or f"MXC {mxc.VERSION} isn't verified"
+                setup_hint = "" if "csa setup" in detail else " Run `csa setup` to install it,"
+                raise mxc.MxcError(f"the sandbox is on but {detail}.{setup_hint} {hint}")
+            command = [str(verified["executable"])]
         try:
             probe = mxc.probe(command)
         except mxc.MxcError as exc:

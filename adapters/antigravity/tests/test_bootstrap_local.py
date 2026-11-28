@@ -93,6 +93,45 @@ class BootstrapLocalTests(unittest.TestCase):
             prepare(bad_bridge, self.workspace, self.state, self.settings, self.output, write=True)
         self.assertFalse(self.state.exists())
 
+    def test_bootstrap_rejects_drive_root_profile_and_credential_dirs(self):
+        # AGY-11: bootstrap must enforce the same workspace validation as mcp_server.
+        ssh_dir = self.root / ".ssh"
+        ssh_dir.mkdir()
+        for bad_ws in (Path(self.root.anchor), Path.home().resolve(), ssh_dir):
+            with self.subTest(workspace=str(bad_ws)):
+                with self.assertRaises(ValueError):
+                    prepare(self.bridge, bad_ws, self.state, self.settings, self.output, write=True)
+                self.assertFalse(self.state.exists())
+
+    def test_bootstrap_applies_private_acl_before_writing_secrets(self):
+        # AGY-10: on Windows, private state dir ACL hardening must run before writing secrets.
+        import os
+        from unittest.mock import patch
+
+        if os.name != "nt":
+            self.skipTest("Windows ACL check only")
+        called = []
+
+        def fake_harden(path):
+            called.append(Path(path).resolve())
+            self.assertFalse((Path(path) / "broker-secret.bin").exists())
+
+        import bootstrap_local
+
+        with patch.object(bootstrap_local, "harden_private_dir", side_effect=fake_harden):
+            self.run_setup(write=True)
+        self.assertIn(self.state.resolve(), called)
+
+    def test_single_workspace_env_preserves_semicolons(self):
+        # AGY-12: ENV_WORKSPACE_ROOT must not be split on os.pathsep (semicolon is legal in Windows paths).
+        from workspace_policy import parse_trusted_roots_env, parse_workspace_root_env
+
+        semi = self.root / "proj;v2"
+        semi.mkdir()
+        self.assertEqual(parse_workspace_root_env(str(semi)), semi.resolve())
+        self.assertEqual(parse_trusted_roots_env(str(semi)), [semi.resolve()])
+        self.assertEqual(parse_trusted_roots_env(json.dumps([str(semi), str(self.workspace)])), [semi.resolve(), self.workspace.resolve()])
+
 
 if __name__ == "__main__":
     unittest.main()

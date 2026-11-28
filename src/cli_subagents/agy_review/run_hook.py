@@ -22,6 +22,6 @@ if __name__ == "__main__":
         hook = importlib.import_module(".".join(parts) + ".hook")
         code = hook.main()
     except BaseException:
-        sys.stdout.write('{"decision": "deny", "reason": "CLI Subagents review: the gate could not start, so it fails closed."}')
+        sys.stdout.write('{"decision": "deny", "reason": "Review: the review hook could not start. The action was blocked."}')
         code = 0
     sys.exit(0)

@@ -134,9 +134,12 @@ class ReviewerEntry:
 
 REVIEW_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
-# Claude Haiku first, then Gemini 4 Hydrogen (low) through Antigravity. Entries whose CLI
-# isn't installed or set up are skipped quietly (`csa doctor` lists them).
-DEFAULT_REVIEWERS = (ReviewerEntry("claude", "haiku"), ReviewerEntry("agy", "gemini-4-hydrogen-low"))
+# Entries whose CLI or account is unavailable are skipped quietly (`csa doctor` lists them).
+DEFAULT_REVIEWERS = (
+    ReviewerEntry("claude", "haiku", effort="medium"),
+    ReviewerEntry("codex", "gpt-6-luna", account="codex-2", effort="medium"),
+    ReviewerEntry("codex", "gpt-6-luna", account="primary", effort="medium"),
+)
 
 
 @dataclass

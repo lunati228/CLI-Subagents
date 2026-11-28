@@ -255,6 +255,21 @@ class PathsTests(TempCase):
             )
         self.assertEqual(verdict.action, "deny")
 
+    def test_relocated_gitdir_and_commondir_are_write_protected(self) -> None:
+        # GATE-9: a relocated gitdir named by a `.git` file (and its commondir) must deny native edits.
+        common = self.ws / "git-common"
+        gitdir = self.ws / "git-meta"
+        (common / "objects").mkdir(parents=True)
+        (common / "config").write_text("[core]\n\trepositoryformatversion = 0\n", encoding="utf-8")
+        gitdir.mkdir()
+        (gitdir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (gitdir / "commondir").write_text("../git-common\n", encoding="utf-8")
+        (self.ws / ".git").write_text("gitdir: git-meta\n", encoding="utf-8")
+        for target in (gitdir / "HEAD", gitdir / "hooks" / "post-checkout", common / "config"):
+            with self.subTest(target=target.name):
+                verdict = self.decide("write_to_file", {"TargetFile": str(target), "CodeContent": "x"})
+                self.assertEqual(verdict.action, "deny")
+
 
 class CommandsTests(TempCase):
     def ro(self, command: str, ok: bool = True) -> bool:

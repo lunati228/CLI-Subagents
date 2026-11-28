@@ -99,6 +99,7 @@ class Scope:
             form for item in context.get("secret_paths") or [] if item
             for form in (os.path.normpath(str(item)), os.path.normpath(paths.resolve(str(item))))
         ))
+        self.gitdirs = paths.gitdir_roots(listed)
         self.access = str(context.get("access") or "read")
         self.sandbox = bool(context.get("sandbox"))
         self.trusted_mcp = {str(item) for item in context.get("trusted_mcp_servers") or []}
@@ -255,10 +256,17 @@ def _write(name: str, args: dict[str, Any], scope: Scope) -> Verdict:
         resolved, _reason = scope.check(value)
         if scope.in_artifacts(resolved):
             continue  # agy's own plan and task files for this conversation
-        protection = paths.write_protection(resolved) or paths.write_protection(paths.normalize(value, scope.base))
+        normal = paths.normalize(value, scope.base)
+        protection = (
+            paths.write_protection(resolved)
+            or paths.write_protection(normal)
+            or paths.relocated_gitdir_reason(resolved)
+        )
         if protection:
             return deny(f"edits here are not allowed: {protection}")
-        if any(paths.inside_any(form, scope.write_protected) for form in (resolved, paths.normalize(value, scope.base))):
+        if any(paths.inside_any(form, scope.gitdirs) for form in (resolved, normal)):
+            return deny("edits here are not allowed: it is inside a Git metadata directory (gitdir or commondir)")
+        if any(paths.inside_any(form, scope.write_protected) for form in (resolved, normal)):
             return deny("edits here are not allowed: it is code CLI Subagents or its tools run on your machine")
         if scope.access != "edit":
             return deny("this is a read-only job; it may not change files")

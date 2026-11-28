@@ -539,7 +539,10 @@ class OpenCodeRuntime:
             host_paths: list[str] = []
             if spec.sandbox:
                 from cli_subagents.sandbox import add_shims
-                sandbox_env = add_shims({**os.environ, **effective_env}, job)
+                sandbox_env = add_shims(dict(os.environ), job)
+                for key, value in effective_env.items():
+                    if key.upper().startswith(("OPENCODE_", "XDG_")):
+                        sandbox_env[key] = value
                 grants = sandbox_policy.command_policy([spec.cwd, *spec.add_dirs], sandbox_env)
                 grants.readonly.append(str(job / "sandbox-bin"))
                 host_paths = sandbox_policy._unique([

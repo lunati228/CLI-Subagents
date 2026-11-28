@@ -590,9 +590,17 @@ class GapTests(TempCase):
         for line in ("sort -oFILE README.md", "sort -o FILE README.md", "sort --output=FILE README.md",
                      "sort -noFILE README.md", "sort -xo FILE README.md", "file -C -m FILE",
                      "git diff --output=FILE", "git show --output=FILE", "git diff --ext-diff",
-                     "git show --textconv", "rg --pre=sh public README.md", "find . -exec sh", "find . -delete"):
+                     "git show --textconv", "rg --pre=sh public README.md", "find . -exec sh", "find . -delete",
+                     "find . -- -delete", "find -- . -delete"):
             with self.subTest(line=line):
                 self.assertIn(self.run_cmd(line, access="read", sandbox=True).action, ("deny", "review"))
+
+    def test_rg_double_dash_or_pattern_files_is_not_filename_listing(self) -> None:
+        # GATE-17: `--files` as a pattern or after `--` still searches file contents recursively.
+        for line in ("rg -- --files .", "rg -e --files ."):
+            with self.subTest(line=line):
+                self.assertEqual(self.run_cmd(line, access="read", sandbox=False).action, "review")
+        self.assertEqual(self.run_cmd("rg --files .", access="read", sandbox=False).action, "approve")
 
     def test_git_rev_path_names_a_secret(self) -> None:
         verdict = self.run_cmd("git show HEAD:.env")
@@ -620,7 +628,8 @@ class GapTests(TempCase):
         (self.other / "notes.txt").write_text("private", encoding="utf-8")
         outside = str(self.other / "notes.txt")
         for line in (f"Get-Content FileSystem::{outside}", f"cat FileSystem::{outside}",
-                     f"Get-ChildItem -Path FileSystem::{self.other}", f"Get-Content README.md,FileSystem::{outside}"):
+                     f"Get-ChildItem -Path FileSystem::{self.other}", f"Get-Content README.md,FileSystem::{outside}",
+                     "Get-Content README.md,env:PATH", "Get-Content -Path README.md,HKLM:\\Software"):
             for access, sandbox in (("read", False), ("edit", False)):
                 with self.subTest(line=line, access=access):
                     self.assertNotEqual(self.run_cmd(line, access=access, sandbox=sandbox).action, "approve")

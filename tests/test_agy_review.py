@@ -565,6 +565,16 @@ class GapTests(TempCase):
     def run_cmd(self, line: str, **over) -> rules.Verdict:
         return self.decide("run_command", {"CommandLine": line, "Cwd": str(self.ws)}, **over)
 
+    def test_git_configuration_is_private_but_git_status_still_works(self) -> None:
+        for relative in (".git/config", ".git/config.worktree", ".gitconfig"):
+            with self.subTest(relative=relative):
+                filename = self.ws / relative
+                filename.parent.mkdir(parents=True, exist_ok=True)
+                filename.write_text("[core]\n", encoding="utf-8")
+                self.assertEqual(self.decide("view_file", {"AbsolutePath": str(filename)}).action, "deny")
+                self.assertEqual(self.run_cmd(f"cat {relative}").action, "deny")
+        self.assertEqual(self.run_cmd("git status").action, "approve")
+
     def test_wildcard_that_matches_a_secret_goes_to_review(self) -> None:
         (self.ws / ".env").write_text("KEY=1", encoding="utf-8")
         (self.ws / "a.py").write_text("x", encoding="utf-8")

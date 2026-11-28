@@ -186,6 +186,10 @@ def secret_reason(path: str, homes: Iterable[str] = (), trusted: str | None = No
             if any(marker in rest[-1] for marker in AGENT_SECRET_MARKERS):
                 return "it holds an agent login, token or MCP server keys"
     name = parts[-1].casefold() if parts else ""
+    if (name in (".gitconfig", "gitconfig") or (name == "config" and folded.endswith("/.config/git/config"))
+            or (name in ("config", "config.worktree")
+                and (".git" in names or relocated_gitdir_reason(path)))):
+        return "it is Git configuration that can hold credentials"
     if name == ".env" or (name.startswith(".env.") and not name.endswith(SAFE_ENV_SUFFIXES)):
         return "it is an environment file that may hold secrets"
     if name in SECRET_NAMES or SECRET_NAME_RE.match(name) or name.endswith(SECRET_SUFFIXES):

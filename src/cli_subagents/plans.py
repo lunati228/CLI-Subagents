@@ -156,15 +156,36 @@ def account_cap(runtime: RuntimeConfig, account: Account) -> int:
     return account_limits(runtime, account).max_jobs
 
 
+def normalize_model(runtime: str, model: str | None, effort: str | None = None) -> tuple[str | None, str | None]:
+    """Normalize runtime-specific model spellings (e.g. OpenCode's `provider/model#variant`)."""
+
+    if runtime != "opencode":
+        return model, effort
+    raw = (model or "").strip()
+    if not raw:
+        return None, (effort.strip() if isinstance(effort, str) and effort.strip() else effort)
+    base, mark, variant = raw.partition("#")
+    if mark and not variant.strip():
+        return raw, (effort.strip() if isinstance(effort, str) and effort.strip() else effort)
+    base = base.strip() or None
+    parsed_variant = variant.strip() or None if mark else None
+    eff = effort.strip() if isinstance(effort, str) and effort.strip() else None
+    return base, (eff or parsed_variant)
+
+
 def model_allowed(runtime: RuntimeConfig, limits: Limits, model: str | None) -> bool:
     """A job without a model gets the runtime's default model; unknown means allowed."""
 
     if not limits.models:
         return True
-    chosen = model or runtime.default_model
+    chosen, _ = normalize_model(runtime.runtime, model or runtime.default_model)
     if not chosen:
         return True
-    return chosen.strip().lower() in {item.lower() for item in limits.models}
+    allowed = {
+        (normalize_model(runtime.runtime, item)[0] or item).strip().lower()
+        for item in limits.models
+    }
+    return chosen.strip().lower() in allowed
 
 
 def cap_effort(effort: str | None, limits: Limits) -> str | None:

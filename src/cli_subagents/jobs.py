@@ -24,7 +24,7 @@ import subprocess
 import time
 from typing import Any
 
-from cli_subagents import limits, quota
+from cli_subagents import limits, plans, quota
 from cli_subagents.config import RUNTIMES, jobs_dir, load_config, state_dir
 from cli_subagents.fsutil import (
     file_lock,
@@ -189,6 +189,7 @@ def _create_job(
             # The session lives in one account's folder and can't be moved: stay there.
             account = resume_account or account
 
+    model, effort = plans.normalize_model(runtime, model, effort)
     try:
         admission = limits.admit(config, runtime, account=account, model=model, effort=effort, override=override,
                                  continuation=resume_job) if start else None
@@ -199,7 +200,9 @@ def _create_job(
     if admission is not None:
         effort = admission.effort
 
-    model = model or runtime_config.default_model
+    if not model and runtime_config.default_model:
+        model, default_effort = plans.normalize_model(runtime, runtime_config.default_model, effort)
+        effort = effort or default_effort
     pool = quota.pool_for(runtime_config, model)
     spec = JobSpec(
         job_id=new_job_id(),

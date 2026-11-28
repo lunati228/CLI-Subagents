@@ -89,6 +89,7 @@ class Runner:
         self._early: AttemptResult | None = None  # set when check_stderr stops a worker early
         self._spend_error: str | None = None
         self.follow_ups = 0  # follow-up turns taken from the inbox
+        self._pending_follow_up_ids: set[str] = set()
 
     # Helpers ---------------------------------------------------------------
 
@@ -129,6 +130,9 @@ class Runner:
         return "\n".join(notes) or None
 
     def finish(self, outcome: str, message: str = "", result: AttemptResult | None = None) -> int:
+        if self._pending_follow_up_ids:
+            messages.unmark_read_for_worker(self.job_id, self._pending_follow_up_ids)
+            self._pending_follow_up_ids = set()
         messages.close_or_continue(
             self.job_id, result.session_id if result else None,
             self.attempts[-1]["account"] if self.attempts else self.spec.resume_account,
@@ -226,6 +230,8 @@ class Runner:
                     return self.finish(CANCELLED, "cancelled", last)
                 if self._spend_error:
                     return self.finish(BUDGET, self._spend_error, last)
+                if self._pending_follow_up_ids:
+                    return self.finish(NO_ACCOUNT, f"follow-up could not start: {self._no_account_message(excluded)}", last)
                 if last is not None:
                     return self.finish(last.outcome, last.message, last)
                 return self.finish(NO_ACCOUNT, self._no_account_message(excluded))
@@ -234,6 +240,8 @@ class Runner:
                 last = self._attempt_with_capacity_retries(lease, prompt, session, owner, fallback)
             finally:
                 lease.release()
+            if self._pending_follow_up_ids and not last.before_start:
+                self._pending_follow_up_ids = set()
 
             if last.outcome == SUCCESS:
                 pending = messages.close_or_continue(
@@ -243,6 +251,7 @@ class Runner:
                 if pending:
                     # Follow-ups sent while the worker was busy: continue the same conversation.
                     self.follow_ups += 1
+                    self._pending_follow_up_ids = {item["id"] for item in pending if item.get("id")}
                     session, owner = last.session_id, lease.account.name
                     follow_up = "\n\n".join(item["text"] for item in pending)
                     prompt = (
@@ -513,6 +522,8 @@ class Runner:
                     stdout=subprocess.PIPE, stderr=stderr,
                 ) as process:
                     attempt.update(started_at=time.time(), before_start=False)
+                    if self._pending_follow_up_ids:
+                        self._pending_follow_up_ids = set()
                     started = process_start_time(process.pid)
                     spend.started(self.runtime_config, self.job_id, len(self.attempts) - 1, process.pid, started)
                     try:

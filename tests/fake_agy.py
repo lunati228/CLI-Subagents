@@ -1,12 +1,14 @@
 """Stand-in for `agy --output-format stream-json --print=...` used by the tests.
 
-  FAKE_AGY_SCENARIO  success (default) | quota | login_prompt | denied | success_exit_1 |
+  FAKE_AGY_SCENARIO  success (default) | quota | third_party_quota | reject_model_resume | replace_model_resume |
+                    login_prompt | denied | success_exit_1 |
                     success_pause | success_quota | success_auth |
                     early_auth (stdout events, then the login prompt; keeps running)
   FAKE_AGY_LIMITED   comma-separated account folder names (HOME basenames) that report a quota error
   FAKE_AGY_TOOLS     JSON list of tool calls ({"name", "args"}) the "model" makes. Like agy, the fake
                      runs every PreToolUse hook in HOME/.gemini/config/hooks.json for each call and
                      lists the decisions in its answer ("<name>: <decision>").
+  FAKE_AGY_CONVERSATION  the id a new conversation reports (default conv-1)
   FAKE_AGY_REVIEW    the answer the fake gives as a reviewer (a plan-mode run whose prompt starts like
                      the review gate's prompt); default: allow, low risk.
 
@@ -89,13 +91,26 @@ def main():
         return wait_for_login()
     if os.environ.get("SSH_CONNECTION") and not (home / TOKEN).is_file():
         return wait_for_login()
-    conversation = argv[argv.index("--conversation") + 1] if "--conversation" in argv else "conv-1"
+    new_conversation = os.environ.get("FAKE_AGY_CONVERSATION") or "conv-1"
+    conversation = argv[argv.index("--conversation") + 1] if "--conversation" in argv else new_conversation
     emit({"event": "init", "conversation_id": conversation, "init": {"model": "gemini-test", "permission_mode": "request-review", "tools": ["a", "b"]}})
     if reviewer:
         answer = os.environ.get("FAKE_AGY_REVIEW") or '{"decision":"allow","risk":"low","reason":"fake reviewer says fine"}'
         emit({"event": "result", "result": {"conversation_id": "review-1", "status": "SUCCESS", "response": answer + "\n", "num_turns": 1}})
         return 0
+    if scenario == "reject_model_resume" and "--conversation" in argv:
+        emit({"event": "result", "result": {"conversation_id": "unexpected-session", "status": "ERROR",
+                                           "error": "The requested model cannot load Opus thinking blocks"}})
+        return 1
+    if scenario == "replace_model_resume" and "--conversation" in argv:
+        emit({"event": "result", "result": {"conversation_id": "unexpected-session", "status": "SUCCESS",
+                                           "response": "New conversation started"}})
+        return 0
     limited = [name for name in (os.environ.get("FAKE_AGY_LIMITED") or "").split(",") if name]
+    if scenario == "third_party_quota":
+        emit({"event": "result", "result": {"conversation_id": conversation, "status": "ERROR",
+                                           "response": "Third-party quota reached. Resets in 147h42m"}})
+        return 1
     if os.environ.get("FAKE_AGY_SCENARIO") == "quota" or home.name in limited:
         emit({"event": "step_update", "step_update": {"conversation_id": conversation, "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "half done on " + home.name}})
         emit({"event": "result", "result": {"conversation_id": conversation, "status": "ERROR", "error": "Baseline model quota reached"}})

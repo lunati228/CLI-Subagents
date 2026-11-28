@@ -387,14 +387,17 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
 
 
 def continue_job(job_id: str, text: str, *, reply_to: str | None = None, override: str | None = None,
-                 timeout_seconds: int | None = None, host: str | None = None) -> dict[str, Any]:
+                 timeout_seconds: int | None = None, host: str | None = None,
+                 model: str | None = None) -> dict[str, Any]:
     """Deliver a message to a running job, or continue a stopped job's conversation as a new job.
 
     The continuation keeps everything the original job was started with (runtime, folder,
-    account pin, model, effort, access) and its override, unless `override` replaces it.
+    account pin, model, effort, access) and its override. A stopped Antigravity job can take an explicit model.
     """
 
     status = jobs.read_status(job_id)
+    if model is not None and (status.get("runtime") != "antigravity" or status.get("state") in jobs.ACTIVE_STATES):
+        raise ValueError("a model change requires a stopped Antigravity job")
     if status.get("state") in jobs.ACTIVE_STATES:
         record = messages.queue_for_worker(job_id, text, reply_to)
         if record is not None:
@@ -402,7 +405,8 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
     spec = jobs.read_spec(job_id)
     # A job pinned to an account (explicit-only ones must be) continues on that account.
     follow_up = jobs.create_job(
-        runtime=spec.runtime, prompt=text, cwd=spec.cwd, account=spec.account, model=spec.model, effort=spec.effort,
+        runtime=spec.runtime, prompt=text, cwd=spec.cwd, account=spec.account,
+        model=model if spec.runtime == "antigravity" else spec.model, effort=spec.effort,
         override=override, access=spec.access, max_turns=spec.max_turns,
         timeout_seconds=int(timeout_seconds or spec.timeout_seconds), add_dirs=spec.add_dirs, resume_job=job_id,
         host=host,

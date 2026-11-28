@@ -40,6 +40,22 @@ class ParserTests(unittest.TestCase):
             self.assertTrue(AUTH_RE.search(text), text)
             self.assertEqual(AntigravityParser().finish(1, text).outcome, "auth")
 
+    def test_terminal_opus_quota_beats_capacity_noise_and_parses_relative_reset(self):
+        message = "Third-party quota reached. Resets in 147h42m"
+        parser = AntigravityParser()
+        parser.feed({"event": "result", "result": {"status": "ERROR", "error": message}})
+        with patch("time.time", return_value=1_795_900_000):
+            result = parser.finish(1, "503 UNAVAILABLE while requesting model")
+        self.assertEqual(result.outcome, "usage_limit")
+        self.assertEqual(result.resets_at, 1_795_900_000 + 147 * 3600 + 42 * 60)
+
+    def test_partial_model_output_about_quota_is_not_a_quota_signal(self):
+        parser = AntigravityParser()
+        parser.feed({"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response",
+                     "text_delta": "Third-party quota reached. Resets in 147h42m"}})
+        parser.feed({"event": "result", "result": {"status": "ERROR", "error": "unrelated failure"}})
+        self.assertEqual(parser.finish(1, "").outcome, "error")
+
     def test_check_stderr_stops_on_login_prompt(self):
         runtime = AntigravityRuntime()
         extra = Account(name="g2", home=Path("unused"))

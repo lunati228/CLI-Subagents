@@ -97,11 +97,13 @@ def hook_source() -> str:
 
     return '''if (settings.context) {
       const safeShell = SAFE_SHELL;
+      const safeCwd = resolvePath(settings.context, "..");
       await ctx.shell.hook("create.before", async invocation => {
         const original = { ...invocation, env: { ...invocation.env } };
-        // Mutate before awaiting anything. An error can never leave the original command runnable.
+        // Mutate before awaiting anything. An error can never leave the original command or cwd runnable.
         invocation.shell = safeShell;
         invocation.command = SAFE_FAILURE;
+        invocation.cwd = safeCwd;
         try {
         if (!settings.sandbox) {
           // One use of the tool hook's approval for this exact command and folder, or a full check.
@@ -113,6 +115,7 @@ def hook_source() -> str:
           }
           invocation.shell = original.shell;
           invocation.command = original.command;
+          invocation.cwd = original.cwd;
           return;
         }
         const answer = JSON.parse(await check(JSON.stringify(original), settings.sandboxScript));

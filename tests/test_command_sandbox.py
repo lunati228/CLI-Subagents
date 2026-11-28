@@ -757,6 +757,24 @@ console.log(JSON.stringify({ failed, unlocked: !!missing.hooks["session:prompt"]
 ''')
         invocation = json.loads(lines[0])
         self.assertNotIn("ORIGINAL_MUST_NOT_RUN", invocation["command"])
-        self.assertIn("failed closed", invocation["command"])
+        if "FromBase64String('" in invocation["command"]:
+            encoded = invocation["command"].split("FromBase64String('", 1)[1].split("'", 1)[0]
+            self.assertIn("failed closed", base64.b64decode(encoded).decode("utf-8"))
+        else:
+            self.assertIn("failed closed", invocation["command"])
         self.assertEqual(json.loads(lines[1]), {"rejected": False})
         self.assertEqual(json.loads(lines[2]), {"failed": True, "unlocked": False})
+
+    def test_rejected_unc_cwd_is_replaced_with_trusted_local_cwd(self):
+        plugin = self.plugin('raise RuntimeError("fixture")', review_seconds=2)
+        plugin.write_text(plugin.read_text().replace('"sandbox": false', '"sandbox": true'))
+        lines = self.run_js(plugin, '''
+const ctx = makeContext(); ctx.shell = { hook: async (name, callback) => { ctx.shellHook = callback; } };
+await plugin.setup(ctx);
+const invocation = { command: "dir", cwd: "\\\\\\\\csa-fixture-host\\\\share", env: process.env, timeout: 1 };
+await ctx.shellHook(invocation);
+console.log(JSON.stringify(invocation));
+''')
+        invocation = json.loads(lines[0])
+        self.assertNotIn("csa-fixture-host", invocation["cwd"])
+        self.assertTrue(Path(invocation["cwd"]).is_absolute())

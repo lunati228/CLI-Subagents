@@ -308,9 +308,12 @@ def _command(args: dict[str, Any], scope: Scope) -> Verdict:
         return review("the command runs outside the workspace")
     if share_like:
         return review(f"the command looks risky: {suspicious}")
+    sandboxed = scope.sandbox and not _bypass(args)
+    if _bypass(args) and scope.sandbox:
+        return review("the agent asks to run this command outside the sandbox")
     # Outside agy's sandbox (OpenCode's gate, or sandbox = false) nothing else would stop a
     # recursive search from printing the secrets files the rules refuse to show one by one.
-    if scope.access == "read" or not scope.sandbox:
+    if scope.access == "read" or not sandboxed:
         broad_read = commands.content_read_review(line, cwd)
         if broad_read:
             return review(broad_read)
@@ -322,7 +325,6 @@ def _command(args: dict[str, Any], scope: Scope) -> Verdict:
     # a protected path dynamically so touches_protected cannot see it.
     if scope.access == "read":
         return review("the command isn't plainly read-only and this is a read-only job")
-    sandboxed = scope.sandbox and not _bypass(args)
     if sandboxed and scope.access == "edit" and not suspicious:
         if not scope.writable(cwd):
             return review("the command runs outside the workspace")
@@ -331,8 +333,6 @@ def _command(args: dict[str, Any], scope: Scope) -> Verdict:
         if commands.touches_protected(_without_folders(line, scope.artifacts)):
             return review("the command names git internals, hooks or agent settings, which the sandbox doesn't protect")
         return approve("runs in agy's sandbox (no network, writes only to the workspace and temp folders)")
-    if _bypass(args) and scope.sandbox:
-        return review("the agent asks to run this command outside the sandbox")
     if suspicious:
         return review(f"the command looks risky: {suspicious}")
     return review("the command isn't plainly read-only" + ("" if scope.access == "edit" else " and this is a read-only job"))

@@ -76,8 +76,17 @@ def prepare(event: dict[str, Any], context_path: Path) -> dict[str, str]:
         if not isinstance(shell, str) or not Path(shell).is_absolute():
             raise PolicyError("the shell must be an absolute executable path")
         command = Command([shell, "-c", line], cwd, env, network, milliseconds / 1000)
+    fresh = policy.command_policy(base_policy.workspaces, env, expected_ids=base_policy.workspace_ids)
+    effective_policy = Policy(
+        workspaces=base_policy.workspaces,
+        readonly=policy._unique([*base_policy.readonly, *fresh.readonly]),
+        denied=policy._unique([*base_policy.denied, *fresh.denied]),
+        pinned=policy._unique([*base_policy.pinned, *fresh.pinned]),
+        protected_names=policy._unique([*base_policy.protected_names, *fresh.protected_names]),
+        workspace_ids=base_policy.workspace_ids or fresh.workspace_ids,
+    )
     request = folder / ("command-" + secrets.token_hex(16) + ".json")
-    write_json(request, {"version": 1, "policy": base_policy.to_dict(), "command": command.to_dict(),
+    write_json(request, {"version": 1, "policy": effective_policy.to_dict(), "command": command.to_dict(),
                          "backend": settings["backend"]})
     launcher = Path(__file__).resolve().parents[1] / "__main__.py"
     wrapper = (f"& {literal(python_executable())} '-I' {literal(str(launcher))} '--request' {literal(str(request))} "

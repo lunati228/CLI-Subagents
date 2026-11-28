@@ -723,6 +723,20 @@ class IntegrationTests(GateBase):
         self.assertEqual(self.review("grep", {"path": str(folder), "pattern": "fixture"})["decision"], "deny")
         self.assertEqual(self.calls(), 0)
 
+    def test_opencode_refreshes_workspace_secrets_and_nested_git_before_launch(self):
+        # Created after the job context was built, e.g. by an IDE or host edit.
+        secret = self.project / ".env.local"
+        secret.write_text("SECRET=fixture\n", encoding="utf-8")
+        nested_git = self.project / "subrepo" / ".git"
+        nested_git.mkdir(parents=True)
+        self.issue("npm test")
+        [request] = list((self.root / "sandbox").glob("command-*.json"))
+        issued_policy = json.loads(request.read_text(encoding="utf-8"))["policy"]
+        self.assertIn(str(secret), issued_policy["denied"])
+        self.assertIn(str(nested_git), issued_policy["pinned"])
+        # Original denials remain preserved.
+        self.assertIn(str(self.home), issued_policy["denied"])
+
 
 @unittest.skipUnless(shutil.which("node"), "Node executes the generated hook")
 class ShellHookTests(OpenCodeHome):

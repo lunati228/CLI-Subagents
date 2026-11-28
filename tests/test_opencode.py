@@ -470,6 +470,23 @@ class ReviewTests(OpenCodeHome):
         subprocess.run(["git", "init", "-q"], cwd=str(self.project), capture_output=True, check=True, timeout=60)
         (self.project / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
         self.assertEqual(self.review("grep", {"pattern": "API_KEY"})["decision"], "auto_approve")
+        # GATE-13: .rgignore / .ignore can un-ignore node_modules for ripgrep, so preflight must scan it.
+        (self.project / ".rgignore").write_text("!node_modules/\n", encoding="utf-8")
+        self.assertEqual(self.review("grep", {"pattern": "API_KEY"})["decision"], "deny")
+        (self.project / ".rgignore").unlink()
+        # GATE-12: protected_paths descendants inside workspace must also block folder grep,
+        # and an outside search root must not be walked before authorization.
+        state_dir = self.project / ".csa-state"
+        (state_dir / "jobs").mkdir(parents=True)
+        (state_dir / "jobs" / "j1.json").write_text('{"secret": 1}\n', encoding="utf-8")
+        self.context_data["protected_paths"] = [str(state_dir)]
+        write_context(self.context, self.context_data)
+        self.assertEqual(self.review("grep", {"pattern": "secret"})["decision"], "deny")
+        outside_dir = self.root / "outside-walk"
+        outside_dir.mkdir()
+        (outside_dir / "a.py").write_text("hello\n", encoding="utf-8")
+        with patch.object(opencode_review.os, "walk", side_effect=AssertionError("must not walk unauthorized root")):
+            self.assertEqual(self.review("grep", {"pattern": "hello", "path": str(outside_dir)})["decision"], "deny")
 
     def test_folder_grep_never_runs_git_config_from_the_workspace(self):
         # The edit tool may write HEAD, config, objects/ and refs/ anywhere in the workspace (no .git

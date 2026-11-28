@@ -92,9 +92,13 @@ def _is_self(name: str, server: dict[str, Any]) -> bool:
     command = Path(str(server.get("command") or "")).name.lower()
     args = server.get("args")
     args = [str(item) for item in args] if isinstance(args, list) else []
+    normalized = _safe_name(name).lower()
+    lower = name.lower()
     return (
-        name in SELF_NAMES
-        or name.endswith(":cli-subagents")
+        lower in SELF_NAMES
+        or normalized in SELF_NAMES
+        or lower.endswith(":cli-subagents")
+        or normalized.endswith("_cli_subagents")
         or command in SELF_COMMANDS
         or any("cli_subagents" in item for item in args)
     )
@@ -372,7 +376,9 @@ def to_codex(servers: dict[str, dict[str, Any]], taken: set[str], base_env: dict
     """
 
     out = CodexServers()
-    claimed = {name.lower() for name in taken}
+    claimed = {_safe_name(name).lower() for name in taken} | {name.lower() for name in taken} | {
+        _safe_name(name).lower() for name in SELF_NAMES
+    } | {name.lower() for name in SELF_NAMES}
     process_env = {key.upper(): value for key, value in base_env.items()}
     for index, (original, server) in enumerate(servers.items()):
         name = _safe_name(original)

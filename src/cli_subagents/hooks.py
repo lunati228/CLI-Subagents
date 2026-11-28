@@ -361,10 +361,10 @@ def worker_inbox_hook(job_id: str, home: Path) -> dict[str, Any]:
 
 
 def worker_read_hook() -> dict[str, Any]:
-    """The synchronous shell guard installed only in Claude read workers."""
+    """The synchronous guard installed only in Claude read workers."""
 
     script = Path(__file__).resolve().with_name("claude_read_hook.py")
     entry = shell_command([sys.executable, "-I", str(script)])
     entry.update(timeout=15, onFailure="block")
-    # Monitor runs a shell command too, outside the prefix rules the guard backs up.
-    return {"matcher": "Bash|PowerShell|Monitor", "hooks": [entry]}
+    # Block mutating file tools and check shell commands (including Monitor).
+    return {"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Monitor", "hooks": [entry]}

@@ -25,8 +25,11 @@ def deny(reason: str) -> dict[str, Any]:
 def validate(payload: dict[str, Any]) -> dict[str, Any] | None:
     from cli_subagents.agy_review import commands, paths
 
+    tool_name = payload.get("tool_name")
+    if tool_name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+        return deny(f"{tool_name} is not allowed in read-only jobs")
     tool_input = payload.get("tool_input")
-    if payload.get("tool_name") == "Monitor":
+    if tool_name == "Monitor":
         # Monitor runs its command in Bash's shell; only a WebSocket source runs nothing.
         if isinstance(tool_input, dict) and tool_input.get("command") is None and tool_input.get("ws") is not None:
             return None

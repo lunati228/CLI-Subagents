@@ -403,6 +403,31 @@ class LauncherTests(TempHome):
         self.assertEqual([path.name.split("-")[0] for path in self.folder.iterdir()], ["recovery"])
         os.rmdir(link) if os.name == "nt" else link.unlink()
         launcher.recover(self.folder)
+
+    @unittest.skipUnless(os.name == "nt", "Windows handle pinning prevents directory swap")
+    def test_quarantine_pins_parent_directory_against_concurrent_rename(self):
+        nested = self.project / "nested"
+        nested.mkdir()
+        target = nested / ".git"
+        target.mkdir()
+        (target / "config").write_text("planted", encoding="utf-8")
+        swap_errors: list[OSError] = []
+        real_mkdtemp = launcher.tempfile.mkdtemp
+
+        def try_swap(*args, **kwargs):
+            try:
+                nested.rename(self.project / "nested-swapped")
+            except OSError as exc:
+                swap_errors.append(exc)
+            return real_mkdtemp(*args, **kwargs)
+
+        with patch.object(launcher.tempfile, "mkdtemp", side_effect=try_swap), \
+                self.assertRaises(launcher.QuarantineError) as caught:
+            launcher._quarantine_new_paths([(target, self.project)])
+        self.assertFalse(caught.exception.unresolved)
+        self.assertTrue(swap_errors, "expected Windows handle pin to block concurrent rename of parent")
+        self.assertFalse(target.exists())
+        self.assertEqual(len(list(nested.glob(".git.csa-quarantine-*"))), 1)
         self.assertEqual(list(self.folder.iterdir()), [])
 
     def test_snapshot_errors_fail_before_starting_the_command(self):

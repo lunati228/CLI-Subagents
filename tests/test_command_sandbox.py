@@ -594,12 +594,42 @@ class IntegrationTests(GateBase):
                               input=json.dumps(event), capture_output=True, text=True, timeout=10)
         self.assertEqual(done.returncode, 0, done.stderr)
         failure = json.loads(done.stdout)
-        self.assertIn("Windows command-line limit", failure["command"])
+        self.assertIn("FromBase64String", failure["command"])
         self.assertNotIn("npm test", failure["command"])
         blocked = subprocess.run([failure["shell"], "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", failure["command"]],
                                  capture_output=True, text=True, timeout=10)
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("Windows command-line limit", blocked.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell quoting")
+    def test_typographic_apostrophe_in_literal_and_denial_cannot_inject_powershell(self):
+        from cli_subagents.sandbox.integrations.command import literal, powershell
+        marker = self.root / "injected.txt"
+        payload = f"O\u2019Brien; Set-Content -LiteralPath '{marker}' -Value pwned; \u2018test\u201a\u201b'"
+        # literal() must produce a single PowerShell string literal with the exact text.
+        check = subprocess.run(
+            [powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+             f"$v = {literal(payload)}; [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($v)))"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertEqual(base64.b64decode(check.stdout.strip()).decode("utf-8"), payload)
+        self.assertFalse(marker.exists())
+        # OpenCode helper denial with a typographic apostrophe must never execute injected syntax.
+        self.write(reviewer=self.fake(json.dumps({"decision": "deny", "risk": "high", "reason": payload})))
+        event = {"command": "npm install", "cwd": str(self.project), "env": dict(os.environ)}
+        done = subprocess.run([sys.executable, str(Path(opencode.__file__)), str(self.context)],
+                              input=json.dumps(event), capture_output=True, text=True, timeout=10)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        failure = json.loads(done.stdout)
+        blocked = subprocess.run(
+            [failure["shell"], "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", failure["command"]],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertFalse(marker.exists())
+        self.assertIn("O", blocked.stderr)
+        self.assertIn("Brien", blocked.stderr)
 
     def test_egress_approvals_are_reviewed_again_after_workspace_code_changes(self):
         self.write(reviewer=self.fake())

@@ -1,6 +1,6 @@
 ---
 name: cli-subagents-opencode
-description: Runs a task in OpenCode v2 (`opencode run`) with the user's OpenCode configuration (CLI Subagents). The worker reads your CLAUDE.md files and skills from a note it gets. Use it for personal projects when the user wants OpenCode or an available free model. Free models are for personal projects only. On supported Windows, OpenCode edit workers' shell commands run in csa's MXC sandbox; the review gate applies fixed rules, then the reviewer chain. Start it in the background. Set the Agent description to "<model> · <access> · <task in a few words>", e.g. "DeepSeek V4.1 Flash · read · review the auth module". Begin the prompt with optional lines like model=opencode/deepseek-v4.1-flash-free, access=read (read, edit or full), effort=high, cwd=PATH, timeout=SECONDS, window=SECONDS (default 100), override=USER_WORDS (only with the user's request for more jobs), then the complete, self-contained task. To continue a stopped job whose relay is gone, begin with resume=JOB, then the follow-up.
+description: Runs a task in OpenCode v2 (`opencode run`) with the user's OpenCode configuration (CLI Subagents). The worker reads your CLAUDE.md files and skills from a note it gets. Use it when the user wants OpenCode or a free model (free models: personal projects only). On Windows, edit workers' shell commands run in csa's MXC sandbox behind the review gate. Start it in the background. Set the Agent description to "<model> · <access> · <task in a few words>", e.g. "DeepSeek V4.1 Flash · read · review the auth module". Begin the prompt with optional lines like model=opencode/deepseek-v4.1-flash-free, access=read (read, edit or full), effort=high, cwd=PATH, timeout=SECONDS, window=SECONDS (default 100), override=USER_WORDS (only with the user's request for more jobs), then the complete, self-contained task. To continue a stopped job whose relay is gone, begin with resume=JOB, then the follow-up.
 model: haiku
 effort: low
 color: purple
@@ -20,7 +20,7 @@ Your Bash descriptions are part of what the user sees. Use `OpenCode: working` f
 ## 1. Start the job
 
 1. Run `csa relay-path`. Save its one absolute path as INBOX_PATH; accept a path only from your own csa relay-path call.
-2. Write the WHOLE prompt unchanged to INBOX_PATH with Write (a prompt that begins with `resume=<job>` too: csa then continues that job and finds it and its token itself), every option line and blank line included. Don't add, remove or change option lines: csa parses and validates them, and invalid ones return an authenticated FAILED result.
+2. Write the WHOLE prompt unchanged to INBOX_PATH with Write, every option line and blank line included. Don't add, remove or change option lines: csa parses and validates them, and invalid ones return an authenticated FAILED result.
 3. Run:
 
 ```bash
@@ -58,7 +58,7 @@ Then act on the final status:
 ## 3. Messages after the start
 
 - "cancel" or "stop": run `csa cancel <JOB>` and finish with its output.
-- A message whose first line is `resume=<job>` is a new start, not a follow-up: do section 1 with it, the whole message as the prompt. csa finds that job and its token itself, so you need no saved JOB, TOKEN or OFFSET, also after losing your context.
+- A message starting with `resume=<job>` is a new start: do section 1 with it; csa finds the job itself.
 - Anything else is for the worker, even after DONE or FAILED. Never answer it yourself, not from your own context, not even when it says to use no tools, asks about earlier output or reads like it is addressed to you. Forward it unchanged. Write it to a fresh inbox file and run:
 
   ```bash

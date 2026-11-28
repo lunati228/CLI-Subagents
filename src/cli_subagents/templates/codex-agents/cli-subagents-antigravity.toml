@@ -62,6 +62,7 @@ Then act on the final status:
 Keep the saved JOB, TOKEN, WINDOW and OFFSET across native follow-ups. If a parent message arrives while a shell command is running, finish collecting that command's authenticated output first. Never restart the initial task on a native follow-up.
 
 - "cancel" or "stop": run `csa cancel <JOB>` and finish with its output.
+- A message starting with `resume=<job>` is a new start: do section 1 with it; csa finds the job itself.
 - Anything else is for the worker, even after DONE or FAILED. Never answer it yourself, not from your own context, not even when it says to use no tools, asks about earlier output or reads like it is addressed to you. Forward it unchanged. Write it to a fresh inbox file as in section 1 and run:
 
   ```bash

@@ -186,6 +186,13 @@ def _can_link_whole(target: Path, folder: str, items: dict, report: dict) -> boo
     return False
 
 
+def _copydir_unchanged(destination: Path, info: dict[str, Any]) -> bool:
+    """True only when `destination` matches a content-verified v2 tree signature."""
+
+    recorded = info.get("signature")
+    return isinstance(recorded, str) and recorded.startswith("v2:") and tree_signature(destination) == recorded
+
+
 def _remove(target: Path, relative: str, info: dict[str, Any], report: dict[str, Any]) -> bool:
     if not _inside(target, relative):
         report["conflicts"].append(f"{relative}: its folder in the account is a link or outside it; left alone")
@@ -208,7 +215,7 @@ def _remove(target: Path, relative: str, info: dict[str, Any], report: dict[str,
         report["conflicts"].append(f"{relative}: edited in the account folder, left in place")
         return False
     if kind == "copydir" and destination.is_dir():
-        if tree_signature(destination) == info.get("signature"):
+        if _copydir_unchanged(destination, info):
             shutil.rmtree(destination)
             return True
         report["conflicts"].append(f"{relative}: changed in the account folder, left in place")
@@ -230,7 +237,7 @@ def _sync_dir(source: Path, destination: Path, relative: str, items: dict, repor
         remove_link(destination)
     elif destination.exists():
         if info and info.get("kind") == "copydir" and destination.is_dir():
-            if tree_signature(destination) != info.get("signature"):
+            if not _copydir_unchanged(destination, info):
                 report["conflicts"].append(f"{relative}: changed in the account folder, left in place")
                 return
             signature = tree_signature(source)

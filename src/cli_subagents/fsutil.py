@@ -267,14 +267,36 @@ def remove_link(path: Path) -> None:
 
 
 def tree_signature(path: Path) -> str:
-    """Cheap change detector for copied directories: file names, sizes and mtimes."""
+    """Content-verified directory digest covering directory entries, links and file contents."""
 
     digest = hashlib.sha256()
-    for item in sorted(path.rglob("*")):
-        if item.is_file():
-            info = item.stat()
-            digest.update(f"{item.relative_to(path)}|{info.st_size}|{int(info.st_mtime)}".encode())
-    return digest.hexdigest()
+    root = Path(path)
+    for folder, dirs, files in os.walk(root, followlinks=False):
+        folder_path = Path(folder)
+        dirs.sort()
+        files.sort()
+        for name in list(dirs):
+            entry = folder_path / name
+            rel = entry.relative_to(root).as_posix()
+            if is_link(entry):
+                dirs.remove(name)
+                digest.update(b"L\0" + rel.encode("utf-8") + b"\0" + (link_target(entry) or "").encode("utf-8") + b"\0")
+            else:
+                digest.update(b"D\0" + rel.encode("utf-8") + b"\0")
+        for name in files:
+            entry = folder_path / name
+            rel = entry.relative_to(root).as_posix()
+            if is_link(entry):
+                digest.update(b"L\0" + rel.encode("utf-8") + b"\0" + (link_target(entry) or "").encode("utf-8") + b"\0")
+                continue
+            file_hash = hashlib.sha256()
+            size = 0
+            with entry.open("rb") as handle:
+                while chunk := handle.read(65536):
+                    size += len(chunk)
+                    file_hash.update(chunk)
+            digest.update(b"F\0" + rel.encode("utf-8") + b"\0" + str(size).encode("ascii") + b"\0" + file_hash.digest())
+    return "v2:" + digest.hexdigest()
 
 
 # Processes -------------------------------------------------------------------

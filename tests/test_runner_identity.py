@@ -65,6 +65,38 @@ class ReusedRunnerPidTests(TempHome):
         self.assertEqual(status["runner_pid"], os.getpid())
         self.assertEqual(status["runner_started"], process_start_time(os.getpid()))
 
+    def test_orphan_cleanup_requires_positive_identity_match_and_persists_recovery(self):
+        from unittest.mock import Mock
+        from cli_subagents import fsutil
+
+        own = process_start_time(os.getpid())
+        # Legacy record with no child_started: must never kill the live PID on status read.
+        job_id = self.stale_job((own + 1) if own is not None else 1)
+        path = jobs.job_dir(job_id) / "status.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw.update(child_pid=os.getpid(), child_started=None)
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        with patch.object(jobs, "kill_tree") as kill:
+            status = jobs.read_status(job_id)
+        kill.assert_not_called()
+        self.assertEqual(status["outcome"], LOST)
+        persisted = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["state"], "done")
+        self.assertEqual(persisted["outcome"], LOST)
+        self.assertIsNone(persisted.get("child_pid"))
+        # Unknown current start time (e.g. unreadable /proc or ps): require_match refuses to kill.
+        with patch.object(fsutil, "pid_alive", return_value=True), \
+                patch.object(fsutil, "process_start_time", return_value=None):
+            self.assertFalse(fsutil.same_process(4321, 9999, require_match=True))
+        # macOS ps fallback produces a deterministic integer start time.
+        done = Mock(returncode=0, stdout="Sat Nov 28 21:00:00 2026\n")
+        with patch.object(fsutil.os, "name", "posix"), \
+                patch.object(fsutil, "Path", side_effect=OSError("no /proc")), \
+                patch.object(fsutil.subprocess, "run", return_value=done) as run:
+            stamp = fsutil.process_start_time(4321)
+        self.assertIsInstance(stamp, int)
+        self.assertEqual(run.call_args.args[0], ["ps", "-o", "lstart=", "-p", "4321"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -135,12 +136,21 @@ def main() -> int:
         print(json.dumps(prepare(json.loads(raw), Path(sys.argv[1]))))
         return 0
     except Exception as exc:
-        # The host discards this helper's stderr. Return a trusted failing shell
-        # invocation so the user/model sees the reason (e.g. an overlong command)
-        # without ever falling back to the original input. Quote it as data.
-        message = "CLI Subagents sandbox authorization failed closed: " + str(exc)[:3000]
-        failure = {"shell": powershell(), "command": "throw " + literal(message)} if os.name == "nt" else {
-            "shell": "/bin/sh", "command": "printf '%s\\n' " + shlex.quote(message) + " >&2; exit 125"}
+        # The host discards this helper's stderr. Return a fixed failing shell
+        # command carrying the diagnostic as base64 data so untrusted text never
+        # enters PowerShell syntax.
+        message = ("CLI Subagents sandbox authorization failed closed: " + str(exc)[:3000]).replace("\0", "")
+        if os.name == "nt":
+            encoded = base64.b64encode(message.encode("utf-8")).decode("ascii")
+            failure = {
+                "shell": powershell(),
+                "command": f"throw ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))",
+            }
+        else:
+            failure = {
+                "shell": "/bin/sh",
+                "command": "printf '%s\\n' " + shlex.quote(message) + " >&2; exit 125",
+            }
         print(json.dumps(failure))
         return 0
 

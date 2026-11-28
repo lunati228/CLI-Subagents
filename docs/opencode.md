@@ -53,7 +53,7 @@ csa runs `opencode run --format json --standalone`, sends the task on stdin and 
 
 In `read` and `edit` jobs the gate always denies Code Mode `execute`, subagents, every MCP server except csa's own `csa-parent` channel, and any tool it has no rule for. Web fetch and web search go to the reviewer. csa doesn't start the parent session's other MCP servers for these jobs. It also turns off OpenCode's project config (`opencode.json` and `.opencode/` in the project and its parent folders), formatters and language servers, because those run project code outside the gate. Writes to `opencode.json`, `opencode.jsonc` and `.opencode/` are always denied, and so are edits to csa's own package. Your global OpenCode config still applies. Turning off project config also stops OpenCode from finding `AGENTS.md` and project skills, so csa lists them itself: every `AGENTS.md` from the working folder up to the repository root (or up to your home folder when the project is inside it), and the `.claude/skills` and `.agents/skills` folders in the working folder and its parents.
 
-A grep over a folder is refused when any file it would search could hold secrets, such as `.env`, `*.pem` or `credentials.json` (`.git` is skipped, and so is `node_modules` when git ignores it; searches over more than 5,000 files are refused). OpenCode's grep reads hidden files and doesn't check each matching file, so csa checks first. Narrow the search with an `include` glob such as `*.py`, or search one file. In `edit` jobs, shell searches that could reach such files (`grep -r`, `rg` without file names, pipelines into a reader) go to the reviewer. Network and device paths (`\\server\share`, `\\?\`, `\\.\`, `\??\`) outside the job's folders are denied without being opened, because opening one connects to that server from your machine.
+Grep takes one existing file. OpenCode searches a folder after the gate returns and has no per-file authorization step, so folder grep is denied. Use `glob` to find candidate files, then search them individually. In `edit` jobs, shell searches that could reach such files (`grep -r`, `rg` without file names, pipelines into a reader) go to the reviewer. Network and device paths (`\\server\share`, `\\?\`, `\\.\`, `\??\`) outside the job's folders are denied without being opened, because opening one connects to that server from your machine.
 
 On supported Windows, OpenCode `edit` workers' shell commands run in csa's [MXC sandbox](sandbox.md). The review gate applies fixed rules, then the reviewer chain, through a per-job `tool.execute.before` plugin. Its permissions and csa's gate run inside the worker process.
 
@@ -61,9 +61,9 @@ The gate fails closed. OpenCode only logs a plugin that fails to load and keeps 
 
 ## Reviewer
 
-Each reviewer is one model call with no tools. It gets the action, a few facts about the job (access level, platform, workspace folders, whether commands run in an OS sandbox, and why the fixed rules sent the action on) and the written policy shared with the Antigravity gate. It never sees your task or the conversation, and it must answer with a single JSON object.
+Each reviewer is one model call with no tools. It gets the action, a few facts about the job (access level, platform, workspace folders, whether commands run in an OS sandbox, and why the fixed rules sent the action on) and the written policy shared with the Antigravity gate. It also receives the original task and recent tool-call summaries. It must answer with a single JSON object.
 
-The reviewers form a chain, shared with the Antigravity gate. By default Claude Haiku goes first, then Gemini 4 Hydrogen (low) through `agy` on your primary Antigravity account. csa asks the next reviewer only when one gives no verdict: a usage limit, a missing login, CLI or account, an error, a timeout or an answer that isn't the JSON. A denial is final, and so is an approval rated high or critical risk, which counts as a denial. When no reviewer gives a verdict, the call is denied, and the reason goes back to the worker. The whole chain for one tool call gets 240 seconds, split evenly, and each reviewer gets at most 75. A shell command is reviewed every time it runs, because the scripts and manifests it runs may have changed since. Without the sandbox, the tool hook and the shell hook both check each command; the tool hook's approval covers the shell start that follows it, once, for the same command in the same absolute folder within 15 seconds, so one run costs one review. A denied command leaves nothing to reuse, and any other command, folder or later start gets its own review. Any other action is reviewed once per job, and a repeat with the same arguments (for an edit, the same content) reuses the answer. `review.jsonl` in the job folder records every decision and which reviewer made it.
+The reviewers form a chain, shared with the Antigravity gate. The default chain is Claude Haiku at medium effort, then GPT-6 Luna at medium effort on `codex-2`, then GPT-6 Luna at medium effort on the primary Codex account. csa asks the next reviewer only when one gives no verdict: a usage limit, a missing login, CLI or account, an error, a timeout or an answer that isn't the JSON. A denial is final, and so is an approval rated high or critical risk, which counts as a denial. When no reviewer gives a verdict, the call is denied, and the reason goes back to the worker. The whole chain for one tool call gets 240 seconds, split evenly, and each reviewer gets at most 75. A shell command is reviewed every time it runs, because the scripts and manifests it runs may have changed since. Without the sandbox, the tool hook and the shell hook both check each command; the tool hook's approval covers the shell start that follows it, once, for the same command in the same absolute folder within 15 seconds, so one run costs one review. A denied command leaves nothing to reuse, and any other command, folder or later start gets its own review. Any other action is reviewed once per job, and a repeat with the same arguments (for an edit, the same content) reuses the answer. `review.jsonl` in the job folder records every decision and which reviewer made it.
 
 If a default reviewer's CLI isn't installed or set up, it is left out quietly; `csa doctor --runtime opencode` lists it as skipped. The defaults written out, as you'd put them in `~/.cli-subagents/config.toml`:
 
@@ -71,10 +71,19 @@ If a default reviewer's CLI isn't installed or set up, it is left out quietly; `
 [[review.reviewers]]          # both gates; [[opencode.reviewers]] for this gate alone
 provider = "claude"           # "claude", "antigravity" or "codex"
 model = "haiku"
+effort = "medium"
 
 [[review.reviewers]]
-provider = "antigravity"
-model = "gemini-4-hydrogen-low"
+provider = "codex"
+model = "gpt-6-luna"
+account = "codex-2"
+effort = "medium"
+
+[[review.reviewers]]
+provider = "codex"
+model = "gpt-6-luna"
+account = "primary"
+effort = "medium"
 ```
 
 `reviewers = []` under `[opencode]` turns the reviewers off: only the fixed rules decide, including the rule for ordinary builds and tests in sandboxed `edit` jobs. Everything the rules would send to a reviewer is denied. The older `reviewer`, `reviewer_model` and `reviewer_account` keys still work as a one-entry chain. See [Review gate](configuration.md#review-gate) for all keys and for what each provider runs, including Codex.
@@ -83,7 +92,7 @@ OpenCode can't be a reviewer. Its terms let it use unpaid-account content, revie
 
 The reviewer judges a command by its text. It sees `npm test` or `python -m pytest`, not the test files the worker may have just written, so an approved test run can execute whatever code the worker put in the project. Without an OS sandbox nothing confines that code; see [Sandbox](#sandbox).
 
-The reviewer sees each reviewed command, file path and web request, what a reviewed edit writes, and the workspace paths. OpenCode jobs are for personal projects only. Check that your vendor rules allow sending that to each provider in your chain: Anthropic and Google by default, OpenAI with Codex. Each reviewed action usually costs one short Haiku call from your Claude plan, plus a Gemini call when Claude gives no verdict. Reads, workspace edits and read-only commands cost nothing extra.
+The reviewer sees each reviewed command, file path and web request, what a reviewed edit writes, and the workspace paths. OpenCode jobs are for personal projects only. Check that your vendor rules allow sending that to each provider in your chain: The default chain uses Anthropic and OpenAI. A reviewed action normally uses one Haiku call. Each Luna fallback runs only when the previous reviewer gives no verdict. Reads, workspace edits and read-only commands cost nothing extra.
 
 ### When commands run in a sandbox
 

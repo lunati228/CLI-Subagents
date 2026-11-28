@@ -63,7 +63,7 @@ The whole generated prompt travels as a command-line argument and is limited to 
 
 ## Messages
 
-Workers get `message_parent`, `ask_parent` and `check_parent_messages` from a `csa-parent` MCP server, which CLI Subagents writes into the `config/mcp_config.json` of the folder the worker runs in, with the job's id, before each job. `agy` has no flag for an MCP server added for one run, so workers normally run in folders CLI Subagents manages: your primary account in `~/.cli-subagents/homes/antigravity/primary` (its login stays in the OS keyring, which `agy` finds from any folder), an extra account in its own folder. Your own `~/.gemini` is left alone. The parent channel requires an effective account cap of exactly 1: account `max_jobs` (or `primary_max_jobs` for the primary), then the plan preset, then `max_jobs_per_account`. A higher cap gets no channel, because two jobs could then start from the same file. The primary file-login fallback also has no parent channel; see [Limits](#limits-1).
+Workers get `message_parent`, `ask_parent` and `check_parent_messages` from a `csa-parent` MCP server, which CLI Subagents writes into the `config/mcp_config.json` of the folder the worker runs in, with the job's id, before each job. `agy` has no flag for an MCP server added for one run, so workers normally run in folders CLI Subagents manages: your primary account in `~/.cli-subagents/homes/antigravity/primary` (its login stays in the OS keyring, which `agy` finds from any folder), an extra account in its own folder. Your own `~/.gemini` is left alone. The parent channel requires an effective account cap of exactly 1: account `max_jobs` (or `primary_max_jobs` for the primary), then the plan preset, then `max_jobs_per_account`. A higher cap gets no channel. A worker or interactive session holds the managed home's configuration lock until it exits. Another launch or account sync waits up to 30 seconds for that home. The primary file-login fallback also has no parent channel; see [Limits](#limits-1).
 
 Jobs started from Claude Code also get that session's MCP servers in the same file (`share_parent_mcp = true`, the default). Your own Gemini servers win when a name appears in both.
 
@@ -130,7 +130,7 @@ The gate is a `PreToolUse` hook in the worker's folder. `agy` calls it before ev
 1. Fixed rules decide the clear cases at once, with no model call.
    - Approved: reads inside the project (`add_dirs` included), ordinary workspace edits in edit jobs, reading the instruction files and skill folders of the session that started the job (so a worker started from Claude Code can read your `CLAUDE.md`), the `csa-parent` tools and plainly read-only commands such as `git status` or `ls`. In edit jobs, sandboxed commands pass unless the rules flag something risky. Edits to instruction files, `settings.json`, `hooks.json`, `.mcp.json`, CI workflows and editor or container configuration go to review unless a deny rule applies.
    - Denied: logins, keys and tokens (`~/.ssh`, `.env`, `*.pem`, credential stores, agent login files), CLI Subagents' own state, edits to `.git` and to agent configuration (`.agents`, `.gemini`, `.claude`, `.codex`), force pushes, publishing and deploying, deletes outside the project, credential tools, and encoded or downloaded code. In read jobs: every edit.
-2. A chain of reviewers judges the rest. Each is a separate model call with no tools that sees the action, a few facts about the job and a written policy, never your task or the conversation, and answers with one JSON object. By default Claude Haiku goes first and Gemini 4 Hydrogen (low) through `agy` second. The next reviewer is asked only when one gives no verdict (a limit, a missing login or CLI, an error, a timeout or an answer that isn't the JSON). A denial is final, and so is an approval rated high or critical risk, which counts as a denial. If no reviewer gives a verdict, the action is denied.
+2. A chain of reviewers judges the rest. Each is a separate model call with no tools that sees the action, a few facts about the job the original task, recent tool-call summaries and a written policy, and answers with one JSON object. The default chain is Claude Haiku at medium effort, then GPT-6 Luna at medium effort on `codex-2`, then GPT-6 Luna at medium effort on the primary Codex account. The next reviewer is asked only when one gives no verdict (a limit, a missing login or CLI, an error, a timeout or an answer that isn't the JSON). A denial is final, and so is an approval rated high or critical risk, which counts as a denial. If no reviewer gives a verdict, the action is denied.
 
 A denial goes back to the worker with its reason, and the worker carries on another way. A shell command is reviewed every time it runs, because the scripts and manifests it runs may have changed since. Any other action is reviewed once per job, and a repeat with the same arguments (for an edit, the same content) reuses the answer.
 
@@ -152,11 +152,11 @@ The sandbox doesn't protect `.git` or agent settings inside the project. In edit
 
 - Codex auto-review: the OS sandbox holds every command, and a second model judges only what wants out of it, with the conversation in view. Edit jobs here work the same way, except the reviewer doesn't see the conversation.
 - Claude Code auto mode: a classifier judges risky actions as they come, with your messages in view; there is no sandbox by default. Read jobs here work like that, with fixed rules in front.
-- Because the reviewer doesn't see your task, it can't tell that you asked for something consequential. A push or an MCP call that sends or changes things outside your machine is denied unless it looks plainly routine. Use `access: "full"` for jobs that need those.
+- The reviewer uses the original task to judge whether a consequential action is in scope. A push or an MCP call that sends or changes things outside your machine still needs specific authorization.
 
 ### Cost
 
-Reads, ordinary workspace edits, read-only commands and sandboxed commands that pass the fixed rules cost nothing extra. Instruction, settings, CI, hook and editor configuration edits that go to review cost a reviewer call. With the default chain, each reviewed action costs one Claude Haiku call on your primary Claude account. Only when Claude gives no verdict does it also cost an `agy --mode plan` call on the job's own account with the cheapest Gemini model: about 12,000 input tokens (mostly `agy`'s own system prompt), under 100 output tokens and about 10 seconds, more when Google's service is slow. The `agy` reviewer normally runs from a bare folder without your MCP servers and user hooks (an extra account's plugins still load there). If an extra account cannot be linked into that folder, csa warns and runs the reviewer from the worker's folder. The gate denies the reviewer every tool in either folder.
+Reads, ordinary workspace edits, read-only commands and sandboxed commands that pass the fixed rules cost nothing extra. A reviewed action starts with a Haiku call on your primary Claude account. The chain uses the configured Luna fallbacks only when the previous reviewer gives no verdict. An explicitly configured `agy` reviewer runs in a bare folder whose hook denies every tool. If csa cannot prepare that folder, it skips the reviewer.
 
 ### Watching it
 
@@ -164,16 +164,25 @@ Reads, ordinary workspace edits, read-only commands and sandboxed commands that 
 
 ### Settings
 
-The reviewer chain is shared with the OpenCode gate under `[review]`, or set for this gate alone with `[[antigravity.reviewers]]`. Each entry takes `provider` (`claude`, `antigravity` or `codex`), `model`, `account` and `timeout`. Claude Haiku first with Gemini 4 Hydrogen as the fallback, which is also the default:
+The reviewer chain is shared with the OpenCode gate under `[review]`, or set for this gate alone with `[[antigravity.reviewers]]`. Entries take `provider` (`claude`, `antigravity` or `codex`), `model`, `account` and `timeout`. Claude and Codex entries also take `effort`.
 
 ```toml
 [[review.reviewers]]
 provider = "claude"
 model = "haiku"
+effort = "medium"
 
 [[review.reviewers]]
-provider = "antigravity"
-model = "gemini-4-hydrogen-low"
+provider = "codex"
+model = "gpt-6-luna"
+account = "codex-2"
+effort = "medium"
+
+[[review.reviewers]]
+provider = "codex"
+model = "gpt-6-luna"
+account = "primary"
+effort = "medium"
 ```
 
 The older `reviewer` (`"agy"`, `"claude"`, `"codex"` or `"off"`), `reviewer_model` and `reviewer_account` keys under `[antigravity]` still work as a one-entry chain. `sandbox = false` sends every non-read-only command to the reviewers. See [Review gate](configuration.md#review-gate) for the details, including how Codex runs as a reviewer.
@@ -181,7 +190,7 @@ The older `reviewer` (`"agy"`, `"claude"`, `"codex"` or `"off"`), `reviewer_mode
 ### Limits
 
 - `access: "full"` skips the gate and the sandbox.
-- If your primary account's login is a token file in your home folder (`agy` does that when it finds no keyring, as on many Linux servers), its jobs keep running in your real home without the gate, the parent channel or `--sandbox`. Extra accounts always use the gate for read and edit jobs.
+- If your primary account's login is a token file in your home folder (`agy` does that when it finds no keyring, as on many Linux servers), its jobs keep running in your real home without the gate or parent channel. Edit jobs still request `--sandbox` when enabled. Managed read and edit jobs stop before launch if the gate could not be installed.
 - In edit jobs, broad content searches can still show lines from secret files. Read jobs send these searches to review; the reviewer must assess whether their scope excludes secrets.
 - MCP servers that need their own OAuth login are signed in per folder, so they may ask again in a worker folder.
 - `csa launch` on an extra account opens `agy` in a folder that has the gate's hook; outside a job the hook stays out of the way and `agy` asks you as usual.

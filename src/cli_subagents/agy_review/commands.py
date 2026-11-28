@@ -9,8 +9,11 @@ read-only goes to the reviewer; the hard-deny list ends some commands at once.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import re
-from typing import Callable, NamedTuple
+from typing import Callable, Iterable, NamedTuple
+
+from . import paths
 
 # Characters that expand, redirect, chain or start subshells in sh, cmd or PowerShell.
 UNSAFE_CHARS = set("`$%<>;&(){}^!@\r\n")
@@ -107,13 +110,16 @@ GIT_OPTIONS = {
     "ls-tree": ("-r -t -l -z --name-only --name-status --full-name --full-tree", ""),
 }
 
-# Hard denials: (pattern, reason). Matched on the lowercased command with "\" turned into "/".
+# Hard denials: unambiguous credential extraction only. Matched on the lowercased command with "\" -> "/".
 _DENY_PATTERNS: list[tuple[str, str]] = [
     (r"\bcmdkey\b|\bvaultcmd\b|\bsecret-tool\b|get-storedcredential|credential-manager|\bmimikatz\b"
      r"|\bsecurity\s+(find|dump|export)-|\bkeyring\s+get\b|convertfrom-securestring|\bcredwiz\b",
      "it reads the system credential store"),
     (r"\bgh\s+auth\s+(token|status\b.*(-t\b|--show-token))|\bgit\s+credential\b|\bgcloud\s+auth\s+print-",
      "it prints a login token"),
+]
+# Risky patterns sent to the reviewer (never auto-approved, even inside a sandbox).
+_REVIEW_PATTERNS: list[tuple[str, str]] = [
     (r"\bgit\b.*\bpush\b.*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s--mirror\b|\s--delete\b|\s-d\b|\s\+\S)",
      "it force-pushes or deletes remote branches"),
     (r"\b(npm|pnpm|yarn|bun)\s+(publish|unpublish)\b|\byarn\s+npm\s+publish\b|\btwine\s+upload\b"
@@ -121,10 +127,10 @@ _DENY_PATTERNS: list[tuple[str, str]] = [
      r"|\b(docker|podman)\s+push\b|\bgh\s+(release\s+(create|delete|upload)|repo\s+(delete|edit|rename|archive)"
      r"|secret\s+set|pr\s+merge)\b|\b(dotnet\s+)?nuget\s+push\b|\bmvn\b.*\bdeploy\b|\bgradlew?\b.*\bpublish\b"
      r"|\b(vsce|ovsx)\s+publish\b|\bfirebase\s+deploy\b|\bterraform\s+(apply|destroy)\b|\bkubectl\s+(apply|delete|replace)\b",
-     "it publishes or deploys"),
+     "it publishes, deploys or changes remote repositories"),
     (r"\bgit\s+reset\s+--hard\b|\bgit\s+clean\b.*\s-[a-z]*f|\bgit\s+checkout\s+--\s+\.(\s|$)|\bgit\s+restore\s+\.(\s|$)"
      r"|\bgit\s+stash\s+(drop|clear)\b|\bgit\s+(filter-branch|filter-repo)\b|\bgit\s+update-ref\s+-d\b",
-     "it throws away uncommitted or committed work"),
+     "it discards uncommitted or committed work"),
     (r"\bformat(\.com)?\s+[a-z]:|\bdiskpart\b|\bbcdedit\b|\bmkfs\b|\bdd\s+.*of=/dev/|\bshutdown\b|\brestart-computer\b"
      r"|\bstop-computer\b|\bvssadmin\b.*\bdelete\b|\bwbadmin\b.*\bdelete\b|\bcipher\s+/w|\bclear-disk\b|\bformat-volume\b",
      "it can destroy disks or stop the machine"),
@@ -144,6 +150,7 @@ _DENY_PATTERNS: list[tuple[str, str]] = [
      "it runs hidden or downloaded code"),
 ]
 DENY_RES = [(re.compile(pattern), reason) for pattern, reason in _DENY_PATTERNS]
+REVIEW_RES = [(re.compile(pattern), reason) for pattern, reason in _REVIEW_PATTERNS]
 DELETE_COMMANDS = {"rm", "rmdir", "rd", "del", "erase", "remove-item", "ri", "rimraf", "shred", "unlink"}
 # Paths in a command that should make even a sandboxed command go to the reviewer.
 PROTECTED_MARKERS = (
@@ -216,18 +223,24 @@ def unquoted(command: str) -> str:
     return "".join(out)
 
 
-def _match(text: str) -> str | None:
+def _match(text: str, patterns: list[tuple[re.Pattern[str], str]] = DENY_RES) -> str | None:
     text = " " + text.lower().replace("\\", "/") + " "
-    for pattern, reason in DENY_RES:
+    for pattern, reason in patterns:
         if pattern.search(text):
             return reason
     return None
 
 
 def denial(command: str) -> str | None:
-    """A reason this command must never run, or None. Quoted text doesn't count (see `suspicious`)."""
+    """A reason this command must never run (unambiguous credential extraction), or None."""
 
-    return _match(unquoted(command))
+    return _match(unquoted(command), DENY_RES)
+
+
+def review_reason(command: str) -> str | None:
+    """A reason this command must go to the reviewer rather than be auto-approved, or None."""
+
+    return _match(unquoted(command), REVIEW_RES)
 
 
 INTERPRETER_RE = re.compile(
@@ -238,39 +251,179 @@ INTERPRETER_RE = re.compile(
 
 
 def suspicious(command: str) -> str | None:
-    """A deny reason that matches only inside quoted text that an interpreter may run (`bash -c "..."`).
+    """A deny or review reason that matches only inside quoted text that an interpreter may run (`bash -c "..."`).
 
     Quoted text given to other programs (a commit message) is data and doesn't count.
     """
 
-    if denial(command) or not INTERPRETER_RE.search(unquoted(command)):
+    if denial(command) or review_reason(command) or not INTERPRETER_RE.search(unquoted(command)):
         return None
-    return _match(command)
+    return _match(command, DENY_RES) or _match(command, REVIEW_RES)
 
 
 def _flag(word: str) -> bool:
     return word.startswith("-") or (os.name == "nt" and bool(re.fullmatch(r"/[a-zA-Z?]{1,2}", word)))
 
 
-def destructive_delete(command: str, *, cwd: str, inside_workspace: Callable[[str], bool]) -> str | None:
-    """A reason when a delete targets something outside the workspace, or a target that can't be resolved."""
+# PowerShell flags on Remove-Item whose following word is a setting, not a path to delete.
+_DELETE_VALUE_FLAGS = {"-erroraction", "-ea", "-warningaction", "-wa", "-informationaction", "-include", "-exclude", "-filter"}
+_DELETE_PATH_FLAGS = {"-path", "-literalpath"}
+_HOME_TARGET_RE = re.compile(r"^(~|\$home|\$\{home\}|%userprofile%|%home%|\$env:userprofile|\$env:home)([\\/]\*?)?$", re.IGNORECASE)
 
-    segments = tokenize(command) or [command.split()]
-    for words in segments:
+
+def _statements(text: str) -> list[list[str]]:
+    """Split a command at top-level pipes, semicolons, &&, || and newlines into word lists."""
+
+    segments: list[list[str]] = [[]]
+    word: list[str] = []
+    quote = ""
+    started = False
+
+    def end_word() -> None:
+        nonlocal word, started
+        if started:
+            segments[-1].append("".join(word))
+        word, started = [], False
+
+    def end_stmt() -> None:
+        end_word()
+        if segments[-1]:
+            segments.append([])
+
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == quote:
+                quote = ""
+            else:
+                word.append(char)
+            index += 1
+            continue
+        if char in "'\"":
+            quote, started = char, True
+        elif char in "|;\r\n":
+            end_stmt()
+        elif char == "&" and index + 1 < len(text) and text[index + 1] == "&":
+            end_stmt()
+            index += 1
+        elif char.isspace():
+            end_word()
+        else:
+            word.append(char)
+            started = True
+        index += 1
+    end_word()
+    return [seg for seg in segments if seg]
+
+
+def _delete_targets_in(words: list[str]) -> list[str]:
+    """Positional and -Path/-LiteralPath targets of one delete statement."""
+
+    targets: list[str] = []
+    index = 1
+    while index < len(words):
+        word = words[index]
+        index += 1
+        low = word.lower()
+        if low in _DELETE_VALUE_FLAGS:
+            index += 1  # skip its option value
+            continue
+        if low in _DELETE_PATH_FLAGS:
+            if index < len(words):
+                targets.append(words[index])
+                index += 1
+            continue
+        if low.startswith(("-path:", "-literalpath:")):
+            value = word.split(":", 1)[1]
+            if value:
+                targets.append(value)
+            continue
+        if _flag(word):
+            continue
+        targets.append(word)
+    return targets
+
+
+def delete_targets(command: str) -> list[str]:
+    """Every target argument of every delete command in `command`."""
+
+    found: list[str] = []
+    for words in _statements(command):
+        if words and program_name(words[0]) in DELETE_COMMANDS:
+            found.extend(_delete_targets_in(words))
+    return found
+
+
+def _is_home_target(target: str, cwd: str, homes: Iterable[str]) -> bool:
+    cleaned = target.strip().strip("\"'")
+    if _HOME_TARGET_RE.fullmatch(cleaned):
+        return True
+    if any(char in cleaned for char in "$%`") or paths.network_path(cleaned):
+        return False
+    stem = re.split(r"[*?\[]", cleaned, maxsplit=1)[0].strip()
+    if not stem:
+        return False
+    folded_homes = {
+        paths._fold(form).rstrip("/")
+        for h in (*homes, str(Path.home()))
+        if h and not paths.network_path(h)
+        for form in (os.path.normpath(h), paths.resolve(os.path.normpath(h)))
+    }
+    normal = os.path.normpath(os.path.join(cwd, stem))
+    if paths._fold(normal).rstrip("/") in folded_homes:
+        return True
+    if not paths.network_path(normal):
+        resolved = paths.resolve(normal)
+        if paths._fold(resolved).rstrip("/") in folded_homes:
+            return True
+    return False
+
+
+def hard_delete_denial(command: str, *, cwd: str, homes: Iterable[str] = ()) -> str | None:
+    """Hard-deny only deletes at a drive/filesystem root or the home folder itself."""
+
+    for words in _statements(command):
         if not words or program_name(words[0]) not in DELETE_COMMANDS:
             continue
-        targets = [word for word in words[1:] if not _flag(word)]
+        for target in _delete_targets_in(words):
+            if _is_home_target(target, cwd, homes):
+                return "it deletes the home folder"
+            if any(char in target for char in "$%`") or target.startswith("~"):
+                continue
+            stem = re.split(r"[*?\[]", target, maxsplit=1)[0].strip()
+            if stem and re.fullmatch(r"([a-zA-Z]:)?[\\/]*", stem):
+                return "it deletes at a drive or file-system root"
+    return None
+
+
+def delete_review(command: str, *, cwd: str, inside_workspace: Callable[[str], bool]) -> str | None:
+    """Ask the reviewer when a delete targets outside the workspace or an unclear/variable target."""
+
+    for words in _statements(command):
+        if not words or program_name(words[0]) not in DELETE_COMMANDS:
+            continue
+        targets = _delete_targets_in(words)
         if not targets:
             return "it deletes without a clear target"
         for target in targets:
             if any(char in target for char in "$%`") or target.startswith("~"):
-                return "it deletes with a target that isn't resolved yet (a variable or the home folder)"
+                return "it deletes with a target that isn't resolved yet (a variable or under the home folder)"
+            if paths.network_path(target):
+                return "it deletes a network path"
             stem = re.split(r"[*?\[]", target, maxsplit=1)[0].strip()
-            if stem and re.fullmatch(r"([a-zA-Z]:)?[\\/]*", stem):
-                return "it deletes at a drive or file-system root"
             if not inside_workspace(os.path.normpath(os.path.join(cwd, stem or "."))):
                 return "it deletes outside the workspace"
     return None
+
+
+def destructive_delete(command: str, *, cwd: str, inside_workspace: Callable[[str], bool],
+                       homes: Iterable[str] = ()) -> str | None:
+    """Combined delete check (hard denial or outside-workspace review reason)."""
+
+    return hard_delete_denial(command, cwd=cwd, homes=homes) or delete_review(
+        command, cwd=cwd, inside_workspace=inside_workspace
+    )
 
 
 def touches_protected(command: str) -> bool:
@@ -329,7 +482,7 @@ def path_words(command: str, cwd: str | None = None) -> list[str]:
                 for candidate in candidates:
                     if candidate:
                         found.append(candidate)
-                    if cwd and candidate and GLOB_CHARS & set(candidate):
+                    if cwd and candidate and GLOB_CHARS & set(candidate) and not paths.network_path(candidate):
                         found += expand(candidate, cwd)
     return found
 
@@ -422,15 +575,125 @@ def _arguments(
     return result
 
 
-def _git_ok(words: list[str], path_ok: Callable[[str], bool]) -> bool:
+_GIT_UNSAFE_CONFIG_SECTIONS = {"include", "includeif", "alias"}
+_GIT_UNSAFE_CONFIG_KEYS = {
+    "fsmonitor", "sshcommand", "pager", "editor", "sequenceeditor", "askpass",
+    "hookspath", "external", "command", "cmd", "textconv", "cachetextconv",
+    "clean", "smudge", "process", "helper", "driver", "gitproxy", "browser",
+    "templatedir", "alternate",
+}
+_GIT_CONFIG_MAX_BYTES = 128 * 1024
+
+
+def _is_bare_git_dir(folder: str) -> bool:
+    return (
+        os.path.isfile(os.path.join(folder, "HEAD"))
+        and os.path.isfile(os.path.join(folder, "config"))
+        and os.path.isdir(os.path.join(folder, "objects"))
+    )
+
+
+def _find_git_repo(start: str) -> tuple[str | None, list[str], bool]:
+    """Locate the enclosing git worktree root and config files without invoking git.
+
+    Returns (repo_root, config_files, unsafe). Bare repositories and malformed .git
+    pointer files return unsafe=True so fixed rules hand them to the reviewer.
+    """
+
+    if not start or not os.path.isdir(start):
+        return None, [], False
+    current = paths.resolve(start)
+    seen: set[str] = set()
+    while current and current not in seen:
+        seen.add(current)
+        dot_git = os.path.join(current, ".git")
+        if os.path.isdir(dot_git):
+            return current, [os.path.join(dot_git, "config"), os.path.join(dot_git, "config.worktree")], False
+        if os.path.isfile(dot_git):
+            try:
+                raw = Path(dot_git).read_text(encoding="utf-8", errors="replace")[:4096]
+            except OSError:
+                return current, [], True
+            match = re.match(r"^\s*gitdir:\s*(.+?)\s*$", raw, re.IGNORECASE)
+            if not match:
+                return current, [], True
+            target = match.group(1)
+            if paths.network_path(target):
+                return current, [], True
+            gitdir = target if os.path.isabs(target) else os.path.join(current, target)
+            if paths.link_targets_network(gitdir):
+                return current, [], True
+            gitdir = paths.resolve(gitdir)
+            configs = [os.path.join(gitdir, "config"), os.path.join(gitdir, "config.worktree")]
+            common_file = os.path.join(gitdir, "commondir")
+            if os.path.isfile(common_file):
+                try:
+                    common_rel = Path(common_file).read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    return current, [], True
+                if common_rel:
+                    if paths.network_path(common_rel):
+                        return current, [], True
+                    common = common_rel if os.path.isabs(common_rel) else os.path.join(gitdir, common_rel)
+                    if paths.link_targets_network(common):
+                        return current, [], True
+                    configs.append(os.path.join(paths.resolve(common), "config"))
+            return current, configs, False
+        if _is_bare_git_dir(current):
+            return current, [os.path.join(current, "config")], True
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return None, [], False
+
+
+def _git_config_safe(config_files: list[str]) -> bool:
+    """True when repo-local git config files contain no executable helpers or includes."""
+
+    for cfg in dict.fromkeys(config_files):
+        if not os.path.exists(cfg):
+            continue
+        try:
+            if os.path.getsize(cfg) > _GIT_CONFIG_MAX_BYTES:
+                return False
+            text = Path(cfg).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("["):
+                section = re.match(r"^\[\s*([^\s\"\]\.]+)", line)
+                if not section or section.group(1).lower() in _GIT_UNSAFE_CONFIG_SECTIONS:
+                    return False
+                continue
+            key = line.split("=", 1)[0].strip().lower()
+            if key in _GIT_UNSAFE_CONFIG_KEYS or key.endswith(("command", "cmd", "pager", "editor", "helper", "textconv")):
+                return False
+    return True
+
+
+def _git_ok(words: list[str], cwd: str, path_ok: Callable[[str], bool]) -> bool:
     if len(words) == 2 and words[1] in ("--version", "version"):
         return True
+    git_cwd = cwd
+
+    def check_path(value: str) -> bool:
+        if git_cwd == cwd or os.path.isabs(value) or paths.network_path(value):
+            return path_ok(value)
+        return path_ok(os.path.normpath(os.path.join(git_cwd, value)))
+
     index = 1
     while index < len(words) and words[index].startswith("-"):
         option = words[index]
         if option == "-C" and index + 1 < len(words):
-            if not path_ok(words[index + 1]):
+            arg = words[index + 1]
+            if not check_path(arg):
                 return False
+            joined = arg if os.path.isabs(arg) else os.path.join(git_cwd, arg)
+            git_cwd = paths.resolve(joined)
             index += 2
             continue
         if option not in GIT_GLOBAL_OK:
@@ -445,12 +708,20 @@ def _git_ok(words: list[str], path_ok: Callable[[str], bool]) -> bool:
     # branch queries to flags alone; --list patterns can use the reviewer.
     if sub == "branch" and any(not word.startswith("-") for word in rest):
         return False
+    repo_root, config_files, unsafe_repo = _find_git_repo(git_cwd)
+    if unsafe_repo:
+        return False
+    if repo_root is not None:
+        if not path_ok(repo_root):
+            return False
+        if not _git_config_safe(config_files):
+            return False
     # After --, every operand is a literal path, including HEAD~1. Before it,
     # Git's HEAD ancestry and rev:path syntax denote revisions/object paths.
     # Do not mistake HEAD~1 for a Windows DOS short filename.
     if "--" in rest:
         separator = rest.index("--")
-        if not all(path_ok(path) for path in rest[separator + 1 :]):
+        if not all(check_path(path) for path in rest[separator + 1 :]):
             return False
         rest = rest[:separator]
     operands = _arguments(rest, GIT_OPTIONS[sub], numeric=sub == "log")
@@ -462,7 +733,7 @@ def _git_ok(words: list[str], path_ok: Callable[[str], bool]) -> bool:
                 continue
             if ":" in value and not re.match(r"^[a-zA-Z]:[\\/]", value):
                 value = value.split(":", 1)[1]
-        if not path_ok(value):
+        if not check_path(value):
             return False
     return True
 
@@ -487,7 +758,16 @@ def each_part(path_ok: Callable[[str], bool]) -> Callable[[str], bool]:
     return check
 
 
-def read_only(command: str, *, cwd: str, path_ok: Callable[[str], bool]) -> bool:
+def _has_provider(word: str) -> bool:
+    """True when a word (or any comma-separated PowerShell array member) names a PowerShell provider."""
+
+    value = _option_value(word) if word.startswith("-") else word
+    return any(PROVIDER_RE.match(part) for part in value.split(",") if part)
+
+
+def read_only(
+    command: str, *, cwd: str, path_ok: Callable[[str], bool], workspaces: Iterable[str] = ()
+) -> bool:
     """True when the command is plainly read-only and every path it names passes `path_ok`.
 
     `path_ok` gets each path-like word as written (relative paths are relative to `cwd`).
@@ -507,15 +787,15 @@ def read_only(command: str, *, cwd: str, path_ok: Callable[[str], bool]) -> bool
         return False
     for words in segments:
         name = program_name(words[0])
-        if "/" in words[0] or "\\" in words[0] or _shadowed(words[0], cwd):
+        if "/" in words[0] or "\\" in words[0] or _shadowed(words[0], cwd, workspaces):
             return False
-        if any(PROVIDER_RE.match(_option_value(word) if word.startswith("-") else word) for word in words[1:]):
+        if any(_has_provider(word) for word in words[1:]):
             return False  # PowerShell drives such as env:, hklm:, cert: (environment variables, registry, keys)
         rest = words[1:]
         if name not in GLOB_SAFE_PROGRAMS and any(GLOB_CHARS & set(word) for word in rest):
             return False
         if name == "git":
-            if not _git_ok(words, path_ok):
+            if not _git_ok(words, cwd, path_ok):
                 return False
             continue
         if name in VERSION_ONLY:
@@ -529,8 +809,12 @@ def read_only(command: str, *, cwd: str, path_ok: Callable[[str], bool]) -> bool
         name = ALIASES.get(name, name)
         powershell = name in PS_OPTIONS
         spec = PS_OPTIONS[name] if powershell else READ_OPTIONS.get(name, ("", ""))
+        if name == "find" and "--" in rest:
+            return False  # GNU find still parses predicates (-delete, -exec) after --
         operands = _arguments(rest, spec, powershell=powershell, numeric=name in ("head", "tail"))
         if operands is None:
+            return False
+        if name == "find" and any(value.startswith(("-", "!", "(", ")", ",")) for value in operands.positional):
             return False
         if name == "certutil" and (len(rest) not in (2, 3) or rest[0].lower() != "-hashfile"):
             return False
@@ -570,27 +854,68 @@ def content_read_review(command: str, cwd: str) -> str | None:
             return "a recursive content reader can reach unchecked key or secrets files"
     if name == "findstr" and any(word.lower() == "/s" for word in rest):
         return "a recursive content reader can reach unchecked key or secrets files"
-    if name == "rg" and "--files" not in rest:
+    if name == "rg":
         operands = _arguments(rest, READ_OPTIONS["rg"])
+        if operands is not None and "--files" in operands.options:
+            return None
         # Ripgrep recurses by default. Only the simple pattern + explicitly
         # named regular files form has a bounded set of content inputs.
         inputs = [] if operands is None else (
             operands.positional if operands.options & {"-e", "--regexp"} else operands.positional[1:]
         )
-        if not inputs or not all(os.path.isfile(os.path.join(cwd, value)) for value in inputs):
+        if not inputs or any(paths.network_path(value) for value in inputs) or not all(
+            os.path.isfile(os.path.join(cwd, value)) for value in inputs
+        ):
             return "ripgrep can search unchecked files recursively; name individual files"
     return None
 
 
-def _shadowed(word: str, cwd: str) -> bool:
-    """True if a file in the working folder could run instead of the program (cmd.exe looks there first)."""
+def _shadowed(word: str, cwd: str, workspaces: Iterable[str] = ()) -> bool:
+    """True if the command could resolve to a file in `cwd` or any workspace-controlled PATH entry."""
 
     base = word.replace("\\", "/").rsplit("/", 1)[-1]
-    try:
-        names = {entry.lower() for entry in os.listdir(cwd)}
-    except OSError:
-        return False
     stem = base.lower()
     extensions = {item.lower() for item in os.environ.get("PATHEXT", PATHEXT_DEFAULT).split(";") if item}
     extensions.add(".ps1")  # PowerShell finds scripts in the folder too
-    return any(candidate in names for candidate in (stem, *(stem + ext for ext in extensions)))
+    win_candidates = (stem, *(stem + ext for ext in extensions))
+    try:
+        names = {entry.lower() for entry in os.listdir(cwd)}
+    except OSError:
+        names = set()
+    if any(candidate in names for candidate in win_candidates):
+        return True
+    ws_roots = [
+        form for root in (cwd, *workspaces) if root
+        for form in (os.path.normpath(root), paths.resolve(root))
+    ]
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = raw_entry.strip().strip('"')
+        if not entry:
+            continue
+        folder = entry if os.path.isabs(entry) else os.path.join(cwd, entry)
+        if paths.network_path(folder) or paths.link_targets_network(folder):
+            continue
+        try:
+            entries = os.listdir(folder)
+        except OSError:
+            continue
+        if paths.IS_WINDOWS:
+            by_lower = {item.lower(): item for item in entries}
+            matched = next((by_lower[c] for c in win_candidates if c in by_lower), None)
+        else:
+            matched = base if base in entries and os.access(os.path.join(folder, base), os.X_OK) else None
+        if matched is None:
+            continue
+        candidate = os.path.join(folder, matched)
+        if not os.path.isfile(candidate):
+            continue
+        forms = (
+            os.path.normpath(folder),
+            paths.resolve(folder),
+            os.path.normpath(candidate),
+            paths.resolve(candidate),
+        )
+        if any(paths.inside_any(form, ws_roots) for form in forms):
+            return True
+        return False  # first resolved executable on PATH lies outside workspaces
+    return False

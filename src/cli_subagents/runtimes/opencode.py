@@ -356,8 +356,7 @@ class OpenCodeRuntime:
         context: Path | None = None
         reviewers: list[dict[str, Any]] = []
         if spec.access in ("read", "edit"):
-            # The reviewer chain for what the fixed rules can't settle (default: Claude Haiku, then
-            # Gemini 4 Hydrogen through agy on its own account's bare reviewer folder).
+            # The shared reviewer chain handles what the fixed rules cannot settle.
             reviewers = build_chain(config, job, warnings)
             parent = spec.parent or {}
             # The gate and reviewers are on the host, outside every command grant.
@@ -379,7 +378,7 @@ class OpenCodeRuntime:
                                    "policy": grants.to_dict(),
                                    "command_path": next((value for key, value in env.items() if key.upper() == "PATH"), "")}
             context = write_context(job / "review-context.json", {
-                "version": 1, "job": spec.job_id, "access": spec.access, "sandbox": bool(spec.sandbox),
+                "version": 1, "job": spec.job_id, "task": spec.prompt, "access": spec.access, "sandbox": bool(spec.sandbox),
                 **({"sandbox_kind": (spec.sandbox_backend or {}).get("name", "mxc"), "sandbox_network": False, "sandbox_mode": "command",
                     "command_sandbox": command_sandbox, "review_network": "egress"} if spec.sandbox else {}),
                 "workspaces": [spec.cwd, *spec.add_dirs],

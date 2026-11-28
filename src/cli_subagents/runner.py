@@ -6,6 +6,7 @@ job keeps running if the MCP server or the host restarts.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import dataclasses
 import json
 import math
@@ -489,7 +490,8 @@ class Runner:
         except spend.SpendLimitError as exc:
             return AttemptResult(BUDGET, message=str(exc), before_start=True)
         try:
-            result = self._execute_attempt(lease, prompt, session, owner, fallback_prompt, budget)
+            with ExitStack() as resources:
+                result = self._execute_attempt(resources, lease, prompt, session, owner, fallback_prompt, budget)
         except Exception:
             attempt = self.attempts[index] if len(self.attempts) > index else {}
             spend.settle(self.runtime_config, lease.account, self.job_id, index,
@@ -500,6 +502,7 @@ class Runner:
 
     def _execute_attempt(
         self,
+        resources: ExitStack,
         lease: accounts.Lease,
         prompt: str,
         session: str | None = None,
@@ -558,11 +561,20 @@ class Runner:
             spec = dataclasses.replace(spec, sandbox=True, sandbox_backend={"name": box.name, "command": box.command, "probe": box.probe})
             attempt["sandbox"] = box.label
             attempt["sandbox_scope"] = "command"
+        prepare_attempt = getattr(self.runtime, "prepare_attempt", None)
         try:
-            setup = self.runtime.prepare(self.runtime_config, account, spec)
+            if prepare_attempt is None:
+                setup = self.runtime.prepare(self.runtime_config, account, spec)
+            else:
+                setup = resources.enter_context(prepare_attempt(self.runtime_config, account, spec))
         except Exception as exc:  # setup problems must not kill the job silently
+            message = f"shared setup for {account.name} failed: {type(exc).__name__}: {exc}"
+            if prepare_attempt is not None:
+                result = AttemptResult(ERROR, message=message, session_id=session, before_start=True)
+                attempt.update(ended_at=time.time(), outcome=result.outcome, message=message)
+                return result
             setup = {}
-            self.warnings.append(f"shared setup for {account.name} failed: {type(exc).__name__}: {exc}")
+            self.warnings.append(message)
         for key in ("conflicts", "warnings"):
             for message in setup.get(key) or []:
                 if message not in self.warnings:

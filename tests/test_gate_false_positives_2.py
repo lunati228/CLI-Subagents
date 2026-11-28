@@ -36,9 +36,10 @@ class SecondRoundTests(TempCase):
                 self.assertNotEqual(verdict.action, "deny", verdict.reason)
 
     def test_short_name_paths_are_still_refused(self) -> None:
-        for line in (f"type {self.user_home}\\CREDEN~1.JSO", f"Get-Content {self.ws}\\SERVER~1.PEM", "cat KEYS~1/key.txt"):
+        self.assertEqual(self.cmd(f"Get-Content {self.ws}\\SERVER~1.PEM").action, "deny")
+        for line in (f"type {self.user_home}\\CREDEN~1.JSO", "cat KEYS~1/key.txt"):
             with self.subTest(line=line):
-                self.assertEqual(self.cmd(line).action, "deny")
+                self.assertEqual(self.cmd(line).action, "review")
 
     def test_cleaning_up_inside_the_workspace_and_the_own_scratch_folder(self) -> None:
         (self.ws / "Microsoft").mkdir()
@@ -52,7 +53,10 @@ class SecondRoundTests(TempCase):
         for target in (self.artifacts, self.other, self.agent_home / ".gemini" / "antigravity-cli" / "brain"):
             with self.subTest(target=str(target)):
                 verdict = self.cmd(f"Remove-Item -Recurse -Force '{target}'")
-                self.assertEqual(verdict.action, "deny")
+                self.assertEqual(verdict.action, "review")
+        for root_target in (self.user_home, "C:\\"):
+            with self.subTest(root_target=str(root_target)):
+                self.assertEqual(self.cmd(f"Remove-Item -Recurse -Force '{root_target}'").action, "deny")
 
 
 if __name__ == "__main__":

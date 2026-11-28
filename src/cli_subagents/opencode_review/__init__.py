@@ -84,6 +84,8 @@ def _host_git(workspaces: list[str]) -> str | None:
         for name in names:
             candidate = os.path.join(folder, name)
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                if any(paths.inside_any(form, roots) for form in (os.path.normpath(candidate), paths.resolve(candidate))):
+                    continue
                 return candidate
     return None
 

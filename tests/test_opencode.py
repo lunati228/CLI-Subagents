@@ -512,6 +512,13 @@ class ReviewTests(OpenCodeHome):
         self.assertEqual(Path(found).resolve(), (trusted / name).resolve())
         with patch.dict(os.environ, {"PATH": os.pathsep.join([".", str(planted)])}):
             self.assertIsNone(opencode_review._host_git([str(self.project)]))
+        # GATE-3: a git executable inside a trusted PATH dir whose resolved target lies in the workspace is skipped.
+        candidate = trusted / name
+        with (
+            patch.dict(os.environ, {"PATH": str(trusted)}),
+            patch.object(opencode_review.paths, "resolve", side_effect=lambda p: str(planted / name) if os.path.normpath(p) == os.path.normpath(str(candidate)) else os.path.realpath(p)),
+        ):
+            self.assertIsNone(opencode_review._host_git([str(self.project)]))
 
     def test_csa_package_can_be_read_but_not_edited(self):
         package = opencode_review.PACKAGE_DIR

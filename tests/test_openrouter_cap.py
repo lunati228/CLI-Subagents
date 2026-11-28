@@ -139,3 +139,30 @@ class OpenRouterCapTests(SpendHome):
         with self.fake(7.25):
             line = usage_view.room_line(self.config, ["claude"])
         self.assertIn("OpenRouter key $7.25 / $20.00 this week, soft cap", line)
+
+    def test_non_openrouter_origin_never_exposes_credential(self):
+        for bad_url in (
+            "https://gateway.example/providers/openrouter.ai",
+            "https://evil-openrouter.ai/api",
+            "http://openrouter.ai/api",
+            "https://openrouter.ai:8443/api",
+            "https://user:pass@openrouter.ai/api",
+        ):
+            with self.subTest(url=bad_url):
+                (self.account.home / "settings.json").write_text(
+                    json.dumps({"env": {"ANTHROPIC_BASE_URL": bad_url, "ANTHROPIC_AUTH_TOKEN": "company-secret"}}),
+                    encoding="utf-8",
+                )
+                self.assertIsNone(openrouter.api_key(self.account))
+        # Valid https://openrouter.ai origin is accepted.
+        (self.account.home / "settings.json").write_text(
+            json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://openrouter.ai/api", "ANTHROPIC_AUTH_TOKEN": "sk-or-ok"}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(openrouter.api_key(self.account), "sk-or-ok")
+        # Redirect handler must strip Authorization / reject cross-origin redirects.
+        import urllib.request
+        handler = openrouter._SameOriginRedirectHandler()
+        req = urllib.request.Request(openrouter.KEY_URL, headers={"Authorization": "Bearer sk-or-ok"})
+        with self.assertRaises(urllib.request.HTTPError):
+            handler.redirect_request(req, None, 302, "Found", {}, "https://attacker.example/steal")

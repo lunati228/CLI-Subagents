@@ -415,6 +415,49 @@ def _key_path(text: str) -> tuple[str, ...] | None:
     return tuple(keys) if keys else None
 
 
+def _scan_multiline_state(line: str, in_string: str | None) -> str | None:
+    """Update open multiline-string state across one TOML line, ignoring comments and single-line strings."""
+
+    i = 0
+    n = len(line)
+    while i < n:
+        if in_string is not None:
+            if in_string == '"""' and line[i] == "\\":
+                i += 2
+                continue
+            if line.startswith(in_string, i):
+                in_string = None
+                i += 3
+                continue
+            i += 1
+            continue
+        ch = line[i]
+        if ch == "#":
+            break
+        if line.startswith('"""', i):
+            in_string = '"""'
+            i += 3
+            continue
+        if line.startswith("'''", i):
+            in_string = "'''"
+            i += 3
+            continue
+        if ch == '"':
+            i += 1
+            while i < n and line[i] != '"':
+                i += 2 if line[i] == "\\" else 1
+            i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n and line[i] != "'":
+                i += 1
+            i += 1
+            continue
+        i += 1
+    return in_string
+
+
 def _toml_blocks(text: str) -> list[tuple[tuple[str, ...] | None, bool, str]]:
     """Cut a TOML document into (table name, is array table, text) blocks; the root block has no name."""
 
@@ -430,15 +473,91 @@ def _toml_blocks(text: str) -> list[tuple[tuple[str, ...] | None, bool, str]]:
             blocks.append((name, array, "".join(lines)))
             name, array, lines = path, bool(match.group(1)), []
         lines.append(line)
-        for delimiter in ('"""', "'''"):
-            if in_string in (None, delimiter) and line.count(delimiter) % 2:
-                in_string = None if in_string else delimiter
+        in_string = _scan_multiline_state(line, in_string)
     blocks.append((name, array, "".join(lines)))
     return blocks
 
 
 def _account_owned(name: tuple[str, ...] | None) -> bool:
     return name is not None and any(name[: len(prefix)] == prefix for prefix in ACCOUNT_TABLES)
+
+
+def _owned_entries(data: dict[str, Any]) -> list[tuple[tuple[str, ...], Any]]:
+    """Extract account-owned entries from parsed TOML under ACCOUNT_TABLES."""
+
+    entries: list[tuple[tuple[str, ...], Any]] = []
+    for prefix in ACCOUNT_TABLES:
+        node: Any = data
+        for part in prefix:
+            if not isinstance(node, dict) or part not in node:
+                node = None
+                break
+            node = node[part]
+        if isinstance(node, dict):
+            for key, value in node.items():
+                entries.append(((*prefix, key), value))
+        elif node is not None:
+            entries.append((prefix, node))
+    return entries
+
+
+def _get_path(data: dict[str, Any], path: tuple[str, ...]) -> tuple[bool, Any]:
+    node: Any = data
+    for part in path:
+        if not isinstance(node, dict) or part not in node:
+            return False, None
+        node = node[part]
+    return True, node
+
+
+def _set_path(data: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
+    node = data
+    for part in path[:-1]:
+        child = node.get(part)
+        if not isinstance(child, dict):
+            child = {}
+            node[part] = child
+        node = child
+    node[path[-1]] = value
+
+
+def _toml_key(key: str) -> str:
+    return key if BARE_KEY_RE.fullmatch(key) else json.dumps(key, ensure_ascii=False)
+
+
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{_toml_key(str(k))} = {_toml_value(v)}" for k, v in value.items()) + "}"
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _dump_toml(data: dict[str, Any]) -> str:
+    lines: list[str] = []
+
+    def emit(prefix: tuple[str, ...], table: dict[str, Any]) -> None:
+        scalars = [(k, v) for k, v in table.items() if not isinstance(v, dict)]
+        subtables = [(k, v) for k, v in table.items() if isinstance(v, dict)]
+        if prefix and (scalars or not subtables):
+            if lines:
+                lines.append("")
+            lines.append("[" + ".".join(_toml_key(part) for part in prefix) + "]")
+        for key, value in scalars:
+            lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
+        for key, sub in subtables:
+            emit((*prefix, str(key)), sub)
+
+    emit((), data)
+    return "\n".join(lines) + ("\n" if lines else "")
 
 
 def merge_config(primary: str, account: str) -> str:
@@ -448,8 +567,17 @@ def merge_config(primary: str, account: str) -> str:
     of those kinds stays only where the account has no table of the same name.
     """
 
+    try:
+        primary_data = tomllib.loads(primary)
+        account_data = tomllib.loads(account)
+    except tomllib.TOMLDecodeError:
+        primary_data, account_data = None, None
+
+    owned = _owned_entries(account_data) if account_data is not None else []
     kept = [(name, array, text) for name, array, text in _toml_blocks(account) if _account_owned(name)]
-    if not kept:
+    if account_data is not None and not owned:
+        return primary
+    if not kept and not owned:
         return primary
     own = {name for name, _array, _text in kept}
     parts = [text for name, _array, text in _toml_blocks(primary) if not (_account_owned(name) and name in own)]
@@ -458,6 +586,32 @@ def merge_config(primary: str, account: str) -> str:
         merged += "\n"
     for _name, _array, text in kept:
         merged += text if text.endswith("\n") else text + "\n"
+
+    if primary_data is not None and owned:
+        try:
+            merged_data = tomllib.loads(merged)
+        except tomllib.TOMLDecodeError:
+            # If the text merge conflicted only on non-project keys, keep the
+            # caller's error path unless a project trust setting is at stake.
+            has_project_owned = any(path[:1] == ("projects",) for path, _ in owned)
+            if not has_project_owned:
+                return merged
+            merged_data = None
+        if merged_data is None or not all(_get_path(merged_data, path) == (True, val) for path, val in owned):
+            def _clone(obj: Any) -> Any:
+                if isinstance(obj, dict):
+                    return {k: _clone(v) for k, v in obj.items()}
+                if isinstance(obj, list):
+                    return [_clone(v) for v in obj]
+                return obj
+
+            rebuilt = _clone(primary_data)
+            for path, value in owned:
+                _set_path(rebuilt, path, _clone(value))
+            merged = _dump_toml(rebuilt)
+            verified = tomllib.loads(merged)
+            if not all(_get_path(verified, path) == (True, val) for path, val in owned):
+                raise ValueError("merged Codex config could not preserve account-owned settings")
     return merged
 
 
@@ -661,8 +815,8 @@ class CodexRuntime:
         current = destination.read_text(encoding="utf-8") if destination.is_file() else None
         content = primary_text
         if current is not None:
-            content = merge_config(primary_text, current)
             try:
+                content = merge_config(primary_text, current)
                 tomllib.loads(content)
             except tomllib.TOMLDecodeError as exc:
                 content = primary_text
@@ -670,6 +824,11 @@ class CodexRuntime:
                     f"config.toml: could not keep the account's own trust and notice settings ({exc}); "
                     "used the primary config as is"
                 )
+            except ValueError as exc:
+                report["conflicts"].append(
+                    f"config.toml: {exc}; left the account config untouched"
+                )
+                return
         if current == content:
             return
         marker = home / ".cli-subagents-config"

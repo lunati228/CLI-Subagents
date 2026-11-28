@@ -450,6 +450,22 @@ class CodexConfigMergeTests(TempHome):
     def test_merge_without_account_tables_is_the_primary(self):
         self.assertEqual(merge_config(self.PRIMARY, 'model = "x"\n[mcp_servers.y]\ncommand = "z"\n'), self.PRIMARY)
 
+    def test_dotted_keys_and_triple_quotes_in_comments_preserve_untrusted_projects(self):
+        primary = self.PRIMARY + '\n[projects."/work/demo"]\ntrust_level = "trusted"\n'
+        # Dotted key in account config must override primary's trusted entry.
+        dotted = 'projects."/work/demo".trust_level = "untrusted"\n'
+        merged = tomllib.loads(merge_config(primary, dotted))
+        self.assertEqual(merged["projects"]["/work/demo"]["trust_level"], "untrusted")
+        self.assertEqual(merged["model"], "gpt-new")
+        # Triple quotes inside a comment must not hide the following [projects.*] header.
+        commented = '# example """ triple quote in comment\n[projects."/work/demo"]\ntrust_level = "untrusted"\n'
+        merged2 = tomllib.loads(merge_config(primary, commented))
+        self.assertEqual(merged2["projects"]["/work/demo"]["trust_level"], "untrusted")
+        # Dotted key in primary must also yield to account's untrusted project.
+        primary_dotted = self.PRIMARY + '\nprojects."/work/demo".trust_level = "trusted"\n'
+        merged3 = tomllib.loads(merge_config(primary_dotted, '[projects."/work/demo"]\ntrust_level = "untrusted"\n'))
+        self.assertEqual(merged3["projects"]["/work/demo"]["trust_level"], "untrusted")
+
 
 class SettingsTests(unittest.TestCase):
     """Item 7."""

@@ -159,6 +159,15 @@ class BrokerTokenLease:
             _TOKEN_CONDITION.notify()
 
 
+def is_network_or_device_path(value: str) -> bool:
+    """True for Windows UNC or NT/Win32 device paths (lexical check before resolve)."""
+
+    if os.name != "nt":
+        return False
+    text = str(value).strip().strip("\"'").replace("/", "\\")
+    return text.startswith(("\\\\", "\\??\\"))
+
+
 def is_inside(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())

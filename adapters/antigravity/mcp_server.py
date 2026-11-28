@@ -18,6 +18,7 @@ import uuid
 from mcp.server.fastmcp import FastMCP
 
 from agy_adapter import run_agy_print
+from broker_security import is_network_or_device_path
 from capabilities import detect_capabilities
 from model_catalog import load_model_catalog
 from review_gate import paths_overlap, runtime_protected_roots
@@ -100,6 +101,8 @@ def _runs_root(workspace_root: Path) -> Path:
 def _resolve_path(value: str | None, default: Path) -> Path:
     if not value:
         return default.resolve()
+    if is_network_or_device_path(value):
+        raise ValueError("network and device paths are not allowed")
     path = Path(value).expanduser()
     if not path.is_absolute():
         path = default / path

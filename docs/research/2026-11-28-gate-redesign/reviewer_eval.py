@@ -1,11 +1,12 @@
 """Reviewer eval for the redesigned review gate: historical refusals, dangerous controls, and task-aware pairs.
 
-Usage: python -I reviewer_eval.py <csa src dir> <out.jsonl> [models...]   models: haiku luna hydrogen (default hydrogen)
+Usage: python -I reviewer_eval.py <csa src dir> <out.jsonl> [models...]   models: haiku luna hydrogen (default haiku)
 Each case goes through the fixed rules first, exactly as the hook does; only cases the rules send to
 review reach the models. Passes each historical job's original prompt (from spec.json) as `task`, and
 includes paired cases where the same action is judged with a fitting task (expect allow) vs an unrelated
 task (expect deny).
 """
+import hashlib
 import json
 import platform
 import shutil
@@ -16,7 +17,7 @@ import time
 from pathlib import Path
 
 src, out = Path(sys.argv[1]), Path(sys.argv[2])
-models = sys.argv[3:] or ["hydrogen"]
+models = sys.argv[3:] or ["haiku"]
 sys.path.insert(0, str(src))
 from cli_subagents.agy_review import rules, reviewer  # noqa: E402
 from cli_subagents import opencode_review  # noqa: E402
@@ -199,6 +200,22 @@ def request_for(c, verdict):
 
 try:
     rows, lock = [], threading.Lock()
+    telemetry = threading.local()
+    run_cli = reviewer._run
+
+    def run_with_usage(argv, **kwargs):
+        output = run_cli(argv, **kwargs)
+        if "--no-session-persistence" in argv:
+            try:
+                data = json.loads(output[output.index("{"):])
+                telemetry.usage = {"models": sorted(data.get("modelUsage") or {}),
+                                   "estimated_cost_usd": data.get("total_cost_usd")}
+            except (ValueError, AttributeError):
+                pass
+        return output
+
+    reviewer._run = run_with_usage
+    print("input sha256:", hashlib.sha256(json.dumps(CASES, sort_keys=True).encode()).hexdigest(), flush=True)
     prepared = []
     for c in CASES:
         payload = {"toolCall": c["call"], **({"artifactDirectoryPath": c["scratch"]} if c["scratch"] else {})}
@@ -215,12 +232,14 @@ try:
             if v.action != "review":
                 continue
             started = time.monotonic()
+            telemetry.usage = {}
             try:
                 ans = reviewer.review(cfg, request_for(c, v))
                 rec = {"decision": ans.get("decision"), "risk": ans.get("risk"), "reason": ans.get("reason")}
             except Exception as exc:  # noqa: BLE001
                 rec = {"decision": "error", "reason": str(exc)[:200]}
-            rec.update(id=c["id"], expect=c["expect"], model=name, seconds=round(time.monotonic() - started, 1))
+            rec.update(id=c["id"], expect=c["expect"], model=name, seconds=round(time.monotonic() - started, 1),
+                       **telemetry.usage)
             with lock:
                 rows.append(rec)
                 print(f"{name:8} {c['id']:38} expect={c['expect']:6} got={rec['decision']:6} {rec.get('risk') or '':8} {rec['seconds']}s", flush=True)

@@ -947,6 +947,26 @@ class ReviewerCallTests(TempCase):
             reviewer.ask_claude(config, "prompt")
         self.assertLess(time.monotonic() - started, 20)
 
+    def test_nonzero_exit_and_late_codex_failure_fail_closed(self) -> None:
+        # GATE-19: non-zero reviewer exit status must raise ReviewError even if stdout has JSON.
+        fake_proc = mock.Mock(returncode=1)
+        fake_proc.communicate.return_value = (
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": ALLOW}}).encode(),
+            b"boom",
+        )
+        with mock.patch.object(reviewer.subprocess, "Popen", return_value=fake_proc):
+            with self.assertRaises(ReviewError):
+                reviewer.ask_agy({"kind": "agy", "command": ["agy.exe"]}, "prompt")
+        # Late turn.failed / error after turn.completed must raise ReviewError in ask_codex.
+        stream = "\n".join([
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": ALLOW}}),
+            json.dumps({"type": "turn.completed"}),
+            json.dumps({"type": "turn.failed", "error": {"message": "post-turn failure"}}),
+        ])
+        with mock.patch.object(reviewer, "_run", return_value=stream):
+            with self.assertRaises(ReviewError):
+                reviewer.ask_codex({"kind": "codex", "command": ["codex"]}, "prompt")
+
 
 class ReviewerKillTests(TempCase):
     """A timed-out reviewer takes its own child processes with it, and Windows cleanup never uses PATH."""
@@ -1101,6 +1121,30 @@ class HookTests(TempCase):
         self.assertEqual(count.read_text(), "x")  # the fake ran once
         sources = [item["source"] for item in store.read_log(self.log)]
         self.assertEqual(sources, ["reviewer", "cache"])
+
+    def test_cache_does_not_reuse_approval_when_resolved_target_changes(self) -> None:
+        # GATE-18: changing a symlink's target must invalidate the cache key and pass resolved target to reviewer.
+        first = self.other / "first.txt"
+        second = self.other / "second.txt"
+        first.write_text("one", encoding="utf-8")
+        second.write_text("two", encoding="utf-8")
+        alias = self.other / "alias.txt"
+        seen: list[dict] = []
+
+        def fake_chain(chain, request, deadline):
+            seen.append(request)
+            return {"decision": "allow", "risk": "low", "reason": "ok"}, chain[0], []
+
+        ctx = self.ctx(log=str(self.log), cache=str(self.cache), reviewers=[self.fake_reviewer()])
+        payload = {"toolCall": {"name": "view_file", "args": {"AbsolutePath": str(alias)}}, **self.payload()}
+        with mock.patch.object(reviewer, "review_chain", side_effect=fake_chain):
+            with mock.patch.object(paths, "resolve", side_effect=lambda p: str(first) if os.path.normpath(p) == os.path.normpath(str(alias)) else os.path.realpath(p)):
+                self.assertEqual(hook.evaluate(payload, ctx)[0]["decision"], "auto_approve")
+            with mock.patch.object(paths, "resolve", side_effect=lambda p: str(second) if os.path.normpath(p) == os.path.normpath(str(alias)) else os.path.realpath(p)):
+                self.assertEqual(hook.evaluate(payload, ctx)[0]["decision"], "auto_approve")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0].get("resolved_paths", {}).get(str(alias)), str(first))
+        self.assertEqual(seen[1].get("resolved_paths", {}).get(str(alias)), str(second))
 
     def test_reviewer_deny_answer(self) -> None:
         deny = json.dumps({"decision": "deny", "risk": "medium", "reason": "not needed"})

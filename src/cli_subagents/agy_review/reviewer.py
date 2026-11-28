@@ -118,6 +118,8 @@ def build_prompt(request: dict[str, Any], policy: str | None = None) -> str:
         **({"readable git configuration (may contain tokens)": request["readable_git_configs"]}
            if "readable_git_configs" in request else {}),
         "why the fixed rules sent this to you": request.get("why"),
+        **({"resolved link targets (actual paths on disk)": request["resolved_paths"]}
+           if request.get("resolved_paths") else {}),
         "the action was shortened for length (its hidden part is not shown)": shortened,
     }
     parts = [
@@ -212,12 +214,17 @@ def _run(argv: list[str], *, env: dict[str, str], cwd: str, stdin: str, timeout:
     except OSError as exc:
         raise ReviewError(f"could not start the reviewer: {type(exc).__name__}") from exc
     try:
-        out, _err = process.communicate(stdin.encode("utf-8"), timeout=timeout)
+        out, err = process.communicate(stdin.encode("utf-8"), timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         _kill(process)
         process.communicate()
         raise ReviewError(f"the reviewer gave no answer within {int(timeout)} seconds") from exc
-    return out.decode("utf-8", errors="replace")
+    text = out.decode("utf-8", errors="replace")
+    if process.returncode not in (0, None):
+        detail = (err.decode("utf-8", errors="replace").strip() or text.strip())[:200]
+        suffix = f": {detail}" if detail else ""
+        raise ReviewError(f"the reviewer exited with code {process.returncode}{suffix}")
+    return text
 
 
 def reviewer_env(config: dict[str, Any], base: dict[str, str] | None = None) -> dict[str, str]:
@@ -344,7 +351,7 @@ def ask_codex(config: dict[str, Any], prompt: str) -> str:
         elif kind in ("turn.failed", "error"):
             error = event.get("error") if isinstance(event.get("error"), dict) else event
             failure = str(error.get("message") or kind)
-    if failure and not completed:
+    if failure:
         raise ReviewError(f"the Codex reviewer failed: {failure[:200]}")
     if not completed or not text.strip():
         raise ReviewError("the Codex reviewer ended without an answer")

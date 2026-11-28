@@ -109,6 +109,39 @@ def _peek_delete_targets(args: dict[str, Any], payload: dict[str, Any], context:
     return info
 
 
+def _resolved_targets(
+    args: dict[str, Any], payload: dict[str, Any], context: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Resolve path arguments for cache identity and reviewer visibility without opening network paths.
+
+    Returns (cache_identity_map, differing_resolved_paths_for_reviewer).
+    """
+
+    values = rules.path_args(args)
+    if not values:
+        return {}, {}
+    scope = rules.Scope(context, payload)
+    identities: dict[str, Any] = {}
+    differing: dict[str, str] = {}
+    for value in values:
+        normal = paths.normalize(value, scope.base, scope.homes[0] if scope.homes else None)
+        resolved, reason = scope.check(value)
+        if reason:
+            identities[value] = {"resolved": resolved}
+            continue
+        file_id: list[int] | None = None
+        if not paths.network_path(resolved) and not paths.link_targets_network(resolved):
+            try:
+                st = os.stat(resolved)
+                file_id = [st.st_dev, st.st_ino]
+            except OSError:
+                file_id = None
+        identities[value] = {"resolved": resolved, "id": file_id}
+        if paths._fold(resolved) != paths._fold(normal):
+            differing[value] = resolved
+    return identities, differing
+
+
 def evaluate(
     payload: dict[str, Any], context: dict[str, Any], decide: Callable[..., rules.Verdict] | None = None
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -144,7 +177,8 @@ def evaluate(
     # must never grant egress to different code, including legacy cache entries
     # and jobs with the OS sandbox turned off. Re-review commands everywhere.
     cache_path = Path(context["cache"]) if context.get("cache") and name not in rules.COMMAND_TOOLS else None
-    key = store.action_key(name, args)
+    target_ids, resolved_paths = _resolved_targets(args, payload, context) if name not in rules.COMMAND_TOOLS else ({}, {})
+    key = store.action_key(name, args, extra=target_ids or None)
     cached = store.cache_get(cache_path, key) if cache_path else None
     if cached:
         record.update(decision=cached["decision"], source="cache", reason=cached.get("reason", ""), risk=cached.get("risk"),
@@ -156,6 +190,8 @@ def evaluate(
             "workspaces": context.get("workspaces"), "sandboxed": bool(context.get("sandbox")) and not rules._bypass(args)
             if name in rules.COMMAND_TOOLS else None, "why": verdict.why,
         }
+        if resolved_paths:
+            request["resolved_paths"] = resolved_paths
         if context.get("task"):
             request["task"] = str(context["task"])
         history = _recent_calls(context.get("log"))

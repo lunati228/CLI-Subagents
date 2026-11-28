@@ -24,6 +24,7 @@ from reviewer_client import review_action
 MAX_HOOK_INPUT_BYTES = 256 * 1024
 MAX_REASON_CHARS = 500
 MAX_CONFIG_B64_CHARS = 16_384
+ADAPTER_ROOT = Path(__file__).resolve().parent
 
 READ_ONLY_TOOLS = {
     "find_by_name",
@@ -83,6 +84,27 @@ def _is_inside(path: Path, root: Path) -> bool:
         return True
     except (OSError, ValueError):
         return False
+
+
+def paths_overlap(left: Path, right: Path) -> bool:
+    return _is_inside(left, right) or _is_inside(right, left)
+
+
+def runtime_protected_roots() -> tuple[Path, ...]:
+    candidates = [
+        ADAPTER_ROOT,
+        Path(sys.executable).resolve().parent,
+        Path(sys.prefix).resolve(),
+        Path(sys.base_prefix).resolve(),
+    ]
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate).casefold()
+        if key not in seen:
+            seen.add(key)
+            roots.append(candidate)
+    return tuple(roots)
 
 
 def action_digest(tool_call: dict[str, Any]) -> str:
@@ -161,6 +183,8 @@ def deterministic_decision(
             denial = _path_denial_reason(path)
             if denial:
                 return "deny", denial
+            if any(_is_inside(path, root) for root in runtime_protected_roots()):
+                return "deny", "Action targets the active review gate or Python runtime."
             if not _is_inside(path, project_root):
                 return "deny", "Write target is outside the active project workspace."
         return "allow", "Ordinary file edit is confined to the active project workspace."

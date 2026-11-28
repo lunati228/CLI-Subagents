@@ -124,6 +124,8 @@ class JobSpec:
     max_budget_usd: float | None = None  # internal: granted per-attempt reservation, never caller-controlled
     sandbox: bool = False  # internal: shell commands use csa's sandbox (set by the runner)
     sandbox_backend: dict[str, Any] | None = None
+    resume_activity_at: float | None = None  # last recorded turn in the conversation being resumed
+    resume_from_model: str | None = None  # explicit Antigravity model switch; empty if the old model is unknown
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

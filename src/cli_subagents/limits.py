@@ -358,8 +358,8 @@ def admit(
     """Raise LimitError if the job can't start now; else say which account is expected to take it.
 
     A `continuation` (the job id it resumes) is never refused by a job cap: it waits in the
-    runner for a free slot, like `when_full = "queue"`. Cooldowns, the usage ceiling, budgets
-    and model or spend rules still refuse it.
+    runner for a free slot, like `when_full = "queue"`. Unpinned Antigravity continuations also
+    delegate cooldown waits to the runner. The usage ceiling, budgets, model and spend rules still apply.
     """
 
     from cli_subagents import usage_view
@@ -467,6 +467,8 @@ def admit(
             f"(usage_ceiling {round(runtime.usage_ceiling * 100)}%). {_tail(found, 'try again after the window resets')}"
         )
     if current.cooldown_end:
+        if continuation and runtime_name == "antigravity" and not account:
+            return admission  # the runner checks the conversation's cache before waiting for its owner
         until = time.strftime("%H:%M", time.localtime(current.cooldown_end))
         raise _refusal(config, f"{where} is at its usage limit until {until}. {_tail(found, f'try again after {until}')}",
                        overridable=False)

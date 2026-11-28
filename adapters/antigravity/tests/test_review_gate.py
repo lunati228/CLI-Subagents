@@ -2,9 +2,11 @@ from pathlib import Path
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from review_gate import (
     _is_exact_request_write,
+    _load_broker_request,
     action_digest,
     deterministic_decision,
     parse_hook_input,
@@ -148,6 +150,62 @@ class ReviewGateTests(unittest.TestCase):
             self.payload("write_file", {"path": str(target)}), py_root
         )
         self.assertEqual(result[0], "deny")
+
+    def test_broker_request_rejects_bypass_sandbox_and_passes_timeout(self):
+        # AGY-3: outer run_command BypassSandbox / unknown flags must be rejected and real timeout passed.
+        broker = self.root / "reviewed_exec.cmd"
+        broker.write_text("@echo off\n", encoding="utf-8")
+        req_dir = self.root / "requests"
+        req_dir.mkdir()
+        aid = "a" * 32
+        (req_dir / f"{aid}.json").write_text(
+            json.dumps({"cwd": str(self.root), "command": "echo hi", "timeout_seconds": 120}),
+            encoding="utf-8",
+        )
+        cfg = {"broker_path": str(broker), "approval_id": aid, "request_dir": str(req_dir)}
+        bypass_call = {
+            "name": "run_command",
+            "args": {"CommandLine": f"{broker} {aid}", "BypassSandbox": True},
+        }
+        with self.assertRaises(ValueError):
+            _load_broker_request(bypass_call, cfg, self.root)
+        ok_call = {"name": "run_command", "args": {"CommandLine": f"{broker} {aid}"}}
+        _raw, _parsed, synthetic = _load_broker_request(ok_call, cfg, self.root)
+        self.assertEqual(synthetic["args"].get("TimeoutSeconds"), 120)
+
+    def test_broad_content_reads_require_review(self):
+        # AGY-5: recursive/glob content searches must not auto-approve.
+        self.assertIsNone(
+            deterministic_decision(
+                self.payload("grep_search", {"SearchPath": str(self.root)}), self.root
+            )
+        )
+        self.assertIsNone(
+            deterministic_decision(
+                self.payload("search_files", {"path": str(self.root)}), self.root
+            )
+        )
+        self.assertIsNone(
+            deterministic_decision(
+                self.payload("read_many_files", {"paths": [str(self.root / "*.txt")]}), self.root
+            )
+        )
+
+    def test_denies_extended_secret_and_host_config_paths(self):
+        # AGY-6: align secret/host-config deny classes with core gate.
+        for rel in (".npmrc", ".pypirc", "credentials.json", "id_rsa", ".claude/settings.json", ".mcp.json", "opencode.json"):
+            with self.subTest(rel=rel):
+                target = str(self.root / rel)
+                result = deterministic_decision(self.payload("write_file", {"path": target}), self.root)
+                self.assertEqual(result[0], "deny")
+
+    def test_denies_windows_network_and_device_paths_before_resolve(self):
+        # AGY-7: reject UNC/device paths lexically before calling Path.resolve().
+        for unc in (r"\\attacker\share\file.txt", r"\\?\UNC\attacker\share\file.txt", r"\??\UNC\attacker\share"):
+            with self.subTest(unc=unc):
+                with patch.object(Path, "resolve", side_effect=AssertionError("must not resolve UNC/device path")):
+                    result = deterministic_decision(self.payload("read_file", {"path": unc}), self.root)
+                self.assertEqual(result[0], "deny")
 
 
 if __name__ == "__main__":

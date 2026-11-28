@@ -109,6 +109,9 @@ class PolicyTests(unittest.TestCase):
         main = self.root / "main" / ".git"
         gitdir = main / "worktrees" / "wt"
         gitdir.mkdir(parents=True)
+        (main / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (gitdir / "HEAD").write_text("ref: refs/heads/wt\n", encoding="utf-8")
+        (gitdir / "gitdir").write_text(f"{self.project / '.git'}\n", encoding="utf-8")
         (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
         (self.project / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
         data = self.request()
@@ -116,6 +119,34 @@ class PolicyTests(unittest.TestCase):
         self.assertIn(str(self.project / ".git"), readonly)
         self.assertIn(str(gitdir.resolve()), readonly)
         self.assertIn(str(main.resolve()), readonly)
+
+    def test_unverified_or_network_worktree_git_targets_are_never_granted(self):
+        unrelated = self.root / "unrelated-host-data"
+        unrelated.mkdir()
+        (self.project / ".git").write_text(f"gitdir: {unrelated}\n", encoding="utf-8")
+        data = self.request()
+        self.assertNotIn(str(unrelated.resolve()), data["filesystem"]["readonlyPaths"])
+        # Valid worktree back-pointer with a forged commondir pointing outside the repo.
+        main = self.root / "main" / ".git"
+        gitdir = main / "worktrees" / "wt"
+        gitdir.mkdir(parents=True)
+        (gitdir / "gitdir").write_text(f"{self.project / '.git'}\n", encoding="utf-8")
+        (gitdir / "commondir").write_text(f"{unrelated}\n", encoding="utf-8")
+        (self.project / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+        data = self.request()
+        self.assertIn(str(gitdir.resolve()), data["filesystem"]["readonlyPaths"])
+        self.assertNotIn(str(unrelated.resolve()), data["filesystem"]["readonlyPaths"])
+        # Network path in .git must never be resolved on the host.
+        (self.project / ".git").write_text("gitdir: //csa-fixture-host/share/repo\n", encoding="utf-8")
+        real_orig = policy._real
+
+        def guarded_real(value):
+            if "csa-fixture-host" in str(value):
+                raise AssertionError(f"resolved network gitdir: {value}")
+            return real_orig(value)
+
+        with patch.object(policy, "_real", side_effect=guarded_real):
+            self.assertEqual(policy.git_dirs_of_worktree(self.project / ".git", workspace=str(self.project)), [])
 
     def test_enclosing_repository_git_dir(self):
         (self.root / ".git").mkdir()

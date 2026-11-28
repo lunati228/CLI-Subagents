@@ -137,30 +137,106 @@ def protections(workspace: str) -> tuple[list[str], list[str]]:
             denied.append(str(target))
     git = Path(workspace) / ".git"
     if git.is_file():
-        readonly += git_dirs_of_worktree(git)
+        readonly += git_dirs_of_worktree(git, workspace=workspace)
     return readonly, denied
 
 
-def git_dirs_of_worktree(marker: Path) -> list[str]:
-    """For a `.git` file (worktree or submodule): its git dir and the shared common dir, read-only."""
+def _safe_git_dir_candidate(raw: str, base: Path) -> str | None:
+    """Resolve a local git metadata target, refusing network paths, drive roots and private roots."""
+
+    from cli_subagents.agy_review.paths import network_path
+
+    if not raw or "\0" in raw or network_path(raw):
+        return None
+    candidate = Path(raw) if Path(raw).is_absolute() else base / raw
+    if network_path(str(candidate)):
+        return None
+    real = _real(candidate)
+    if _is_root(real):
+        return None
+    for root in [*container_roots(), *private_roots()]:
+        if _inside(root, real):
+            return None
+    for root in private_roots():
+        if _inside(real, root):
+            return None
+    try:
+        if not Path(real).is_dir():
+            return None
+    except OSError:
+        return None
+    return real
+
+
+def _verified_external_gitdir(marker: Path, gitdir: Path) -> bool:
+    """True when `gitdir` proves it belongs to `marker` as a Git worktree or submodule."""
+
+    from cli_subagents.agy_review.paths import network_path
+
+    marker_real = _real(marker)
+    back = gitdir / "gitdir"
+    try:
+        if back.is_file() and not back.is_symlink():
+            pointer = back.read_text(encoding="utf-8", errors="replace").strip()
+            if pointer and "\0" not in pointer and not network_path(pointer):
+                resolved = Path(pointer) if Path(pointer).is_absolute() else gitdir / pointer
+                if not network_path(str(resolved)) and _key(_real(resolved)) == _key(marker_real):
+                    return True
+    except OSError:
+        pass
+    # Submodule gitdir under `<super>/.git/modules/...`: require HEAD and a worktree
+    # entry (or enclosing superproject) pointing back to `marker.parent`.
+    parts = [_key(part) for part in gitdir.parts]
+    try:
+        dotgit_index = len(parts) - 1 - parts[::-1].index(".git")
+    except ValueError:
+        dotgit_index = -1
+    if (dotgit_index >= 0 and dotgit_index + 1 < len(parts) and parts[dotgit_index + 1] == "modules"
+            and (gitdir / "HEAD").is_file()):
+        super_root = _real(Path(*gitdir.parts[:dotgit_index]))
+        if _inside(marker_real, super_root):
+            return True
+    return False
+
+
+def git_dirs_of_worktree(marker: Path, *, workspace: str | None = None) -> list[str]:
+    """For a `.git` file (worktree or submodule): its verified git dir and shared common dir, read-only."""
+
+    from cli_subagents.agy_review.paths import network_path
 
     try:
+        if marker.is_symlink() or not marker.is_file():
+            return []
         text = marker.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
     line = next((item for item in text.splitlines() if item.lower().startswith("gitdir:")), "")
     target = line.split(":", 1)[1].strip() if line else ""
-    if not target:
+    gitdir_real = _safe_git_dir_candidate(target, marker.parent)
+    if gitdir_real is None:
         return []
-    gitdir = Path(target) if Path(target).is_absolute() else marker.parent / target
-    found = [_real(gitdir)]
+    workspace_real = _real(workspace) if workspace else None
+    gitdir_path = Path(gitdir_real)
+    in_workspace = workspace_real is not None and _inside(gitdir_real, workspace_real)
+    if not in_workspace and not _verified_external_gitdir(marker, gitdir_path):
+        return []
+    found = [gitdir_real]
+    common_file = gitdir_path / "commondir"
     try:
-        common = (gitdir / "commondir").read_text(encoding="utf-8").strip()
-        if common:
-            found.append(_real(Path(common) if Path(common).is_absolute() else gitdir / common))
+        if common_file.is_file() and not common_file.is_symlink():
+            common = common_file.read_text(encoding="utf-8", errors="replace").strip()
+            if common and "\0" not in common and not network_path(common):
+                common_real = _safe_git_dir_candidate(common, gitdir_path)
+                if common_real is not None:
+                    common_in_workspace = workspace_real is not None and _inside(common_real, workspace_real)
+                    if common_in_workspace or (
+                        _inside(gitdir_real, common_real) and _key(common_real) != _key(gitdir_real)
+                        and (Path(common_real) / "HEAD").is_file()
+                    ):
+                        found.append(common_real)
     except OSError:
         pass
-    return [item for item in found if Path(item).exists()]
+    return _unique(found)
 
 
 def enclosing_git_dir(cwd: str) -> list[str]:
@@ -320,7 +396,7 @@ def command_policy(workspaces: list[str], env: dict[str, str]) -> Policy:
                 marker = Path(folder) / name
                 path = str(marker)
                 if _key(name) == ".git":
-                    git_paths += [path, *git_dirs_of_worktree(marker)]
+                    git_paths += [path, *git_dirs_of_worktree(marker, workspace=root)]
                 if secret_reason(path, [str(Path.home())], trusted=root) and (
                         name.lower() not in PUBLIC_CA_BUNDLES
                         or secret_reason(folder, [str(Path.home())], trusted=root)):

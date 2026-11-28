@@ -140,7 +140,7 @@ class DescendantCleanupTests(RobustnessBase):
 
 
 class ContinuationAccountTests(RobustnessBase):
-    def test_internal_continuation_waits_for_its_owner_on_nontransferable_runtimes(self):
+    def test_internal_continuation_waits_for_its_owner_on_codex_and_antigravity(self):
         for runtime in ("codex", "antigravity"):
             with self.subTest(runtime=runtime):
                 runner = self.runner(runtime=runtime)

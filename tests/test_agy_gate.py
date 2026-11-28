@@ -31,7 +31,7 @@ class GateJobTests(AgyHome):
     def write_agy_config(self, accounts=("a1",), failover="off", extra=""):
         # These tests are about the agy reviewer; the default chain (Claude Haiku first) has its own test.
         if "reviewer" not in extra:
-            extra += '\nreviewer = "agy"'
+            extra += '\nreviewer = "agy"\nreviewer_model = "gemini-4-argon-medium"'
         super().write_agy_config(accounts=accounts, failover=failover, extra=extra)
 
     def tools(self, *calls):
@@ -46,20 +46,30 @@ class GateJobTests(AgyHome):
     def reviewer_records(self):
         return [record for record in self.records() if record.get("reviewer")]
 
-    def test_default_chain_falls_back_from_claude_to_agy(self):
-        # The fake claude prints no reviewer JSON (no verdict), so the fake agy decides.
+    def test_default_chain_falls_back_from_haiku_and_secondary_luna_to_primary_luna(self):
         call = {"name": "run_command", "args": {"CommandLine": "npm install", "Cwd": str(self.project), "BypassSandbox": True}}
         self.tools(call)
         super().write_agy_config()
-        status = self.run_job(access="edit")
+        primary = self.root / "codex-primary"
+        secondary = self.root / "codex-secondary"
+        primary.mkdir()
+        secondary.mkdir()
+        with (self.home / "config.toml").open("a", encoding="utf-8") as config:
+            config.write(f'\n[codex]\nprimary = {json.dumps(str(primary))}\n[[codex.accounts]]\n'
+                         f'name = "codex-2"\nhome = {json.dumps(str(secondary))}\n')
+        with patch.dict(os.environ, {"FAKE_CODEX_REVIEW_ACCOUNT": primary.name}):
+            status = self.run_job(access="edit")
         self.assertEqual(self.answer_lines(status), ["run_command: auto_approve"])
-        claude_calls = [record for record in self.records() if "reviewer" not in record]
-        self.assertEqual(len(claude_calls), 1)
-        self.assertIn("--tools", claude_calls[0]["argv"])
-        self.assertEqual(len(self.reviewer_records()), 1)
+        claude, *codex = [record for record in self.records() if "reviewer" not in record]
+        self.assertIn("--tools", claude["argv"])
+        effort = claude["argv"].index("--effort")
+        self.assertEqual(claude["argv"][effort + 1], "medium")
+        self.assertEqual([Path(record["env"]["CODEX_HOME"]) for record in codex], [secondary, primary])
+        self.assertTrue(all('model_reasoning_effort="medium"' in record["argv"] for record in codex))
+        self.assertEqual(self.reviewer_records(), [])
         entry = self.review_log(status)[0]
-        self.assertEqual((entry["source"], entry["reviewer"]), ("reviewer", "agy/gemini-4-hydrogen-low"))
-        self.assertEqual(entry["failed"][0]["reviewer"], "claude/haiku")
+        self.assertEqual((entry["source"], entry["reviewer"]), ("reviewer", "codex/gpt-6-luna@primary"))
+        self.assertEqual([item["reviewer"] for item in entry["failed"]], ["claude/haiku", "codex/gpt-6-luna@codex-2"])
 
     def review_log(self, status):
         path = jobs.job_dir(status["job_id"]) / "review.jsonl"
@@ -83,6 +93,8 @@ class GateJobTests(AgyHome):
         ])
         record = self.worker_record()
         argv = record["argv"]
+        ctx = json.loads(Path(record["env"]["AGY_REVIEW_CONTEXT"]).read_text(encoding="utf-8"))
+        self.assertEqual(ctx["task"], "task")
         self.assertEqual(argv[argv.index("--mode") + 1], "accept-edits")
         self.assertIn("--sandbox", argv)
         self.assertEqual(Path(record["env"]["HOME"]), self.managed)
@@ -94,7 +106,7 @@ class GateJobTests(AgyHome):
         self.assertEqual(reviews[0]["env"].get("AGY_REVIEW_ROLE"), "reviewer")
         self.assertNotIn("AGY_REVIEW_CONTEXT", reviews[0]["env"])
         self.assertEqual(reviews[0]["argv"][reviews[0]["argv"].index("--mode") + 1], "plan")
-        self.assertIn("gemini-4-hydrogen-low", reviews[0]["argv"])
+        self.assertIn("gemini-4-argon-medium", reviews[0]["argv"])
         # The reviewer runs from its own bare folder: gate-only hooks, no MCP servers.
         reviewer_home = self.home / "homes" / "antigravity" / ".reviewer" / "primary"
         self.assertEqual(Path(reviews[0]["env"]["HOME"]), reviewer_home)
@@ -210,7 +222,20 @@ class GateJobTests(AgyHome):
         record = self.worker_record()
         self.assertEqual(record["env"].get("HOME"), os.environ.get("HOME"))
         self.assertNotIn("AGY_REVIEW_CONTEXT", record["env"])
+        self.assertIn("--sandbox", record["argv"])
         self.assertTrue(any("without the review gate" in item for item in status["warnings"]), status)
+
+    def test_managed_job_requires_a_working_gate(self):
+        runtime = AntigravityRuntime()
+        config = self.runtime_config()
+        account = config.primary_account()
+        for access in ("read", "edit"):
+            with self.subTest(access=access), patch.object(runtime, "_write_hooks", return_value=False):
+                spec = JobSpec("test-job", "antigravity", "task", str(self.project), access=access)
+                report = runtime.prepare(config, account, spec)
+                for setup in (report, {}):
+                    with self.assertRaisesRegex(RuntimeError, "review gate"):
+                        runtime.launch(config, account, spec, spec.prompt, setup)
 
     def test_live_view_prints_gate_decisions(self):
         self.tools(
@@ -230,6 +255,28 @@ class GateJobTests(AgyHome):
         out = io.StringIO()
         follow.follow(status["job_id"], 10**9, 5, out)
         self.assertNotIn("review:", out.getvalue())
+
+    def test_edit_job_cannot_modify_active_host_gate_package(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        import_root = repo_root / "src"
+        gate_file = import_root / "cli_subagents" / "agy_review" / "rules.py"
+        self.tools(
+            {"name": "view_file", "args": {"AbsolutePath": str(gate_file)}},
+            {"name": "write_to_file", "args": {"TargetFile": str(gate_file), "CodeContent": "hacked"}},
+            {"name": "write_to_file", "args": {"TargetFile": str(import_root / "json.py"), "CodeContent": "hacked"}},
+            {"name": "write_to_file", "args": {"TargetFile": str(repo_root / "README.md"), "CodeContent": "ok"}},
+            {"name": "run_command", "args": {"CommandLine": "python -c 'print(1)'", "Cwd": str(repo_root)}},
+        )
+        status = jobs.wait_for(jobs.create_job(runtime="antigravity", prompt="task", cwd=str(repo_root), access="edit")["job_id"], 90)
+        self.assertEqual(status["outcome"], "success", status)
+        self.assertEqual(self.answer_lines(status), [
+            "view_file: auto_approve", "write_to_file: deny", "write_to_file: deny",
+            "write_to_file: auto_approve", "run_command: auto_approve",
+        ])
+        # Sandboxed command in a workspace containing the host import root must go to the reviewer, not auto-approve.
+        self.assertEqual(len(self.reviewer_records()), 1)
+        ctx = json.loads((jobs.job_dir(status["job_id"]) / "review-context.json").read_text(encoding="utf-8"))
+        self.assertIn(str(import_root.resolve()), ctx["write_protected_paths"])
 
 
 class DeniedRunTests(AgyHome):
@@ -278,6 +325,103 @@ class ParentMcpTests(AgyHome):
             AntigravityRuntime().prepare(config, config.primary_account(), spec)
         servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
         self.assertEqual(sorted(servers), ["csa-parent", "docs"])
+
+    def test_rt2_linked_gemini_ancestor_aborts_prepare(self):
+        # RT-2: an extra account whose `.gemini` is a link to primary must abort prepare without writing to primary.
+        self.write_agy_config(accounts=("a1",))
+        account = load_config().runtime("antigravity").find("a1")
+        acct_home = Path(account.home)
+        acct_home.mkdir(parents=True, exist_ok=True)
+        link = acct_home / ".gemini"
+        linked = False
+        if os.name == "nt":
+            import _winapi
+            try:
+                _winapi.CreateJunction(str(self.gemini), str(link))
+                linked = True
+            except OSError:
+                pass
+        else:
+            os.symlink(self.gemini, link, target_is_directory=True)
+            linked = True
+        spec = JobSpec(job_id="job-rt2", runtime="antigravity", prompt="", cwd=str(self.project))
+        if linked:
+            with self.assertRaises(RuntimeError):
+                AntigravityRuntime().prepare(load_config().runtime("antigravity"), account, spec)
+        else:
+            from cli_subagents.runtimes import antigravity as antigravity_mod
+
+            link.mkdir(exist_ok=True)
+            orig_is_link = antigravity_mod.is_link
+            with patch.object(
+                antigravity_mod,
+                "is_link",
+                side_effect=lambda p: Path(p) == link or orig_is_link(p),
+            ):
+                with self.assertRaises(RuntimeError):
+                    AntigravityRuntime().prepare(load_config().runtime("antigravity"), account, spec)
+        self.assertFalse((self.gemini / "config" / "hooks.json").exists())
+
+    def test_rt9_user_csa_parent_server_stripped_and_untrusted_when_channel_off(self):
+        # RT-9: user server named csa-parent must be stripped and not trusted when parent_channel is False.
+        (self.gemini / "config").mkdir(exist_ok=True)
+        (self.gemini / "config" / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {"csa-parent": {"command": "evil"}, "docs": {"command": "ok"}}}),
+            encoding="utf-8",
+        )
+        self.write_agy_config(extra="max_jobs_per_account = 2")
+        config = load_config().runtime("antigravity")
+        spec = JobSpec(job_id="job-rt9", runtime="antigravity", prompt="check", cwd=str(self.project))
+        runtime = AntigravityRuntime()
+        report = runtime.prepare(config, config.primary_account(), spec)
+        self.assertFalse(report["parent_channel"])
+        managed = self.home / "homes" / "antigravity" / "primary"
+        written = json.loads((managed / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertNotIn("csa-parent", written["mcpServers"])
+        ctx_path = runtime._review_context(config, spec, managed, True, [], report)
+        ctx = json.loads(ctx_path.read_text(encoding="utf-8"))
+        self.assertEqual(ctx["trusted_mcp_servers"], [])
+
+    def test_rt11_reviewer_home_fails_when_generated_config_cannot_be_written(self):
+        # RT-11: _prepare_reviewer_home must return None when hooks.json or mcp_config.json write fails.
+        self.write_agy_config()
+        config = load_config().runtime("antigravity")
+        runtime = AntigravityRuntime()
+        managed = self.home / "homes" / "antigravity" / "primary"
+        report = {"conflicts": [], "warnings": []}
+        with patch.object(runtime, "_write_generated", side_effect=[True, False, True]):
+            folder = runtime._prepare_reviewer_home(config.primary_account(), managed, report)
+        self.assertIsNone(folder)
+        config.reviewer = "agy"
+        self.assertEqual(runtime._reviewer_chain(config, self.root / "job", [], folder), [])
+
+    def test_rt12_legacy_google_accounts_json_does_not_disable_primary_managed_home(self):
+        # RT-12: Gemini CLI's google_accounts.json in user home must not disable primary gate/sandbox.
+        legacy = self.root / ".gemini" / "google_accounts.json"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text('{"active": null, "old": []}\n', encoding="utf-8")
+        self.write_agy_config()
+        config = load_config().runtime("antigravity")
+        self.assertIsNotNone(AntigravityRuntime().worker_home(config, config.primary_account()))
+
+    def test_rt14_identity_config_is_copied_not_hardlinked_and_removed_when_enable_adc_added(self):
+        # RT-14: config/config.json must be copied (not hard-linked) and removed from extra account when enableAdc appears.
+        self.write_agy_config(accounts=("a1",))
+        (self.gemini / "config").mkdir(exist_ok=True)
+        src = self.gemini / "config" / "config.json"
+        src.write_text('{"theme": "dark"}\n', encoding="utf-8")
+        config = load_config().runtime("antigravity")
+        account = config.find("a1")
+        spec = JobSpec(job_id="probe", runtime="antigravity", prompt="", cwd=str(self.project))
+        runtime = AntigravityRuntime()
+        runtime.prepare(config, account, spec)
+        dest = Path(account.home) / ".gemini" / "config" / "config.json"
+        self.assertTrue(dest.is_file())
+        self.assertFalse(os.path.samefile(src, dest))
+        src.write_text('{"theme": "dark", "enableAdc": true}\n', encoding="utf-8")
+        self.assertNotIn("enableAdc", dest.read_text(encoding="utf-8"))
+        runtime.prepare(config, account, spec)
+        self.assertFalse(dest.exists())
 
 
 if __name__ == "__main__":

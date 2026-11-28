@@ -159,6 +159,15 @@ class BrokerTokenLease:
             _TOKEN_CONDITION.notify()
 
 
+def is_network_or_device_path(value: str) -> bool:
+    """True for Windows UNC or NT/Win32 device paths (lexical check before resolve)."""
+
+    if os.name != "nt":
+        return False
+    text = str(value).strip().strip("\"'").replace("/", "\\")
+    return text.startswith(("\\\\", "\\??\\"))
+
+
 def is_inside(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
@@ -191,7 +200,12 @@ def parse_request(
     timeout = value["timeout_seconds"]
     if not isinstance(cwd_value, str) or not cwd_value:
         raise ValueError("command request cwd is invalid")
-    cwd = Path(cwd_value).resolve(strict=True)
+    if is_network_or_device_path(cwd_value):
+        raise ValueError("command request cwd cannot be a network or device path")
+    cwd_path = Path(cwd_value)
+    if not cwd_path.is_absolute():
+        raise ValueError("command request cwd must be an absolute path")
+    cwd = cwd_path.resolve(strict=True)
     if not cwd.is_dir() or not is_inside(cwd, project_root):
         raise ValueError("command request cwd is outside the active project")
     if not isinstance(command, str) or not command.strip():
@@ -257,6 +271,7 @@ def issue_approval(
         "version": 1,
         "approval_id": validate_approval_id(approval_id),
         "request_sha256": digest,
+        "cwd": parsed_request["cwd"],
         "project_root": parsed_request["project_root"],
         "request_dir": parsed_request["request_dir"],
         "runtime_sha256": runtime_secret_hash(),
@@ -285,6 +300,7 @@ def consume_approval(
         "version",
         "approval_id",
         "request_sha256",
+        "cwd",
         "project_root",
         "request_dir",
         "runtime_sha256",

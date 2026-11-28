@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import posixpath
 import re
 from typing import Iterable
 
@@ -52,12 +53,11 @@ REVIEW_WRITE_DIRS = {".vscode", ".husky", ".devcontainer"}
 
 
 def _fold(text: str) -> str:
-    text = text.replace("\\", "/")
-    return text.casefold() if IS_WINDOWS else text
+    return text.replace("\\", "/").casefold() if IS_WINDOWS else text
 
 
-def normalize(value: str, base: str | None = None, home: str | None = None) -> str:
-    """Absolute, normalized form of `value` (relative paths resolved against `base`)."""
+def _join_raw(value: str, base: str | None = None, home: str | None = None) -> str:
+    """Absolute form of `value` without collapsing `..` before link resolution."""
 
     text = str(value).strip().strip("\"'")
     if text.lower().startswith("file:///"):
@@ -66,7 +66,13 @@ def normalize(value: str, base: str | None = None, home: str | None = None) -> s
         text = (home or str(Path.home())) + text[1:]
     if not os.path.isabs(text):
         text = os.path.join(base or os.getcwd(), text)
-    return os.path.normpath(text)
+    return text
+
+
+def normalize(value: str, base: str | None = None, home: str | None = None) -> str:
+    """Absolute, normalized form of `value` (relative paths resolved against `base`)."""
+
+    return os.path.normpath(_join_raw(value, base, home))
 
 
 def resolve(path: str) -> str:
@@ -79,14 +85,17 @@ def resolve(path: str) -> str:
 def forms(value: str, base: str | None = None, home: str | None = None) -> tuple[str, str]:
     """(normalized, resolved) forms of a path."""
 
-    normal = normalize(value, base, home)
-    return normal, resolve(normal)
+    raw = _join_raw(value, base, home)
+    return os.path.normpath(raw), resolve(raw)
 
 
 def inside(path: str, root: str) -> bool:
     """True if `path` is `root` or lies below it (both absolute)."""
 
-    path, root = _fold(os.path.normpath(path)).rstrip("/"), _fold(os.path.normpath(root)).rstrip("/")
+    if IS_WINDOWS:
+        path, root = _fold(os.path.normpath(path)).rstrip("/"), _fold(os.path.normpath(root)).rstrip("/")
+    else:
+        path, root = posixpath.normpath(path).rstrip("/"), posixpath.normpath(root).rstrip("/")
     return path == root or path.startswith(root + "/")
 
 
@@ -133,21 +142,31 @@ def _supplied_parts(path: str, trusted: str | None) -> list[str]:
     return parts
 
 
-def secret_reason(path: str, homes: Iterable[str] = (), trusted: str | None = None) -> str | None:
-    """Why `path` must never be read or written, or None.
+def short_name_reason(path: str, trusted: str | None = None) -> str | None:
+    """Why `path` uses an unresolved DOS 8.3 short name below `trusted`, or None.
 
     `trusted` is the working folder the job was given. Its own spelling may use
-    DOS short names (Windows temp folders such as C:/Users/RUNNER~1/...), so the
-    short-name rule only looks at the components a command supplies below it.
+    DOS short names (Windows temp folders such as C:/Users/RUNNER~1/...), so this
+    only looks at components supplied below it.
     """
+
+    if any(SHORT_NAME_RE.fullmatch(part) for part in _supplied_parts(path, trusted)):
+        return "it uses an ambiguous DOS short filename that may name credentials"
+    return None
+
+
+def short_name_check(normal: str, resolved: str, *, base: str | None) -> str | None:
+    """Short-name check on both normalized and resolved forms (caller skips network paths)."""
+
+    return (short_name_reason(normal, trusted=base)
+            or short_name_reason(resolved, trusted=resolve(base) if base else None))
+
+
+def secret_reason(path: str, homes: Iterable[str] = (), trusted: str | None = None) -> str | None:
+    """Why `path` must never be read or written, or None."""
 
     folded = _security_path(path)
     parts = _parts(path)
-    # Resolving an existing Windows path usually expands its DOS short name.
-    # For unresolved names, volumes with 8.3 disabled, and cross-platform
-    # checks, its target cannot be established safely. Deny the ambiguity.
-    if any(SHORT_NAME_RE.fullmatch(part) for part in _supplied_parts(path, trusted)):
-        return "it uses an ambiguous DOS short filename that may name credentials"
     names = {part.casefold() for part in parts}
     if names & SECRET_DIRS:
         return "it is a credential folder"
@@ -167,6 +186,10 @@ def secret_reason(path: str, homes: Iterable[str] = (), trusted: str | None = No
             if any(marker in rest[-1] for marker in AGENT_SECRET_MARKERS):
                 return "it holds an agent login, token or MCP server keys"
     name = parts[-1].casefold() if parts else ""
+    if (name in (".gitconfig", "gitconfig") or (name == "config" and folded.endswith("/.config/git/config"))
+            or (name in ("config", "config.worktree")
+                and (".git" in names or relocated_gitdir_reason(path)))):
+        return "it is Git configuration that can hold credentials"
     if name == ".env" or (name.startswith(".env.") and not name.endswith(SAFE_ENV_SUFFIXES)):
         return "it is an environment file that may hold secrets"
     if name in SECRET_NAMES or SECRET_NAME_RE.match(name) or name.endswith(SECRET_SUFFIXES):
@@ -187,6 +210,90 @@ def write_protection(path: str) -> str | None:
     if parts and parts[-1].casefold() in WRITE_PROTECTED_NAMES:
         return "it is OpenCode configuration (plugins and MCP commands run from it)"
     return None
+
+
+_GIT_HEAD_RE = re.compile(r"^(ref:\s+\S+|[0-9a-f]{40,64})$", re.IGNORECASE)
+
+
+def _looks_like_gitdir(folder: str) -> bool:
+    """True if `folder` holds live Git metadata (gitdir, worktree gitdir, or bare repo)."""
+
+    head_path = os.path.join(folder, "HEAD")
+    if not os.path.isfile(head_path):
+        return False
+    has_meta = (
+        os.path.isfile(os.path.join(folder, "commondir"))
+        or (os.path.isfile(os.path.join(folder, "config")) and os.path.isdir(os.path.join(folder, "objects")))
+    )
+    if not has_meta:
+        return False
+    try:
+        first_line = Path(head_path).read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return False
+    return bool(_GIT_HEAD_RE.match(first_line))
+
+
+def relocated_gitdir_reason(path: str) -> str | None:
+    """Deny writes inside a relocated Git metadata directory (gitdir / commondir / bare repo)."""
+
+    if not path or network_path(path) or link_targets_network(path):
+        return None
+    current = os.path.dirname(os.path.normpath(path))
+    seen: set[str] = set()
+    while current and current not in seen:
+        seen.add(current)
+        if os.path.isdir(current) and _looks_like_gitdir(current):
+            return "it is inside a Git metadata directory (gitdir or commondir)"
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return None
+
+
+def gitdir_roots(folders: Iterable[str]) -> list[str]:
+    """Discover relocated gitdir and commondir paths referenced by `.git` files under/above `folders`."""
+
+    found: list[str] = []
+    for folder in folders:
+        if not folder or network_path(folder) or link_targets_network(folder):
+            continue
+        current = resolve(folder) if os.path.isdir(folder) else ""
+        seen: set[str] = set()
+        while current and current not in seen:
+            seen.add(current)
+            dot_git = os.path.join(current, ".git")
+            if os.path.isdir(dot_git):
+                break
+            if os.path.isfile(dot_git):
+                try:
+                    raw = Path(dot_git).read_text(encoding="utf-8", errors="replace")[:4096]
+                except OSError:
+                    break
+                match = re.match(r"^\s*gitdir:\s*(.+?)\s*$", raw, re.IGNORECASE)
+                if match:
+                    target = match.group(1)
+                    if not network_path(target):
+                        gitdir = target if os.path.isabs(target) else os.path.join(current, target)
+                        if not link_targets_network(gitdir):
+                            found.extend((os.path.normpath(gitdir), os.path.normpath(resolve(gitdir))))
+                            common_file = os.path.join(resolve(gitdir), "commondir")
+                            if os.path.isfile(common_file):
+                                try:
+                                    rel = Path(common_file).read_text(encoding="utf-8", errors="replace").strip()
+                                except OSError:
+                                    rel = ""
+                                if rel and not network_path(rel):
+                                    common = rel if os.path.isabs(rel) else os.path.join(resolve(gitdir), rel)
+                                    if not link_targets_network(common):
+                                        found.extend((os.path.normpath(common), os.path.normpath(resolve(common))))
+                break
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+    return list(dict.fromkeys(found))
 
 
 def needs_review_for_write(path: str) -> str | None:
@@ -250,8 +357,68 @@ def network_kind(path: str) -> str | None:
     return "odd"
 
 
+def _strip_win_device_local(target: str) -> str:
+    """Turn \\\\?\\C:\\... or \\??\\C:\\... into C:\\... when it names a local drive."""
+
+    if re.match(r"^(\\\\\?\\|\\\?\?\\)[a-zA-Z]:[\\/]", target):
+        return target[4:]
+    return target
+
+
+def link_targets_network(path: str, *, trusted: Iterable[str] = (), _depth: int = 0) -> bool:
+    """True if any symlink or junction along `path` targets an untrusted network/device path on Windows.
+
+    Inspects reparse points without following them so neither realpath() nor is_dir()
+    can initiate an outbound SMB connection from the host.
+    """
+
+    if not IS_WINDOWS or _depth > 16:
+        return False
+    text = str(path).strip().strip("\"'")
+    if not text:
+        return False
+    if network_path(text) and not inside_any(text, trusted):
+        return True
+    isjunction = getattr(os.path, "isjunction", lambda _p: False)
+    drive, rest = os.path.splitdrive(text)
+    if drive:
+        current = drive + ("\\" if rest.startswith(("\\", "/")) else "")
+        parts = [part for part in re.split(r"[\\/]+", rest) if part and part != "."]
+    else:
+        current = "\\" if text.startswith(("\\", "/")) else ""
+        parts = [part for part in re.split(r"[\\/]+", text) if part and part != "."]
+    for index, part in enumerate(parts):
+        if part == "..":
+            current = os.path.dirname(current.rstrip("\\/")) or current
+            continue
+        current = os.path.join(current, part) if current else part
+        try:
+            is_reparse = os.path.islink(current) or isjunction(current)
+        except OSError:
+            is_reparse = False
+        if not is_reparse:
+            continue
+        try:
+            target = os.readlink(current)
+        except OSError:
+            continue
+        if network_path(target):
+            local = _strip_win_device_local(target)
+            if local == target:
+                if not inside_any(target, trusted):
+                    return True
+                continue
+            target = local
+        if not os.path.isabs(target):
+            target = os.path.join(os.path.dirname(current), target)
+        remaining = parts[index + 1 :]
+        next_path = os.path.join(target, *remaining) if remaining else target
+        return link_targets_network(next_path, trusted=trusted, _depth=_depth + 1)
+    return False
+
+
 def check(value: str, *, base: str | None, homes: Iterable[str],
-          trusted: Iterable[str] = ()) -> tuple[str, str, str | None]:
+          trusted: Iterable[str] = (), deny_short_names: bool = False) -> tuple[str, str, str | None]:
     """(normalized, resolved, secret reason or None) for one path argument.
 
     A network or device path outside `base` and the `trusted` folders (the job's
@@ -259,17 +426,24 @@ def check(value: str, *, base: str | None, homes: Iterable[str],
     """
 
     home_list = [home for home in homes if home]
-    normal = normalize(value, base, home_list[0] if home_list else None)
+    raw = _join_raw(value, base, home_list[0] if home_list else None)
+    normal = os.path.normpath(raw)
     roots = [item for item in (base, *trusted) if item]
     # The path as the caller wrote it decides too: on Python 3.13 normalizing a
     # \\??\\ path joins it to `base` and hides its prefix (see network_path). Each
     # form is allowed only if that form itself lies inside an allowed root: the
     # joined form is inside `base` by construction and proves nothing.
     written = str(value).strip().strip("\"'")
-    for form in (written, normal):
+    for form in (written, raw, normal):
         if network_path(form) and not inside_any(form, roots):
             return normal, normal, NETWORK_REASON
-    resolved = resolve(normal)
+    if link_targets_network(raw, trusted=roots):
+        return normal, normal, NETWORK_REASON
+    resolved = resolve(raw)
+    if network_path(resolved) and not inside_any(resolved, roots):
+        return normal, normal, NETWORK_REASON
     reason = (secret_reason(normal, home_list, trusted=base)
               or secret_reason(resolved, home_list, trusted=resolve(base) if base else None))
+    if reason is None and deny_short_names:
+        reason = short_name_check(normal, resolved, base=base)
     return normal, resolved, reason

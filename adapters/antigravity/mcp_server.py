@@ -18,9 +18,15 @@ import uuid
 from mcp.server.fastmcp import FastMCP
 
 from agy_adapter import run_agy_print
+from broker_security import is_network_or_device_path
 from capabilities import detect_capabilities
 from model_catalog import load_model_catalog
 from settings_guard import enforce_bridge_settings
+from workspace_policy import (
+    parse_trusted_roots_env,
+    parse_workspace_root_env,
+    validate_project_root,
+)
 
 
 BRIDGE_DIR = Path(__file__).resolve().parent
@@ -69,24 +75,10 @@ def _write_text(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def _env_paths(name: str) -> list[Path]:
-    value = os.environ.get(name, "")
-    paths: list[Path] = []
-    for item in value.split(os.pathsep):
-        item = item.strip()
-        if not item:
-            continue
-        try:
-            paths.append(Path(item).expanduser().resolve())
-        except OSError:
-            continue
-    return paths
-
-
 def _default_workspace_root() -> Path:
-    configured = _env_paths(ENV_WORKSPACE_ROOT)
-    if configured:
-        return configured[0]
+    configured = parse_workspace_root_env(os.environ.get(ENV_WORKSPACE_ROOT, ""))
+    if configured is not None:
+        return configured
     return PROJECT_LOCAL_ROOT.resolve()
 
 
@@ -99,6 +91,8 @@ def _runs_root(workspace_root: Path) -> Path:
 def _resolve_path(value: str | None, default: Path) -> Path:
     if not value:
         return default.resolve()
+    if is_network_or_device_path(value):
+        raise ValueError("network and device paths are not allowed")
     path = Path(value).expanduser()
     if not path.is_absolute():
         path = default / path
@@ -117,9 +111,10 @@ def _path_is_inside(path: Path, root: Path) -> bool:
 
 def _trusted_roots() -> list[Path]:
     roots: list[Path] = []
-    configured_default = _env_paths(ENV_WORKSPACE_ROOT)
-    roots.extend(configured_default)
-    roots.extend(_env_paths(ENV_TRUSTED_ROOTS))
+    configured_default = parse_workspace_root_env(os.environ.get(ENV_WORKSPACE_ROOT, ""))
+    if configured_default is not None:
+        roots.append(configured_default)
+    roots.extend(parse_trusted_roots_env(os.environ.get(ENV_TRUSTED_ROOTS, "")))
     try:
         with CODEX_CONFIG_PATH.open("rb") as handle:
             codex_config = tomllib.load(handle)
@@ -154,34 +149,7 @@ def _require_trusted_workspace(path: Path, field_name: str) -> None:
 
 
 def _validate_project_root(path: Path, field_name: str) -> None:
-    if not path.exists() or not path.is_dir():
-        raise ValueError(f"{field_name} must be an existing directory")
-    if path == Path(path.anchor) or path == Path.home().resolve():
-        raise ValueError(f"{field_name} cannot be a drive root or the user-profile root")
-    if any(ord(char) < 32 for char in str(path)):
-        raise ValueError(f"{field_name} contains control characters")
-    windows_root = Path(os.environ.get("WINDIR", r"C:\Windows")).resolve()
-    if _path_is_inside(path, windows_root):
-        raise ValueError(f"{field_name} cannot be inside the Windows system directory")
-    normalized = str(path).replace("\\", "/").lower()
-    forbidden = (
-        "/.ssh",
-        "/.aws",
-        "/.azure",
-        "/.gcloud",
-        "/.gnupg",
-        "/.gemini",
-        "/.codex",
-        "/appdata/roaming/microsoft/credentials",
-        "/appdata/local/microsoft/credentials",
-        "/google/chrome/user data",
-        "/microsoft/edge/user data",
-        "/mozilla/firefox/profiles",
-        "/1password",
-        "/bitwarden",
-    )
-    if any(marker in normalized for marker in forbidden):
-        raise ValueError(f"{field_name} cannot be a credential or agent-state directory")
+    validate_project_root(path, field_name)
 
 
 def _load_model_catalog(cwd: Path | None = None, prefer_cli: bool = True) -> dict[str, Any]:
@@ -782,6 +750,8 @@ def antigravity_capabilities(cwd: str, include_live_probe: bool = False) -> dict
     resolved_cwd = _resolve_path(cwd, _default_workspace_root())
     _validate_project_root(resolved_cwd, "cwd")
     _require_trusted_workspace(resolved_cwd, "cwd")
+    if include_live_probe:
+        enforce_bridge_settings(SETTINGS_PATH, resolved_cwd)
     return detect_capabilities(resolved_cwd, include_live_probe=include_live_probe)
 
 

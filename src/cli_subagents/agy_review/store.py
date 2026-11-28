@@ -21,9 +21,12 @@ VOLATILE_ARGS = {"toolaction", "toolsummary", "waitmsbeforeasync", "isdaemon"}
 MAX_CACHE_ENTRIES = 500
 
 
-def action_key(name: str, args: dict[str, Any]) -> str:
+def action_key(name: str, args: dict[str, Any], extra: Any = None) -> str:
     stable = {key: value for key, value in args.items() if key.lower() not in VOLATILE_ARGS}
-    text = json.dumps([name, stable], sort_keys=True, ensure_ascii=False, default=str)
+    payload: list[Any] = [name, stable]
+    if extra:
+        payload.append(extra)
+    text = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 

@@ -59,6 +59,8 @@ def validate(data: Any) -> dict[str, Any]:
         raise ContextError("access must be read or edit")
     if not _strings(data.get("workspaces"), "workspaces"):
         raise ContextError("workspaces is empty")
+    if data.get("task") is not None and not isinstance(data.get("task"), str):
+        raise ContextError("task must be a string")
     for key in ("read_paths", "protected_paths", "write_protected_paths", "secret_paths", "trusted_mcp_servers"):
         _strings(data.get(key), key)
     reviewer = data.get("reviewer") or {"kind": "off"}

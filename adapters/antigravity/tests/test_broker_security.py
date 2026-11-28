@@ -185,6 +185,62 @@ class BrokerSecurityTests(unittest.TestCase):
             with BrokerTokenLease(timeout_seconds=1) as leased:
                 self.assertEqual(leased, token)
 
+    def test_rejects_relative_and_network_cwd_and_signs_resolved_cwd(self):
+        # AGY-4 & AGY-7: relative cwd and UNC cwd rejected; signed approval binds resolved cwd.
+        for bad_cwd in (".", "sub", r"\\attacker\share"):
+            raw = json.dumps({"cwd": bad_cwd, "command": "echo hi", "timeout_seconds": 10}).encode()
+            with self.assertRaises(ValueError, msg=bad_cwd):
+                parse_request(raw, project_root=self.root, request_dir=self.requests)
+        path = self.request()
+        raw = read_request_bytes(path)
+        parsed = parse_request(raw, project_root=self.root, request_dir=self.requests)
+        issue_approval(
+            approval_id=self.approval_id,
+            raw_request=raw,
+            parsed_request=parsed,
+            secret_path=self.secret,
+            approval_dir=self.approvals,
+        )
+        record = consume_approval(
+            approval_id=self.approval_id,
+            secret_path=self.secret,
+            approval_dir=self.approvals,
+        )
+        self.assertEqual(record.get("cwd"), str(self.root))
+
+    def test_approved_exec_sanitized_env_allowlist_and_absolute_taskkill(self):
+        # AGY-8 & AGY-9: strict env allowlist and absolute System32\taskkill.exe on timeout.
+        import approved_exec
+
+        with patch.dict(
+            os.environ,
+            {
+                "DATABASE_URL": "postgres://user:pass@host/db",
+                "PIP_INDEX_URL": "https://user:pass@pypi.internal/simple",
+                "ANTIGRAVITY_BRIDGE_RUNTIME_SECRET": "b" * 64,
+                "PATH": os.environ.get("PATH", ""),
+            },
+            clear=False,
+        ):
+            env = approved_exec.sanitized_environment()
+        self.assertNotIn("DATABASE_URL", env)
+        self.assertNotIn("PIP_INDEX_URL", env)
+        self.assertNotIn("ANTIGRAVITY_BRIDGE_RUNTIME_SECRET", env)
+        self.assertIn("PATH", env)
+
+        fake_proc = unittest.mock.Mock(pid=4321)
+        fake_proc.wait.side_effect = [subprocess.TimeoutExpired("cmd", 1), 0]
+        with (
+            patch.object(approved_exec.os, "name", "nt"),
+            patch.object(approved_exec.subprocess, "Popen", return_value=fake_proc),
+            patch.object(approved_exec.subprocess, "run") as run_mock,
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                approved_exec.run_approved_command("echo hi", str(self.root), 1)
+        argv = run_mock.call_args.args[0]
+        self.assertTrue(argv[0].lower().endswith("\\system32\\taskkill.exe"), argv)
+        self.assertIn("env", run_mock.call_args.kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()

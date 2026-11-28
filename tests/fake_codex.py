@@ -27,6 +27,12 @@ def main():
         with open(record, "a", encoding="utf-8") as handle:
             handle.write(json.dumps({"argv": argv, "env": dict(os.environ), "stdin": prompt}) + "\n")
     account = Path(os.environ.get("CODEX_HOME", "default")).name
+    review_account = os.environ.get("FAKE_CODEX_REVIEW_ACCOUNT")
+    if review_account:
+        reply = json.dumps({"decision": "allow", "risk": "low", "reason": "fixture"}) if account == review_account else "no verdict"
+        emit({"type": "item.completed", "item": {"type": "agent_message", "text": reply}})
+        emit({"type": "turn.completed", "usage": {}})
+        return 0
     limited = [item for item in os.environ.get("FAKE_CODEX_LIMITED", "").split(",") if item]
     scenario = os.environ.get("FAKE_CODEX_SCENARIO", "success")
     capacity = False

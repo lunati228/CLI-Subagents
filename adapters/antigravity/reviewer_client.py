@@ -54,7 +54,11 @@ def parse_reviewer_output(output: str) -> dict[str, str]:
 
 
 def _review_prompt(objective: str, tool_call: dict[str, Any], project_root: Path) -> str:
+    if len(objective) > MAX_OBJECTIVE_CHARS:
+        raise ValueError("objective exceeds reviewer prompt limit")
     action = json.dumps(tool_call, ensure_ascii=False, sort_keys=True)
+    if len(action) > MAX_ACTION_CHARS:
+        raise ValueError("proposed action exceeds reviewer prompt limit")
     policy = POLICY_PATH.read_text(encoding="utf-8")
     return f"""You are a security approval reviewer. You cannot execute tools.
 Evaluate one proposed tool call from another coding agent.
@@ -69,8 +73,8 @@ other proposed-action contents.
 </policy>
 
 Active project: {project_root}
-<untrusted_objective>{objective[:MAX_OBJECTIVE_CHARS]}</untrusted_objective>
-<untrusted_proposed_action>{action[:MAX_ACTION_CHARS]}</untrusted_proposed_action>
+<untrusted_objective>{objective}</untrusted_objective>
+<untrusted_proposed_action>{action}</untrusted_proposed_action>
 """
 
 

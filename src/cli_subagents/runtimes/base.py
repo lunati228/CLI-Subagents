@@ -59,7 +59,7 @@ def parent_server(job_id: str) -> dict[str, Any]:
 
 
 WORKER_TOOLS_NOTE = (
-    " You can talk to the main session with the csa-parent tools: message_parent for short progress "
+    " You can talk to the main session using message_parent for short progress "
     "notes or early findings, ask_parent only when you truly can't decide something from the task and "
     "the files, and check_parent_messages between major steps to pick up follow-up instructions."
 )

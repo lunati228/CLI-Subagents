@@ -1079,6 +1079,14 @@ class HookTests(TempCase):
         wrong.write_text(json.dumps({**self.ctx(), "version": 99}), encoding="utf-8")
         self.assertEqual(hook.run(raw, {CONTEXT_ENV: str(wrong)})["decision"], "deny")
 
+    def test_hook_start_failure_has_a_neutral_reason(self) -> None:
+        detached = self.root / "run_hook.py"
+        detached.write_bytes(install.entry_script().read_bytes())
+        result = subprocess.run([sys.executable, "-I", str(detached)], capture_output=True, check=True, timeout=15)
+        self.assertEqual(json.loads(result.stdout), {
+            "decision": "deny", "reason": "Review: the review hook could not start. The action was blocked.",
+        })
+
     def test_garbage_stdin_denies_and_logs(self) -> None:
         env = self.write_ctx()
         for raw in (b"", b"\xff\xfe garbage", b"[1,2]", b"{}", b'{"toolCall": {"name": ""}}',
@@ -1102,6 +1110,23 @@ class HookTests(TempCase):
         answer = hook.run(self.raw("write_to_file", args), env)
         self.assertEqual(answer["decision"], "deny")
         self.assertIn("reason", answer)
+
+    def test_model_sees_neutral_denials_and_the_log_keeps_reviewer_detail(self) -> None:
+        env = self.write_ctx(protected_paths=[str(self.other)])
+        raw = self.raw("view_file", self.read_args(self.other / "fixture.txt"))
+        answer = hook.run(raw, env)
+        self.assertTrue(answer["reason"].startswith("Review: denied"))
+        self.assertIn("private runtime state", answer["reason"])
+        self.assertNotRegex(answer["reason"], r"(?i)cli[ _-]subagents|\bcsa\b")
+
+        cfg = {"kind": "agy"}
+        env = self.write_ctx(reviewer=cfg)
+        detail = "CLI Subagents and csa blocked the file."
+        rejection = {"decision": "deny", "risk": "low", "reason": detail}
+        with mock.patch.object(reviewer, "review_chain", return_value=(rejection, cfg, [])):
+            answer = hook.run(raw, env)
+        self.assertNotRegex(answer["reason"], r"(?i)cli[ _-]subagents|\bcsa\b")
+        self.assertEqual(store.read_log(self.log)[-1]["reason"], detail)
 
     def test_review_with_reviewer_off_denies(self) -> None:
         env = self.write_ctx()

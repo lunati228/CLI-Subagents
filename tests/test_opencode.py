@@ -282,7 +282,7 @@ class LaunchTests(OpenCodeHome):
         data = json.loads(launch.env["OPENCODE_CONFIG_CONTENT"])
         self.assertEqual(data["instructions"], [str(instruction)])
         self.assertFalse(data["mcp"]["servers"]["csa-parent"]["codemode"])
-        self.assertIn("csa-parent tools", launch.stdin)
+        self.assertIn("using message_parent", launch.stdin)
         # Instructions and skills come through config; no note pointing outside the scope.
         self.assertNotIn(str(instruction), launch.stdin)
 
@@ -512,7 +512,7 @@ const ctx = makeContext({ nativeDefault: { providerID: "private", modelID: "own"
 await plugin.setup(ctx);
 if (ctx.order.join() !== "tool:execute.before,shell:create.before,session:model.request,session:prompt") throw Error(ctx.order.join());
 try { await ctx.hooks["tool:execute.before"]({ tool: "shell", input: { command: "rm -rf /" } }); throw Error("not blocked"); }
-catch (error) { if (!error.message.includes("CLI Subagents review")) throw error; }
+catch (error) { if (!/^(CLI Subagents review|Review:)/.test(error.message)) throw error; }
 await ctx.hooks["session:prompt"]({ sessionID: "ses_1" });
 console.log(JSON.stringify(ctx.switched));
 console.log(JSON.stringify(ctx.worker.permissions.at(-1)));

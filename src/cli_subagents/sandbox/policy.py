@@ -77,6 +77,35 @@ def _is_root(path: str) -> bool:
     return candidate == Path(candidate.anchor) or candidate.parent == candidate
 
 
+def _configured_account_roots(containers: set[str]) -> list[Path]:
+    """Effective private folders for configured primary and additional accounts (including disabled)."""
+
+    from cli_subagents.config import config_path, load_config
+
+    path = config_path()
+    if not path.is_file():
+        return []
+    try:
+        config = load_config(path)
+    except Exception:
+        return []
+    roots: list[Path] = []
+    for name, runtime in config.runtimes.items():
+        candidates = [runtime.primary, *(account.home for account in runtime.accounts)]
+        for folder in candidates:
+            real = _real(folder)
+            if _is_root(real) or _key(real) in containers:
+                continue
+            if name == "antigravity":
+                roots.append(Path(real))
+                roots.append(Path(real) / ".gemini")
+            elif name == "opencode":
+                roots.append(Path(real))
+            else:
+                roots.append(Path(real))
+    return roots
+
+
 def private_roots() -> list[str]:
     """Folders a worker may never write in: csa's home, agent homes and credential folders."""
 
@@ -91,6 +120,8 @@ def private_roots() -> list[str]:
         value = os.environ.get(name)
         if value:
             roots.append(Path(value))
+    containers = {_key(root) for root in container_roots()}
+    roots.extend(_configured_account_roots(containers))
     return _unique(_real(root) for root in roots)
 
 

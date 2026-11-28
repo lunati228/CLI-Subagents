@@ -170,6 +170,24 @@ class PolicyTests(unittest.TestCase):
                 policy.check_workspace(str(home / "AppData"))
         self.assertEqual(policy.check_workspace(str(self.project)), str(self.project))
 
+    def test_registered_account_homes_are_private_even_when_disabled(self):
+        account_home = self.project / "profiles" / "qa"
+        account_home.mkdir(parents=True)
+        (self.root / "csa").mkdir(exist_ok=True)
+        (self.root / "csa" / "config.toml").write_text(
+            f'[codex]\n[[codex.accounts]]\nname = "qa"\nhome = {json.dumps(str(account_home))}\nenabled = false\n',
+            encoding="utf-8",
+        )
+        self.assertIn(str(account_home.resolve()), policy.private_roots())
+        with self.assertRaises(PolicyError):
+            policy.check_workspace(str(self.project))
+        with self.assertRaises(PolicyError):
+            policy.check_workspace(str(account_home))
+        other = self.root / "other-project"
+        other.mkdir()
+        built = policy.command_policy([str(other)], {})
+        self.assertIn(str(account_home.resolve()), built.denied)
+
     def test_read_grants_inside_workspaces_are_dropped_except_pinned(self):
         inner = self.project / "venv" / "Scripts"
         inner.mkdir(parents=True)

@@ -134,11 +134,15 @@ def _check_folder_grep(folder: Path, include: str | None, context: dict[str, Any
     """Raise Denied when a folder grep could return lines of a secrets file."""
 
     homes = [str(context.get("user_home") or "")]
+    trusted = [str(item) for item in [*(context.get("workspaces") or []), *(context.get("read_paths") or [])] if item]
     seen = 0
     skipped: dict[str, bool] = {}
     git = _host_git([str(item) for item in context.get("workspaces") or []])
     for root, dirs, files in os.walk(folder):
         dirs[:] = [item for item in dirs if not _skipped_dir(root, item, skipped, git)]
+        for item in dirs:
+            if paths.link_targets_network(os.path.join(root, item), trusted=trusted):
+                raise Denied(f"CLI Subagents review: denied, {paths.NETWORK_REASON}.")
         for name in files:
             if not _include_matches(name, include):
                 continue
@@ -147,6 +151,8 @@ def _check_folder_grep(folder: Path, include: str | None, context: dict[str, Any
                 raise Denied(f"CLI Subagents review: this search covers more than {GREP_FILE_LIMIT} files, too many to "
                              "check for secrets. Narrow it with `path` or an `include` glob such as \"*.py\".")
             full = os.path.join(root, name)
+            if paths.link_targets_network(full, trusted=trusted):
+                raise Denied(f"CLI Subagents review: denied, {paths.NETWORK_REASON}.")
             reason = paths.secret_reason(full, homes, trusted=str(folder))
             if reason is None and any(paths.inside(paths.resolve(full), paths.resolve(str(secret)))
                                       for secret in context.get("secret_paths") or []):
@@ -206,6 +212,8 @@ def _refuse_network(value: str, context: dict[str, Any], target: str | None = No
     # the joined form is inside the workspace by construction and proves nothing.
     for form in (value, *(item for item in (target,) if item)):
         if paths.network_path(form) and not paths.inside_any(form, trusted):
+            raise Denied(f"CLI Subagents review: denied, {paths.NETWORK_REASON}.")
+        if paths.link_targets_network(form, trusted=trusted):
             raise Denied(f"CLI Subagents review: denied, {paths.NETWORK_REASON}.")
 
 

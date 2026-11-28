@@ -207,6 +207,54 @@ class PathsTests(TempCase):
         verdict = self.decide("view_file", {"AbsolutePath": target})
         self.assertEqual(verdict.action, "deny")
 
+    def test_resolve_sees_uncollapsed_parent_traversal(self) -> None:
+        # GATE-6: link/../secret must not collapse link/.. before realpath resolves link.
+        seen: list[str] = []
+
+        def fake_realpath(p: str) -> str:
+            seen.append(p)
+            return p
+
+        with mock.patch.object(os.path, "realpath", side_effect=fake_realpath):
+            paths.check("link/../secret.txt", base=str(self.ws), homes=[str(self.user_home)])
+        self.assertTrue(any("link" in item and ".." in item for item in seen), seen)
+
+    def test_windows_reparse_point_to_network_share_rejected_before_realpath(self) -> None:
+        # GATE-7: a local junction/symlink pointing to \\attacker\share must be refused without calling realpath.
+        link_path = self.ws / "sharelink"
+        link_path.mkdir()
+        target = str(link_path / "file.txt")
+        with (
+            mock.patch.object(paths, "IS_WINDOWS", True),
+            mock.patch.object(os.path, "islink", side_effect=lambda p: os.path.normcase(p) == os.path.normcase(str(link_path))),
+            mock.patch.object(os, "readlink", return_value=r"\\?\UNC\attacker\share"),
+            mock.patch.object(os.path, "realpath", side_effect=AssertionError("realpath must not open network target")),
+        ):
+            _normal, _resolved, reason = paths.check(target, base=str(self.ws), homes=[str(self.user_home)])
+        self.assertEqual(reason, paths.NETWORK_REASON)
+
+    def test_posix_inside_does_not_treat_backslash_as_separator(self) -> None:
+        # GATE-8: on POSIX, /ws\sibling/file is a sibling directory, not inside /ws.
+        with mock.patch.object(paths, "IS_WINDOWS", False):
+            self.assertFalse(paths.inside("/ws\\sibling/file", "/ws"))
+            self.assertTrue(paths.inside("/ws/child/file", "/ws"))
+
+    def test_protected_paths_match_physical_target(self) -> None:
+        # GATE-11: a symlinked protected_paths root must still protect reads via its physical path.
+        real_state = self.ws / "physical-state"
+        real_state.mkdir()
+        secret_job = real_state / "jobs" / "job1.json"
+        secret_job.parent.mkdir()
+        secret_job.write_text("{}", encoding="utf-8")
+        link_state = self.root / "linked-state"
+        with mock.patch.object(paths, "resolve", side_effect=lambda p: str(real_state) if os.path.normpath(p) == os.path.normpath(str(link_state)) else os.path.realpath(p)):
+            verdict = self.decide(
+                "view_file",
+                {"AbsolutePath": str(secret_job)},
+                protected_paths=[str(link_state)],
+            )
+        self.assertEqual(verdict.action, "deny")
+
 
 class CommandsTests(TempCase):
     def ro(self, command: str, ok: bool = True) -> bool:

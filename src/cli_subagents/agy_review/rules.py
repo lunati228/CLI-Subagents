@@ -74,15 +74,31 @@ class Scope:
         self.read_paths = [os.path.normpath(str(item)) for item in context.get("read_paths") or [] if item]
         self.read_paths += [os.path.normpath(paths.resolve(str(item))) for item in context.get("read_paths") or [] if item]
         self.agent_home = str(context.get("agent_home") or "")
-        self.agent_homes = [
+        raw_agent_homes = [
             home for home in dict.fromkeys([self.agent_home, *(str(item) for item in context.get("agent_homes") or [])])
             if home
         ]
+        self.agent_homes = list(dict.fromkeys(
+            form for home in raw_agent_homes
+            for form in (os.path.normpath(home), os.path.normpath(paths.resolve(home)))
+        ))
         self.user_home = str(context.get("user_home") or "")
-        self.homes = [home for home in dict.fromkeys([*self.agent_homes, self.user_home]) if home]
-        self.protected = [os.path.normpath(str(item)) for item in context.get("protected_paths") or [] if item]
-        self.write_protected = [os.path.normpath(str(item)) for item in context.get("write_protected_paths") or [] if item]
-        self.secrets = [os.path.normpath(paths.resolve(str(item))) for item in context.get("secret_paths") or [] if item]
+        self.homes = list(dict.fromkeys(
+            form for home in [*raw_agent_homes, self.user_home] if home
+            for form in (os.path.normpath(home), os.path.normpath(paths.resolve(home)))
+        ))
+        self.protected = list(dict.fromkeys(
+            form for item in context.get("protected_paths") or [] if item
+            for form in (os.path.normpath(str(item)), os.path.normpath(paths.resolve(str(item))))
+        ))
+        self.write_protected = list(dict.fromkeys(
+            form for item in context.get("write_protected_paths") or [] if item
+            for form in (os.path.normpath(str(item)), os.path.normpath(paths.resolve(str(item))))
+        ))
+        self.secrets = list(dict.fromkeys(
+            form for item in context.get("secret_paths") or [] if item
+            for form in (os.path.normpath(str(item)), os.path.normpath(paths.resolve(str(item))))
+        ))
         self.access = str(context.get("access") or "read")
         self.sandbox = bool(context.get("sandbox"))
         self.trusted_mcp = {str(item) for item in context.get("trusted_mcp_servers") or []}
@@ -107,12 +123,14 @@ class Scope:
     def short_name(self, value: str, base: str | None = None) -> str | None:
         """DOS 8.3 short-name review reason (never opens network paths), or None."""
 
+        trusted = [*self.workspaces, *self.artifacts, *self.read_paths]
         if paths.network_path(value):
             return None
-        normal = paths.normalize(value, base or self.base, self.homes[0] if self.homes else None)
-        if paths.network_path(normal):
+        raw = paths._join_raw(value, base or self.base, self.homes[0] if self.homes else None)
+        normal = os.path.normpath(raw)
+        if paths.network_path(raw) or paths.network_path(normal) or paths.link_targets_network(raw, trusted=trusted):
             return None
-        return paths.short_name_check(normal, paths.resolve(normal), base=base or self.base)
+        return paths.short_name_check(normal, paths.resolve(raw), base=base or self.base)
 
     def readable(self, resolved: str) -> bool:
         return paths.inside_any(resolved, [*self.workspaces, *self.artifacts, *self.read_paths])

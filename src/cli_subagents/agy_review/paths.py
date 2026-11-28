@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import posixpath
 import re
 from typing import Iterable
 
@@ -52,12 +53,11 @@ REVIEW_WRITE_DIRS = {".vscode", ".husky", ".devcontainer"}
 
 
 def _fold(text: str) -> str:
-    text = text.replace("\\", "/")
-    return text.casefold() if IS_WINDOWS else text
+    return text.replace("\\", "/").casefold() if IS_WINDOWS else text
 
 
-def normalize(value: str, base: str | None = None, home: str | None = None) -> str:
-    """Absolute, normalized form of `value` (relative paths resolved against `base`)."""
+def _join_raw(value: str, base: str | None = None, home: str | None = None) -> str:
+    """Absolute form of `value` without collapsing `..` before link resolution."""
 
     text = str(value).strip().strip("\"'")
     if text.lower().startswith("file:///"):
@@ -66,7 +66,13 @@ def normalize(value: str, base: str | None = None, home: str | None = None) -> s
         text = (home or str(Path.home())) + text[1:]
     if not os.path.isabs(text):
         text = os.path.join(base or os.getcwd(), text)
-    return os.path.normpath(text)
+    return text
+
+
+def normalize(value: str, base: str | None = None, home: str | None = None) -> str:
+    """Absolute, normalized form of `value` (relative paths resolved against `base`)."""
+
+    return os.path.normpath(_join_raw(value, base, home))
 
 
 def resolve(path: str) -> str:
@@ -79,14 +85,17 @@ def resolve(path: str) -> str:
 def forms(value: str, base: str | None = None, home: str | None = None) -> tuple[str, str]:
     """(normalized, resolved) forms of a path."""
 
-    normal = normalize(value, base, home)
-    return normal, resolve(normal)
+    raw = _join_raw(value, base, home)
+    return os.path.normpath(raw), resolve(raw)
 
 
 def inside(path: str, root: str) -> bool:
     """True if `path` is `root` or lies below it (both absolute)."""
 
-    path, root = _fold(os.path.normpath(path)).rstrip("/"), _fold(os.path.normpath(root)).rstrip("/")
+    if IS_WINDOWS:
+        path, root = _fold(os.path.normpath(path)).rstrip("/"), _fold(os.path.normpath(root)).rstrip("/")
+    else:
+        path, root = posixpath.normpath(path).rstrip("/"), posixpath.normpath(root).rstrip("/")
     return path == root or path.startswith(root + "/")
 
 
@@ -260,6 +269,66 @@ def network_kind(path: str) -> str | None:
     return "odd"
 
 
+def _strip_win_device_local(target: str) -> str:
+    """Turn \\\\?\\C:\\... or \\??\\C:\\... into C:\\... when it names a local drive."""
+
+    if re.match(r"^(\\\\\?\\|\\\?\?\\)[a-zA-Z]:[\\/]", target):
+        return target[4:]
+    return target
+
+
+def link_targets_network(path: str, *, trusted: Iterable[str] = (), _depth: int = 0) -> bool:
+    """True if any symlink or junction along `path` targets an untrusted network/device path on Windows.
+
+    Inspects reparse points without following them so neither realpath() nor is_dir()
+    can initiate an outbound SMB connection from the host.
+    """
+
+    if not IS_WINDOWS or _depth > 16:
+        return False
+    text = str(path).strip().strip("\"'")
+    if not text:
+        return False
+    if network_path(text) and not inside_any(text, trusted):
+        return True
+    isjunction = getattr(os.path, "isjunction", lambda _p: False)
+    drive, rest = os.path.splitdrive(text)
+    if drive:
+        current = drive + ("\\" if rest.startswith(("\\", "/")) else "")
+        parts = [part for part in re.split(r"[\\/]+", rest) if part and part != "."]
+    else:
+        current = "\\" if text.startswith(("\\", "/")) else ""
+        parts = [part for part in re.split(r"[\\/]+", text) if part and part != "."]
+    for index, part in enumerate(parts):
+        if part == "..":
+            current = os.path.dirname(current.rstrip("\\/")) or current
+            continue
+        current = os.path.join(current, part) if current else part
+        try:
+            is_reparse = os.path.islink(current) or isjunction(current)
+        except OSError:
+            is_reparse = False
+        if not is_reparse:
+            continue
+        try:
+            target = os.readlink(current)
+        except OSError:
+            continue
+        if network_path(target):
+            local = _strip_win_device_local(target)
+            if local == target:
+                if not inside_any(target, trusted):
+                    return True
+                continue
+            target = local
+        if not os.path.isabs(target):
+            target = os.path.join(os.path.dirname(current), target)
+        remaining = parts[index + 1 :]
+        next_path = os.path.join(target, *remaining) if remaining else target
+        return link_targets_network(next_path, trusted=trusted, _depth=_depth + 1)
+    return False
+
+
 def check(value: str, *, base: str | None, homes: Iterable[str],
           trusted: Iterable[str] = (), deny_short_names: bool = False) -> tuple[str, str, str | None]:
     """(normalized, resolved, secret reason or None) for one path argument.
@@ -269,17 +338,22 @@ def check(value: str, *, base: str | None, homes: Iterable[str],
     """
 
     home_list = [home for home in homes if home]
-    normal = normalize(value, base, home_list[0] if home_list else None)
+    raw = _join_raw(value, base, home_list[0] if home_list else None)
+    normal = os.path.normpath(raw)
     roots = [item for item in (base, *trusted) if item]
     # The path as the caller wrote it decides too: on Python 3.13 normalizing a
     # \\??\\ path joins it to `base` and hides its prefix (see network_path). Each
     # form is allowed only if that form itself lies inside an allowed root: the
     # joined form is inside `base` by construction and proves nothing.
     written = str(value).strip().strip("\"'")
-    for form in (written, normal):
+    for form in (written, raw, normal):
         if network_path(form) and not inside_any(form, roots):
             return normal, normal, NETWORK_REASON
-    resolved = resolve(normal)
+    if link_targets_network(raw, trusted=roots):
+        return normal, normal, NETWORK_REASON
+    resolved = resolve(raw)
+    if network_path(resolved) and not inside_any(resolved, roots):
+        return normal, normal, NETWORK_REASON
     reason = (secret_reason(normal, home_list, trusted=base)
               or secret_reason(resolved, home_list, trusted=resolve(base) if base else None))
     if reason is None and deny_short_names:

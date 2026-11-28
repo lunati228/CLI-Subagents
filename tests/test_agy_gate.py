@@ -382,6 +382,8 @@ class ParentMcpTests(AgyHome):
         with patch.object(runtime, "_write_generated", side_effect=[True, False, True]):
             folder = runtime._prepare_reviewer_home(config.primary_account(), managed, report)
         self.assertIsNone(folder)
+        config.reviewer = "agy"
+        self.assertEqual(runtime._reviewer_chain(config, self.root / "job", [], folder), [])
 
     def test_rt12_legacy_google_accounts_json_does_not_disable_primary_managed_home(self):
         # RT-12: Gemini CLI's google_accounts.json in user home must not disable primary gate/sandbox.

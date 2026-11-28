@@ -749,7 +749,7 @@ class AntigravityRuntime:
         """A bare folder the agy reviewer runs from: no MCP servers, no user hooks, only the gate (which
         denies the reviewer every tool). The primary finds its keyring login from any folder; an extra
         account's login file lives in .gemini/antigravity-cli, so that one folder is linked from the
-        account folder. Returns None (the reviewer then runs in the worker folder) when that link fails."""
+        account folder. Returns None when the reviewer folder cannot be prepared."""
 
         folder = homes_dir() / "antigravity" / REVIEWER_FOLDER / account.name
         gemini = folder / ".gemini"
@@ -772,7 +772,7 @@ class AntigravityRuntime:
             if not is_link(cli):
                 if os.path.lexists(cli) or not _link_folder(target, cli):
                     report["warnings"].append(
-                        f"could not prepare a separate reviewer folder for {account.name}; the reviewer runs in its folder"
+                        f"could not link the login into the reviewer folder for {account.name}"
                     )
                     return None
         try:

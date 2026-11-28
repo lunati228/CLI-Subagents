@@ -9,13 +9,13 @@ from typing import Any
 
 from cli_subagents.config import QuotaPool, RuntimeConfig, jobs_dir
 from cli_subagents.fsutil import read_json
-from cli_subagents.plans import account_limits, model_allowed
+from cli_subagents.plans import account_limits, model_allowed, normalize_model
 
 WEEK = 7 * 86400
 
 
 def pool_for(runtime: RuntimeConfig, model: str | None) -> QuotaPool | None:
-    chosen = model or runtime.default_model
+    chosen, _ = normalize_model(runtime.runtime, model or runtime.default_model)
     if not chosen:
         return None
     return next((pool for pool in runtime.pools if any(fnmatchcase(chosen, glob) for glob in pool.models)), None)

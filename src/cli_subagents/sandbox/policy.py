@@ -188,9 +188,16 @@ def verify_workspaces(workspaces: list[str], workspace_ids: dict[str, str] | Non
 def check_workspace(path: str) -> str:
     """The resolved workspace, or PolicyError when making it writable would expose settings or the profile."""
 
+    supplied = os.path.abspath(os.path.expanduser(path))
     real = _real(path)
     if _is_root(real):
         raise PolicyError(f"the sandbox won't make a drive root writable ({real}); use a project folder")
+    protected = {_key(name) for name in PROTECTED_NAMES}
+    for candidate in (supplied, real):
+        for part in Path(candidate).parts:
+            if _key(part) in protected:
+                raise PolicyError(f"the sandbox won't make {real} writable: it is equal to or inside "
+                                  f"protected metadata directory {part}")
     for root in [*container_roots(), *private_roots()]:
         if _inside(root, real):
             raise PolicyError(f"the sandbox won't make {real} writable: it contains {root} (your profile, "

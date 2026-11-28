@@ -170,6 +170,13 @@ class PolicyTests(unittest.TestCase):
                 policy.check_workspace(str(home / "AppData"))
         self.assertEqual(policy.check_workspace(str(self.project)), str(self.project))
 
+    def test_protected_metadata_directory_cannot_be_a_writable_workspace(self):
+        for rel in (".git", ".git/hooks", ".claude", ".vscode", ".husky"):
+            folder = self.project / rel
+            folder.mkdir(parents=True, exist_ok=True)
+            with self.subTest(rel=rel), self.assertRaises(PolicyError):
+                policy.check_workspace(str(folder))
+
     def test_registered_account_homes_are_private_even_when_disabled(self):
         account_home = self.project / "profiles" / "qa"
         account_home.mkdir(parents=True)

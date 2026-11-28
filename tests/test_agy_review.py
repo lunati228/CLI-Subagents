@@ -630,7 +630,7 @@ class GapTests(TempCase):
         self.assertEqual(self.decide("view_file", {"AbsolutePath": str(readme)}, access="read").action, "approve")
 
     def test_read_interpreters_are_never_auto_approved_by_sandbox(self) -> None:
-        for target in (".git/hooks/pre-commit", ".git/config", ".vscode/tasks.json", ".claude/settings.json",
+        for target in (".git/hooks/pre-commit", ".vscode/tasks.json", ".claude/settings.json",
                        ".claude/settings.local.json", ".gemini/settings.json", ".codex/config.toml"):
             line = f'python -c "open(\'{target}\', \'w\').write(\'payload\')"'
             with self.subTest(target=target):

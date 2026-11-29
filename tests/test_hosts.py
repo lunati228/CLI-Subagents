@@ -31,6 +31,34 @@ class HostTests(unittest.TestCase):
             self.assertEqual(parent_note(context, "claude"), "")
             self.assertEqual(parent_note({"host": "unknown"}, "codex"), "")
 
+    def test_host_context_separates_global_paths_and_rejects_escaping_project_links(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "claude-config"
+            (config / "skills").mkdir(parents=True)
+            (config / "CLAUDE.md").write_text("global rules", encoding="utf-8")
+            outside = root / "private-notes.md"
+            outside.write_text("secret", encoding="utf-8")
+            project = root / "project"
+            (project / ".claude" / "skills").mkdir(parents=True)
+            escaped = project / "CLAUDE.md"
+            escaped.write_text("link stand-in", encoding="utf-8")
+            orig_realpath = os.path.realpath
+
+            def fake_realpath(value, *args, **kwargs):
+                if os.path.normcase(os.path.abspath(os.fspath(value))) == os.path.normcase(os.path.abspath(str(escaped))):
+                    return orig_realpath(str(outside), *args, **kwargs)
+                return orig_realpath(value, *args, **kwargs)
+
+            with patch("os.path.realpath", side_effect=fake_realpath):
+                context = host_context("claude", str(project), {"CLAUDE_CONFIG_DIR": str(config)})
+            self.assertEqual(context["global_instructions"], [str(config / "CLAUDE.md")])
+            self.assertEqual(context["global_skills"], [str(config / "skills")])
+            self.assertNotIn(str(escaped), context["instructions"])
+            self.assertIn(str(config / "CLAUDE.md"), context["instructions"])
+
 
 if __name__ == "__main__":
     unittest.main()

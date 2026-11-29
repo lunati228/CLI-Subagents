@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import json
@@ -10,9 +11,9 @@ import os
 from pathlib import Path
 import re
 import tomllib
-from typing import Any
+from typing import Any, Iterator
 
-from cli_subagents.fsutil import write_private, write_text
+from cli_subagents.fsutil import file_lock, write_private, write_text
 
 RUNTIMES = ("claude", "codex", "antigravity", "opencode")
 # Runtimes whose extra accounts are "use at your own risk" (Antigravity: Google's FAQ says
@@ -562,8 +563,13 @@ def _sandbox_from(data: Any) -> SandboxSettings:
     if enabled is not None and not isinstance(enabled, bool):
         raise ValueError("[sandbox] enabled must be true or false")
     path = data.get("path")
-    if path is not None and (not isinstance(path, str) or not path.strip()):
-        raise ValueError("[sandbox] path must be the full path of wxc-exec.exe")
+    resolved_path: Path | None = None
+    if path is not None:
+        if not isinstance(path, str) or not path.strip() or "\0" in path:
+            raise ValueError("[sandbox] path must be the full path of wxc-exec.exe")
+        resolved_path = _path(path, Path())
+        if not resolved_path.is_absolute():
+            raise ValueError("[sandbox] path must be the full path of wxc-exec.exe")
     claude = data.get("claude", {})
     if not isinstance(claude, dict) or set(claude) - {"mode", "additional_dirs", "timeout_seconds"}:
         raise ValueError("[sandbox.claude] accepts mode, additional_dirs and timeout_seconds")
@@ -577,7 +583,7 @@ def _sandbox_from(data: Any) -> SandboxSettings:
     timeout = claude.get("timeout_seconds", 120)
     if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 86400:
         raise ValueError("[sandbox.claude] timeout_seconds must be an integer from 1 to 86400")
-    return SandboxSettings(enabled=enabled, path=_path(path, Path()) if path else None,
+    return SandboxSettings(enabled=enabled, path=resolved_path,
                            claude=ClaudeSandboxSettings(mode, [Path(p) for p in directories], timeout))
 
 
@@ -780,6 +786,16 @@ def dump_config(config: Config) -> str:
 # save_config keeps the file it replaces as config.toml.<YYYYMMDD-HHMMSS-micro>.bak beside it.
 CONFIG_BACKUPS = 5
 BACKUP_STAMP_RE = re.compile(r"\d{8}-\d{6}-\d{6}")
+
+
+@contextlib.contextmanager
+def config_lock(path: Path | None = None) -> Iterator[None]:
+    """Serialize load-mutate-save transactions on config.toml across concurrent csa commands."""
+
+    target = path or config_path()
+    lock_path = state_dir() / "config.lock" if path is None else target.with_name(f".{target.name}.lock")
+    with file_lock(lock_path, timeout=30):
+        yield
 
 
 def save_config(config: Config, path: Path | None = None) -> None:

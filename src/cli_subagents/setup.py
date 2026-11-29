@@ -12,6 +12,7 @@ it on its next start. Logins are never run and credential files are never read.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 from importlib.resources import files
 import json
 import os
@@ -20,11 +21,11 @@ import shutil
 import subprocess
 import sysconfig
 import time
-from typing import Any
+from typing import Any, Callable
 
-from cli_subagents.config import NAME_RE, Account, Config, save_config
-from cli_subagents.fsutil import (copy_exclusive, find_program, is_link, no_window_kwargs, same_path, write_json,
-                                  write_private)
+from cli_subagents.config import NAME_RE, Account, Config, config_lock, load_config, save_config, state_dir
+from cli_subagents.fsutil import (copy_exclusive, file_lock, find_program, is_link, no_window_kwargs, same_path,
+                                  write_json, write_private)
 from cli_subagents.runtimes import get_runtime
 from cli_subagents.runtimes.base import JobSpec, clean_environment
 
@@ -212,7 +213,7 @@ def _install_codex_agents(primary: Path, report: Report) -> None:
                 if previous is not None and not ours:
                     # The backup must not end in .toml: Codex discovers those recursively.
                     backup = target.with_name(f"{name}.csa-backup-{time.time_ns()}")
-                    copy_exclusive(target, backup)
+                    copy_exclusive(target, backup, private=True)
                 write_private(target, content)
                 note = f"; backup at {backup}" if backup else ""
                 report.done.append(f"Codex: installed relay agent {target.stem} at {target}{note}")
@@ -257,7 +258,7 @@ def _install_antigravity_agents(config: Config, report: Report) -> None:
                 if previous is not None and not ours:
                     # Backups must not be Markdown files: the plugin scans those for agents.
                     backup = target.with_name(f"{target.name}.csa-backup-{time.time_ns()}")
-                    copy_exclusive(target, backup)
+                    copy_exclusive(target, backup, private=True)
                 write_private(target, content)
                 note = f"; backup at {backup}" if backup else ""
                 report.done.append(f"Antigravity: installed {label} at {target}{note}")
@@ -321,14 +322,37 @@ def install_plugin(config: Config, host: str, report: Report, claude_route: str 
     report.add_todo(RELOAD[host])
 
 
+def _read_claude_settings_raw(target: Path) -> tuple[bytes | None, dict[str, Any]]:
+    if not target.exists():
+        return None, {}
+    raw = target.read_bytes()
+    text = raw.decode("utf-8-sig")
+    data = json.loads(text or "{}")
+    if not isinstance(data, dict):
+        raise ValueError(f"{target} isn't a JSON object")
+    return raw, data
+
+
 def _read_claude_settings(primary: Path) -> dict[str, Any]:
     path = primary / "settings.json"
-    if not path.exists():
-        return {}
-    data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
-    if not isinstance(data, dict):
-        raise ValueError(f"{path} isn't a JSON object")
+    target = path.resolve() if path.is_symlink() else path
+    _, data = _read_claude_settings_raw(target)
     return data
+
+
+def _reserve_backup(target: Path) -> Path:
+    """Create a fresh private backup next to `target` using O_EXCL."""
+
+    base = f"{target.name}.csa-backup-{time.strftime('%Y%m%d-%H%M%S')}"
+    suffix = 0
+    while True:
+        name = base if suffix == 0 else f"{base}-{suffix}"
+        candidate = target.with_name(name)
+        try:
+            copy_exclusive(target, candidate, private=True)
+            return candidate
+        except FileExistsError:
+            suffix += 1
 
 
 def _write_claude_settings(primary: Path, data: dict[str, Any]) -> Path | None:
@@ -336,17 +360,42 @@ def _write_claude_settings(primary: Path, data: dict[str, Any]) -> Path | None:
 
     path = primary / "settings.json"
     target = path.resolve() if path.is_symlink() else path
-    backup = None
-    if target.exists():
-        base = f"{target.name}.csa-backup-{time.strftime('%Y%m%d-%H%M%S')}"
-        backup = target.with_name(base)
-        suffix = 0
-        while backup.exists():
-            suffix += 1
-            backup = target.with_name(f"{base}-{suffix}")
-        shutil.copy2(target, backup)
+    backup = _reserve_backup(target) if target.exists() else None
     write_json(target, data)
     return backup
+
+
+def _merge_claude_settings(
+    primary: Path,
+    merge: Callable[[dict[str, Any]], dict[str, Any] | None],
+    *,
+    dry_run: bool = False,
+) -> tuple[bool, Path | None]:
+    """Serialize CSA writers on `settings.json`, detect external writes and reapply `merge`."""
+
+    path = primary / "settings.json"
+    target = path.resolve() if path.is_symlink() else path
+    lock_key = hashlib.sha256(str(target.resolve()).encode("utf-8")).hexdigest()[:16]
+    with file_lock(state_dir() / f"claude-settings-{lock_key}.lock", timeout=30):
+        for _ in range(5):
+            before_raw, data = _read_claude_settings_raw(target)
+            merged = merge(data)
+            if merged is None:
+                return False, None
+            if dry_run:
+                return True, None
+            current_raw = target.read_bytes() if target.exists() else None
+            if current_raw != before_raw:
+                continue
+            backup = _reserve_backup(target) if before_raw is not None else None
+            after_backup = target.read_bytes() if target.exists() else None
+            if after_backup != before_raw:
+                if backup is not None:
+                    backup.unlink(missing_ok=True)
+                continue
+            write_json(target, merged)
+            return True, backup
+    raise OSError(f"{path} changed repeatedly during update; try again")
 
 
 def _declare_in_settings(primary: Path, report: Report, why: str | None) -> None:
@@ -358,21 +407,36 @@ def _declare_in_settings(primary: Path, report: Report, why: str | None) -> None
 
     path = primary / "settings.json"
     label = LABELS["claude"]
+    reason = f" ({why})" if why else ""
+    invalid_shape: list[str] = []
+
+    def merge(data: dict[str, Any]) -> dict[str, Any] | None:
+        markets = data.get("extraKnownMarketplaces")
+        plugins = data.get("enabledPlugins")
+        if (markets is not None and not isinstance(markets, dict)) or (plugins is not None and not isinstance(plugins, dict)):
+            invalid_shape.append("bad")
+            return None
+        has_market = isinstance(markets, dict) and MARKETPLACE in markets
+        enabled = isinstance(plugins, dict) and plugins.get(PLUGIN_ID) is True
+        if has_market and enabled:
+            return None
+        merged = dict(data)
+        merged["extraKnownMarketplaces"] = dict(markets or {})
+        merged["extraKnownMarketplaces"].setdefault(MARKETPLACE, {"source": {"source": "github", "repo": REPO}})
+        merged["enabledPlugins"] = dict(plugins or {})
+        merged["enabledPlugins"][PLUGIN_ID] = True
+        return merged
+
     try:
-        data = _read_claude_settings(primary)
+        changed, backup = _merge_claude_settings(primary, merge, dry_run=report.dry_run)
     except (OSError, ValueError) as exc:
         report.failed.append(f"{label}: can't read {path} as JSON ({exc}); it was left unchanged.")
         report.add_todo(f"{label}: install the plugin with `claude plugin install {PLUGIN} --marketplace {REPO}` or `/plugin install {PLUGIN_ID}`.")
         return
-    markets = data.get("extraKnownMarketplaces")
-    plugins = data.get("enabledPlugins")
-    if (markets is not None and not isinstance(markets, dict)) or (plugins is not None and not isinstance(plugins, dict)):
+    if invalid_shape:
         report.failed.append(f"{label}: unexpected extraKnownMarketplaces or enabledPlugins in {path}; it was left unchanged.")
         return
-    has_market = isinstance(markets, dict) and MARKETPLACE in markets
-    enabled = isinstance(plugins, dict) and plugins.get(PLUGIN_ID) is True
-    reason = f" ({why})" if why else ""
-    if has_market and enabled:
+    if not changed:
         report.unchanged.append(f"{label}: {path} already declares the marketplace and enables {PLUGIN_ID}.")
         if why:
             report.add_todo(f"Restart Claude Code if it is running, so it installs the {PLUGIN} plugin declared in its settings.")
@@ -381,24 +445,27 @@ def _declare_in_settings(primary: Path, report: Report, why: str | None) -> None
         report.done.append(f"{label}: would add the {MARKETPLACE} marketplace and enable {PLUGIN_ID} in {path}{reason}")
         report.add_todo("Restart Claude Code so it installs the cli-subagents plugin from its settings.")
         return
-    merged = dict(data)
-    merged["extraKnownMarketplaces"] = dict(markets or {})
-    merged["extraKnownMarketplaces"].setdefault(MARKETPLACE, {"source": {"source": "github", "repo": REPO}})
-    merged["enabledPlugins"] = dict(plugins or {})
-    merged["enabledPlugins"][PLUGIN_ID] = True
-    backup = _write_claude_settings(primary, merged)
     note = f"; backup at {backup}" if backup else ""
     report.done.append(f"{label}: added the {MARKETPLACE} marketplace and enabled {PLUGIN_ID} in {path}{reason}{note}")
     report.add_todo("Restart Claude Code so it installs the cli-subagents plugin from its settings (a restart, not /reload-plugins).")
 
 
-def claude_sandbox_hooks() -> dict[str, list[dict[str, Any]]]:
-    """Opt-in user hooks. The command/args pair identifies csa's own hooks."""
+_CLAUDE_SANDBOX_ACTIONS = ("claude-sandbox", "claude-sandbox-start", "claude-sandbox-end")
 
+
+def claude_sandbox_hooks() -> dict[str, list[dict[str, Any]]]:
+    """Opt-in user hooks. The command/args pair identifies csa's own hooks and pins csa's home."""
+
+    from cli_subagents.config import home as csa_home
+
+    pinned_home = str(csa_home().expanduser().resolve())
     definitions = {}
     for event, action in (("PreToolUse", "claude-sandbox"), ("SessionStart", "claude-sandbox-start"),
                           ("SessionEnd", "claude-sandbox-end")):
-        hook: dict[str, Any] = {"type": "command", "command": "csa", "args": ["hook", action], "timeout": 60}
+        hook: dict[str, Any] = {
+            "type": "command", "command": "csa",
+            "args": ["--home", pinned_home, "hook", action], "timeout": 60,
+        }
         if event != "SessionEnd":
             hook["onFailure"] = "block"
         group: dict[str, Any] = {"hooks": [hook]}
@@ -410,9 +477,15 @@ def claude_sandbox_hooks() -> dict[str, list[dict[str, Any]]]:
 
 
 def _is_claude_sandbox_hook(hook: Any) -> bool:
-    return (isinstance(hook, dict) and hook.get("command") == "csa"
-            and hook.get("args") in (["hook", "claude-sandbox"], ["hook", "claude-sandbox-start"],
-                                     ["hook", "claude-sandbox-end"]))
+    if not isinstance(hook, dict) or hook.get("command") != "csa":
+        return False
+    args = hook.get("args")
+    if not isinstance(args, list):
+        return False
+    if len(args) == 2 and args[0] == "hook" and args[1] in _CLAUDE_SANDBOX_ACTIONS:
+        return True
+    return (len(args) == 4 and args[0] == "--home" and isinstance(args[1], str) and bool(args[1])
+            and args[2] == "hook" and args[3] in _CLAUDE_SANDBOX_ACTIONS)
 
 
 def _split_claude_sandbox_hooks(data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
@@ -451,13 +524,16 @@ def sync_claude_sandbox_hooks(config: Config, report: Report) -> None:
     primary = config.runtime("claude").primary
     path = primary / "settings.json"
     enabled = config.sandbox.claude.mode != "off"
-    try:
-        data = _read_claude_settings(primary)
+    disabled_conflict: list[str] = []
+
+    def merge(data: dict[str, Any]) -> dict[str, Any] | None:
+        if enabled and data.get("disableAllHooks") is True:
+            disabled_conflict.append("disableAllHooks")
+            return None
         remaining, owned = _split_claude_sandbox_hooks(data)
         expected = claude_sandbox_hooks() if enabled else {}
         if owned == expected:
-            report.unchanged.append(f"Claude Code sandbox hooks: {'installed' if enabled else 'not installed'}; matches mode {config.sandbox.claude.mode}.")
-            return
+            return None
         merged = dict(data)
         for event, groups in expected.items():
             remaining[event] = [*remaining.get(event, []), *groups]
@@ -465,11 +541,23 @@ def sync_claude_sandbox_hooks(config: Config, report: Report) -> None:
             merged["hooks"] = remaining
         else:
             merged.pop("hooks", None)
+        return merged
+
+    try:
+        changed, backup = _merge_claude_settings(primary, merge, dry_run=report.dry_run)
+        if disabled_conflict:
+            report.failed.append(
+                f"Claude Code: {path} has disableAllHooks enabled, so sandbox hooks for mode "
+                f"{config.sandbox.claude.mode} would never run; set disableAllHooks to false or turn off [sandbox.claude]."
+            )
+            return
+        if not changed:
+            report.unchanged.append(f"Claude Code sandbox hooks: {'installed' if enabled else 'not installed'}; matches mode {config.sandbox.claude.mode}.")
+            return
         verb = "install" if enabled else "remove"
         if report.dry_run:
             report.done.append(f"Claude Code: would {verb} csa's sandbox hooks in {path} (mode {config.sandbox.claude.mode}).")
         else:
-            backup = _write_claude_settings(primary, merged)
             note = f"; backup at {backup}" if backup else ""
             report.done.append(f"Claude Code: {'installed' if enabled else 'removed'} csa's sandbox hooks in {path}{note}")
         report.add_todo("Restart Claude Code so the sandbox hook settings take effect (a restart, not /reload-plugins).")
@@ -483,9 +571,12 @@ def claude_sandbox_hook_status(config: Config) -> tuple[str, bool]:
     path = config.runtime("claude").primary / "settings.json"
     mode = config.sandbox.claude.mode
     try:
-        _, owned = _split_claude_sandbox_hooks(_read_claude_settings(path.parent))
+        data = _read_claude_settings(path.parent)
+        _, owned = _split_claude_sandbox_hooks(data)
     except (OSError, ValueError) as exc:
         return f"Claude Code sandbox hooks: can't inspect {path} ({exc}).", False
+    if mode != "off" and data.get("disableAllHooks") is True:
+        return f"Claude Code sandbox hooks: disableAllHooks is true in {path}, so mode {mode} hooks will not run.", False
     installed = owned == claude_sandbox_hooks()
     state = "installed" if installed else "partially installed or modified" if owned else "not installed"
     matches = installed if mode != "off" else not owned
@@ -525,18 +616,23 @@ def sync_relay_inbox_rule(config: Config, report: Report) -> None:
         report.add_todo(f"Claude Code: CLI_SUBAGENTS_HOME is outside your home folder, so add an Edit allow rule for "
                         f"its relay-inbox folder to {path} yourself; auto mode may otherwise refuse relay starts.")
         return
-    try:
-        data = _read_claude_settings(primary)
+
+    def merge(data: dict[str, Any]) -> dict[str, Any] | None:
         allow = _allow_rules(data)
         if rule in allow:
+            return None
+        merged = dict(data)
+        merged["permissions"] = {**data.get("permissions", {}), "allow": [*allow, rule]}
+        return merged
+
+    try:
+        changed, backup = _merge_claude_settings(primary, merge, dry_run=report.dry_run)
+        if not changed:
             report.unchanged.append(f"Claude Code: {path} already allows relay inbox writes ({rule}).")
             return
         if report.dry_run:
             report.done.append(f"Claude Code: would add the allow rule {rule} to {path}, so auto mode doesn't refuse relay starts.")
             return
-        merged = dict(data)
-        merged["permissions"] = {**data.get("permissions", {}), "allow": [*allow, rule]}
-        backup = _write_claude_settings(primary, merged)
         note = f"; backup at {backup}" if backup else ""
         report.done.append(f"Claude Code: added the allow rule {rule} to {path}, so auto mode doesn't refuse relay starts{note}")
         report.add_todo(f"Claude Code: your permissions now allow writes to csa's relay inbox ({rule}); remove the rule from {path} to undo.")
@@ -620,39 +716,51 @@ def _probe_spec(runtime: str) -> JobSpec:
 
 
 def setup_accounts(config: Config, values: list[str], report: Report) -> None:
-    changed = False
+    if not values:
+        return
     to_check: list[tuple[str, Account]] = []
-    for value in values:
-        try:
-            runtime, name, folder = parse_account(value)
-        except ValueError as exc:
-            report.failed.append(str(exc))
-            continue
-        runtime = runtime or guess_runtime(folder)
-        if not folder.is_dir():
-            report.failed.append(
-                f"Account '{name}': folder {folder} doesn't exist. To make a new account, run `csa accounts add {name}`"
-                + ("" if runtime == "claude" else f" --runtime {runtime}") + " and log in."
-            )
-            continue
-        try:
-            status, account = register_account(config, runtime, name, folder)
-        except ValueError as exc:
-            report.failed.append(f"Account '{name}': {exc}")
-            continue
-        alias = f" (already registered as '{account.name}')" if account.name != name else ""
-        if report.dry_run:
-            verb = "would register and sync" if status == "added" else "already registered; would sync"
-            report.done.append(f"{runtime} account '{name}' ({folder}): {verb}{alias}")
-            continue
-        changed = changed or status == "added"
-        to_check.append((runtime, account))
-        if status == "added":
-            report.done.append(f"{runtime} account '{account.name}' ({folder}): registered")
-        else:
-            report.unchanged.append(f"{runtime} account '{account.name}' ({folder}): already registered{alias}")
-    if changed:
-        save_config(config)
+
+    def _apply(target_config: Config) -> bool:
+        changed = False
+        for value in values:
+            try:
+                runtime, name, folder = parse_account(value)
+            except ValueError as exc:
+                report.failed.append(str(exc))
+                continue
+            runtime = runtime or guess_runtime(folder)
+            if not folder.is_dir():
+                report.failed.append(
+                    f"Account '{name}': folder {folder} doesn't exist. To make a new account, run `csa accounts add {name}`"
+                    + ("" if runtime == "claude" else f" --runtime {runtime}") + " and log in."
+                )
+                continue
+            try:
+                status, account = register_account(target_config, runtime, name, folder)
+            except ValueError as exc:
+                report.failed.append(f"Account '{name}': {exc}")
+                continue
+            alias = f" (already registered as '{account.name}')" if account.name != name else ""
+            if report.dry_run:
+                verb = "would register and sync" if status == "added" else "already registered; would sync"
+                report.done.append(f"{runtime} account '{name}' ({folder}): {verb}{alias}")
+                continue
+            changed = changed or status == "added"
+            to_check.append((runtime, account))
+            if status == "added":
+                report.done.append(f"{runtime} account '{account.name}' ({folder}): registered")
+            else:
+                report.unchanged.append(f"{runtime} account '{account.name}' ({folder}): already registered{alias}")
+        return changed
+
+    if report.dry_run:
+        _apply(config)
+    else:
+        with config_lock():
+            fresh = load_config()
+            if _apply(fresh):
+                save_config(fresh)
+            config.runtimes = fresh.runtimes
     for runtime, account in to_check:
         runtime_config = config.runtime(runtime)
         adapter = get_runtime(runtime)

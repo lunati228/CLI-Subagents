@@ -123,10 +123,22 @@ def launcher(path: Path | None = None) -> list[str]:
             value = json.loads(override)
         except ValueError:
             value = None
-        if not isinstance(value, list) or not value or not all(isinstance(item, str) for item in value):
+        if not isinstance(value, list) or not value or not all(isinstance(item, str) and item for item in value):
             raise MxcError(f"{COMMAND_ENV} must be a JSON list of strings")
-        return value
-    return [str(path or default_executable())]
+        if not os.path.isabs(value[0]):
+            raise MxcError(f"{COMMAND_ENV} executable must be an absolute path")
+        resolved = list(value)
+        for index in range(min(2, len(resolved))):
+            if os.path.isabs(resolved[index]) and Path(resolved[index]).is_file():
+                resolved[index] = str(Path(resolved[index]).resolve())
+        return resolved
+    target = path or default_executable()
+    if not target.is_absolute():
+        raise MxcError(f"configured sandbox executable must be an absolute path: {target}")
+    try:
+        return [str(target.resolve())]
+    except OSError:
+        return [str(target)]
 
 
 def probe(command: list[str], timeout: float = PROBE_TIMEOUT) -> dict[str, Any]:

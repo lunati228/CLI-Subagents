@@ -324,7 +324,8 @@ class JobTests(TempHome):
         self.write_config(accounts=("a1",))
         text = (self.home / "config.toml").read_text(encoding="utf-8")
         (self.home / "config.toml").write_text("max_depth = 2\n" + text, encoding="utf-8")
-        with patch.dict(os.environ, {"CLI_SUBAGENTS_DEPTH": "1"}):
+        parent = jobs.create_job(runtime="claude", prompt="parent", cwd=str(self.project), access="read", start=False)
+        with patch.dict(os.environ, {"CLI_SUBAGENTS_DEPTH": "1", "CLI_SUBAGENTS_JOB_ID": parent["job_id"]}):
             job = jobs.create_job(runtime="claude", prompt="task", cwd=str(self.project), access="read")
         self.wait(job["job_id"])
         argv = self.records()[0]["argv"]
@@ -363,7 +364,7 @@ class JobTests(TempHome):
             self.assertIn(f"PowerShell({prefix}:*)", allowed)
         settings = json.loads(Path(argv[argv.index("--settings") + 1]).read_text(encoding="utf-8"))
         guard = settings["hooks"]["PreToolUse"][-1]
-        self.assertEqual(guard["matcher"], "Bash|PowerShell|Monitor")
+        self.assertEqual(guard["matcher"], "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Monitor")
         self.assertIn("claude_read_hook.py", guard["hooks"][0]["command"])
         self.assertEqual(guard["hooks"][0]["onFailure"], "block")
 

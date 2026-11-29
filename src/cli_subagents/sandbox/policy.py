@@ -77,6 +77,35 @@ def _is_root(path: str) -> bool:
     return candidate == Path(candidate.anchor) or candidate.parent == candidate
 
 
+def _configured_account_roots(containers: set[str]) -> list[Path]:
+    """Effective private folders for configured primary and additional accounts (including disabled)."""
+
+    from cli_subagents.config import config_path, load_config
+
+    path = config_path()
+    if not path.is_file():
+        return []
+    try:
+        config = load_config(path)
+    except Exception:
+        return []
+    roots: list[Path] = []
+    for name, runtime in config.runtimes.items():
+        candidates = [runtime.primary, *(account.home for account in runtime.accounts)]
+        for folder in candidates:
+            real = _real(folder)
+            if _is_root(real) or _key(real) in containers:
+                continue
+            if name == "antigravity":
+                roots.append(Path(real))
+                roots.append(Path(real) / ".gemini")
+            elif name == "opencode":
+                roots.append(Path(real))
+            else:
+                roots.append(Path(real))
+    return roots
+
+
 def private_roots() -> list[str]:
     """Folders a worker may never write in: csa's home, agent homes and credential folders."""
 
@@ -91,6 +120,8 @@ def private_roots() -> list[str]:
         value = os.environ.get(name)
         if value:
             roots.append(Path(value))
+    containers = {_key(root) for root in container_roots()}
+    roots.extend(_configured_account_roots(containers))
     return _unique(_real(root) for root in roots)
 
 
@@ -108,12 +139,65 @@ def container_roots() -> list[str]:
     return _unique(_real(root) for root in roots)
 
 
+def directory_identity(path: str) -> str:
+    """Stable volume+index identity of a plain directory, rejecting links and reparse points."""
+
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise PolicyError(f"approved workspace {path} is no longer accessible: {exc}") from exc
+    if getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or Path(path).is_symlink():
+        raise PolicyError(f"approved workspace {path} became a link or junction")
+    if not stat.S_ISDIR(st.st_mode):
+        raise PolicyError(f"approved workspace {path} is no longer a directory")
+    return f"{st.st_dev}:{st.st_ino}" if st.st_ino else ""
+
+
+def workspace_identities(roots: Iterable[str]) -> dict[str, str]:
+    """Capture canonical directory identities for existing approved workspace roots."""
+
+    result: dict[str, str] = {}
+    for root in _unique(roots):
+        if os.path.lexists(root):
+            identity = directory_identity(root)
+            if identity:
+                result[root] = identity
+    return result
+
+
+def verify_workspaces(workspaces: list[str], workspace_ids: dict[str, str] | None = None) -> list[str]:
+    """Confirm stored workspace roots still point to the same canonical directories."""
+
+    expected_by_key = {_key(k): v for k, v in (workspace_ids or {}).items() if v}
+    verified: list[str] = []
+    for root in _unique(workspaces):
+        if os.path.lexists(root):
+            current_id = directory_identity(root)
+            real = _real(root)
+            if _key(real) != _key(root):
+                raise PolicyError(f"approved workspace {root} changed canonical path to {real}")
+            expected = expected_by_key.get(_key(root))
+            if expected and current_id and current_id != expected:
+                raise PolicyError(f"approved workspace {root} changed directory identity")
+        elif _key(root) in expected_by_key:
+            raise PolicyError(f"approved workspace {root} no longer exists")
+        verified.append(check_workspace(root))
+    return verified
+
+
 def check_workspace(path: str) -> str:
     """The resolved workspace, or PolicyError when making it writable would expose settings or the profile."""
 
+    supplied = os.path.abspath(os.path.expanduser(path))
     real = _real(path)
     if _is_root(real):
         raise PolicyError(f"the sandbox won't make a drive root writable ({real}); use a project folder")
+    protected = {_key(name) for name in PROTECTED_NAMES}
+    for candidate in (supplied, real):
+        for part in Path(candidate).parts:
+            if _key(part) in protected:
+                raise PolicyError(f"the sandbox won't make {real} writable: it is equal to or inside "
+                                  f"protected metadata directory {part}")
     for root in [*container_roots(), *private_roots()]:
         if _inside(root, real):
             raise PolicyError(f"the sandbox won't make {real} writable: it contains {root} (your profile, "
@@ -137,30 +221,106 @@ def protections(workspace: str) -> tuple[list[str], list[str]]:
             denied.append(str(target))
     git = Path(workspace) / ".git"
     if git.is_file():
-        readonly += git_dirs_of_worktree(git)
+        readonly += git_dirs_of_worktree(git, workspace=workspace)
     return readonly, denied
 
 
-def git_dirs_of_worktree(marker: Path) -> list[str]:
-    """For a `.git` file (worktree or submodule): its git dir and the shared common dir, read-only."""
+def _safe_git_dir_candidate(raw: str, base: Path) -> str | None:
+    """Resolve a local git metadata target, refusing network paths, drive roots and private roots."""
+
+    from cli_subagents.agy_review.paths import network_path
+
+    if not raw or "\0" in raw or network_path(raw):
+        return None
+    candidate = Path(raw) if Path(raw).is_absolute() else base / raw
+    if network_path(str(candidate)):
+        return None
+    real = _real(candidate)
+    if _is_root(real):
+        return None
+    for root in [*container_roots(), *private_roots()]:
+        if _inside(root, real):
+            return None
+    for root in private_roots():
+        if _inside(real, root):
+            return None
+    try:
+        if not Path(real).is_dir():
+            return None
+    except OSError:
+        return None
+    return real
+
+
+def _verified_external_gitdir(marker: Path, gitdir: Path) -> bool:
+    """True when `gitdir` proves it belongs to `marker` as a Git worktree or submodule."""
+
+    from cli_subagents.agy_review.paths import network_path
+
+    marker_real = _real(marker)
+    back = gitdir / "gitdir"
+    try:
+        if back.is_file() and not back.is_symlink():
+            pointer = back.read_text(encoding="utf-8", errors="replace").strip()
+            if pointer and "\0" not in pointer and not network_path(pointer):
+                resolved = Path(pointer) if Path(pointer).is_absolute() else gitdir / pointer
+                if not network_path(str(resolved)) and _key(_real(resolved)) == _key(marker_real):
+                    return True
+    except OSError:
+        pass
+    # Submodule gitdir under `<super>/.git/modules/...`: require HEAD and a worktree
+    # entry (or enclosing superproject) pointing back to `marker.parent`.
+    parts = [_key(part) for part in gitdir.parts]
+    try:
+        dotgit_index = len(parts) - 1 - parts[::-1].index(".git")
+    except ValueError:
+        dotgit_index = -1
+    if (dotgit_index >= 0 and dotgit_index + 1 < len(parts) and parts[dotgit_index + 1] == "modules"
+            and (gitdir / "HEAD").is_file()):
+        super_root = _real(Path(*gitdir.parts[:dotgit_index]))
+        if _inside(marker_real, super_root):
+            return True
+    return False
+
+
+def git_dirs_of_worktree(marker: Path, *, workspace: str | None = None) -> list[str]:
+    """For a `.git` file (worktree or submodule): its verified git dir and shared common dir, read-only."""
+
+    from cli_subagents.agy_review.paths import network_path
 
     try:
+        if marker.is_symlink() or not marker.is_file():
+            return []
         text = marker.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
     line = next((item for item in text.splitlines() if item.lower().startswith("gitdir:")), "")
     target = line.split(":", 1)[1].strip() if line else ""
-    if not target:
+    gitdir_real = _safe_git_dir_candidate(target, marker.parent)
+    if gitdir_real is None:
         return []
-    gitdir = Path(target) if Path(target).is_absolute() else marker.parent / target
-    found = [_real(gitdir)]
+    workspace_real = _real(workspace) if workspace else None
+    gitdir_path = Path(gitdir_real)
+    in_workspace = workspace_real is not None and _inside(gitdir_real, workspace_real)
+    if not in_workspace and not _verified_external_gitdir(marker, gitdir_path):
+        return []
+    found = [gitdir_real]
+    common_file = gitdir_path / "commondir"
     try:
-        common = (gitdir / "commondir").read_text(encoding="utf-8").strip()
-        if common:
-            found.append(_real(Path(common) if Path(common).is_absolute() else gitdir / common))
+        if common_file.is_file() and not common_file.is_symlink():
+            common = common_file.read_text(encoding="utf-8", errors="replace").strip()
+            if common and "\0" not in common and not network_path(common):
+                common_real = _safe_git_dir_candidate(common, gitdir_path)
+                if common_real is not None:
+                    common_in_workspace = workspace_real is not None and _inside(common_real, workspace_real)
+                    if common_in_workspace or (
+                        _inside(gitdir_real, common_real) and _key(common_real) != _key(gitdir_real)
+                        and (Path(common_real) / "HEAD").is_file()
+                    ):
+                        found.append(common_real)
     except OSError:
         pass
-    return [item for item in found if Path(item).exists()]
+    return _unique(found)
 
 
 def enclosing_git_dir(cwd: str) -> list[str]:
@@ -248,21 +408,100 @@ def package_dir() -> str:
     return _real(Path(cli_subagents.__file__).resolve().parents[1])
 
 
+def canonical_executable(executable: list[str]) -> list[str]:
+    """Require an absolute host executable and resolve links on the program and script."""
+
+    if not executable or not isinstance(executable[0], str) or not executable[0]:
+        raise PolicyError("host executable command must be non-empty")
+    if not os.path.isabs(executable[0]):
+        raise PolicyError(f"host executable path must be absolute: {executable[0]}")
+    result = list(executable)
+    for index in range(min(2, len(result))):
+        item = result[index]
+        if os.path.isabs(item) and Path(item).is_file():
+            result[index] = _real(item)
+    return result
+
+
 def host_paths(executable: list[str]) -> list[str]:
     """Code used outside containment must stay trusted across command launches."""
 
+    if executable and not os.path.isabs(executable[0]):
+        raise PolicyError(f"host executable path must be absolute: {executable[0]}")
     programs = [str(Path(item).resolve().parent) for item in executable[:2]
                 if os.path.isabs(item) and Path(item).is_file()]
     return _unique([package_dir(), *python_dirs(), *programs])
 
 
-def git_config_paths() -> list[str]:
-    """The user's git config files, so git inside the sandbox behaves as outside (read-only)."""
+def _env_lookup(env: dict[str, str], name: str) -> str | None:
+    for key, value in env.items():
+        if key.upper() == name.upper():
+            return value
+    return None
+
+
+def git_config_paths(env: dict[str, str] | None = None) -> list[str]:
+    """The user's git config files (never git/credentials), so git behaves as outside (read-only)."""
 
     user = Path.home()
-    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or user / ".config")
-    found = [user / ".gitconfig", xdg / "git"]
-    return [_real(path) for path in found if path.exists()]
+    xdg_candidates = [user / ".config"]
+    for value in (os.environ.get("XDG_CONFIG_HOME"), _env_lookup(env, "XDG_CONFIG_HOME") if env else None):
+        if value and value.strip():
+            xdg_candidates.append(Path(os.path.expandvars(value.strip())).expanduser())
+    found: list[Path] = [user / ".gitconfig"]
+    for xdg in xdg_candidates:
+        for name in ("config", "ignore", "attributes"):
+            found.append(xdg / "git" / name)
+    return _unique(_real(path) for path in found if path.is_file())
+
+
+def _toolchain_credential_denials(env: dict[str, str]) -> list[str]:
+    """Credential stores inside effective Git and Cargo folders."""
+
+    user = Path.home()
+    denials: list[Path] = [
+        user / ".git-credentials",
+        user / ".config" / "git" / "credentials",
+        user / ".cargo" / "credentials",
+        user / ".cargo" / "credentials.toml",
+    ]
+    for source in (os.environ, env):
+        xdg = _env_lookup(dict(source), "XDG_CONFIG_HOME")
+        if xdg and xdg.strip():
+            denials.append(Path(os.path.expandvars(xdg.strip())).expanduser() / "git" / "credentials")
+        cargo = _env_lookup(dict(source), "CARGO_HOME")
+        if cargo and cargo.strip():
+            cargo_root = Path(os.path.expandvars(cargo.strip())).expanduser()
+            denials.append(cargo_root / "credentials")
+            denials.append(cargo_root / "credentials.toml")
+    return _unique(_real(path) for path in denials)
+
+
+def opencode_db_paths(env: dict[str, str] | None = None, cwd: str | None = None) -> list[str]:
+    """Effective OpenCode v2 SQLite database paths and their journal/WAL sidecars."""
+
+    user = Path.home()
+    sources: list[dict[str, str]] = [dict(os.environ)]
+    if env is not None:
+        sources.append(dict(env))
+    db_files: list[Path] = [user / ".local" / "share" / "opencode" / "opencode.db"]
+    base = Path(cwd) if cwd else None
+    for source in sources:
+        xdg = _env_lookup(source, "XDG_DATA_HOME")
+        if xdg and xdg.strip():
+            db_files.append(Path(os.path.expandvars(xdg.strip())).expanduser() / "opencode" / "opencode.db")
+        override = _env_lookup(source, "OPENCODE_DB")
+        if override and override.strip() and override.strip() != ":memory:":
+            candidate = Path(os.path.expandvars(override.strip())).expanduser()
+            if not candidate.is_absolute() and base is not None:
+                candidate = base / candidate
+            db_files.append(candidate)
+    result: list[str] = []
+    for db in db_files:
+        real = _real(db)
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            result.append(f"{real}{suffix}")
+    return _unique(result)
 
 
 def resolve_program(argv: list[str], env: dict[str, str]) -> list[str]:
@@ -282,14 +521,16 @@ def resolve_program(argv: list[str], env: dict[str, str]) -> list[str]:
 
 
 
-def command_policy(workspaces: list[str], env: dict[str, str]) -> Policy:
+def command_policy(workspaces: list[str], env: dict[str, str], *,
+                   expected_ids: dict[str, str] | None = None) -> Policy:
     """Least-privilege base policy; command containers never get agent state."""
 
     from cli_subagents.agy_review.paths import HOME_SECRETS, secret_reason
 
-    roots = [check_workspace(root) for root in workspaces]
+    roots = verify_workspaces(workspaces, expected_ids) if expected_ids is not None else [check_workspace(root) for root in workspaces]
+    identities = workspace_identities(roots)
     denied = [*private_roots(), *(str(Path.home() / name) for name in HOME_SECRETS),
-              str(Path.home() / ".cargo" / "credentials"), str(Path.home() / ".cargo" / "credentials.toml")]
+              *_toolchain_credential_denials(env), *opencode_db_paths(env, roots[0] if roots else None)]
     git_paths = []
     seen = 0
     protected = {_key(name) for name in PROTECTED_NAMES}
@@ -320,15 +561,17 @@ def command_policy(workspaces: list[str], env: dict[str, str]) -> Policy:
                 marker = Path(folder) / name
                 path = str(marker)
                 if _key(name) == ".git":
-                    git_paths += [path, *git_dirs_of_worktree(marker)]
+                    git_paths += [path, *git_dirs_of_worktree(marker, workspace=root)]
+                elif _key(name) in protected:
+                    git_paths.append(path)
                 if secret_reason(path, [str(Path.home())], trusted=root) and (
                         name.lower() not in PUBLIC_CA_BUNDLES
                         or secret_reason(folder, [str(Path.home())], trusted=root)):
                     denied.append(path)
-    return Policy(roots, readonly=_unique([*toolchain_dirs(env), *python_dirs(), *git_config_paths(),
+    return Policy(roots, readonly=_unique([*toolchain_dirs(env), *python_dirs(), *git_config_paths(env),
                                           *enclosing_git_dir(roots[0])]),
                   denied=_unique(denied), pinned=_unique([*host_paths([]), *git_paths]),
-                  protected_names=list(PROTECTED_NAMES))
+                  protected_names=list(PROTECTED_NAMES), workspace_ids=identities)
 
 
 def host_environment(env: dict[str, str], workspaces: list[str]) -> dict[str, str]:

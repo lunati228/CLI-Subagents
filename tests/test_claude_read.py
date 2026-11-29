@@ -170,3 +170,34 @@ class SettingsTests(TempHome):
         settings = self.settings(overlay, access="edit")
         self.assertIs(settings["disableAllHooks"], True)
         self.assertEqual(settings["hooks"]["PreToolUse"], [])
+
+    def test_read_worker_blocks_edit_and_write_even_when_preapproved_in_primary_settings(self):
+        from cli_subagents.config import load_config
+        from cli_subagents.runtimes.base import JobSpec
+
+        self.write_config(accounts=("a1",))
+        (self.primary / "settings.json").write_text(
+            json.dumps({"permissions": {"allow": ["Edit", "Write", "Bash(*)"]}}),
+            encoding="utf-8",
+        )
+        config = load_config().runtime("claude")
+        account = config.find("a1")
+        spec = JobSpec(job_id="read-no-edit", runtime="claude", prompt="inspect", cwd=str(self.project), access="read")
+        runtime = ClaudeRuntime()
+        setup = runtime.prepare(config, account, spec)
+        launch = runtime.launch(config, account, spec, "inspect", setup)
+        self.assertIn("--disallowedTools", launch.argv)
+        disallowed = launch.argv[launch.argv.index("--disallowedTools") + 1].split(",")
+        for tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+            self.assertIn(tool, disallowed)
+        settings_path = Path(launch.argv[launch.argv.index("--settings") + 1])
+        job_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        allow = (job_settings.get("permissions") or {}).get("allow") or []
+        deny = (job_settings.get("permissions") or {}).get("deny") or []
+        self.assertNotIn("Edit", allow)
+        self.assertNotIn("Write", allow)
+        self.assertNotIn("Bash(*)", allow)
+        for tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+            self.assertIn(tool, deny)
+            res = claude_read_hook.validate({"tool_name": tool, "tool_input": {"file_path": "x"}, "cwd": str(self.project)})
+            self.assertEqual(res["hookSpecificOutput"]["permissionDecision"], "deny")

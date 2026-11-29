@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -40,6 +41,7 @@ def prepare(event: dict[str, Any], context_path: Path) -> dict[str, str]:
     # Resolving \\server\share would connect to that server from the host first.
     if network_path(cwd) and not inside_any(os.path.normpath(cwd), base_policy.workspaces):
         raise PolicyError("shell cwd is a network or device path outside the writable workspaces")
+    policy.verify_workspaces(base_policy.workspaces, base_policy.workspace_ids)
     cwd = policy._real(cwd)
     if not any(policy._inside(cwd, root) for root in base_policy.workspaces):
         raise PolicyError("shell cwd is outside the writable workspaces")
@@ -74,8 +76,17 @@ def prepare(event: dict[str, Any], context_path: Path) -> dict[str, str]:
         if not isinstance(shell, str) or not Path(shell).is_absolute():
             raise PolicyError("the shell must be an absolute executable path")
         command = Command([shell, "-c", line], cwd, env, network, milliseconds / 1000)
+    fresh = policy.command_policy(base_policy.workspaces, env, expected_ids=base_policy.workspace_ids)
+    effective_policy = Policy(
+        workspaces=base_policy.workspaces,
+        readonly=policy._unique([*base_policy.readonly, *fresh.readonly]),
+        denied=policy._unique([*base_policy.denied, *fresh.denied]),
+        pinned=policy._unique([*base_policy.pinned, *fresh.pinned]),
+        protected_names=policy._unique([*base_policy.protected_names, *fresh.protected_names]),
+        workspace_ids=base_policy.workspace_ids or fresh.workspace_ids,
+    )
     request = folder / ("command-" + secrets.token_hex(16) + ".json")
-    write_json(request, {"version": 1, "policy": base_policy.to_dict(), "command": command.to_dict(),
+    write_json(request, {"version": 1, "policy": effective_policy.to_dict(), "command": command.to_dict(),
                          "backend": settings["backend"]})
     launcher = Path(__file__).resolve().parents[1] / "__main__.py"
     wrapper = (f"& {literal(python_executable())} '-I' {literal(str(launcher))} '--request' {literal(str(request))} "
@@ -95,11 +106,13 @@ def hook_source() -> str:
 
     return '''if (settings.context) {
       const safeShell = SAFE_SHELL;
+      const safeCwd = resolvePath(settings.context, "..");
       await ctx.shell.hook("create.before", async invocation => {
         const original = { ...invocation, env: { ...invocation.env } };
-        // Mutate before awaiting anything. An error can never leave the original command runnable.
+        // Mutate before awaiting anything. An error can never leave the original command or cwd runnable.
         invocation.shell = safeShell;
         invocation.command = SAFE_FAILURE;
+        invocation.cwd = safeCwd;
         try {
         if (!settings.sandbox) {
           // One use of the tool hook's approval for this exact command and folder, or a full check.
@@ -111,6 +124,7 @@ def hook_source() -> str:
           }
           invocation.shell = original.shell;
           invocation.command = original.command;
+          invocation.cwd = original.cwd;
           return;
         }
         const answer = JSON.parse(await check(JSON.stringify(original), settings.sandboxScript));
@@ -135,12 +149,21 @@ def main() -> int:
         print(json.dumps(prepare(json.loads(raw), Path(sys.argv[1]))))
         return 0
     except Exception as exc:
-        # The host discards this helper's stderr. Return a trusted failing shell
-        # invocation so the user/model sees the reason (e.g. an overlong command)
-        # without ever falling back to the original input. Quote it as data.
-        message = "CLI Subagents sandbox authorization failed closed: " + str(exc)[:3000]
-        failure = {"shell": powershell(), "command": "throw " + literal(message)} if os.name == "nt" else {
-            "shell": "/bin/sh", "command": "printf '%s\\n' " + shlex.quote(message) + " >&2; exit 125"}
+        # The host discards this helper's stderr. Return a fixed failing shell
+        # command carrying the diagnostic as base64 data so untrusted text never
+        # enters PowerShell syntax.
+        message = ("CLI Subagents sandbox authorization failed closed: " + str(exc)[:3000]).replace("\0", "")
+        if os.name == "nt":
+            encoded = base64.b64encode(message.encode("utf-8")).decode("ascii")
+            failure = {
+                "shell": powershell(),
+                "command": f"throw ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))",
+            }
+        else:
+            failure = {
+                "shell": "/bin/sh",
+                "command": "printf '%s\\n' " + shlex.quote(message) + " >&2; exit 125",
+            }
         print(json.dumps(failure))
         return 0
 

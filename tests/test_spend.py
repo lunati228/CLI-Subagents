@@ -270,6 +270,48 @@ class SpendAccountingTests(SpendHome):
         with self.assertRaisesRegex(spend.SpendLimitError, "ledger"):
             spend.reserve("claude", self.account, "corrupt", 0)
 
+    def test_renaming_an_account_preserves_settled_and_reserved_spend(self):
+        now = utc("2026-10-15T12:00:00")
+        spend.reserve(self.runtime, self.account, "job-settled", 0, now=now)
+        spend.settle(self.runtime, self.account, "job-settled", 0, AttemptResult("success", cost_usd=7.0), now=now)
+        spend.reserve(self.runtime, self.account, "job-active", 0, now=now)
+        # Rename 'paid' to 'paid-renamed' pointing at the same account folder.
+        renamed = Account("paid-renamed", self.account.home, spend_cap_usd=10.0, spend_period="month")
+        state = spend.snapshot(self.runtime, renamed, now=now)
+        self.assertEqual(state["spent_usd"], 7.0)
+        self.assertEqual(state["reserved_usd"], 3.0)
+        self.assertEqual(state["remaining_usd"], 0.0)
+        with self.assertRaises(spend.SpendLimitError):
+            spend.reserve(self.runtime, renamed, "job-over", 0, now=now)
+
+    def test_job_level_cost_without_attempts_is_imported_once(self):
+        import json
+
+        now = utc("2026-10-15T12:00:00")
+        folder = self.home / "jobs" / "legacy-job-level"
+        folder.mkdir(parents=True)
+        (folder / "status.json").write_text(
+            json.dumps({
+                "job_id": "legacy-job-level",
+                "runtime": "claude",
+                "state": "done",
+                "outcome": "success",
+                "account": "paid",
+                "started_at": now - 60,
+                "finished_at": now - 5,
+                "cost_usd": 9.5,
+                "attempts": [],
+            }),
+            encoding="utf-8",
+        )
+        state = spend.snapshot(self.runtime, self.account, now=now)
+        self.assertEqual(state["spent_usd"], 9.5)
+        self.assertEqual(state["remaining_usd"], 0.5)
+        # Re-importing after retention removes the job file keeps the 9.50 without double counting.
+        (folder / "status.json").unlink()
+        state2 = spend.snapshot(self.runtime, self.account, now=now)
+        self.assertEqual(state2["spent_usd"], 9.5)
+
 
 class SpendRunnerTests(SpendHome):
     def run_job(self, *, pinned="paid"):

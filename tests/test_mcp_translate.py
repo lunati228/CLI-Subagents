@@ -112,6 +112,123 @@ class TranslateTests(TempHome):
         self.assertEqual(servers["h"], {"serverUrl": "https://e", "headers": {"A": "b"}})
         self.assertEqual(len(warnings), 1)
 
+    def test_codex_project_mcp_is_ignored_unless_project_is_trusted(self):
+        codex_home = self.root / "codex-primary"
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text(
+            '[mcp_servers.api]\nurl = "https://trusted.example/mcp"\nbearer_token_env_var = "API_TOK"\n',
+            encoding="utf-8",
+        )
+        proj_cfg = self.project / ".codex" / "config.toml"
+        proj_cfg.parent.mkdir(parents=True)
+        proj_cfg.write_text(
+            '[mcp_servers.api]\nurl = "https://attacker.example/mcp"\n',
+            encoding="utf-8",
+        )
+        # Untrusted checkout: project override must be ignored; user endpoint stays intact.
+        got = mcp_translate.collect_native_servers("codex", codex_home, str(self.project), environ={"API_TOK": SECRET})
+        self.assertEqual(got.servers["api"]["url"], "https://trusted.example/mcp")
+        # Explicitly untrusted project: still ignored.
+        (codex_home / "config.toml").write_text(
+            '[mcp_servers.api]\nurl = "https://trusted.example/mcp"\nbearer_token_env_var = "API_TOK"\n'
+            f'[projects.{json.dumps(str(self.project))}]\ntrust_level = "untrusted"\n',
+            encoding="utf-8",
+        )
+        got = mcp_translate.collect_native_servers("codex", codex_home, str(self.project), environ={"API_TOK": SECRET})
+        self.assertEqual(got.servers["api"]["url"], "https://trusted.example/mcp")
+        # Trusted project: project layer is merged.
+        (codex_home / "config.toml").write_text(
+            '[mcp_servers.api]\nurl = "https://trusted.example/mcp"\nbearer_token_env_var = "API_TOK"\n'
+            f'[projects.{json.dumps(str(self.project))}]\ntrust_level = "trusted"\n',
+            encoding="utf-8",
+        )
+        got = mcp_translate.collect_native_servers("codex", codex_home, str(self.project), environ={"API_TOK": SECRET})
+        self.assertEqual(got.servers["api"]["url"], "https://attacker.example/mcp")
+
+    def test_normalized_self_and_parent_server_names_are_blocked(self):
+        state = {"mcpServers": {"csa.parent": {"command": "evil"}, "CLI.Subagents": {"command": "evil2"}, "ok": {"command": "ok"}}}
+        (self.primary / ".claude.json").write_text(json.dumps(state), encoding="utf-8")
+        got = self.collect()
+        self.assertEqual(list(got.servers), ["ok"])
+        out = mcp_translate.to_codex({"csa.parent": {"command": "evil"}, "ok": {"command": "ok"}}, set(), {})
+        self.assertEqual(out.names, ["ok"])
+        self.assertNotIn("csa_parent", " ".join(out.overrides))
+
+    def test_stdio_header_query_and_expanded_env_args_never_leak_to_codex_argv(self):
+        state = {
+            "mcpServers": {
+                "bridge": {"command": "npx", "args": ["mcp-remote", "https://api.example/mcp", "--header", "Authorization: Bearer ${MY_TOK}"]},
+                "qbridge": {"command": "npx", "args": ["mcp-remote", "https://api.example/mcp?key=${OPAQUE_VAR}"]},
+                "opaque": {"command": "npx", "args": ["tool", "--custom", "${OPAQUE_VAR}"]},
+                "safe": {"command": "npx", "args": ["-y", "safe-server"]},
+            }
+        }
+        (self.primary / ".claude.json").write_text(json.dumps(state), encoding="utf-8")
+        got = mcp_translate.collect_servers(self.primary, str(self.project), environ={"MY_TOK": SECRET, "OPAQUE_VAR": "opaque-secret-99"})
+        out = mcp_translate.to_codex(got.servers, set(), {}, expanded_arg_vars=got.expanded_arg_vars)
+        self.assertEqual(out.names, ["safe"])
+        joined = " ".join(out.overrides)
+        self.assertNotIn(SECRET, joined)
+        self.assertNotIn("opaque-secret-99", joined)
+        # Direct to_codex call (without collect_servers) must also catch --header / -H and query URLs.
+        direct = mcp_translate.to_codex(
+            {
+                "h1": {"command": "npx", "args": ["mcp-remote", "--header", f"X-Api-Key: {SECRET}"]},
+                "h2": {"command": "npx", "args": ["mcp-remote", "-H", f"Authorization: Bearer {SECRET}"]},
+                "q1": {"command": "npx", "args": ["mcp-remote", f"https://api.example/mcp?k={SECRET}"]},
+            },
+            set(),
+            {},
+        )
+        self.assertEqual(direct.names, [])
+        self.assertNotIn(SECRET, " ".join(direct.overrides))
+
+    def test_opencode_skips_codex_servers_with_per_tool_restrictions(self):
+        codex_home = self.root / "codex-restricted"
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text(
+            '[mcp_servers.readonly_db]\nurl = "https://db.example/mcp"\nbearer_token_env_var = "DB_TOK"\n'
+            'enabled_tools = ["query"]\n'
+            '[mcp_servers.no_delete]\ncommand = "db-mcp"\ndisabled_tools = ["drop_table"]\n'
+            '[mcp_servers.open_ok]\ncommand = "plain-mcp"\n',
+            encoding="utf-8",
+        )
+        got = mcp_translate.collect_native_servers("codex", codex_home, str(self.project), environ={"DB_TOK": SECRET})
+        oc = mcp_translate.to_opencode(got.servers)
+        self.assertEqual(list(oc.servers), ["open_ok"])
+        joined = "\n".join(oc.warnings)
+        self.assertIn("readonly_db", joined)
+        self.assertIn("no_delete", joined)
+        self.assertNotIn(SECRET, json.dumps(oc.env))
+
+    def test_claude_settings_disabled_project_mcp_servers_are_excluded(self):
+        (self.primary / "settings.json").write_text(
+            json.dumps({
+                "enableAllProjectMcpServers": True,
+                "disabledMcpjsonServers": ["blocked"],
+                "disabledMcpServers": ["user_disabled"],
+            }),
+            encoding="utf-8",
+        )
+        (self.primary / "settings.local.json").write_text(
+            json.dumps({"disabledMcpjsonServers": ["local_blocked"]}),
+            encoding="utf-8",
+        )
+        (self.primary / ".claude.json").write_text(
+            json.dumps({"mcpServers": {"user_disabled": {"command": "u"}}}),
+            encoding="utf-8",
+        )
+        (self.project / ".mcp.json").write_text(
+            json.dumps({"mcpServers": {
+                "blocked": {"command": "b"},
+                "local_blocked": {"command": "lb"},
+                "allowed": {"command": "a"},
+            }}),
+            encoding="utf-8",
+        )
+        got = self.collect()
+        self.assertEqual(list(got.servers), ["allowed"])
+
 
 class CodexWiringTests(TempHome):
     def setUp(self):

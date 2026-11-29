@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.54
+
+Security and reliability fixes from an outside review (issue #2): all 39 critical and high findings outside the review gate, one commit each, with a test that fails before the fix. Proof: `docs/research/2026-11-28-issue-2-fixes/README.md`.
+
+- Windows sandbox (SBX-1 to SBX-13): denial text can no longer become PowerShell syntax; MXC integrity is checked before it runs; workspace git metadata, re-resolved workspaces, account homes and credential stores can no longer widen grants; sandboxed commands keep the project's own tools on PATH.
+- Runner and jobs (CORE-1 to CORE-7): the detached runner starts isolated (`python -I`); nested helpers stay inside the parent's folders; orphan cleanup needs a positive process match; continuations go to the newest job in a chain; follow-ups that can't get an account are reported, not lost; private copies keep their permissions; sync checks contents before deleting.
+- CLI, setup and MCP sharing (CLI-1 to CLI-10): untrusted project MCP config isn't merged; servers with secrets in arguments or per-tool limits aren't shared; settings and config edits are serialized; setup and doctor report disabled hooks.
+- Accounts and spend (ACCT-1, -2, -3, -5): OpenRouter keys go only to the exact OpenRouter origin; spend survives account renames and imports job-level costs; OpenCode model variants match their pools.
+- Runtimes (RT-1, -6, -7, -8, -10): read-only Claude workers can't edit; Codex trust settings are kept; OpenCode's database is protected; instruction links are checked; only csa's own MCP tools are auto-approved.
+
 ## 0.2.53
 
 - Antigravity can copy a conversation to another account on resume or quota failover. A resume prefers the

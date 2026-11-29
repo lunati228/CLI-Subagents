@@ -23,8 +23,17 @@ def powershell() -> str:
     return str(Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
 
 
+# PowerShell's tokenizer treats all five single-quote characters as delimiters.
+_PS_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
 def literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
+    if "\0" in value:
+        raise PolicyError("PowerShell literal cannot contain NUL")
+    escaped = value
+    for quote in _PS_SINGLE_QUOTES:
+        escaped = escaped.replace(quote, quote + quote)
+    return "'" + escaped + "'"
 
 
 def powershell_command(line: str, cwd: str, env: dict[str, str], network: Network, timeout: float) -> Command:

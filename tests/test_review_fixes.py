@@ -71,6 +71,66 @@ class SyncSafetyTests(TempHome):
         self.run_sync()
         self.assertEqual((target_dir / "mine.txt").read_text(), "mine")
 
+    def test_same_length_same_mtime_edit_in_copied_dir_is_not_deleted(self):
+        import shutil
+        from unittest.mock import patch
+
+        src_file = self.primary / "skills" / "alpha" / "SKILL.md"
+        src_file.write_text("hello", encoding="utf-8")
+
+        def copy_fallback(source, destination):
+            shutil.copytree(source, destination)
+            return "copy"
+
+        with patch.object(sync, "make_dir_link", side_effect=copy_fallback):
+            self.run_sync()
+        dst_file = self.target / "skills" / "alpha" / "SKILL.md"
+        st = dst_file.stat()
+        dst_file.write_text("world", encoding="utf-8")
+        os.utime(dst_file, (st.st_atime, st.st_mtime))
+        shutil.rmtree(self.primary / "skills" / "alpha")
+        report = self.run_sync()
+        self.assertTrue(dst_file.is_file(), "local same-length same-mtime edit was deleted")
+        self.assertEqual(dst_file.read_text(encoding="utf-8"), "world")
+        self.assertTrue(any("skills/alpha" in c for c in report["conflicts"]), report["conflicts"])
+
+    def test_atomic_edit_to_previously_hardlinked_file_is_preserved_on_sync_and_removal(self):
+        import shutil
+        from unittest.mock import patch
+
+        primary_md = self.primary / "CLAUDE.md"
+        primary_md.write_text("original", encoding="utf-8")
+        real_link = os.link
+
+        def simulated_link(src, dst):
+            try:
+                return real_link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+
+        with patch.object(sync.os, "link", side_effect=simulated_link):
+            self.run_sync()
+            # Exercise the fast path (_same_file=True) to verify it preserves digest/identity.
+            with patch.object(sync, "_same_file", return_value=True):
+                self.run_sync()
+        manifest = json.loads((self.target / sync.MANIFEST).read_text(encoding="utf-8"))
+        self.assertEqual(manifest["items"]["CLAUDE.md"]["kind"], "hardlink")
+        account_md = self.target / "CLAUDE.md"
+        # Editor atomically saves the account's CLAUDE.md, creating a new inode with edits.
+        tmp = self.target / ".CLAUDE.md.edit"
+        tmp.write_text("user edit", encoding="utf-8")
+        os.replace(tmp, account_md)
+        # Sync with primary still present must keep the account edit.
+        report = self.run_sync()
+        self.assertEqual(account_md.read_text(encoding="utf-8"), "user edit")
+        self.assertTrue(any("CLAUDE.md" in c for c in report["conflicts"]), report["conflicts"])
+        # Sync after primary removes CLAUDE.md must also keep the edited account file.
+        primary_md.unlink()
+        report2 = self.run_sync()
+        self.assertTrue(account_md.is_file(), "edited file was deleted when primary file was removed")
+        self.assertEqual(account_md.read_text(encoding="utf-8"), "user edit")
+        self.assertTrue(any("CLAUDE.md" in c for c in report2["conflicts"]), report2["conflicts"])
+
 
 class ClassificationTests(unittest.TestCase):
     def test_max_turns_wins_over_words_in_the_answer(self):

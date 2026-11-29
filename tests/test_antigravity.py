@@ -12,7 +12,8 @@ from helpers import TempHome
 
 from cli_subagents import accounts, cli, jobs, setup, tools
 from cli_subagents.config import Account, load_config
-from cli_subagents.fsutil import is_link
+from cli_subagents.fsutil import file_lock, is_link
+from cli_subagents.runner import Runner
 from cli_subagents.runtimes.antigravity import AUTH_RE, AntigravityParser, AntigravityRuntime
 from cli_subagents.runtimes.base import WORKER_TOOLS_NOTE, JobSpec
 
@@ -38,6 +39,22 @@ class ParserTests(unittest.TestCase):
         ):
             self.assertTrue(AUTH_RE.search(text), text)
             self.assertEqual(AntigravityParser().finish(1, text).outcome, "auth")
+
+    def test_terminal_opus_quota_beats_capacity_noise_and_parses_relative_reset(self):
+        message = "Third-party quota reached. Resets in 147h42m"
+        parser = AntigravityParser()
+        parser.feed({"event": "result", "result": {"status": "ERROR", "error": message}})
+        with patch("time.time", return_value=1_795_900_000):
+            result = parser.finish(1, "503 UNAVAILABLE while requesting model")
+        self.assertEqual(result.outcome, "usage_limit")
+        self.assertEqual(result.resets_at, 1_795_900_000 + 147 * 3600 + 42 * 60)
+
+    def test_partial_model_output_about_quota_is_not_a_quota_signal(self):
+        parser = AntigravityParser()
+        parser.feed({"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response",
+                     "text_delta": "Third-party quota reached. Resets in 147h42m"}})
+        parser.feed({"event": "result", "result": {"status": "ERROR", "error": "unrelated failure"}})
+        self.assertEqual(parser.finish(1, "").outcome, "error")
 
     def test_check_stderr_stops_on_login_prompt(self):
         runtime = AntigravityRuntime()
@@ -219,6 +236,32 @@ class SharedSetupTests(AgyHome):
         self.assertIn("mine", backup.read_text(encoding="utf-8"))
 
 class AntigravityJobTests(AgyHome):
+    def test_worker_keeps_exclusive_access_to_its_mcp_config(self):
+        self.write_agy_config()
+        job = jobs.create_job(runtime="antigravity", prompt="task", cwd=str(self.project), start=False)
+        runner = Runner(job["job_id"])
+        config = self.runtime_config()
+        account = config.primary_account()
+        probe = JobSpec("probe", "antigravity", "", str(self.project))
+        pump = runner._pump
+        blocked = []
+
+        def check_during_worker(*args):
+            for spec in (probe, JobSpec("other-job", "antigravity", "", str(self.project))):
+                try:
+                    AntigravityRuntime().prepare(config, account, spec)
+                except TimeoutError:
+                    blocked.append(spec.job_id)
+            return pump(*args)
+
+        with (
+            patch.object(runner, "_pump", side_effect=check_during_worker),
+            patch("cli_subagents.runtimes.antigravity.file_lock", side_effect=lambda path, timeout: file_lock(path, timeout=0)),
+        ):
+            self.assertEqual(runner.run(), 0)
+        self.assertEqual(blocked, ["probe", "other-job"])
+        self.assertFalse(AntigravityRuntime().prepare(config, account, probe)["parent_channel"])
+
     def test_job_runs_on_the_signed_in_account(self):
         status = self.run_job(model="gemini-test")
         self.assertEqual((status["outcome"], status["account"]), ("success", "primary"), status)

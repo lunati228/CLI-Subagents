@@ -24,7 +24,7 @@ LOST = "lost"
 
 # Environment variables that identify or authenticate the *host* session.
 # A worker must never inherit them, or it may run as the host's account.
-HOST_ENV_PREFIXES = ("CLAUDE", "ANTHROPIC_", "OPENCODE_", "CODEX_COMPANION_", "CODEX_THREAD", "CLI_SUBAGENTS_")
+HOST_ENV_PREFIXES = ("CLAUDE", "ANTHROPIC_", "OPENCODE_", "CODEX_COMPANION_", "CODEX_THREAD", "CLI_SUBAGENTS_", "AGY_REVIEW_")
 HOST_ENV_EXACT = {
     "CODEX_HOME",
     "OPENAI_API_KEY",
@@ -59,7 +59,7 @@ def parent_server(job_id: str) -> dict[str, Any]:
 
 
 WORKER_TOOLS_NOTE = (
-    " You can talk to the main session with the csa-parent tools: message_parent for short progress "
+    " You can talk to the main session using message_parent for short progress "
     "notes or early findings, ask_parent only when you truly can't decide something from the task and "
     "the files, and check_parent_messages between major steps to pick up follow-up instructions."
 )
@@ -124,6 +124,8 @@ class JobSpec:
     max_budget_usd: float | None = None  # internal: granted per-attempt reservation, never caller-controlled
     sandbox: bool = False  # internal: shell commands use csa's sandbox (set by the runner)
     sandbox_backend: dict[str, Any] | None = None
+    resume_activity_at: float | None = None  # last recorded turn in the conversation being resumed
+    resume_from_model: str | None = None  # explicit Antigravity model switch; empty if the old model is unknown
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

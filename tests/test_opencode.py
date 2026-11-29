@@ -282,7 +282,7 @@ class LaunchTests(OpenCodeHome):
         data = json.loads(launch.env["OPENCODE_CONFIG_CONTENT"])
         self.assertEqual(data["instructions"], [str(instruction)])
         self.assertFalse(data["mcp"]["servers"]["csa-parent"]["codemode"])
-        self.assertIn("csa-parent tools", launch.stdin)
+        self.assertIn("using message_parent", launch.stdin)
         # Instructions and skills come through config; no note pointing outside the scope.
         self.assertNotIn(str(instruction), launch.stdin)
 
@@ -542,84 +542,18 @@ class ReviewTests(OpenCodeHome):
         self.assertEqual(self.review("patch", {"patchText": moved})["decision"], "deny")
         self.assertEqual(opencode_review.patch_targets("*** Add File: \u3000a.py\x1f\n"), ["a.py\x1f"])
 
-    def test_folder_grep_is_refused_when_it_could_read_secrets(self):
-        (self.project / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
-        (self.project / "node_modules").mkdir()
-        (self.project / "node_modules" / "key.pem").write_text("skipped", encoding="utf-8")
-        for access in ("read", "edit"):
-            self.context_data["access"] = access
-            write_context(self.context, self.context_data)
-            with self.subTest(access=access):
-                self.assertEqual(self.review("read", {"path": ".env"})["decision"], "deny")
-                denied = self.review("grep", {"pattern": "API_KEY"})
-                self.assertEqual(denied["decision"], "deny")
-                self.assertIn(".env", denied["reason"])
-                self.assertIn("include", denied["reason"])
-                for include in (".env", ".env*", "*", "**/.env", "*.{py,env}", "!*.py"):
-                    with self.subTest(include=include):
-                        self.assertEqual(self.review("grep", {"pattern": ".", "include": include})["decision"], "deny")
-                self.assertEqual(self.review("grep", {"pattern": "print", "include": "*.py"})["decision"], "auto_approve")
-                self.assertEqual(self.review("grep", {"pattern": "API", "path": str(self.file)})["decision"], "auto_approve")
-        with patch.object(opencode_review, "GREP_FILE_LIMIT", 1):
-            (self.project / "other.py").write_text("x", encoding="utf-8")
-            limited = self.review("grep", {"pattern": "x", "include": "*.py"})
-        self.assertEqual(limited["decision"], "deny")
-        self.assertIn("too many", limited["reason"])
-
-    def test_node_modules_is_skipped_only_when_git_ignores_it(self):
-        # rg searches node_modules unless .gitignore covers it, so csa must check it too.
-        (self.project / "node_modules").mkdir()
-        (self.project / "node_modules" / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
-        denied = self.review("grep", {"pattern": "API_KEY"})
-        self.assertEqual(denied["decision"], "deny")
-        self.assertIn("node_modules", denied["reason"])
-        if not shutil.which("git"):
-            self.skipTest("git is needed to check whether .gitignore covers node_modules")
-        subprocess.run(["git", "init", "-q"], cwd=str(self.project), capture_output=True, check=True, timeout=60)
-        (self.project / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
-        self.assertEqual(self.review("grep", {"pattern": "API_KEY"})["decision"], "auto_approve")
-
-    def test_folder_grep_never_runs_git_config_from_the_workspace(self):
-        # The edit tool may write HEAD, config, objects/ and refs/ anywhere in the workspace (no .git
-        # in the path). git takes such a folder for a repository, and its core.fsmonitor would run
-        # on the host, outside the sandbox, when the folder grep asks git about node_modules.
-        if not shutil.which("git"):
-            self.skipTest("git is needed to show that the gate's git call ignores workspace git config")
-        marker = self.root / "fsmonitor-ran"
-        payload = f"\tfsmonitor = \"touch '{marker.as_posix()}'; echo\"\n"
-        crafted = self.project / "crafted"
-        nested = self.project / "nested"
-        for folder in (crafted / "objects", crafted / "refs", crafted / "node_modules", nested / ".git" / "objects",
-                       nested / ".git" / "refs", nested / "node_modules"):
-            folder.mkdir(parents=True)
-        (crafted / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
-        (crafted / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n" + payload,
-                                        encoding="utf-8")
-        (nested / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
-        (nested / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tbare = false\n" + payload,
-                                                encoding="utf-8")
-        for folder in (crafted, nested):
-            (folder / "node_modules" / "lib.js").write_text("module.exports = 1\n", encoding="utf-8")
-            marker.unlink(missing_ok=True)
-            with self.subTest(folder=folder.name):
-                self.assertEqual(self.review("grep", {"pattern": "exports", "path": str(folder)})["decision"], "auto_approve")
-                self.assertFalse(marker.exists(), "the gate's git call ran core.fsmonitor from the workspace")
-
-    def test_host_git_is_never_taken_from_the_workspace_or_a_relative_path_entry(self):
-        name = "git.exe" if os.name == "nt" else "git"
-        planted = self.project / ".venv" / "bin"
-        trusted = self.root / "tools"
-        for folder in (planted, trusted):
-            folder.mkdir(parents=True)
-            (folder / name).write_text("", encoding="utf-8")
-            (folder / name).chmod(0o755)
-        (self.project / name).write_text("", encoding="utf-8")
-        search = os.pathsep.join([".", "", str(planted), str(trusted)])
-        with patch.dict(os.environ, {"PATH": search}):
-            found = opencode_review._host_git([str(self.project)])
-        self.assertEqual(Path(found).resolve(), (trusted / name).resolve())
-        with patch.dict(os.environ, {"PATH": os.pathsep.join([".", str(planted)])}):
-            self.assertIsNone(opencode_review._host_git([str(self.project)]))
+    def test_grep_denies_secret_and_protected_files(self):
+        secret = self.project / ".env"
+        secret.write_text("fixture", encoding="utf-8")
+        protected = self.project / "private"
+        protected.mkdir()
+        record = protected / "record.txt"
+        record.write_text("fixture", encoding="utf-8")
+        self.context_data["protected_paths"] = [str(protected)]
+        write_context(self.context, self.context_data)
+        for filename in (secret, record):
+            with self.subTest(filename=filename.name):
+                self.assertEqual(self.review("grep", {"pattern": "fixture", "path": str(filename)})["decision"], "deny")
 
     def test_csa_package_can_be_read_but_not_edited(self):
         package = opencode_review.PACKAGE_DIR
@@ -637,14 +571,19 @@ class ReviewTests(OpenCodeHome):
         patch_text = f"*** Begin Patch\n*** Update File: {package.name}/hooks.py\n*** End Patch"
         self.assertEqual(self.review("patch", {"patchText": patch_text})["decision"], "deny")
 
-    def test_folder_search_inside_the_workspace_is_allowed_in_read_jobs(self):
+    def test_folder_listing_inside_the_workspace_is_allowed_in_read_jobs(self):
         self.context_data["access"] = "read"
         write_context(self.context, self.context_data)
-        self.assertEqual(self.review("grep", {"pattern": "print"})["decision"], "auto_approve")
-        self.assertEqual(self.review("grep", {"pattern": "print", "path": str(self.project)})["decision"], "auto_approve")
         self.assertEqual(self.review("glob", {"pattern": "*.py"})["decision"], "auto_approve")
         self.assertEqual(self.review("read", {"path": str(self.project)})["decision"], "auto_approve")
         self.assertEqual(self.review("grep", {"pattern": "x", "path": str(self.root)})["decision"], "deny")
+
+    def test_grep_requires_an_existing_file_for_content_search(self):
+        for args in ({}, {"path": str(self.project)}, {"include": "*.py"},
+                     {"path": str(self.project / "missing")}):
+            with self.subTest(args=args):
+                self.assertEqual(self.review("grep", {"pattern": "print", **args})["decision"], "deny")
+        self.assertEqual(self.review("grep", {"pattern": "print", "path": str(self.file)})["decision"], "auto_approve")
 
     def test_opencode_project_config_is_write_protected(self):
         for target in ("opencode.json", "opencode.jsonc", "sub/opencode.json", ".opencode/plugins/run.js",
@@ -681,7 +620,7 @@ const ctx = makeContext({ nativeDefault: { providerID: "private", modelID: "own"
 await plugin.setup(ctx);
 if (ctx.order.join() !== "tool:execute.before,shell:create.before,session:model.request,session:prompt") throw Error(ctx.order.join());
 try { await ctx.hooks["tool:execute.before"]({ tool: "shell", input: { command: "rm -rf /" } }); throw Error("not blocked"); }
-catch (error) { if (!error.message.includes("CLI Subagents review")) throw error; }
+catch (error) { if (!/^(CLI Subagents review|Review:)/.test(error.message)) throw error; }
 await ctx.hooks["session:prompt"]({ sessionID: "ses_1" });
 console.log(JSON.stringify(ctx.switched));
 console.log(JSON.stringify(ctx.worker.permissions.at(-1)));

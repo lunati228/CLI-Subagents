@@ -22,6 +22,7 @@ from cli_subagents.agy_review import reviewer
 from cli_subagents.agy_review.context import write_context
 from cli_subagents.config import ReviewerEntry, RuntimeConfig, dump_config, load_config
 from cli_subagents.runtimes import reviewers as chain_setup
+from cli_subagents.runtimes.antigravity import GOOGLE_LOGIN_ENV, SSH_ENV, XDG_ENV
 from cli_subagents.opencode_review import build
 
 DENY = json.dumps({"decision": "deny", "risk": "high", "reason": "too risky"})
@@ -46,7 +47,8 @@ emit({"type": "turn.completed", "usage": {}})
 
 
 E = ReviewerEntry
-DEFAULTS = [E("claude", "haiku"), E("agy", "gemini-4-hydrogen-low")]
+DEFAULTS = [E("claude", "haiku", effort="medium"), E("codex", "gpt-6-luna", "codex-2", effort="medium"),
+            E("codex", "gpt-6-luna", "primary", effort="medium")]
 
 
 class ReviewerConfigTests(OpenCodeHome):
@@ -64,7 +66,7 @@ class ReviewerConfigTests(OpenCodeHome):
     def chains(self, config):
         return {name: config.runtime(name).review_chain() for name in ("antigravity", "opencode")}
 
-    def test_defaults_are_haiku_then_gemini_flash_for_both_gates(self):
+    def test_defaults_are_haiku_then_luna_on_two_accounts_for_both_gates(self):
         self.assertEqual(self.chains(self.config_text("")), {"antigravity": (DEFAULTS, True), "opencode": (DEFAULTS, True)})
         self.assertEqual(RuntimeConfig(runtime="opencode", primary=self.root).review_chain(), (DEFAULTS, True))
 
@@ -130,39 +132,46 @@ class ReviewerLaunchTests(OpenCodeHome):
     def with_agy(self):
         return patch.dict(os.environ, {"CLI_SUBAGENTS_AGY_COMMAND": json.dumps(self.FAKE_AGY)})
 
-    def test_default_chain_is_haiku_then_gemini_flash_and_fits_the_backstop(self):
-        with self.with_agy():
-            launch = self.launch(access="edit")
+    def test_default_chain_is_haiku_then_luna_on_two_accounts_and_fits_the_backstop(self):
+        primary_home = self.root / "parent-codex"
+        secondary_home = self.root / "secondary-codex"
+        for folder in (primary_home, secondary_home):
+            folder.mkdir()
+        with (self.home / "config.toml").open("a", encoding="utf-8") as config:
+            config.write('\n[[codex.accounts]]\nname = "codex-2"\n'
+                         f'home = {json.dumps(str(secondary_home))}\n')
+        launch = self.launch(access="edit")
         context, settings = self.context_of(launch)
-        claude, agy = context["reviewers"]
+        claude, secondary, primary = context["reviewers"]
         self.assertEqual((claude["kind"], claude["model"], claude["timeout"]), ("claude", "haiku", 75))
         self.assertEqual(claude["command"], json.loads(os.environ["CLI_SUBAGENTS_CLAUDE_COMMAND"]))
         self.assertEqual(claude["env"], {"CLAUDE_CONFIG_DIR": str(self.root / "parent-claude")})
         self.assertTrue(Path(claude["work_dir"]).is_dir())
-        folder = self.home / "homes" / "antigravity" / ".reviewer" / "primary"
-        self.assertEqual((agy["kind"], agy["model"], agy["command"]), ("agy", "gemini-4-hydrogen-low", self.FAKE_AGY))
-        self.assertEqual(agy["env"], {"HOME": str(folder), "USERPROFILE": str(folder)})
-        self.assertIn("agy_review", (folder / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertEqual(claude["effort"], "medium")
+        for entry, name, folder in ((secondary, "codex-2", secondary_home), (primary, "primary", primary_home)):
+            self.assertEqual((entry["kind"], entry["model"], entry["account"], entry["effort"]),
+                             ("codex", "gpt-6-luna", name, "medium"))
+            self.assertEqual(entry["env"], {"CODEX_HOME": str(folder)})
         self.assertGreater(settings["reviewMs"], context["review_budget"] * 1000)
         self.assertEqual(launch.warnings, [])
         self.assertIn("reviewer", launch.stdin.split("]\n\n", 1)[0])
 
     def test_defaults_skip_a_missing_cli_quietly(self):
-        with self.no_agy():
+        with patch("cli_subagents.runtimes.codex.CodexRuntime.find_binary", return_value=None):
             launch = self.launch(access="edit")
         context, _settings = self.context_of(launch)
         self.assertEqual([item["kind"] for item in context["reviewers"]], ["claude"])
         self.assertEqual(launch.warnings, [])
-        with self.no_agy(), patch("cli_subagents.runtimes.claude.ClaudeRuntime.find_binary", return_value=None):
+        with patch("cli_subagents.runtimes.claude.ClaudeRuntime.find_binary", return_value=None):
             launch = self.launch(access="edit")
             lines = "\n".join(chain_setup.describe_chain(self.config))
         context, settings = self.context_of(launch)
         self.assertEqual((context["reviewers"], settings["reviewMs"]), ([], 10000))
         self.assertTrue(any("no reviewer is available" in warning for warning in launch.warnings))
         self.assertIn("1. claude haiku: skipped, the claude CLI isn't installed", lines)
-        self.assertIn("2. antigravity gemini-4-hydrogen-low: skipped, the agy CLI isn't installed", lines)
-        with self.with_agy():
-            self.assertIn("2. antigravity gemini-4-hydrogen-low: ready", "\n".join(chain_setup.describe_chain(self.config)))
+        self.assertIn("2. codex gpt-6-luna (account codex-2): skipped, 'codex-2' is not a Codex account", lines)
+        (self.root / "parent-codex").mkdir()
+        self.assertIn("3. codex gpt-6-luna (account primary): ready", "\n".join(chain_setup.describe_chain(self.config)))
 
     def test_configured_reviewers_that_cant_run_are_named(self):
         self.config.reviewers = [E("claude", "sonnet", "nobody"), E("agy"), E("claude", "sonnet")]
@@ -172,6 +181,33 @@ class ReviewerLaunchTests(OpenCodeHome):
         self.assertEqual([(item["kind"], item["model"]) for item in context["reviewers"]], [("claude", "sonnet")])
         self.assertTrue(any("'nobody' is not a Claude account" in warning for warning in launch.warnings))
         self.assertTrue(any("agy CLI isn't installed" in warning for warning in launch.warnings))
+
+    def test_named_agy_reviewer_uses_its_selected_login_mode(self):
+        self.config.reviewers = [E("agy", "gemini-4-argon-medium", "google-2"),
+                                 E("agy", "gemini-4-argon-medium", "primary")]
+        with (self.home / "config.toml").open("a", encoding="utf-8") as config:
+            config.write('\n[[antigravity.accounts]]\nname = "google-2"\n'
+                         f'home = {json.dumps(str(self.root / "google-2"))}\n')
+        folder = self.root / "reviewer-home"
+        with self.with_agy(), patch(
+            "cli_subagents.runtimes.antigravity.AntigravityRuntime.standalone_reviewer_home", return_value=folder
+        ):
+            context, _settings = self.context_of(self.launch(access="edit"))
+        extra, primary = context["reviewers"]
+        inherited = {key: "host-value" for key in (*GOOGLE_LOGIN_ENV, *SSH_ENV, *XDG_ENV)}
+        inherited["google_api_key"] = "host-value"
+        extra_env = reviewer.reviewer_env(extra, inherited)
+        primary_env = reviewer.reviewer_env(primary, inherited)
+        for env in (extra_env, primary_env):
+            self.assertEqual(env["HOME"], str(folder))
+            self.assertEqual(env["USERPROFILE"], str(folder))
+            self.assertFalse(set(GOOGLE_LOGIN_ENV) & {key.upper() for key in env})
+        self.assertEqual({key: extra_env[key] for key in SSH_ENV}, SSH_ENV)
+        self.assertFalse(set(SSH_ENV) & primary_env.keys())
+        self.assertFalse(set(XDG_ENV) & primary_env.keys())
+        if os.name != "nt":
+            self.assertEqual({key: extra_env[key] for key in XDG_ENV},
+                             {key: str(folder / relative) for key, relative in XDG_ENV.items()})
 
     def test_off_and_full_jobs(self):
         self.config.reviewer = "off"
@@ -275,7 +311,7 @@ class GateTests(GateBase):
                 self.write(reviewer=config)
                 answer = self.shell("python build.py")
                 self.assertEqual(answer["decision"], "deny")
-                self.assertIn("CLI Subagents review: denied", answer["reason"])
+                self.assertIn("Review: denied", answer["reason"])
                 self.assertIn(text, answer["reason"])
 
     def counted(self, name, response=ALLOW, kind="agy", **env):
@@ -394,8 +430,7 @@ class GateTests(GateBase):
         patch_text = "*** Begin Patch\n*** Add File: a\x0bb.py\n+x\n*** End Patch"
         for tool, args in (
             ("shell", {"command": "rm -rf /"}),
-            ("shell", {"command": "git push --force origin main"}),
-            ("shell", {"command": "npm publish"}),
+            ("shell", {"command": "cmdkey /list"}),
             ("shell", {"command": "cat .env"}),
             ("read", {"path": ".env"}),
             ("write", {"path": str(self.project / ".git" / "hooks" / "pre-commit")}),
@@ -415,22 +450,28 @@ class GateTests(GateBase):
             with self.subTest(tool=tool, args=args):
                 answer = self.review(tool, args)
                 self.assertEqual(answer["decision"], "deny")
-                self.assertIn("CLI Subagents review", answer["reason"])
+                self.assertRegex(answer["reason"], r"^(CLI Subagents review|Review): ")
         self.write(access="read")
         self.assertIn("read-only jobs", self.shell("python build.py")["reason"])
         self.assertEqual(self.calls(), 0)
+        # Risky commands like force-push and publish now go to the reviewer (denied when the reviewer refuses).
+        self.write(access="edit", reviewer=self.fake(DENY))
+        for command in ("git push --force origin main", "npm publish"):
+            with self.subTest(reviewed=command):
+                self.assertEqual(self.shell(command)["decision"], "deny")
+        self.assertEqual(self.calls(), 2)
 
-    def test_reviewer_sees_the_action_and_the_sandbox_fact_but_not_the_task(self):
+    def test_reviewer_sees_the_action_task_and_sandbox_fact(self):
         seen = []
 
         def fake_review(config, request):
             seen.append(request)
             return {"decision": "allow", "risk": "low", "reason": "ok"}
 
-        self.write(reviewer=self.fake())
+        self.write(reviewer=self.fake(), task="Push the feature branch")
         with patch.object(reviewer, "review", side_effect=fake_review):
             self.shell("git push origin main")
-            self.write(sandbox=True)
+            self.write(sandbox=True, task="Push the feature branch")
             Path(self.data["cache"]).unlink(missing_ok=True)
             self.shell("git push origin main")
             self.review("webfetch", {"url": "https://example.com/docs"})
@@ -438,9 +479,11 @@ class GateTests(GateBase):
         self.assertEqual(seen[2]["args"]["Url"], "https://example.com/docs")
         self.assertEqual([item["sandboxed"] for item in seen], [False, True, None])
         self.assertEqual(seen[0]["args"]["CommandLine"], "git push origin main")
+        self.assertEqual(seen[0]["task"], "Push the feature branch")
         self.assertIn("isn't plainly read-only", seen[0]["why"])
         prompt = reviewer.build_prompt(seen[1], policy="P")
         self.assertIn('"commands run in an OS sandbox": true', prompt)
+        self.assertIn("<task>\nPush the feature branch\n</task>", prompt)
 
     def test_reviewed_edits_show_their_content_and_new_content_is_reviewed_again(self):
         # Edits to agent instructions, CI workflows, editor and hook config go to the reviewer.

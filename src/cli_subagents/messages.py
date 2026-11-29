@@ -112,7 +112,7 @@ def unmark_read_for_worker(job_id: str, ids: set[str]) -> None:
 
 
 def close_or_continue(job_id: str, session_id: str | None, account: str | None,
-                      can_continue: bool = False) -> list[dict[str, Any]]:
+                      can_continue: bool = False, *, resume_model: str | None = None) -> list[dict[str, Any]]:
     """Atomically take a follow-up turn or close acceptance before the final drain."""
 
     folder = job_dir(job_id)
@@ -122,7 +122,10 @@ def close_or_continue(job_id: str, session_id: str | None, account: str | None,
             if pending:
                 return pending
         if not (folder / "inbox-closed.json").exists():
-            write_json(folder / "inbox-closed.json", {"session_id": session_id, "account": account})
+            closed = {"session_id": session_id, "account": account}
+            if resume_model is not None:
+                closed["resume_model"] = resume_model
+            write_json(folder / "inbox-closed.json", closed)
     return []
 
 

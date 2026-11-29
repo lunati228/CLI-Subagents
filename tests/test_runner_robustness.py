@@ -140,7 +140,7 @@ class DescendantCleanupTests(RobustnessBase):
 
 
 class ContinuationAccountTests(RobustnessBase):
-    def test_internal_continuation_waits_for_its_owner_on_nontransferable_runtimes(self):
+    def test_internal_continuation_waits_for_its_owner_on_codex_and_antigravity(self):
         for runtime in ("codex", "antigravity"):
             with self.subTest(runtime=runtime):
                 runner = self.runner(runtime=runtime)
@@ -258,7 +258,7 @@ class InboxFinalizationTests(RobustnessBase):
         waits = 0
         real_wait = runner._wait_for_account
 
-        def wait_once(excluded, prefer=None, pinned=None):
+        def wait_once(excluded, prefer=None, pinned=None, **_):
             nonlocal waits
             waits += 1
             if waits == 1:

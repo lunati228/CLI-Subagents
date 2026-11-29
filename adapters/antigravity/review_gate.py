@@ -15,6 +15,7 @@ from typing import Any
 
 from broker_security import (
     is_inside as broker_is_inside,
+    is_network_or_device_path,
     issue_approval,
     parse_request as parse_command_request,
     read_request_bytes,
@@ -24,15 +25,32 @@ from reviewer_client import review_action
 MAX_HOOK_INPUT_BYTES = 256 * 1024
 MAX_REASON_CHARS = 500
 MAX_CONFIG_B64_CHARS = 16_384
+ADAPTER_ROOT = Path(__file__).resolve().parent
 
-READ_ONLY_TOOLS = {
+NARROW_READ_TOOLS = {
     "find_by_name",
-    "grep_search",
     "list_dir",
-    "search_files",
     "view_file",
     "read_file",
+}
+BROAD_READ_TOOLS = {
+    "grep_search",
+    "search_files",
     "read_many_files",
+}
+READ_ONLY_TOOLS = NARROW_READ_TOOLS | BROAD_READ_TOOLS
+GLOB_CHARS = set("*?[")
+ALLOWED_OUTER_BROKER_ARGS = {
+    "commandline",
+    "command",
+    "cmd",
+    "cwd",
+    "waitmsbeforeasync",
+    "isdaemon",
+    "toolaction",
+    "toolsummary",
+    "notificationtimeoutseconds",
+    "runpersistent",
 }
 
 WRITE_TOOLS = {
@@ -55,17 +73,29 @@ TOOL_PATH_ARGUMENTS = {
 }
 
 SENSITIVE_MARKERS = (
-    "/.ssh", "/.aws", "/.azure", "/.gcloud", "/.gnupg",
+    "/.ssh", "/.aws", "/.azure", "/.gcloud", "/.gnupg", "/.kube", "/.password-store",
     "/appdata/roaming/microsoft/credentials/",
     "/appdata/local/microsoft/credentials/",
+    "/appdata/roaming/microsoft/protect/",
     "/google/chrome/user data/", "/microsoft/edge/user data/",
     "/mozilla/firefox/profiles/", "/1password/", "/bitwarden/",
-    "/.config/gh/", "/appdata/roaming/github cli/",
+    "/.config/gh/", "/.config/gcloud/", "/appdata/roaming/github cli/",
     "/appdata/local/codex/antigravity-bridge/",
+    "/.docker/config.json",
 )
 
-PROTECTED_PATH_COMPONENTS = {".agents", "_agents", ".gemini", ".codex", ".git"}
+PROTECTED_PATH_COMPONENTS = {
+    ".agents", "_agents", ".agent", ".gemini", ".codex", ".claude",
+    ".opencode", ".cursor", ".windsurf", ".git",
+}
 PROTECTED_PATH_PREFIXES = (".codex-agy-executor-", ".codex-agy-reviewer-")
+SECRET_FILE_NAMES = {
+    ".env", ".npmrc", ".pypirc", ".netrc", "_netrc", ".git-credentials", ".claude.json",
+    "credentials.json", ".credentials.json", ".htpasswd",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+}
+SECRET_FILE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".asc", ".gpg")
+PROTECTED_WRITE_NAMES = {"opencode.json", "opencode.jsonc", ".mcp.json"}
 
 HARD_DENY_COMMAND_MARKERS = (
     "invoke-expression", "iex ", "-encodedcommand", "frombase64string",
@@ -83,6 +113,27 @@ def _is_inside(path: Path, root: Path) -> bool:
         return True
     except (OSError, ValueError):
         return False
+
+
+def paths_overlap(left: Path, right: Path) -> bool:
+    return _is_inside(left, right) or _is_inside(right, left)
+
+
+def runtime_protected_roots() -> tuple[Path, ...]:
+    candidates = [
+        ADAPTER_ROOT,
+        Path(sys.executable).resolve().parent,
+        Path(sys.prefix).resolve(),
+        Path(sys.base_prefix).resolve(),
+    ]
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate).casefold()
+        if key not in seen:
+            seen.add(key)
+            roots.append(candidate)
+    return tuple(roots)
 
 
 def action_digest(tool_call: dict[str, Any]) -> str:
@@ -143,13 +194,22 @@ def deterministic_decision(
         candidate_strings = _path_arguments(tool_call.get("args", {}))
         if not candidate_strings:
             return "deny", "Read-only tool call has no recognized path argument."
+        requires_review = name in BROAD_READ_TOOLS
         for candidate in candidate_strings:
+            if is_network_or_device_path(candidate):
+                return "deny", "Network and device paths are not allowed."
+            if GLOB_CHARS & set(candidate):
+                requires_review = True
             path = _resolve_tool_path(candidate, project_root)
             denial = _path_denial_reason(path)
             if denial:
                 return "deny", denial
             if not _is_inside(path, project_root):
                 return "deny", "Read target is outside the active project workspace."
+            if name in {"view_file", "read_file"} and path.is_dir():
+                requires_review = True
+        if requires_review:
+            return None
         return "allow", "Read-only action is confined to the active project workspace."
 
     if name in WRITE_TOOLS:
@@ -157,10 +217,14 @@ def deterministic_decision(
         if not candidate_strings:
             return "deny", "File-write tool call has no recognized path argument."
         for candidate in candidate_strings:
+            if is_network_or_device_path(candidate):
+                return "deny", "Network and device paths are not allowed."
             path = _resolve_tool_path(candidate, project_root)
-            denial = _path_denial_reason(path)
+            denial = _path_denial_reason(path, writing=True)
             if denial:
                 return "deny", denial
+            if any(_is_inside(path, root) for root in runtime_protected_roots()):
+                return "deny", "Action targets the active review gate or Python runtime."
             if not _is_inside(path, project_root):
                 return "deny", "Write target is outside the active project workspace."
         return "allow", "Ordinary file edit is confined to the active project workspace."
@@ -181,6 +245,8 @@ def _path_arguments(args: dict[str, Any]) -> list[str]:
 
 
 def _resolve_tool_path(value: str, project_root: Path) -> Path:
+    if is_network_or_device_path(value):
+        raise ValueError("network and device paths are not allowed")
     candidate = Path(value)
     if not candidate.is_absolute():
         candidate = project_root / candidate
@@ -198,7 +264,7 @@ def _is_exact_request_write(
     return _resolve_tool_path(candidates[0], project_root) == request_path
 
 
-def _path_denial_reason(path: Path) -> str | None:
+def _path_denial_reason(path: Path, *, writing: bool = False) -> str | None:
     """Inspect the resolved target so junctions/symlinks cannot hide protected paths."""
 
     parts = tuple(part.casefold() for part in path.parts)
@@ -211,13 +277,16 @@ def _path_denial_reason(path: Path) -> str | None:
         return "Action targets a credential, browser, or password-manager store."
     name = path.name.casefold()
     if (
-        name == ".env"
+        name in SECRET_FILE_NAMES
         or name.startswith(".env.")
-        or name.endswith((".pem", ".key"))
+        or name.endswith(SECRET_FILE_SUFFIXES)
         or name.startswith("secrets.")
+        or name.startswith("client_secret")
         or ".secrets" in parts
     ):
         return "Action targets a secret-bearing file class."
+    if writing and name in PROTECTED_WRITE_NAMES:
+        return "Action targets protected agent or MCP configuration."
     return None
 
 
@@ -263,6 +332,15 @@ def _load_broker_request(
         return None
     if approval_id != config["approval_id"]:
         raise ValueError("reviewed command broker approval id mismatch")
+    outer_args = tool_call.get("args", {})
+    for key, value in outer_args.items():
+        lowered = key.lower()
+        if lowered not in ALLOWED_OUTER_BROKER_ARGS:
+            raise ValueError(f"reviewed command broker invocation has unsupported flag: {key}")
+        if lowered == "cwd" and isinstance(value, str) and value.strip():
+            outer_cwd = _resolve_tool_path(value, project_root)
+            if not _is_inside(outer_cwd, project_root):
+                raise ValueError("reviewed command broker outer cwd is outside the active project")
     request_dir = Path(config["request_dir"]).resolve(strict=True)
     request_path = (request_dir / f"{approval_id}.json").resolve()
     if request_path.parent != request_dir or not broker_is_inside(request_path, request_dir):
@@ -278,6 +356,7 @@ def _load_broker_request(
         "args": {
             "CommandLine": parsed["command"],
             "Cwd": parsed["cwd"],
+            "TimeoutSeconds": parsed["timeout_seconds"],
             "WaitMsBeforeAsync": 30_000,
             "RunPersistent": False,
         },

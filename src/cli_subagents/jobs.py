@@ -24,7 +24,7 @@ import subprocess
 import time
 from typing import Any
 
-from cli_subagents import limits, quota
+from cli_subagents import limits, plans, quota
 from cli_subagents.config import RUNTIMES, jobs_dir, load_config, state_dir
 from cli_subagents.fsutil import (
     file_lock,
@@ -105,31 +105,56 @@ def _create_job(
         raise ValueError("prompt is empty")
     if access not in ACCESS_LEVELS:
         raise ValueError(f"access must be one of {ACCESS_LEVELS}")
-    parent_job = os.environ.get("CLI_SUBAGENTS_JOB_ID") if depth else None
-    if parent_job:
-        parent_access = (read_json(job_dir(parent_job) / "spec.json", {}) or {}).get("access")
-        if parent_access in ACCESS_LEVELS and ACCESS_LEVELS.index(access) > ACCESS_LEVELS.index(parent_access):
-            raise ValueError(f"a worker with access={parent_access} can't start a helper with access={access}")
     path = Path(cwd).expanduser()
     if not path.is_absolute() or not path.is_dir():
         raise ValueError("cwd must be an existing absolute directory")
-    if path.resolve() == Path(path.anchor).resolve() or path.resolve() == Path.home().resolve():
+    resolved_cwd = path.resolve()
+    if resolved_cwd == Path(path.anchor).resolve() or resolved_cwd == Path.home().resolve():
         raise ValueError("cwd cannot be a drive root or your home folder; use a project folder")
     timeout_seconds = int(timeout_seconds)
     if not 30 <= timeout_seconds <= 6 * 3600:
         raise ValueError("timeout_seconds must be between 30 and 21600")
     directories = []
+    resolved_dirs: list[Path] = []
     for item in add_dirs or []:
         directory = Path(item).expanduser()
         if not directory.is_absolute() or not directory.is_dir():
             raise ValueError(f"add_dirs entry is not an existing absolute folder: {item}")
-        directories.append(str(directory))
+        resolved_dir = directory.resolve()
+        directories.append(str(resolved_dir))
+        resolved_dirs.append(resolved_dir)
+    if depth:
+        parent_job = os.environ.get("CLI_SUBAGENTS_JOB_ID")
+        if not parent_job:
+            raise ValueError("nested helper cannot start without a parent job specification")
+        parent_spec = read_json(job_dir(parent_job) / "spec.json")
+        if not isinstance(parent_spec, dict):
+            raise ValueError("nested helper cannot start: parent job specification is unavailable")
+        parent_access = parent_spec.get("access")
+        parent_cwd = parent_spec.get("cwd")
+        if parent_access not in ACCESS_LEVELS or not isinstance(parent_cwd, str) or not parent_cwd:
+            raise ValueError("nested helper cannot start: parent job specification is incomplete")
+        if ACCESS_LEVELS.index(access) > ACCESS_LEVELS.index(parent_access):
+            raise ValueError(f"a worker with access={parent_access} can't start a helper with access={access}")
+        parent_raw_roots = [parent_cwd, *(parent_spec.get("add_dirs") or [])]
+        parent_roots: list[Path] = []
+        for entry in parent_raw_roots:
+            if not isinstance(entry, str) or not entry:
+                raise ValueError("nested helper cannot start: parent job roots are invalid")
+            parent_roots.append(Path(entry).expanduser().resolve())
+        if parent_access != "full":
+            for requested in (resolved_cwd, *resolved_dirs):
+                if not any(requested == root or requested.is_relative_to(root) for root in parent_roots):
+                    raise ValueError(
+                        f"a nested helper cannot access {requested}: it is outside the parent job's authorized folders"
+                    )
 
     resume_session = None
     resume_account = None
     resume_activity_at = None
     resume_from_model = None
     if resume_job:
+        resume_job = latest_continuation(resume_job)
         previous = read_status(resume_job)
         closed = read_json(job_dir(resume_job) / "inbox-closed.json", {}) or {}
         if previous.get("state") in ACTIVE_STATES:
@@ -179,6 +204,7 @@ def _create_job(
             if runtime_config.failover == "off" and not account:
                 account = resume_account
 
+    model, effort = plans.normalize_model(runtime, model, effort)
     try:
         admission = limits.admit(config, runtime, account=account, model=model, effort=effort, override=override,
                                  continuation=resume_job) if start else None
@@ -189,7 +215,9 @@ def _create_job(
     if admission is not None:
         effort = admission.effort
 
-    model = model or runtime_config.default_model
+    if not model and runtime_config.default_model:
+        model, default_effort = plans.normalize_model(runtime, runtime_config.default_model, effort)
+        effort = effort or default_effort
     pool = quota.pool_for(runtime_config, model)
     spec = JobSpec(
         job_id=new_job_id(),
@@ -238,10 +266,12 @@ def _create_job(
     write_json(folder / "status.json", status)
     if start:
         try:
+            entry = str(Path(__file__).resolve().with_name("__main__.py"))
             pid = spawn_detached(
-                [python_executable(), "-m", "cli_subagents", "_runner", spec.job_id],
+                [python_executable(), "-I", entry, "_runner", spec.job_id],
                 folder / "runner.log",
                 env=_runner_env(),
+                cwd=folder,
             )
         except OSError as exc:
             mark_pending(spec.job_id)
@@ -251,7 +281,43 @@ def _create_job(
         # The runner owns status.json; the launcher only leaves its PID beside it.
         write_text(folder / "runner.pid", str(pid))
         status["runner_pid"] = pid
+        if resume_job:
+            record_continuation(resume_job, spec.job_id)
     return status
+
+
+def record_continuation(parent_job_id: str, child_job_id: str) -> None:
+    """Link a superseded job to its latest continuation so later resumes follow the chain."""
+
+    try:
+        parent_folder = job_dir(parent_job_id)
+        if parent_folder.is_dir():
+            write_json(parent_folder / "continued-by.json", {"job_id": child_job_id})
+    except (ValueError, OSError):
+        pass
+
+
+def latest_continuation(job_id: str) -> str:
+    """Follow recorded continuations to the latest started or completed job for this conversation."""
+
+    current = job_id
+    seen = {current}
+    while True:
+        try:
+            nxt = (read_json(job_dir(current) / "continued-by.json", {}) or {}).get("job_id")
+        except ValueError:
+            return current
+        if not isinstance(nxt, str) or not nxt or nxt in seen:
+            return current
+        try:
+            nxt_status = read_status(nxt)
+        except ValueError:
+            return current
+        # Ignore an unstarted stub (start=False) that never acquired a runner or ran.
+        if nxt_status.get("state") == "queued" and not (nxt_status.get("runner_pid") or _runner_pid(job_dir(nxt))):
+            return current
+        seen.add(nxt)
+        current = nxt
 
 
 def _runner_env() -> dict[str, str]:
@@ -350,18 +416,31 @@ def read_status(job_id: str) -> dict[str, Any]:
         pid = status.get("runner_pid") or _runner_pid(folder)
         stale = time.time() - float(status.get("updated_at") or 0) > 15
         if pid and stale and not _runner_alive(status, pid):
-            status.update(state="done", outcome=LOST, message="the runner process stopped unexpectedly")
             _stop_orphan(status)
+            finished = time.time()
+            recovery = {
+                "state": "done",
+                "outcome": LOST,
+                "message": "the runner process stopped unexpectedly",
+                "finished_at": finished,
+                "child_pid": None,
+                "child_started": None,
+            }
+            status.update(recovery)
+            try:
+                update_status(job_id, **recovery)
+            except OSError:
+                pass
     return status
 
 
 def _stop_orphan(status: dict[str, Any]) -> None:
-    """Kill the worker a dead runner left behind, if it is still the same process."""
+    """Kill the worker a dead runner left behind, only with a positive identity match."""
 
     pid = status.get("child_pid")
     started = status.get("child_started")
     try:
-        if pid and same_process(int(pid), int(started) if started is not None else None):
+        if pid and started is not None and same_process(int(pid), int(started), require_match=True):
             kill_tree(int(pid))
     except (TypeError, ValueError, OSError, subprocess.SubprocessError):
         pass

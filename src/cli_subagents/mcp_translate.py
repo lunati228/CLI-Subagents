@@ -49,8 +49,11 @@ SELF_NAMES = {"cli-subagents", "cli_subagents", "csa-parent", "csa_parent"}
 SELF_COMMANDS = {"csa", "csa.exe", "cli-subagents-mcp", "cli-subagents-mcp.exe"}
 BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
 ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
-SECRET_FLAG_RE = re.compile(r"(?i)(token|secret|passw(or)?d|api[-_]?key|bearer|authorization|credential)")
+SECRET_FLAG_RE = re.compile(r"(?i)(token|secret|passw(or)?d|api[-_]?key|bearer|authorization|credential|header)")
+SECRET_VALUE_RE = re.compile(r"(?i)(?:(?:^|\s)(?:bearer|basic)\s+\S|(?:authorization|x-api-key|api-key)\s*:)")
 URL_CREDENTIALS_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+URL_QUERY_RE = re.compile(r"://\S+\?")
+SAFE_ARG_ENV_VARS = {"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TEMP", "TMP", "PWD"}
 # Variables a server's `env` must not set on the Codex process.
 PROTECTED_ENV_PREFIXES = ("CODEX_", "CLI_SUBAGENTS_", "OPENAI_")
 
@@ -66,14 +69,22 @@ def _norm(path: str) -> str:
 class Collected:
     servers: dict[str, dict[str, Any]] = field(default_factory=dict)  # name -> Claude-shaped entry, `${VAR}` expanded
     warnings: list[str] = field(default_factory=list)
+    expanded_arg_vars: dict[str, set[str]] = field(default_factory=dict)  # server -> env var names expanded into command/args
 
 
-def _expand(value: Any, environ: dict[str, str], extra: dict[str, str], missing: set[str]) -> Any:
+def _expand(
+    value: Any, environ: dict[str, str], extra: dict[str, str], missing: set[str],
+    used_env: set[str] | None = None,
+) -> Any:
     if isinstance(value, str):
         def replace(match: re.Match[str]) -> str:
             name = match.group(1)
-            found = extra.get(name, environ.get(name))
+            if name in extra:
+                return extra[name]
+            found = environ.get(name)
             if found is not None:
+                if used_env is not None:
+                    used_env.add(name)
                 return found
             if match.group(2) is not None:
                 return match.group(2)
@@ -82,21 +93,66 @@ def _expand(value: Any, environ: dict[str, str], extra: dict[str, str], missing:
 
         return ENV_REF_RE.sub(replace, value)
     if isinstance(value, list):
-        return [_expand(item, environ, extra, missing) for item in value]
+        return [_expand(item, environ, extra, missing, used_env) for item in value]
     if isinstance(value, dict):
-        return {key: _expand(item, environ, extra, missing) for key, item in value.items()}
+        return {key: _expand(item, environ, extra, missing, used_env) for key, item in value.items()}
     return value
 
 
+PYTHON_BIN_RE = re.compile(r"^py(?:thon(?:\d+(?:\.\d+)*)?w?)?(?:\.exe)?$", re.IGNORECASE)
+PYTHON_OPT_WITH_ARG = {"-W", "-X", "--check-hash-based-pycs"}
+CSA_MODULES = {"cli_subagents", "cli_subagents.cli", "cli_subagents.__main__", "cli_subagents.mcp_server"}
+
+
+def is_csa_command(command: str, args: list[str]) -> bool:
+    """True when `(command, args)` invokes CLI Subagents' own executable or Python MCP entry point."""
+
+    cmd = Path(command).name.lower()
+    if cmd in SELF_COMMANDS:
+        return True
+    if PYTHON_BIN_RE.fullmatch(cmd):
+        index = 0
+        while index < len(args):
+            token = args[index]
+            if token == "-m":
+                if index + 1 >= len(args):
+                    return False
+                module = args[index + 1]
+                rest = args[index + 2:]
+                if module == "cli_subagents.mcp_server":
+                    return True
+                return module in CSA_MODULES and (not rest or rest[0] == "mcp")
+            if token.startswith("-m") and len(token) > 2:
+                module = token[2:]
+                rest = args[index + 1:]
+                if module == "cli_subagents.mcp_server":
+                    return True
+                return module in CSA_MODULES and (not rest or rest[0] == "mcp")
+            if token in ("-c", "--"):
+                return False
+            if token in PYTHON_OPT_WITH_ARG:
+                index += 2
+                continue
+            if token.startswith("-"):
+                index += 1
+                continue
+            parts = [part.lower() for part in Path(token).parts]
+            return len(parts) >= 2 and parts[-2] == "cli_subagents" and parts[-1] in ("__main__.py", "mcp_server.py")
+    return False
+
+
 def _is_self(name: str, server: dict[str, Any]) -> bool:
-    command = Path(str(server.get("command") or "")).name.lower()
+    command = str(server.get("command") or "")
     args = server.get("args")
     args = [str(item) for item in args] if isinstance(args, list) else []
+    normalized = _safe_name(name).lower()
+    lower = name.lower()
     return (
-        name in SELF_NAMES
-        or name.endswith(":cli-subagents")
-        or command in SELF_COMMANDS
-        or any("cli_subagents" in item for item in args)
+        lower in SELF_NAMES
+        or normalized in SELF_NAMES
+        or lower.endswith(":cli-subagents")
+        or normalized.endswith("_cli_subagents")
+        or is_csa_command(command, args)
     )
 
 
@@ -191,7 +247,13 @@ def collect_servers(primary: Path, cwd: str, environ: dict[str, str] | None = No
     environ = dict(os.environ if environ is None else environ)
     result = Collected()
     user, local, project_state = _state_servers(primary, cwd)
+    settings_layers = [
+        data for path in (primary / "settings.json", primary / "settings.local.json")
+        if isinstance((data := read_json(path, {})), dict)
+    ]
     disabled = {str(item) for item in project_state.get("disabledMcpServers") or []}
+    for layer in settings_layers:
+        disabled.update(str(item) for item in layer.get("disabledMcpServers") or [])
 
     candidates: dict[str, tuple[dict[str, Any], dict[str, str]]] = {}
     for name, server in _plugin_servers(primary, result.warnings).items():
@@ -199,15 +261,17 @@ def collect_servers(primary: Path, cwd: str, environ: dict[str, str] | None = No
     for name, server in user.items():
         if isinstance(server, dict):
             candidates[str(name)] = (server, {})
-    settings = read_json(primary / "settings.json", {}) or {}
-    approve_all = bool(project_state.get("enableAllProjectMcpServers")) or (
-        isinstance(settings, dict) and bool(settings.get("enableAllProjectMcpServers"))
+    approve_all = bool(project_state.get("enableAllProjectMcpServers")) or any(
+        bool(layer.get("enableAllProjectMcpServers")) for layer in settings_layers
     )
     approved = {str(item) for item in project_state.get("enabledMcpjsonServers") or []}
     rejected = {str(item) for item in project_state.get("disabledMcpjsonServers") or []}
+    for layer in settings_layers:
+        approved.update(str(item) for item in layer.get("enabledMcpjsonServers") or [])
+        rejected.update(str(item) for item in layer.get("disabledMcpjsonServers") or [])
     for path in reversed(_project_mcp_files(cwd)):  # nearest file wins
         for name, server in _servers_of(read_json(path, {})).items():
-            if not isinstance(server, dict) or str(name) in rejected:
+            if not isinstance(server, dict) or str(name) in rejected or str(name) in disabled:
                 continue
             if approve_all or str(name) in approved:
                 candidates[str(name)] = (server, {})
@@ -221,11 +285,17 @@ def collect_servers(primary: Path, cwd: str, environ: dict[str, str] | None = No
         if name in disabled or _is_self(name, server):
             continue
         missing: set[str] = set()
-        expanded = _expand(server, environ, extra, missing)
+        arg_vars: set[str] = set()
+        expanded = {}
+        for field_name, field_value in server.items():
+            track = arg_vars if field_name in ("command", "args") else None
+            expanded[field_name] = _expand(field_value, environ, extra, missing, track)
         if missing:
             result.warnings.append(f"MCP server '{name}' skipped: it needs unset variable(s) {', '.join(sorted(missing))}")
             continue
         result.servers[name] = expanded
+        if arg_vars:
+            result.expanded_arg_vars[name] = arg_vars
     return result
 
 
@@ -244,7 +314,7 @@ def collect_native_servers(host: str, primary: Path, cwd: str, environ: dict[str
     if host == "codex":
         from cli_subagents.runtimes.codex import config_files
 
-        for path in config_files(primary, cwd):
+        for path in config_files(primary, cwd, trusted_only=True):
             try:
                 data = tomllib.loads(path.read_text(encoding="utf-8")).get("mcp_servers") or {}
                 if isinstance(data, dict):
@@ -321,18 +391,27 @@ def _string_map(value: Any) -> dict[str, str]:
     return {str(key): str(item) for key, item in value.items()} if isinstance(value, dict) else {}
 
 
-def _secret_in_args(args: list[str]) -> str | None:
+def _secret_in_args(args: list[str], expanded_vars: set[str] | None = None) -> str | None:
     """A reason when an argument looks like it carries a credential (it would show on the command line)."""
 
+    private_vars = sorted(var for var in (expanded_vars or set()) if var.upper() not in SAFE_ARG_ENV_VARS)
+    if private_vars:
+        return f"arguments expand environment variable(s) {', '.join(private_vars)}"
     previous_flag = False
     for arg in args:
         if URL_CREDENTIALS_RE.search(arg):
             return "an argument contains a URL with a password"
-        if arg.startswith("-") and "=" in arg and SECRET_FLAG_RE.search(arg.split("=", 1)[0]) and arg.split("=", 1)[1]:
-            return f"argument {arg.split('=', 1)[0]} carries a value"
+        if URL_QUERY_RE.search(arg):
+            return "an argument contains a URL with a query string"
+        if SECRET_VALUE_RE.search(arg):
+            return "an argument carries an authorization or bearer header"
+        if arg.startswith("-") and "=" in arg:
+            flag, _, value = arg.partition("=")
+            if (SECRET_FLAG_RE.search(flag) or flag == "-H") and value:
+                return f"argument {flag} carries a value"
         if previous_flag and not arg.startswith("-"):
-            return "a credential-like flag is followed by a value"
-        previous_flag = arg.startswith("-") and "=" not in arg and bool(SECRET_FLAG_RE.search(arg))
+            return "a credential or header flag is followed by a value"
+        previous_flag = (arg == "-H") or (arg.startswith("-") and "=" not in arg and bool(SECRET_FLAG_RE.search(arg)))
     return None
 
 
@@ -361,7 +440,13 @@ class CodexServers:
     warnings: list[str] = field(default_factory=list)
 
 
-def to_codex(servers: dict[str, dict[str, Any]], taken: set[str], base_env: dict[str, str]) -> CodexServers:
+def to_codex(
+    servers: dict[str, dict[str, Any]],
+    taken: set[str],
+    base_env: dict[str, str],
+    *,
+    expanded_arg_vars: dict[str, set[str]] | None = None,
+) -> CodexServers:
     """`-c` overrides and process environment that give a Codex worker these servers.
 
     `taken` holds server names the user's Codex config already defines; those win.
@@ -372,18 +457,22 @@ def to_codex(servers: dict[str, dict[str, Any]], taken: set[str], base_env: dict
     """
 
     out = CodexServers()
-    claimed = {name.lower() for name in taken}
+    claimed = {_safe_name(name).lower() for name in taken} | {name.lower() for name in taken} | {
+        _safe_name(name).lower() for name in SELF_NAMES
+    } | {name.lower() for name in SELF_NAMES}
     process_env = {key.upper(): value for key, value in base_env.items()}
+    arg_vars_map = expanded_arg_vars or {}
     for index, (original, server) in enumerate(servers.items()):
         name = _safe_name(original)
-        skip = _codex_one(out, index, original, name, server, claimed, process_env)
+        skip = _codex_one(out, index, original, name, server, claimed, process_env, arg_vars_map.get(original))
         if skip:
             out.warnings.append(f"MCP server '{original}' not shared with Codex: {skip}")
     return out
 
 
 def _codex_one(
-    out: CodexServers, index: int, original: str, name: str, server: dict[str, Any], claimed: set[str], process_env: dict[str, str]
+    out: CodexServers, index: int, original: str, name: str, server: dict[str, Any],
+    claimed: set[str], process_env: dict[str, str], expanded_vars: set[str] | None = None,
 ) -> str | None:
     if name.lower() in claimed:
         return None  # already in the user's Codex config (or earlier in this list): theirs wins, nothing to report
@@ -394,7 +483,7 @@ def _codex_one(
     if transport == "stdio":
         command = str(server["command"])
         args = _string_list(server.get("args"))
-        reason = _secret_in_args(args)
+        reason = _secret_in_args(args, expanded_vars)
         if reason:
             return f"{reason}; it would be visible on the command line"
         overrides += [f"{prefix}.command={_toml(command)}"]
@@ -497,6 +586,12 @@ def to_opencode(servers: dict[str, dict[str, Any]]) -> OpenCodeServers:
 
     out = OpenCodeServers()
     for index, (name, server) in enumerate(servers.items()):
+        if server.get("enabled_tools") is not None or bool(server.get("disabled_tools")):
+            out.warnings.append(
+                f"MCP server '{name}' not shared with OpenCode: per-tool restrictions "
+                "(enabled_tools/disabled_tools) cannot be enforced in OpenCode"
+            )
+            continue
         transport = _transport(server)
         entry: dict[str, Any] = {"codemode": False}
         values: dict[str, str] = {}

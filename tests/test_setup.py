@@ -298,6 +298,76 @@ class SandboxHookSettingsTests(SetupBase):
         self.assertEqual(self.settings()["hooks"], setup.claude_sandbox_hooks())
         self.assertTrue(setup.claude_sandbox_hook_status(config)[1])
 
+    def test_sandbox_hooks_pin_csa_home_and_migrate_legacy_form(self):
+        config = self.set_mode("block-bash")
+        # Legacy bare form without --home must be detected as mismatched and replaced.
+        legacy = {
+            "PreToolUse": [{"matcher": "Bash|PowerShell|Monitor", "hooks": [
+                {"type": "command", "command": "csa", "args": ["hook", "claude-sandbox"], "timeout": 60, "onFailure": "block"}
+            ]}],
+            "SessionStart": [{"hooks": [
+                {"type": "command", "command": "csa", "args": ["hook", "claude-sandbox-start"], "timeout": 60, "onFailure": "block"}
+            ]}],
+            "SessionEnd": [{"hooks": [
+                {"type": "command", "command": "csa", "args": ["hook", "claude-sandbox-end"], "timeout": 60}
+            ]}],
+        }
+        self.write_settings({"hooks": legacy})
+        self.assertFalse(setup.claude_sandbox_hook_status(config)[1])
+        setup.sync_claude_sandbox_hooks(config, setup.Report())
+        installed = self.settings()["hooks"]
+        pre_args = installed["PreToolUse"][0]["hooks"][0]["args"]
+        self.assertEqual(pre_args[:2], ["--home", str(Path(os.environ["CLI_SUBAGENTS_HOME"]).resolve())])
+        self.assertTrue(setup.claude_sandbox_hook_status(config)[1])
+        # Even when invoked from a process with a different CLI_SUBAGENTS_HOME (mode=off),
+        # the pinned --home enforces block-bash.
+        other_home = self.root / "other-default-home"
+        other_home.mkdir()
+        event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "echo hi"}, "session_id": "s1"})
+        out = io.StringIO()
+        with patch.dict(os.environ, {"CLI_SUBAGENTS_HOME": str(other_home), "CLI_SUBAGENTS_DEPTH": "0"}), \
+                patch("sys.stdin", io.StringIO(event)), redirect_stdout(out):
+            code = cli.main(pre_args)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_disable_all_hooks_fails_setup_and_doctor_when_sandbox_mode_enabled(self):
+        config = self.set_mode("block-bash")
+        self.write_settings({"disableAllHooks": True, "hooks": setup.claude_sandbox_hooks()})
+        report = setup.Report()
+        setup.sync_claude_sandbox_hooks(config, report)
+        self.assertTrue(any("disableAllHooks" in msg for msg in report.failed), report.failed)
+        status, matches = setup.claude_sandbox_hook_status(config)
+        self.assertFalse(matches)
+        self.assertIn("disableAllHooks", status)
+        # When mode is off and no managed hooks are present, disableAllHooks is not a conflict.
+        config_off = self.set_mode("off")
+        self.write_settings({"disableAllHooks": True})
+        self.assertTrue(setup.claude_sandbox_hook_status(config_off)[1])
+
+    def test_concurrent_claude_settings_edit_is_not_erased_by_merge(self):
+        config = self.set_mode("off")
+        self.write_settings({"permissions": {"allow": ["Read"]}})
+        real_allow_rules = setup._allow_rules
+        injected = False
+
+        def intercept_allow(data):
+            nonlocal injected
+            if not injected:
+                injected = True
+                # Simulate Claude Code saving a new deny rule after setup read settings.json.
+                self.write_settings({"permissions": {"allow": ["Read"], "deny": ["Bash(rm -rf:*)"]}})
+            return real_allow_rules(data)
+
+        report = setup.Report()
+        with patch.object(setup, "relay_inbox_rule", return_value="Edit(~/.cli-subagents/relay-inbox/**)"), \
+                patch.object(setup, "_allow_rules", side_effect=intercept_allow):
+            setup.sync_relay_inbox_rule(config, report)
+        self.assertFalse(report.failed, report.failed)
+        final = self.settings()
+        self.assertIn("Bash(rm -rf:*)", final["permissions"].get("deny", []))
+        self.assertIn("Edit(~/.cli-subagents/relay-inbox/**)", final["permissions"].get("allow", []))
+
     def test_dry_run_enable_and_disable_leave_files_and_backups_alone(self):
         self.set_mode("powershell")
         code, out = self.run_cli("--host", "claude", "--dry-run")
@@ -476,6 +546,25 @@ class AccountTests(SetupBase):
             self.assertEqual(cli.main(["accounts", "add", "b", "--home", str(folder), "--no-login"]), 1)
         self.assertIn("already belongs to claude account 'a'", out.getvalue())
         self.assertEqual([a.name for a in load_config().runtime("claude").accounts], ["a"])
+
+    def test_concurrent_account_registration_does_not_reenable_disabled_account(self):
+        work_dir = self.root / "work-home"
+        work_dir.mkdir()
+        extra_dir = self.root / "extra-home"
+        extra_dir.mkdir()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["accounts", "add", "work", "--home", str(work_dir), "--no-login"]), 0)
+        stale_config = load_config()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["accounts", "disable", "work"]), 0)
+        self.assertFalse(load_config().runtime("claude").find("work").enabled)
+        # Registering another account starting from a stale snapshot must not re-enable 'work'.
+        report = setup.Report()
+        setup.setup_accounts(stale_config, [f"claude:extra={extra_dir}"], report)
+        final = load_config().runtime("claude")
+        self.assertFalse(final.find("work").enabled, "disabled account was re-enabled by stale config save")
+        self.assertIsNotNone(final.find("extra"))
 
 
 if __name__ == "__main__":

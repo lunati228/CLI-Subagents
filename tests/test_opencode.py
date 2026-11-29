@@ -313,6 +313,40 @@ class LaunchTests(OpenCodeHome):
         # Reads of csa's own package stay allowed; opencode_review refuses edits there.
         self.assertNotIn(str(Path(cli_subagents.__file__).resolve().parent), context["protected_paths"])
 
+    def test_opencode_db_and_journals_are_protected_in_gate_and_sandbox(self):
+        from cli_subagents.sandbox import policy
+
+        db_inside = self.project / "state" / "opencode.db"
+        db_inside.parent.mkdir(parents=True, exist_ok=True)
+        db_inside.write_text("sqlite", encoding="utf-8")
+        wal_inside = self.project / "state" / "opencode.db-wal"
+        wal_inside.write_text("wal", encoding="utf-8")
+        default_db = Path(os.environ["XDG_DATA_HOME"]) / "opencode" / "opencode.db"
+        with patch.dict(os.environ, {"OPENCODE_DB": "state/opencode.db"}):
+            launch = self.launch(access="edit")
+            context_path = self.home / "jobs" / "test-opencode" / "review-context.json"
+            context = json.loads(context_path.read_text(encoding="utf-8"))
+            secrets_resolved = {os.path.normcase(str(Path(item).resolve())) for item in context["secret_paths"]}
+            for target in (
+                db_inside,
+                Path(f"{db_inside}-wal"),
+                Path(f"{db_inside}-shm"),
+                Path(f"{db_inside}-journal"),
+                default_db,
+                Path(f"{default_db}-wal"),
+            ):
+                self.assertIn(os.path.normcase(str(target.resolve())), secrets_resolved)
+            # Host file tools writing or reading OPENCODE_DB or its WAL inside the workspace must be denied.
+            for tool, target in (("write", db_inside), ("edit", wal_inside), ("read", db_inside)):
+                payload = json.dumps({"tool": tool, "input": {"path": str(target), "content": "x"}}).encode("utf-8")
+                verdict = opencode_review.run(payload, context_path)
+                self.assertEqual(verdict["decision"], "deny", (tool, target, verdict))
+            # Command sandbox policy must also deny OPENCODE_DB and its journal files.
+            grants = policy.command_policy([str(self.project)], launch.env)
+            denied_resolved = {os.path.normcase(str(Path(item).resolve())) for item in grants.denied}
+            for target in (db_inside, Path(f"{db_inside}-wal"), Path(f"{db_inside}-shm"), Path(f"{db_inside}-journal")):
+                self.assertIn(os.path.normcase(str(target.resolve())), denied_resolved)
+
     def test_project_agents_files_and_skill_folders_are_listed_explicitly(self):
         repo = self.root / "repo"
         sub = repo / "pkg" / "sub"
@@ -344,6 +378,80 @@ class LaunchTests(OpenCodeHome):
         with patch.object(Path, "home", return_value=self.root):
             instructions, skills = project_context(str(sub))
         self.assertEqual(instructions, [str(sub / "AGENTS.md"), str(repo / "AGENTS.md"), str(self.root / "AGENTS.md")])
+
+    def test_project_instruction_and_skill_links_escaping_roots_are_rejected(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        (repo / ".git").mkdir()
+        outside = self.root / "private-notes.md"
+        outside.write_text("top secret notes", encoding="utf-8")
+        # 1. Project AGENTS.md resolving outside the repo
+        agents_link = repo / "AGENTS.md"
+        agents_link.write_text("placeholder", encoding="utf-8")
+        # 2. Project .claude/rules directory containing one safe file and one escaping link
+        rules_dir = repo / ".claude" / "rules"
+        rules_dir.mkdir(parents=True)
+        good_rule = rules_dir / "good.md"
+        good_rule.write_text("safe rule", encoding="utf-8")
+        evil_rule = rules_dir / "evil.md"
+        evil_rule.write_text("placeholder", encoding="utf-8")
+        # 3. Project .claude/skills containing an escaping SKILL.md
+        evil_skill_dir = repo / ".claude" / "skills"
+        (evil_skill_dir / "leak").mkdir(parents=True)
+        evil_skill_file = evil_skill_dir / "leak" / "SKILL.md"
+        evil_skill_file.write_text("placeholder", encoding="utf-8")
+        # 4. Trusted global instruction file outside the repo
+        global_md = self.root / "global-CLAUDE.md"
+        global_md.write_text("trusted global", encoding="utf-8")
+
+        escaped_targets = {
+            os.path.normcase(os.path.abspath(str(p)))
+            for p in (agents_link, evil_rule, evil_skill_file)
+        }
+        orig_realpath = os.path.realpath
+
+        def fake_realpath(value, *args, **kwargs):
+            if os.path.normcase(os.path.abspath(os.fspath(value))) in escaped_targets:
+                return orig_realpath(str(outside), *args, **kwargs)
+            return orig_realpath(value, *args, **kwargs)
+
+        fake_home = self.root / "fake-home"
+        fake_home.mkdir()
+        with patch.object(Path, "home", return_value=fake_home), patch("os.path.realpath", side_effect=fake_realpath):
+            found_instructions, found_skills = project_context(str(repo))
+            self.assertNotIn(str(agents_link), found_instructions)
+            self.assertNotIn(str(evil_skill_dir), found_skills)
+            launch = self.runtime.launch(
+                self.config,
+                self.account,
+                JobSpec(
+                    job_id="test-opencode",
+                    runtime="opencode",
+                    prompt="task",
+                    cwd=str(repo),
+                    access="read",
+                    parent={
+                        "host": "claude",
+                        "instructions": [str(global_md), str(rules_dir)],
+                        "skills": [str(evil_skill_dir)],
+                        "global_instructions": [str(global_md)],
+                        "global_skills": [],
+                    },
+                ),
+                "task",
+                {},
+            )
+        data = json.loads(launch.env["OPENCODE_CONFIG_CONTENT"])
+        self.assertIn(str(global_md), data["instructions"])
+        self.assertIn(str(good_rule), data["instructions"])
+        self.assertNotIn(str(evil_rule), data["instructions"])
+        self.assertNotIn(str(rules_dir / "**" / "*.md"), data["instructions"])
+        self.assertNotIn(str(agents_link), data["instructions"])
+        self.assertNotIn(str(evil_skill_dir), data.get("skills") or [])
+        context = json.loads((self.home / "jobs" / "test-opencode" / "review-context.json").read_text(encoding="utf-8"))
+        self.assertIn(str(global_md), context["read_paths"])
+        self.assertNotIn(str(evil_skill_dir), context["read_paths"])
+        self.assertNotIn(str(evil_rule), context["read_paths"])
 
     def test_env_references_always_take_the_escaped_substitution_pass(self):
         import re

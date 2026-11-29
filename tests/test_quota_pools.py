@@ -479,6 +479,31 @@ class QuotaTests(TempHome):
         self.assertIn("max_jobs_by_room", lines[1])
         self.assertIn("Argon:", lines[1])
 
+    def test_opencode_hash_variant_matches_same_pool_allowlist_and_job_persistence(self):
+        from cli_subagents import plans
+        from cli_subagents.config import QuotaPool
+
+        config = load_config()
+        oc = config.runtime("opencode")
+        oc.pools = [QuotaPool(name="free-deepseek", models=["opencode/deepseek-v4.1-flash-free"], weekly_jobs=1)]
+        oc.primary_models = ["opencode/deepseek-v4.1-flash-free"]
+        oc.primary_max_effort = "high"
+        save_config(config)
+        # Pool matching must match both spellings identically.
+        self.assertEqual(quota.pool_for(oc, "opencode/deepseek-v4.1-flash-free").name, "free-deepseek")
+        self.assertEqual(quota.pool_for(oc, "opencode/deepseek-v4.1-flash-free#max").name, "free-deepseek")
+        # Allowlist matching must treat both spellings identically.
+        lim = plans.account_limits(oc, oc.primary_account())
+        self.assertTrue(plans.model_allowed(oc, lim, "opencode/deepseek-v4.1-flash-free#max"))
+        # Job persistence normalizes model#variant into model + effort and records the pool.
+        with patch("cli_subagents.runtimes.opencode.OpenCodeRuntime.find_binary", return_value=["opencode"]):
+            job = jobs.create_job(runtime="opencode", prompt="x", cwd=str(self.project),
+                                  model="opencode/deepseek-v4.1-flash-free#max", start=False)
+        spec = jobs.read_spec(job["job_id"])
+        self.assertEqual(spec.model, "opencode/deepseek-v4.1-flash-free")
+        self.assertEqual(spec.effort, "max")
+        self.assertEqual(job["pool"], "free-deepseek")
+
 
 if __name__ == "__main__":
     unittest.main()

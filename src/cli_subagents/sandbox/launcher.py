@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 import json
 import os
@@ -11,13 +12,14 @@ import stat
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Iterator
 
 from cli_subagents.fsutil import (make_private_dir, process_start_time, recorded_process_alive, same_process,
                                   worker_process, write_json, write_text)
 from cli_subagents.sandbox.backends import get_backend
 from cli_subagents.sandbox.model import Command, Policy, SandboxError
-from cli_subagents.sandbox.policy import PROTECTED_NAMES, _inside, _key, _real, _unique, host_paths
+from cli_subagents.sandbox.policy import (PROTECTED_NAMES, _inside, _key, _real, _unique,
+                                          canonical_executable, host_paths)
 
 # A launcher's own pre-command snapshot, kept beside its private request until its
 # post-command check has run. A launcher killed before that leaves the record behind.
@@ -144,6 +146,119 @@ def _missing_protected_paths(policy: Policy) -> list[tuple[Path, Path]]:
     return missing
 
 
+@contextmanager
+def _pin_windows_parent(parent: Path, root: Path) -> Iterator[None]:
+    """Hold non-delete-sharing handles on every directory from `root` to `parent`."""
+
+    import ctypes
+    from ctypes import wintypes
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", _FILETIME),
+            ("ftLastAccessTime", _FILETIME),
+            ("ftLastWriteTime", _FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+    k32.GetFileInformationByHandle.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    INVALID = ctypes.c_void_p(-1).value
+    FILE_LIST_DIRECTORY = 0x0001
+    FILE_READ_ATTRIBUTES = 0x0080
+    FILE_SHARE_READ = 0x0001
+    FILE_SHARE_WRITE = 0x0002
+    OPEN_EXISTING = 3
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    FILE_ATTRIBUTE_DIRECTORY = 0x0010
+
+    try:
+        rel = parent.relative_to(root)
+    except ValueError as exc:
+        raise OSError("the parent now resolves outside the writable root") from exc
+
+    chain = [root]
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        chain.append(cur)
+
+    handles: list[int] = []
+    try:
+        for folder in chain:
+            handle = k32.CreateFileW(
+                str(folder),
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            if not handle or handle == INVALID:
+                err = ctypes.get_last_error()
+                raise ctypes.WinError(err)
+            handles.append(handle)
+            info = _BY_HANDLE_FILE_INFORMATION()
+            if not k32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+                err = ctypes.get_last_error()
+                raise ctypes.WinError(err)
+            if info.dwFileAttributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise OSError("the parent is a link or resolves outside the writable root")
+            if not (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY):
+                raise OSError(f"{folder} is not a directory")
+        if not _inside(str(parent.resolve()), str(root.resolve())):
+            raise OSError("the parent now resolves outside the writable root")
+        yield
+    finally:
+        for handle in reversed(handles):
+            k32.CloseHandle(handle)
+
+
+@contextmanager
+def _pin_posix_parent(parent: Path, root: Path) -> Iterator[int]:
+    """Open `parent` step-by-step from `root` with O_NOFOLLOW and yield its dir_fd."""
+
+    try:
+        rel = parent.relative_to(root)
+    except ValueError as exc:
+        raise OSError("the parent now resolves outside the writable root") from exc
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(root), flags)
+    try:
+        for part in rel.parts:
+            try:
+                nxt = os.open(part, flags, dir_fd=fd)
+            except OSError as exc:
+                raise OSError("the parent is a link or resolves outside the writable root") from exc
+            os.close(fd)
+            fd = nxt
+        if not _inside(str(parent.resolve()), str(root.resolve())):
+            raise OSError("the parent now resolves outside the writable root")
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def _quarantine_new_paths(missing: list[tuple[Path, Path]]) -> None:
     """Move newly planted entries aside after all contained processes stop."""
 
@@ -153,17 +268,26 @@ def _quarantine_new_paths(missing: list[tuple[Path, Path]]) -> None:
         try:
             if not _entry_exists(path):
                 continue
-            # A command may have replaced a nested ancestor with a junction.
-            # Move the entry itself, including a link, but never follow a parent
-            # outside the original writable root to move someone else's data.
-            if not _inside(str(path.parent.resolve()), str(root)):
-                raise OSError("the parent now resolves outside the writable root")
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-            saved = Path(tempfile.mkdtemp(prefix=f"{path.name}.csa-quarantine-{stamp}-", dir=path.parent))
-            # Reserving a fresh directory avoids overwriting an earlier item,
-            # even on platforms where rename replaces an existing destination.
-            destination = saved / "item"
-            path.rename(destination)
+            if os.name == "nt":
+                # Pin every directory from root to path.parent without FILE_SHARE_DELETE
+                # so no concurrent process can swap an ancestor for a junction mid-quarantine.
+                with _pin_windows_parent(path.parent, root):
+                    if not _entry_exists(path):
+                        continue
+                    saved = Path(tempfile.mkdtemp(prefix=f"{path.name}.csa-quarantine-{stamp}-", dir=path.parent))
+                    destination = saved / "item"
+                    path.rename(destination)
+            else:
+                with _pin_posix_parent(path.parent, root) as parent_fd:
+                    try:
+                        os.lstat(path.name, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        continue
+                    saved_name = f"{path.name}.csa-quarantine-{stamp}-{secrets.token_hex(6)}"
+                    os.mkdir(saved_name, 0o700, dir_fd=parent_fd)
+                    os.rename(path.name, f"{saved_name}/item", src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                    destination = path.parent / saved_name / "item"
             findings.append(f"moved {path} to quarantine {destination}")
         except (OSError, RuntimeError) as exc:
             unresolved = True
@@ -232,6 +356,7 @@ def execute(policy: Policy, command: Command, backend: dict[str, Any], folder: P
     argv = backend.get("command")
     if not isinstance(argv, list) or not argv or not all(isinstance(v, str) and v for v in argv):
         raise SandboxError("no backend executable configured")
+    argv = canonical_executable(argv)
     make_private_dir(folder)
     token = secrets.token_hex(12)
     path = folder / f"policy-{token}.json"

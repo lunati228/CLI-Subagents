@@ -14,7 +14,7 @@ from cli_subagents.sandbox import mxc
 from cli_subagents.sandbox.mxc import POLICY_VERSION
 from cli_subagents.sandbox.policy import (
     _unique, _real, _inside, _is_root, check_workspace, protections,
-    HIDDEN_HOME_DIRS, resolve_program,
+    HIDDEN_HOME_DIRS, resolve_program, verify_workspaces,
 )
 
 DROP_ENV = ("TMPDIR",)
@@ -121,10 +121,17 @@ class MxcBackend:
 
     def ready(self, settings: Any) -> BackendInfo:
         hint = "or set [sandbox] enabled = false in ~/.cli-subagents/config.toml to run commands without it"
-        command = mxc.launcher(settings.path)
-        if not os.environ.get(mxc.COMMAND_ENV) and not Path(command[0]).is_file():
-            raise mxc.MxcError(f"the sandbox is on but MXC {mxc.VERSION} isn't installed ({command[0]}). "
-                               f"Run `csa setup` to install it, {hint}")
+        if os.environ.get(mxc.COMMAND_ENV):
+            command = mxc.launcher(settings.path)
+        else:
+            from cli_subagents.sandbox.install import verify_executable
+
+            verified = verify_executable(settings)
+            if not verified["ok"]:
+                detail = "; ".join(verified["problems"]) or f"MXC {mxc.VERSION} isn't verified"
+                setup_hint = "" if "csa setup" in detail else " Run `csa setup` to install it,"
+                raise mxc.MxcError(f"the sandbox is on but {detail}.{setup_hint} {hint}")
+            command = [str(verified["executable"])]
         try:
             probe = mxc.probe(command)
         except mxc.MxcError as exc:
@@ -137,7 +144,8 @@ class MxcBackend:
     def request(self, policy: Policy, command: Command) -> dict[str, Any]:
         if command.network == Network.PROXY:
             raise PolicyError("MXC proxy policy is not implemented")
-        if not any(_inside(_real(command.cwd), _real(root)) for root in policy.workspaces):
+        verified_workspaces = verify_workspaces(policy.workspaces, policy.workspace_ids)
+        if not any(_inside(_real(command.cwd), root) for root in verified_workspaces):
             raise PolicyError("command cwd is outside the writable workspaces")
         env = dict(command.env)
         # Required by PSEC when no default user environment is inherited. MXC

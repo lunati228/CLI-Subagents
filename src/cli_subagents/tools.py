@@ -395,23 +395,24 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
     account pin, model, effort, access) and its override. A stopped Antigravity job can take an explicit model.
     """
 
-    status = jobs.read_status(job_id)
+    target = jobs.latest_continuation(job_id)
+    status = jobs.read_status(target)
     if model is not None and (status.get("runtime") != "antigravity" or status.get("state") in jobs.ACTIVE_STATES):
         raise ValueError("a model change requires a stopped Antigravity job")
     if status.get("state") in jobs.ACTIVE_STATES:
-        record = messages.queue_for_worker(job_id, text, reply_to)
+        record = messages.queue_for_worker(target, text, reply_to)
         if record is not None:
-            return {"job_id": job_id, "delivered": "queued for the running subagent", "message_id": record["id"]}
-    spec = jobs.read_spec(job_id)
+            return {"job_id": target, "delivered": "queued for the running subagent", "message_id": record["id"]}
+    spec = jobs.read_spec(target)
     # A job pinned to an account (explicit-only ones must be) continues on that account.
     follow_up = jobs.create_job(
         runtime=spec.runtime, prompt=text, cwd=spec.cwd, account=spec.account,
         model=model if spec.runtime == "antigravity" else spec.model, effort=spec.effort,
         override=override, access=spec.access, max_turns=spec.max_turns,
-        timeout_seconds=int(timeout_seconds or spec.timeout_seconds), add_dirs=spec.add_dirs, resume_job=job_id,
+        timeout_seconds=int(timeout_seconds or spec.timeout_seconds), add_dirs=spec.add_dirs, resume_job=target,
         host=host,
     )
-    return {"job_id": job_id, "delivered": "continued the stopped conversation as a new job", "new_job": summarize(follow_up)}
+    return {"job_id": target, "delivered": "continued the stopped conversation as a new job", "new_job": summarize(follow_up)}
 
 
 def resume_hint(status: dict[str, Any]) -> str | None:

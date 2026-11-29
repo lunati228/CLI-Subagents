@@ -15,7 +15,7 @@ import time
 from typing import Any
 
 from cli_subagents import __version__, accounts, jobs, rules, setup, spend, sync, tools
-from cli_subagents.config import NAME_RE, Account, homes_dir, load_config, save_config
+from cli_subagents.config import NAME_RE, Account, config_lock, homes_dir, load_config, save_config
 from cli_subagents.fsutil import make_private_dir
 from cli_subagents.runtimes import AVAILABLE as RUNTIMES, get_runtime
 from cli_subagents.runtimes.base import ACCESS_LEVELS, JobSpec
@@ -206,20 +206,23 @@ def cmd_accounts(args: argparse.Namespace) -> int:
         return 2
 
     if action == "add":
-        if runtime_config.find(args.name):
-            print(f"{args.runtime} account '{args.name}' already exists.")
-            return 1
         home = Path(args.home).expanduser().resolve() if args.home else homes_dir() / args.runtime / args.name
-        try:
-            status, account = setup.register_account(config, args.runtime, args.name, home)
-        except ValueError as exc:
-            print(exc)
-            return 1
-        if status == "exists":
-            print(f"That folder already belongs to {args.runtime} account '{account.name}'.")
-            return 1
-        make_private_dir(home)
-        save_config(config)
+        with config_lock():
+            config = load_config()
+            runtime_config = config.runtime(args.runtime)
+            if runtime_config.find(args.name):
+                print(f"{args.runtime} account '{args.name}' already exists.")
+                return 1
+            try:
+                status, account = setup.register_account(config, args.runtime, args.name, home)
+            except ValueError as exc:
+                print(exc)
+                return 1
+            if status == "exists":
+                print(f"That folder already belongs to {args.runtime} account '{account.name}'.")
+                return 1
+            make_private_dir(home)
+            save_config(config)
         print(f"Added {args.runtime} account '{args.name}' with folder {home}")
         if getattr(runtime, "add_note", None):
             print(runtime.add_note)
@@ -230,6 +233,24 @@ def cmd_accounts(args: argparse.Namespace) -> int:
             return 0
         return _login(runtime_config, runtime, account)
 
+    if action in ("remove", "enable", "disable"):
+        with config_lock():
+            config = load_config()
+            runtime_config = config.runtime(args.runtime)
+            account = runtime_config.find(args.name)
+            if account is None:
+                print(f"No {args.runtime} account named '{args.name}'. See: csa accounts list")
+                return 1
+            if action == "remove":
+                runtime_config.accounts = [item for item in runtime_config.accounts if item.name != args.name]
+                save_config(config)
+                print(f"Removed '{args.name}' from the config. Its folder was left as is: {account.home}")
+                return 0
+            account.enabled = action == "enable"
+            save_config(config)
+            print(f"{args.name}: {'enabled' if account.enabled else 'disabled'}")
+            return 0
+
     account = runtime_config.find(args.name)
     if account is None:
         print(f"No {args.runtime} account named '{args.name}'. See: csa accounts list")
@@ -239,16 +260,6 @@ def cmd_accounts(args: argparse.Namespace) -> int:
         return _login(runtime_config, runtime, account)
     if action == "sync":
         _print_setup(runtime.prepare(runtime_config, account, _probe_spec(args.runtime, args.cwd)))
-        return 0
-    if action == "remove":
-        runtime_config.accounts = [item for item in runtime_config.accounts if item.name != args.name]
-        save_config(config)
-        print(f"Removed '{args.name}' from the config. Its folder was left as is: {account.home}")
-        return 0
-    if action in ("enable", "disable"):
-        account.enabled = action == "enable"
-        save_config(config)
-        print(f"{args.name}: {'enabled' if account.enabled else 'disabled'}")
         return 0
     print(f"Unknown action: {action}")
     return 2

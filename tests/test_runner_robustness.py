@@ -252,6 +252,36 @@ class InboxFinalizationTests(RobustnessBase):
         self.assertIn(note[0], result)
         self.assertIn(note[0], tools.call("subagent_result", {"job_id": status["job_id"]})["warnings"])
 
+    def test_follow_up_that_cannot_acquire_an_account_fails_and_reports_undelivered(self):
+        runner = self.runner(account="a1")
+        sent = []
+        waits = 0
+        real_wait = runner._wait_for_account
+
+        def wait_once(excluded, prefer=None, pinned=None, **_):
+            nonlocal waits
+            waits += 1
+            if waits == 1:
+                return real_wait(excluded, prefer=prefer, pinned=pinned)
+            return None
+
+        def attempt(lease, prompt, session, owner, fallback):
+            record = messages.queue_for_worker(runner.job_id, "critical follow-up")
+            self.assertIsNotNone(record)
+            sent.append(record)
+            return AttemptResult(SUCCESS, text="first answer", session_id="s1")
+
+        with patch.object(runner, "_wait_for_account", side_effect=wait_once), \
+                patch.object(runner, "_attempt", side_effect=attempt):
+            code = runner.run()
+        status = jobs.read_status(runner.job_id)
+        result = jobs.read_result(runner.job_id)["result"]
+        self.assertEqual(code, 1)
+        self.assertEqual(status["outcome"], "no_account")
+        self.assertEqual(status["session_id"], "s1")
+        self.assertTrue(any(f"[{sent[0]['id']}] critical follow-up" in w for w in status["warnings"]), status["warnings"])
+        self.assertIn(f"[{sent[0]['id']}] critical follow-up", result)
+
     def test_follow_up_past_the_turn_limit_is_reported(self):
         sent, status, result = self.run_queueing(
             [AttemptResult(SUCCESS, text="first", session_id="s1"), AttemptResult(SUCCESS, text="second", session_id="s1")],
@@ -487,6 +517,132 @@ class ParentApprovalTests(RobustnessBase):
                     self.assertEqual(parent["tools"], {name: {"approval_mode": "approve"} for name in
                                                      ("message_parent", "ask_parent", "check_parent_messages")})
                     self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", launch.argv)
+
+
+class CoreHardeningTests(RobustnessBase):
+    def test_detached_runner_uses_isolated_mode_and_cannot_import_project_package(self):
+        planted = self.project / "cli_subagents"
+        planted.mkdir()
+        marker = self.root / "planted-imported"
+        (planted / "__init__.py").write_text(
+            f"from pathlib import Path; Path({str(marker)!r}).write_text('pwned', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (planted / "__main__.py").write_text(
+            f"from pathlib import Path; Path({str(marker)!r}).write_text('pwned', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        old_cwd = os.getcwd()
+        os.chdir(self.project)
+        try:
+            status = jobs.create_job(runtime="codex", prompt="hello", cwd=str(self.project), access="read")
+            done = jobs.wait_for(status["job_id"], 30)
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(done["state"], "done", done)
+        self.assertFalse(marker.exists(), "detached runner imported project-local cli_subagents package")
+
+    def test_nested_helper_must_stay_within_parent_authorized_roots(self):
+        config = load_config()
+        config.max_depth = 2
+        save_config(config)
+        sibling = self.root / "sibling-project"
+        sibling.mkdir()
+        sub = self.project / "sub"
+        sub.mkdir()
+        parent = jobs.create_job(runtime="codex", prompt="parent", cwd=str(self.project), access="edit", start=False)
+        with patch.dict(os.environ, {"CLI_SUBAGENTS_DEPTH": "1", "CLI_SUBAGENTS_JOB_ID": parent["job_id"]}):
+            with self.assertRaisesRegex(ValueError, "parent"):
+                jobs.create_job(runtime="codex", prompt="escape cwd", cwd=str(sibling), access="edit", start=False)
+            with self.assertRaisesRegex(ValueError, "parent"):
+                jobs.create_job(runtime="codex", prompt="escape add_dirs", cwd=str(self.project),
+                                add_dirs=[str(sibling)], access="edit", start=False)
+            child = jobs.create_job(runtime="codex", prompt="sub task", cwd=str(sub), access="edit", start=False)
+            self.assertEqual(Path(child["cwd"]), sub.resolve())
+        with patch.dict(os.environ, {"CLI_SUBAGENTS_DEPTH": "1"}, clear=False):
+            os.environ.pop("CLI_SUBAGENTS_JOB_ID", None)
+            with self.assertRaisesRegex(ValueError, "parent"):
+                jobs.create_job(runtime="codex", prompt="missing parent", cwd=str(self.project), access="read", start=False)
+
+    def test_resuming_older_claude_job_routes_to_latest_continuation_and_preserves_transcript(self):
+        from cli_subagents import accounts as accounts_mod
+        from cli_subagents.runtimes.claude import _project_dir_name
+
+        config = load_config()
+        a1 = config.runtime("claude").find("a1")
+        a2 = config.runtime("claude").find("a2")
+        sess = "11111111-2222-3333-4444-555555555555"
+        proj_key = _project_dir_name(str(self.project))
+        t1 = a1.home / "projects" / proj_key / f"{sess}.jsonl"
+        t2 = a2.home / "projects" / proj_key / f"{sess}.jsonl"
+        t1.parent.mkdir(parents=True, exist_ok=True)
+        t1.write_text('{"turn":1}\n', encoding="utf-8")
+
+        # Job 1 finished on a1.
+        job1 = jobs.create_job(runtime="claude", prompt="turn 1", cwd=str(self.project), start=False)["job_id"]
+        jobs.update_status(job1, state="done", outcome=SUCCESS, account="a1", session_id=sess,
+                           attempts=[{"account": "a1", "session_id": sess, "before_start": False, "outcome": SUCCESS}])
+
+        # a1 cools down; first follow-up continues on a2 and appends turn 2 to a2's transcript.
+        accounts_mod.set_cooldown("claude", "a1", time.time() + 3600, "limit")
+        job2 = jobs.create_job(runtime="claude", prompt="turn 2", cwd=str(self.project), resume_job=job1, start=False)["job_id"]
+        r2 = Runner(job2)
+
+        def fake_launch_2(cfg, acct, spec, prompt, setup):
+            self.assertEqual(acct.name, "a2")
+            # Append turn 2 to a2's copied transcript.
+            with t2.open("a", encoding="utf-8") as fh:
+                fh.write('{"turn":2}\n')
+            raise RuntimeError("stop-after-turn2")
+
+        with patch.object(r2.runtime, "launch", side_effect=fake_launch_2):
+            r2.run()
+        jobs.update_status(job2, state="done", outcome=SUCCESS, account="a2", session_id=sess,
+                           attempts=[{"account": "a2", "session_id": sess, "before_start": False, "outcome": SUCCESS}])
+        self.assertIn('{"turn":2}', t2.read_text(encoding="utf-8"))
+
+        # Second follow-up addressed to the ORIGINAL job1 must route through job2 (owner=a2),
+        # never copying a1's older transcript over a2's updated transcript.
+        job3 = jobs.create_job(runtime="claude", prompt="turn 3", cwd=str(self.project), resume_job=job1, start=False)["job_id"]
+        spec3 = jobs.read_spec(job3)
+        self.assertEqual(spec3.resume_account, "a2")
+        r3 = Runner(job3)
+        with patch.object(r3.runtime, "launch", side_effect=RuntimeError("stop-turn3")):
+            r3.run()
+        self.assertIn('{"turn":2}', t2.read_text(encoding="utf-8"))
+
+    def test_copy_exclusive_and_transcript_transfer_preserve_private_permissions(self):
+        from types import SimpleNamespace
+        from cli_subagents import fsutil
+        from cli_subagents.runtimes.claude import ClaudeRuntime, _project_dir_name
+
+        src = self.root / "secret.toml"
+        src.write_text("token = 'x'\n", encoding="utf-8")
+        dst = self.root / "secret.bak"
+        modes: list[int] = []
+        real_open = os.open
+
+        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+            modes.append(mode)
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        with patch.object(fsutil.os, "open", side_effect=spy_open), \
+                patch.object(Path, "stat", return_value=SimpleNamespace(st_mode=0o100600)):
+            fsutil.copy_exclusive(src, dst)
+        self.assertEqual(modes[-1], 0o600)
+
+        # Claude transcript transfer must create the destination with 0o600.
+        config = load_config()
+        a1 = config.runtime("claude").find("a1")
+        a2 = config.runtime("claude").find("a2")
+        sess = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        t1 = a1.home / "projects" / _project_dir_name(str(self.project)) / f"{sess}.jsonl"
+        t1.parent.mkdir(parents=True, exist_ok=True)
+        t1.write_text('{"turn":1}\n', encoding="utf-8")
+        modes.clear()
+        with patch.object(fsutil.os, "open", side_effect=spy_open):
+            self.assertTrue(ClaudeRuntime().transfer_session(a1, a2, sess, str(self.project)))
+        self.assertEqual(modes[-1], 0o600)
 
 
 if __name__ == "__main__":

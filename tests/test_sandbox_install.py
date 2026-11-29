@@ -260,6 +260,31 @@ class InstallTests(SandboxBase):
         self.assertTrue((foreign / "wxc-exec.exe").is_file())
         self.assertIn(f"removed older MXC versions csa installed: {ours}", "\n".join(report.done))
 
+    def test_clear_leftovers_only_removes_csa_owned_backups_and_staging(self):
+        root = mxc.install_root()
+        foreign_manual = root / "mxc-manual" / "notes.old-2025"
+        foreign_manual.mkdir(parents=True)
+        (foreign_manual / "important.txt").write_text("keep", encoding="utf-8")
+        foreign_unmarked = root / f"mxc-{mxc.VERSION}" / "x64.old-deadbeef"
+        foreign_unmarked.mkdir(parents=True)
+        (foreign_unmarked / "foreign.txt").write_text("keep", encoding="utf-8")
+        foreign_staging = root / ".staging-custom"
+        foreign_staging.mkdir(parents=True)
+        (foreign_staging / "keep.txt").write_text("keep", encoding="utf-8")
+        ours_backup = root / f"mxc-{mxc.VERSION}" / "x64.old-cafebabe"
+        ours_backup.mkdir(parents=True)
+        (ours_backup / install.MARKER).write_text(json.dumps({"version": mxc.VERSION}), encoding="utf-8")
+        ours_staging = root / f".staging-{mxc.VERSION}-1234abcd"
+        ours_staging.mkdir(parents=True)
+        (ours_staging / "tmp.txt").write_text("old", encoding="utf-8")
+        report = self.ensure()
+        self.assert_ok(report)
+        self.assertTrue((foreign_manual / "important.txt").is_file())
+        self.assertTrue((foreign_unmarked / "foreign.txt").is_file())
+        self.assertTrue((foreign_staging / "keep.txt").is_file())
+        self.assertFalse(ours_backup.exists())
+        self.assertFalse(ours_staging.exists())
+
     def test_dry_run_changes_nothing(self):
         before = self.tree()
         with patch.object(mxc, "ASSET_URL", (self.root / "missing.zip").as_uri()):
@@ -475,6 +500,32 @@ class DoctorTests(SandboxBase):
         code, out = self.doctor("opencode")
         self.assertIn("OpenCode shell commands run in csa's MXC sandbox;", out)
         self.assertNotIn("OpenCode has no OS sandbox", out)
+
+    def test_tampered_or_unsigned_binary_is_never_probed_by_doctor_or_ready(self):
+        from cli_subagents.sandbox.backends.mxc import MxcBackend
+
+        self.assert_ok(self.ensure())
+        os.environ.pop(mxc.COMMAND_ENV)
+        (mxc.install_dir(mxc.VERSION) / "mxc.dll").write_bytes(b"tampered")
+        with patch.object(mxc, "support", return_value=(True, "Windows build 26300.9711")), \
+                patch.object(mxc, "probe", side_effect=AssertionError("must not probe tampered binary")):
+            info = install.status(SandboxSettings())
+            self.assertIsNone(info["probe"])
+            self.assertTrue(any("mxc.dll was changed" in p for p in info["problems"]), info)
+            with self.assertRaisesRegex(mxc.MxcError, "mxc.dll was changed|verify"):
+                MxcBackend().ready(SandboxSettings())
+        # Configured path with invalid signature must also stop before probing.
+        custom = self.root / "own" / "wxc-exec.exe"
+        custom.parent.mkdir()
+        custom.write_bytes(b"unsigned")
+        self.bad_signatures = {"wxc-exec.exe"}
+        with patch.object(mxc, "support", return_value=(True, "Windows build 26300.9711")), \
+                patch.object(mxc, "probe", side_effect=AssertionError("must not probe unsigned binary")):
+            info = install.status(SandboxSettings(path=custom))
+            self.assertIsNone(info["probe"])
+            self.assertTrue(any("isn't validly signed" in p for p in info["problems"]), info)
+            with self.assertRaisesRegex(mxc.MxcError, "signed"):
+                MxcBackend().ready(SandboxSettings(path=custom))
 
 
 if __name__ == "__main__":

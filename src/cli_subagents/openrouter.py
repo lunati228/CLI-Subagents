@@ -14,14 +14,45 @@ from __future__ import annotations
 import json
 import time
 from typing import Any
+import urllib.error
+import urllib.parse
 import urllib.request
 
 from cli_subagents.config import Account, state_dir
 from cli_subagents.fsutil import file_lock, read_json, write_json
 
 KEY_URL = "https://openrouter.ai/api/v1/key"
+OPENROUTER_HOST = "openrouter.ai"
 CACHE_SECONDS = 60
 TIMEOUT_SECONDS = 5
+
+
+def _is_openrouter_origin(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if (parsed.hostname or "").lower() != OPENROUTER_HOST:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return port in (None, 443)
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse cross-origin redirects so the OpenRouter bearer token never leaves https://openrouter.ai."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_openrouter_origin(resolved):
+            raise urllib.error.HTTPError(newurl, code, "refused cross-origin redirect for OpenRouter key", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
 def api_key(account: Account) -> str | None:
@@ -29,15 +60,16 @@ def api_key(account: Account) -> str | None:
 
     settings = read_json(account.home / "settings.json", {}) or {}
     env = settings.get("env") if isinstance(settings, dict) else None
-    if not isinstance(env, dict) or "openrouter.ai" not in str(env.get("ANTHROPIC_BASE_URL") or ""):
+    if not isinstance(env, dict) or not _is_openrouter_origin(str(env.get("ANTHROPIC_BASE_URL") or "")):
         return None
     key = env.get("ANTHROPIC_AUTH_TOKEN") or env.get("ANTHROPIC_API_KEY")
     return str(key) if key else None
 
 
 def _fetch(key: str) -> dict[str, Any]:
+    opener = urllib.request.build_opener(_SameOriginRedirectHandler())
     request = urllib.request.Request(KEY_URL, headers={"Authorization": f"Bearer {key}"})
-    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+    with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
         return json.load(response)["data"]
 
 

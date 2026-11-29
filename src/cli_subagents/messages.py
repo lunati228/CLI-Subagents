@@ -98,6 +98,19 @@ def take_for_worker(job_id: str) -> list[dict[str, Any]]:
     return _take_unseen(job_id, "inbox.jsonl", "inbox-read.json")
 
 
+def unmark_read_for_worker(job_id: str, ids: set[str]) -> None:
+    """Return claimed inbox entries to unread when no follow-up worker ever received them."""
+
+    if not ids:
+        return
+    seen_path = channel_dir(job_id) / "inbox-read.json"
+    with file_lock(seen_path.with_suffix(".lock")):
+        seen = set(read_json(seen_path, []) or [])
+        remaining = seen - ids
+        if remaining != seen:
+            write_json(seen_path, sorted(remaining))
+
+
 def close_or_continue(job_id: str, session_id: str | None, account: str | None,
                       can_continue: bool = False, *, resume_model: str | None = None) -> list[dict[str, Any]]:
     """Atomically take a follow-up turn or close acceptance before the final drain."""

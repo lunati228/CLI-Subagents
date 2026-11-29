@@ -128,7 +128,7 @@ def handle(event: dict[str, Any], action: str) -> dict[str, Any] | None:
     env.update(DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_GENERATE_ASPNET_CERTIFICATE="false",
                DOTNET_CLI_USE_MSBUILD_SERVER="0", MSBUILDDISABLENODEREUSE="1")
     env = add_shims(env, folder)
-    filesystem = policy.command_policy(filesystem.workspaces, env)
+    filesystem = policy.command_policy(filesystem.workspaces, env, expected_ids=filesystem.workspace_ids)
     # A narrow read grant exposes only the tool stand-in, not session state.
     filesystem.readonly.append(str(folder / SHIMS))
     command = powershell_command(tool["command"], cwd, env, Network.LOOPBACK, timeout)

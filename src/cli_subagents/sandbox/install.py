@@ -44,6 +44,11 @@ DOWNLOAD_TIMEOUT = 60
 # A plain file name: no separators, drive letters, streams or dot-only names.
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,126}\.(?:exe|dll)", re.IGNORECASE)
 _RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
+_VERSION_DIR = re.compile(r"mxc-[0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?", re.IGNORECASE)
+_STAGING_DIR = re.compile(r"\.staging-[0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?-[0-9a-f]{8}", re.IGNORECASE)
+_BACKUP_DIR = re.compile(r"(?:x64|arm64)\.old-[0-9a-f]{8}", re.IGNORECASE)
+_PART_FILE = re.compile(r"\." + re.escape(mxc.ASSET_NAME) + r"\.[0-9a-f]{12}\.part", re.IGNORECASE)
+_LEFTOVER_MARKER = ".csa-leftover"
 
 
 class InstallError(Exception):
@@ -355,22 +360,74 @@ def _swap(staging: Path, target: Path) -> None:
         try:
             _remove_tree(aside)
         except OSError:
-            pass  # removed on the next install
+            try:
+                if not is_link(aside) and aside.is_dir() and not (aside / MARKER).exists():
+                    (aside / _LEFTOVER_MARKER).write_text("csa-backup\n", encoding="utf-8")
+            except OSError:
+                pass  # removed on the next install
 
 
 def _clear_leftovers() -> None:
     """Folders and partial downloads an interrupted install left behind (csa's own names only)."""
 
     root = mxc.install_root()
-    leftovers = list(root.glob(".staging-*")) + list(root.glob("mxc-*/*.old-*"))
-    for folder in leftovers:
+    if not root.is_dir() or is_link(root):
+        return
+    try:
+        root_real = root.resolve(strict=True)
+    except OSError:
+        return
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if is_link(entry) or not entry.is_dir():
+            continue
         try:
-            _remove_tree(folder)
+            entry_real = entry.resolve(strict=True)
         except OSError:
-            pass
-    for part in download_dir().glob(f".{mxc.ASSET_NAME}.*.part"):
+            continue
+        if entry_real.parent != root_real:
+            continue
+        if _STAGING_DIR.fullmatch(entry.name):
+            try:
+                _remove_tree(entry)
+            except OSError:
+                pass
+            continue
+        if not _VERSION_DIR.fullmatch(entry.name):
+            continue
         try:
-            part.unlink()
+            children = list(entry.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if is_link(child) or not child.is_dir() or not _BACKUP_DIR.fullmatch(child.name):
+                continue
+            try:
+                child_real = child.resolve(strict=True)
+            except OSError:
+                continue
+            if child_real.parent != entry_real:
+                continue
+            if not isinstance(read_json(child / MARKER), dict) and not (child / _LEFTOVER_MARKER).is_file():
+                continue
+            try:
+                _remove_tree(child)
+            except OSError:
+                pass
+    dl = download_dir()
+    if dl.is_dir() and not is_link(dl):
+        try:
+            dl_real = dl.resolve(strict=True)
+            if dl_real.parent == root_real:
+                for part in dl.iterdir():
+                    if not is_link(part) and part.is_file() and _PART_FILE.fullmatch(part.name):
+                        try:
+                            part.unlink()
+                        except OSError:
+                            pass
         except OSError:
             pass
 
@@ -482,18 +539,28 @@ def ensure(settings: SandboxSettings, report: Any, dry_run: bool = False) -> Non
 
 
 def _check_configured(path: Path, report: Any) -> None:
+    if not path.is_absolute():
+        report.failed.append(f"Sandbox: the configured [sandbox] path {path} must be an absolute path.")
+        report.add_todo(f"Fix `path` under [sandbox] in {config_path()}, or remove it so csa installs MXC itself.")
+        return
     if not path.is_file():
         report.failed.append(f"Sandbox: the configured [sandbox] path {path} doesn't exist.")
         report.add_todo(f"Fix `path` under [sandbox] in {config_path()}, or remove it so csa installs MXC itself.")
         return
-    ok, problems = _signature_check([path])
+    try:
+        canonical = path.resolve(strict=True)
+    except OSError as exc:
+        report.failed.append(f"Sandbox: cannot resolve the configured [sandbox] path {path}: {exc}.")
+        report.add_todo(f"Fix `path` under [sandbox] in {config_path()}, or remove it so csa installs MXC itself.")
+        return
+    ok, problems = _signature_check([canonical])
     if not ok:
-        report.failed.append(f"Sandbox: the configured {path} isn't validly signed by Microsoft: " + "; ".join(problems))
+        report.failed.append(f"Sandbox: the configured {canonical} isn't validly signed by Microsoft: " + "; ".join(problems))
         report.add_todo(f"Point `path` under [sandbox] in {config_path()} at a signed wxc-exec.exe, or remove it so csa "
                         "installs MXC itself.")
         return
-    report.unchanged.append(f"Sandbox: uses the configured {path} (signature valid); csa doesn't install MXC itself.")
-    _report_probe(path, report)
+    report.unchanged.append(f"Sandbox: uses the configured {canonical} (signature valid); csa doesn't install MXC itself.")
+    _report_probe(canonical, report)
 
 
 def _install(report: Any, dry_run: bool, arch: str) -> None:
@@ -566,6 +633,63 @@ def _install(report: Any, dry_run: bool, arch: str) -> None:
 # doctor ----------------------------------------------------------------------
 
 
+def verify_executable(settings: SandboxSettings) -> dict[str, Any]:
+    """Verify the installed or configured MXC executable without running it."""
+
+    raw = Path(settings.path) if settings.path else mxc.default_executable(mxc.VERSION)
+    result: dict[str, Any] = {
+        "ok": False, "executable": raw, "installed": False,
+        "integrity": None, "files": None, "signatures": None, "problems": [],
+    }
+    problems: list[str] = result["problems"]
+    if settings.path:
+        if not raw.is_absolute():
+            problems.append(f"the configured [sandbox] path {raw} must be an absolute path")
+            return result
+        if not raw.is_file():
+            problems.append(f"the configured [sandbox] path {raw} doesn't exist")
+            return result
+        try:
+            canonical = raw.resolve(strict=True)
+        except OSError as exc:
+            problems.append(f"cannot resolve the configured [sandbox] path {raw}: {exc}")
+            return result
+        if not canonical.is_file():
+            problems.append(f"the configured [sandbox] path {raw} doesn't exist")
+            return result
+        result["executable"] = canonical
+        result["installed"] = True
+        result["integrity"] = "configured path"
+        ok, signature_problems = _signature_check([canonical])
+        result["signatures"] = {"ok": ok, "problems": signature_problems}
+        if not ok:
+            problems.append(f"{canonical} isn't validly signed by Microsoft: " + "; ".join(signature_problems))
+            return result
+        result["ok"] = True
+        return result
+    folder = mxc.install_dir(mxc.VERSION)
+    if not raw.is_file():
+        problems.append(f"MXC {mxc.VERSION} isn't installed at {raw}. Run `csa setup` to install it")
+        return result
+    result["installed"] = True
+    check = check_install(folder)
+    result["integrity"] = check["reason"]
+    result["files"] = len(check["files"])
+    result["signatures"] = check["signatures"]
+    if not check["ok"]:
+        problems.append(f"csa can't verify its MXC install at {folder}: {check['reason']}. "
+                        "Run `csa setup` to reinstall it")
+        return result
+    try:
+        canonical = folder.resolve(strict=True) / mxc.EXECUTABLE
+    except OSError as exc:
+        problems.append(f"cannot resolve MXC install at {folder}: {exc}")
+        return result
+    result["executable"] = canonical
+    result["ok"] = True
+    return result
+
+
 def status(settings: SandboxSettings) -> dict[str, Any]:
     """What `csa doctor` shows. Signatures and the probe are skipped when the sandbox is off."""
 
@@ -584,27 +708,18 @@ def status(settings: SandboxSettings) -> dict[str, Any]:
         problems.append(f"[sandbox] enabled = true, but csa's sandbox can't run here: {why}. Remove that line or set it to false")
         return info
     override = bool(os.environ.get(mxc.COMMAND_ENV))
-    if info["installed"]:
-        if settings.path:
-            info["integrity"] = "configured path"
-            ok, signature_problems = _signature_check([executable])
-            info["signatures"] = {"ok": ok, "problems": signature_problems}
-            if not ok:
-                problems.append(f"{executable} isn't validly signed by Microsoft: " + "; ".join(signature_problems))
-        else:
-            check = check_install(mxc.install_dir(mxc.VERSION))
-            info["integrity"] = check["reason"]
-            info["files"] = len(check["files"])
-            info["signatures"] = check["signatures"]
-            if not check["ok"]:
-                problems.append(f"csa can't verify its MXC install at {mxc.install_dir(mxc.VERSION)}: {check['reason']}. "
-                                "Run `csa setup` to reinstall it")
-    elif not override:
-        if settings.path:
-            problems.append(f"the configured [sandbox] path {executable} doesn't exist")
-        else:
-            problems.append(f"MXC {mxc.VERSION} isn't installed at {executable}. Run `csa setup` to install it")
-        return info
+    if info["installed"] or not override:
+        verified = verify_executable(settings)
+        info["executable"] = str(verified["executable"])
+        info["installed"] = verified["installed"]
+        info["integrity"] = verified["integrity"]
+        if verified["files"] is not None:
+            info["files"] = verified["files"]
+        info["signatures"] = verified["signatures"]
+        problems.extend(verified["problems"])
+        if not verified["ok"]:
+            return info
+        executable = verified["executable"]
     data, error = _probe(executable)
     if error is not None:
         info["probe_error"] = error

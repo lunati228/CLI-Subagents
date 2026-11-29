@@ -109,6 +109,9 @@ class PolicyTests(unittest.TestCase):
         main = self.root / "main" / ".git"
         gitdir = main / "worktrees" / "wt"
         gitdir.mkdir(parents=True)
+        (main / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (gitdir / "HEAD").write_text("ref: refs/heads/wt\n", encoding="utf-8")
+        (gitdir / "gitdir").write_text(f"{self.project / '.git'}\n", encoding="utf-8")
         (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
         (self.project / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
         data = self.request()
@@ -116,6 +119,34 @@ class PolicyTests(unittest.TestCase):
         self.assertIn(str(self.project / ".git"), readonly)
         self.assertIn(str(gitdir.resolve()), readonly)
         self.assertIn(str(main.resolve()), readonly)
+
+    def test_unverified_or_network_worktree_git_targets_are_never_granted(self):
+        unrelated = self.root / "unrelated-host-data"
+        unrelated.mkdir()
+        (self.project / ".git").write_text(f"gitdir: {unrelated}\n", encoding="utf-8")
+        data = self.request()
+        self.assertNotIn(str(unrelated.resolve()), data["filesystem"]["readonlyPaths"])
+        # Valid worktree back-pointer with a forged commondir pointing outside the repo.
+        main = self.root / "main" / ".git"
+        gitdir = main / "worktrees" / "wt"
+        gitdir.mkdir(parents=True)
+        (gitdir / "gitdir").write_text(f"{self.project / '.git'}\n", encoding="utf-8")
+        (gitdir / "commondir").write_text(f"{unrelated}\n", encoding="utf-8")
+        (self.project / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+        data = self.request()
+        self.assertIn(str(gitdir.resolve()), data["filesystem"]["readonlyPaths"])
+        self.assertNotIn(str(unrelated.resolve()), data["filesystem"]["readonlyPaths"])
+        # Network path in .git must never be resolved on the host.
+        (self.project / ".git").write_text("gitdir: //csa-fixture-host/share/repo\n", encoding="utf-8")
+        real_orig = policy._real
+
+        def guarded_real(value):
+            if "csa-fixture-host" in str(value):
+                raise AssertionError(f"resolved network gitdir: {value}")
+            return real_orig(value)
+
+        with patch.object(policy, "_real", side_effect=guarded_real):
+            self.assertEqual(policy.git_dirs_of_worktree(self.project / ".git", workspace=str(self.project)), [])
 
     def test_enclosing_repository_git_dir(self):
         (self.root / ".git").mkdir()
@@ -138,6 +169,31 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaises(PolicyError):
                 policy.check_workspace(str(home / "AppData"))
         self.assertEqual(policy.check_workspace(str(self.project)), str(self.project))
+
+    def test_protected_metadata_directory_cannot_be_a_writable_workspace(self):
+        for rel in (".git", ".git/hooks", ".claude", ".vscode", ".husky"):
+            folder = self.project / rel
+            folder.mkdir(parents=True, exist_ok=True)
+            with self.subTest(rel=rel), self.assertRaises(PolicyError):
+                policy.check_workspace(str(folder))
+
+    def test_registered_account_homes_are_private_even_when_disabled(self):
+        account_home = self.project / "profiles" / "qa"
+        account_home.mkdir(parents=True)
+        (self.root / "csa").mkdir(exist_ok=True)
+        (self.root / "csa" / "config.toml").write_text(
+            f'[codex]\n[[codex.accounts]]\nname = "qa"\nhome = {json.dumps(str(account_home))}\nenabled = false\n',
+            encoding="utf-8",
+        )
+        self.assertIn(str(account_home.resolve()), policy.private_roots())
+        with self.assertRaises(PolicyError):
+            policy.check_workspace(str(self.project))
+        with self.assertRaises(PolicyError):
+            policy.check_workspace(str(account_home))
+        other = self.root / "other-project"
+        other.mkdir()
+        built = policy.command_policy([str(other)], {})
+        self.assertIn(str(account_home.resolve()), built.denied)
 
     def test_read_grants_inside_workspaces_are_dropped_except_pinned(self):
         inner = self.project / "venv" / "Scripts"
@@ -173,6 +229,23 @@ class PolicyTests(unittest.TestCase):
     def test_credential_folders_are_hidden_unless_granted(self):
         data = self.request()
         self.assertIn(str((Path.home() / ".ssh").resolve()), data["filesystem"]["deniedPaths"])
+
+    def test_xdg_git_credentials_and_custom_cargo_credentials_are_denied(self):
+        xdg = self.root / "xdg-config"
+        git_dir = xdg / "git"
+        git_dir.mkdir(parents=True)
+        (git_dir / "config").write_text("[user]\nname = Test\n", encoding="utf-8")
+        (git_dir / "credentials").write_text("https://user:token@example.com\n", encoding="utf-8")
+        cargo = self.root / "custom-cargo"
+        cargo.mkdir()
+        (cargo / "credentials.toml").write_text('[registry]\ntoken = "secret"\n', encoding="utf-8")
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}):
+            built = policy.command_policy([str(self.project)], {"CARGO_HOME": str(cargo)})
+        self.assertNotIn(str(git_dir.resolve()), built.readonly)
+        self.assertIn(str((git_dir / "config").resolve()), built.readonly)
+        self.assertIn(str((git_dir / "credentials").resolve()), built.denied)
+        self.assertIn(str((cargo / "credentials.toml").resolve()), built.denied)
+        self.assertIn(str((cargo / "credentials").resolve()), built.denied)
 
     def test_launch_error_reads_mxc_envelope(self):
         stderr = ('The target executable exited with STATUS_DLL_INIT_FAILED.{"error":{"code":"backend_error",'
@@ -263,11 +336,40 @@ class ConfigTests(TempHome):
         (self.home / "config.toml").write_text(dump_config(config), encoding="utf-8")
         self.assertIs(load_config().sandbox.enabled, False)
         self.assertIsNone(load_config(self.root / "missing.toml").sandbox.enabled)
-        for text in ('[sandbox]\nenabled = "false"\n', "[sandbox]\nenable = false\n", '[sandbox]\npath = ""\n'):
+        for text in ('[sandbox]\nenabled = "false"\n', "[sandbox]\nenable = false\n", '[sandbox]\npath = ""\n',
+                     '[sandbox]\npath = "relative/wxc-exec.exe"\n'):
             with self.subTest(text=text):
                 (self.home / "config.toml").write_text(text, encoding="utf-8")
                 with self.assertRaises(ValueError):
                     load_config()
+
+    def test_host_executor_must_be_absolute_and_canonicalized_for_launch(self):
+        from cli_subagents.sandbox import launcher
+        from cli_subagents.sandbox.model import Command, Policy
+
+        with self.assertRaises(PolicyError):
+            policy.host_paths(["relative/wxc-exec.exe"])
+        with self.assertRaises(mxc.MxcError):
+            mxc.launcher(Path("relative/wxc-exec.exe"))
+        # A non-canonical path (e.g. containing '..') must be canonicalized for both pinning and launch.
+        target = self.root / "real-bin" / "wxc-exec.exe"
+        target.parent.mkdir()
+        target.write_text("fixture", encoding="utf-8")
+        alias = self.root / "alias" / ".." / "real-bin" / "wxc-exec.exe"
+        (self.root / "alias").mkdir()
+        self.assertEqual(mxc.launcher(alias), [str(target.resolve())])
+        seen: list[list[str]] = []
+
+        class FakeAdapter:
+            def prepare(self, pol, cmd, exe, path):
+                seen.append(list(exe))
+                raise RuntimeError("stop-before-spawn")
+
+        with patch.object(launcher, "get_backend", return_value=FakeAdapter()), \
+                self.assertRaisesRegex(RuntimeError, "stop-before-spawn"):
+            launcher.execute(Policy([str(self.root / "proj")]), Command([sys.executable], str(self.root / "proj"), {}),
+                             {"name": "mxc", "command": [str(alias)]}, self.root / "state")
+        self.assertEqual(seen, [[str(target.resolve())]])
 
 
 class TaskkillTests(unittest.TestCase):

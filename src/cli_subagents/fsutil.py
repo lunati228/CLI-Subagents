@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 import hashlib
 import json
@@ -79,12 +80,22 @@ def temp_sibling(path: Path) -> Path:
     return path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
 
 
-def copy_exclusive(source: Path, destination: Path) -> None:
+def copy_exclusive(source: Path, destination: Path, *, private: bool = False) -> None:
     """Copy a file to a path that must not exist yet (O_EXCL: never follows a link)."""
 
+    if private:
+        mode = 0o600
+    else:
+        try:
+            mode = stat.S_IMODE(source.stat().st_mode) & 0o666
+        except OSError:
+            mode = 0o600
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    descriptor = os.open(destination, flags, 0o666)
+    descriptor = os.open(destination, flags, mode)
     try:
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.fchmod(descriptor, mode)
         with os.fdopen(descriptor, "wb") as target, source.open("rb") as origin:
             shutil.copyfileobj(origin, target)
     except BaseException:
@@ -93,14 +104,14 @@ def copy_exclusive(source: Path, destination: Path) -> None:
         raise
 
 
-def replace_with_copy(source: Path, destination: Path) -> None:
+def replace_with_copy(source: Path, destination: Path, *, private: bool = False) -> None:
     """Put a copy of `source` at `destination` via a fresh temporary file and a rename.
 
     A link already at `destination` is replaced, never written through.
     """
 
     temporary = temp_sibling(destination)
-    copy_exclusive(source, temporary)
+    copy_exclusive(source, temporary, private=private)
     try:
         os.replace(temporary, destination)
     finally:
@@ -256,14 +267,36 @@ def remove_link(path: Path) -> None:
 
 
 def tree_signature(path: Path) -> str:
-    """Cheap change detector for copied directories: file names, sizes and mtimes."""
+    """Content-verified directory digest covering directory entries, links and file contents."""
 
     digest = hashlib.sha256()
-    for item in sorted(path.rglob("*")):
-        if item.is_file():
-            info = item.stat()
-            digest.update(f"{item.relative_to(path)}|{info.st_size}|{int(info.st_mtime)}".encode())
-    return digest.hexdigest()
+    root = Path(path)
+    for folder, dirs, files in os.walk(root, followlinks=False):
+        folder_path = Path(folder)
+        dirs.sort()
+        files.sort()
+        for name in list(dirs):
+            entry = folder_path / name
+            rel = entry.relative_to(root).as_posix()
+            if is_link(entry):
+                dirs.remove(name)
+                digest.update(b"L\0" + rel.encode("utf-8") + b"\0" + (link_target(entry) or "").encode("utf-8") + b"\0")
+            else:
+                digest.update(b"D\0" + rel.encode("utf-8") + b"\0")
+        for name in files:
+            entry = folder_path / name
+            rel = entry.relative_to(root).as_posix()
+            if is_link(entry):
+                digest.update(b"L\0" + rel.encode("utf-8") + b"\0" + (link_target(entry) or "").encode("utf-8") + b"\0")
+                continue
+            file_hash = hashlib.sha256()
+            size = 0
+            with entry.open("rb") as handle:
+                while chunk := handle.read(65536):
+                    size += len(chunk)
+                    file_hash.update(chunk)
+            digest.update(b"F\0" + rel.encode("utf-8") + b"\0" + str(size).encode("ascii") + b"\0" + file_hash.digest())
+    return "v2:" + digest.hexdigest()
 
 
 # Processes -------------------------------------------------------------------
@@ -391,21 +424,37 @@ def process_start_time(pid: int | None) -> int | None:
         fields = raw[raw.rindex(")") + 2 :].split()
         return int(fields[19])
     except (OSError, ValueError, IndexError):
-        return None
+        pass
+    try:  # macOS and other Unixes without /proc
+        env = {**os.environ, "LC_ALL": "C", "TZ": "UTC"}
+        done = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(int(pid))],
+            capture_output=True, text=True, timeout=10, env=env,
+        )
+        text = " ".join(done.stdout.strip().split())
+        if done.returncode == 0 and text:
+            return int(calendar.timegm(time.strptime(text, "%a %b %d %H:%M:%S %Y")))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
 
 
-def same_process(pid: int | None, started: int | None) -> bool:
+def same_process(pid: int | None, started: int | None, *, require_match: bool = False) -> bool:
     """True if `pid` is alive and is the process whose start stamp was recorded.
 
-    When either stamp is unknown (unsupported OS), an alive PID counts as a match.
+    When `require_match` is False (liveness checks), an unknown stamp still counts
+    as a match. When `require_match` is True (destructive cleanup), both stamps must
+    be known and equal.
     """
 
     if not pid or not pid_alive(int(pid)):
         return False
     if started is None:
-        return True
+        return not require_match
     current = process_start_time(int(pid))
-    return current is None or current == int(started)
+    if current is None:
+        return not require_match
+    return current == int(started)
 
 
 def recorded_process_alive(pid: Any, started: Any) -> bool:
@@ -672,7 +721,12 @@ def worker_process(argv: list[str], **kwargs: Any) -> Iterator[subprocess.Popen]
 _SPAWNED: list[subprocess.Popen] = []
 
 
-def spawn_detached(argv: list[str], log_path: Path, env: dict[str, str] | None = None) -> int:
+def spawn_detached(
+    argv: list[str],
+    log_path: Path,
+    env: dict[str, str] | None = None,
+    cwd: str | Path | None = None,
+) -> int:
     """Start a background process that outlives its parent. Returns its PID."""
 
     _SPAWNED[:] = [process for process in _SPAWNED if process.poll() is None]
@@ -684,6 +738,8 @@ def spawn_detached(argv: list[str], log_path: Path, env: dict[str, str] | None =
         "close_fds": True,
         "env": env,
     }
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
     try:
         if os.name == "nt":
             base = (

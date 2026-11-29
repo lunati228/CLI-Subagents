@@ -45,6 +45,18 @@ class ModelAndBackendTests(TempHome):
         for target in (nested / ".git", linked / ".git", gitdir, common):
             self.assertIn(str(target), data["filesystem"]["readonlyPaths"])
 
+    def test_nested_agent_config_files_are_pinned_read_only(self):
+        app = self.project / "packages" / "app"
+        app.mkdir(parents=True)
+        configs = [app / ".mcp.json", app / "opencode.json", app / "opencode.jsonc"]
+        for item in configs:
+            item.write_text("{}", encoding="utf-8")
+        value = policy.command_policy([str(self.project)], {})
+        data = get_backend("mxc").request(value, Command([sys.executable], str(self.project), {}))
+        for item in configs:
+            self.assertIn(str(item), value.pinned)
+            self.assertIn(str(item), data["filesystem"]["readonlyPaths"])
+
     def test_scan_skips_in_workspace_reparse_points_on_python_311(self):
         from types import SimpleNamespace
         link = self.project / "loop"
@@ -391,6 +403,31 @@ class LauncherTests(TempHome):
         self.assertEqual([path.name.split("-")[0] for path in self.folder.iterdir()], ["recovery"])
         os.rmdir(link) if os.name == "nt" else link.unlink()
         launcher.recover(self.folder)
+
+    @unittest.skipUnless(os.name == "nt", "Windows handle pinning prevents directory swap")
+    def test_quarantine_pins_parent_directory_against_concurrent_rename(self):
+        nested = self.project / "nested"
+        nested.mkdir()
+        target = nested / ".git"
+        target.mkdir()
+        (target / "config").write_text("planted", encoding="utf-8")
+        swap_errors: list[OSError] = []
+        real_mkdtemp = launcher.tempfile.mkdtemp
+
+        def try_swap(*args, **kwargs):
+            try:
+                nested.rename(self.project / "nested-swapped")
+            except OSError as exc:
+                swap_errors.append(exc)
+            return real_mkdtemp(*args, **kwargs)
+
+        with patch.object(launcher.tempfile, "mkdtemp", side_effect=try_swap), \
+                self.assertRaises(launcher.QuarantineError) as caught:
+            launcher._quarantine_new_paths([(target, self.project)])
+        self.assertFalse(caught.exception.unresolved)
+        self.assertTrue(swap_errors, "expected Windows handle pin to block concurrent rename of parent")
+        self.assertFalse(target.exists())
+        self.assertEqual(len(list(nested.glob(".git.csa-quarantine-*"))), 1)
         self.assertEqual(list(self.folder.iterdir()), [])
 
     def test_snapshot_errors_fail_before_starting_the_command(self):
@@ -594,12 +631,42 @@ class IntegrationTests(GateBase):
                               input=json.dumps(event), capture_output=True, text=True, timeout=10)
         self.assertEqual(done.returncode, 0, done.stderr)
         failure = json.loads(done.stdout)
-        self.assertIn("Windows command-line limit", failure["command"])
+        self.assertIn("FromBase64String", failure["command"])
         self.assertNotIn("npm test", failure["command"])
         blocked = subprocess.run([failure["shell"], "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", failure["command"]],
                                  capture_output=True, text=True, timeout=10)
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("Windows command-line limit", blocked.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell quoting")
+    def test_typographic_apostrophe_in_literal_and_denial_cannot_inject_powershell(self):
+        from cli_subagents.sandbox.integrations.command import literal, powershell
+        marker = self.root / "injected.txt"
+        payload = f"O\u2019Brien; Set-Content -LiteralPath '{marker}' -Value pwned; \u2018test\u201a\u201b'"
+        # literal() must produce a single PowerShell string literal with the exact text.
+        check = subprocess.run(
+            [powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+             f"$v = {literal(payload)}; [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($v)))"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertEqual(base64.b64decode(check.stdout.strip()).decode("utf-8"), payload)
+        self.assertFalse(marker.exists())
+        # OpenCode helper denial with a typographic apostrophe must never execute injected syntax.
+        self.write(reviewer=self.fake(json.dumps({"decision": "deny", "risk": "high", "reason": payload})))
+        event = {"command": "npm install", "cwd": str(self.project), "env": dict(os.environ)}
+        done = subprocess.run([sys.executable, str(Path(opencode.__file__)), str(self.context)],
+                              input=json.dumps(event), capture_output=True, text=True, timeout=10)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        failure = json.loads(done.stdout)
+        blocked = subprocess.run(
+            [failure["shell"], "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", failure["command"]],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertFalse(marker.exists())
+        self.assertIn("O", blocked.stderr)
+        self.assertIn("Brien", blocked.stderr)
 
     def test_egress_approvals_are_reviewed_again_after_workspace_code_changes(self):
         self.write(reviewer=self.fake())
@@ -693,6 +760,20 @@ class IntegrationTests(GateBase):
         self.assertEqual(self.review("grep", {"path": str(folder), "pattern": "fixture"})["decision"], "deny")
         self.assertEqual(self.calls(), 0)
 
+    def test_opencode_refreshes_workspace_secrets_and_nested_git_before_launch(self):
+        # Created after the job context was built, e.g. by an IDE or host edit.
+        secret = self.project / ".env.local"
+        secret.write_text("SECRET=fixture\n", encoding="utf-8")
+        nested_git = self.project / "subrepo" / ".git"
+        nested_git.mkdir(parents=True)
+        self.issue("npm test")
+        [request] = list((self.root / "sandbox").glob("command-*.json"))
+        issued_policy = json.loads(request.read_text(encoding="utf-8"))["policy"]
+        self.assertIn(str(secret), issued_policy["denied"])
+        self.assertIn(str(nested_git), issued_policy["pinned"])
+        # Original denials remain preserved.
+        self.assertIn(str(self.home), issued_policy["denied"])
+
 
 @unittest.skipUnless(shutil.which("node"), "Node executes the generated hook")
 class ShellHookTests(OpenCodeHome):
@@ -727,6 +808,24 @@ console.log(JSON.stringify({ failed, unlocked: !!missing.hooks["session:prompt"]
 ''')
         invocation = json.loads(lines[0])
         self.assertNotIn("ORIGINAL_MUST_NOT_RUN", invocation["command"])
-        self.assertIn("failed closed", invocation["command"])
+        if "FromBase64String('" in invocation["command"]:
+            encoded = invocation["command"].split("FromBase64String('", 1)[1].split("'", 1)[0]
+            self.assertIn("failed closed", base64.b64decode(encoded).decode("utf-8"))
+        else:
+            self.assertIn("failed closed", invocation["command"])
         self.assertEqual(json.loads(lines[1]), {"rejected": False})
         self.assertEqual(json.loads(lines[2]), {"failed": True, "unlocked": False})
+
+    def test_rejected_unc_cwd_is_replaced_with_trusted_local_cwd(self):
+        plugin = self.plugin('raise RuntimeError("fixture")', review_seconds=2)
+        plugin.write_text(plugin.read_text().replace('"sandbox": false', '"sandbox": true'))
+        lines = self.run_js(plugin, '''
+const ctx = makeContext(); ctx.shell = { hook: async (name, callback) => { ctx.shellHook = callback; } };
+await plugin.setup(ctx);
+const invocation = { command: "dir", cwd: "\\\\\\\\csa-fixture-host\\\\share", env: process.env, timeout: 1 };
+await ctx.shellHook(invocation);
+console.log(JSON.stringify(invocation));
+''')
+        invocation = json.loads(lines[0])
+        self.assertNotIn("csa-fixture-host", invocation["cwd"])
+        self.assertTrue(Path(invocation["cwd"]).is_absolute())

@@ -186,6 +186,29 @@ def _can_link_whole(target: Path, folder: str, items: dict, report: dict) -> boo
     return False
 
 
+def _file_identity(path: Path) -> dict[str, int]:
+    st = path.stat()
+    return {"dev": int(st.st_dev), "ino": int(st.st_ino)}
+
+
+def _matches_identity(path: Path, info: dict[str, Any]) -> bool:
+    dev, ino = info.get("dev"), info.get("ino")
+    if not isinstance(dev, int) or not isinstance(ino, int) or ino == 0:
+        return False
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return int(st.st_dev) == dev and int(st.st_ino) == ino
+
+
+def _copydir_unchanged(destination: Path, info: dict[str, Any]) -> bool:
+    """True only when `destination` matches a content-verified v2 tree signature."""
+
+    recorded = info.get("signature")
+    return isinstance(recorded, str) and recorded.startswith("v2:") and tree_signature(destination) == recorded
+
+
 def _remove(target: Path, relative: str, info: dict[str, Any], report: dict[str, Any]) -> bool:
     if not _inside(target, relative):
         report["conflicts"].append(f"{relative}: its folder in the account is a link or outside it; left alone")
@@ -198,9 +221,20 @@ def _remove(target: Path, relative: str, info: dict[str, Any], report: dict[str,
     if not destination.exists():
         return True
     if kind == "hardlink" and destination.is_file():
-        # Unlinking one name of a hard link never touches the other names.
-        destination.unlink()
-        return True
+        # Unlink only if the file still matches the managed digest or is still linked to another name.
+        recorded = info.get("sha256")
+        try:
+            st = destination.stat()
+        except OSError:
+            st = None
+        unchanged = (recorded is not None and sha256_file(destination) == recorded) or (
+            st is not None and st.st_nlink > 1 and _matches_identity(destination, info)
+        )
+        if unchanged:
+            destination.unlink()
+            return True
+        report["conflicts"].append(f"{relative}: edited in the account folder, left in place")
+        return False
     if kind == "copy" and destination.is_file():
         if sha256_file(destination) == info.get("sha256"):
             destination.unlink()
@@ -208,7 +242,7 @@ def _remove(target: Path, relative: str, info: dict[str, Any], report: dict[str,
         report["conflicts"].append(f"{relative}: edited in the account folder, left in place")
         return False
     if kind == "copydir" and destination.is_dir():
-        if tree_signature(destination) == info.get("signature"):
+        if _copydir_unchanged(destination, info):
             shutil.rmtree(destination)
             return True
         report["conflicts"].append(f"{relative}: changed in the account folder, left in place")
@@ -230,7 +264,7 @@ def _sync_dir(source: Path, destination: Path, relative: str, items: dict, repor
         remove_link(destination)
     elif destination.exists():
         if info and info.get("kind") == "copydir" and destination.is_dir():
-            if tree_signature(destination) != info.get("signature"):
+            if not _copydir_unchanged(destination, info):
                 report["conflicts"].append(f"{relative}: changed in the account folder, left in place")
                 return
             signature = tree_signature(source)
@@ -274,15 +308,20 @@ def _sync_file(source: Path, destination: Path, relative: str, items: dict, repo
         report["conflicts"].append(f"{relative}: is a link in the account folder, left in place")
         return
     if destination.exists() and _same_file(source, destination):
-        items[relative] = {"kind": "hardlink", "source": str(source)}
+        items[relative] = {"kind": "hardlink", "source": str(source), "sha256": sha256_file(destination),
+                           **_file_identity(destination)}
         return
     wanted = sha256_file(source)
     if destination.exists():
         current = sha256_file(destination)
         recorded = info.get("sha256") if info else None
-        # A managed entry may be replaced if nobody changed it in the account folder:
-        # an old hard link (the primary file was saved as a new file) or an unchanged copy.
-        replaceable = info is not None and (info.get("kind") == "hardlink" or current in (wanted, recorded))
+        # A managed entry may be replaced only if nobody edited it in the account folder:
+        # same content as current source or last synced version, or same managed hardlink inode
+        # (when the primary file was saved as a new inode).
+        replaceable = info is not None and (
+            current in (wanted, recorded)
+            or (info.get("kind") == "hardlink" and _matches_identity(destination, info))
+        )
         if not replaceable and current != wanted:
             report["conflicts"].append(f"{relative}: account has its own version, left in place")
             return
@@ -300,5 +339,5 @@ def _sync_file(source: Path, destination: Path, relative: str, items: dict, repo
     finally:
         if os.path.lexists(temporary):
             os.unlink(temporary)
-    items[relative] = {"kind": kind, "source": str(source), "sha256": wanted}
+    items[relative] = {"kind": kind, "source": str(source), "sha256": wanted, **_file_identity(destination)}
     report["linked" if kind == "hardlink" else "copied"].append(relative)

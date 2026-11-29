@@ -31,6 +31,7 @@ from cli_subagents.runtimes.base import (
     SUCCESS,
     TIMEOUT,
     USAGE_LIMIT,
+    AccountSetupBusy,
     AttemptResult,
     JobSpec,
 )
@@ -228,6 +229,7 @@ class Runner:
         # The conversation to continue and the account folder that holds it.
         session = self.spec.resume_session
         owner = self.spec.resume_account
+        fallback = self.spec.prompt
 
         while True:
             if self.cancelled():
@@ -253,9 +255,14 @@ class Runner:
             try:
                 if (not cache_owner and session and owner and lease.account.name != owner
                         and self.spec.runtime == "antigravity"):
-                    reason = "owner reached its usage limit" if last and last.outcome == USAGE_LIMIT else "account selected"
+                    reason = "account selected"
+                    if last and last.outcome == USAGE_LIMIT:
+                        reason = "owner reached its usage limit"
+                    elif last and last.outcome == NO_ACCOUNT:
+                        reason = "account setup is busy"
                     self._log_resume_decision(f"moving to {lease.account.name}: {reason}")
-                fallback = handoff_prompt(task, last) if last else self.spec.prompt
+                if last and last.outcome != NO_ACCOUNT:
+                    fallback = handoff_prompt(task, last)
                 last = self._attempt_with_capacity_retries(lease, prompt, session, owner, fallback)
             finally:
                 lease.release()
@@ -289,8 +296,8 @@ class Runner:
                     task += "\n\nFollow-up from the main session:\n\n" + follow_up
                     self.status(follow_up_turns=self.follow_ups)
                     continue
-            if last.outcome == AUTH and failover and last.before_start:
-                # The account has no login yet and nothing ran: try the next account.
+            if last.outcome in (AUTH, NO_ACCOUNT) and failover and last.before_start:
+                # Nothing ran on this account: try the next account with the same prompt and resume point.
                 excluded.add(lease.account.name)
                 self.warnings.append(f"{lease.account.name}: {last.message}")
                 continue
@@ -579,6 +586,10 @@ class Runner:
                 setup = self.runtime.prepare(self.runtime_config, account, spec)
             else:
                 setup = resources.enter_context(prepare_attempt(self.runtime_config, account, spec))
+        except AccountSetupBusy as exc:
+            message = f"Antigravity setup for {account.name} is busy: {exc}"
+            attempt.update(ended_at=time.time(), outcome=NO_ACCOUNT, message=message)
+            return AttemptResult(NO_ACCOUNT, message=message, session_id=session, before_start=True)
         except Exception as exc:  # setup problems must not kill the job silently
             message = f"shared setup for {account.name} failed: {type(exc).__name__}: {exc}"
             if prepare_attempt is not None:

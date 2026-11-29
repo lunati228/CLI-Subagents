@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.55
+
+- Antigravity jobs can share an account up to its configured limits. Each managed worker gets its own MCP config and parent channel.
+- If Antigravity account setup times out waiting for its lock, failover tries another available account. A resume carries the conversation over using the existing transfer support.
+
 ## 0.2.54
 
 Security and reliability fixes from an outside review (issue #2): all 39 critical and high findings outside the review gate, one commit each, with a test that fails before the fix. Proof: `docs/research/2026-11-28-issue-2-fixes/README.md`.

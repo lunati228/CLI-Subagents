@@ -991,6 +991,13 @@ class Follower:
                     self.control(f"model at capacity, retrying in {retry['seconds']} s "
                                  f"({retry['number']} of {retry['total']})")
                     continue
+            if event and event.get("type") == "csa.resume_decision":
+                self.status = jobs.read_status(self.job_id)
+                decision = next((item for item in self.status.get("resume_decisions") or []
+                                 if item["event_offset"] == offset), None)
+                if decision:
+                    self.control(decision["message"])
+                    continue
             output = self._feed(offset, raw)
             if not self.relay:
                 if output:

@@ -1,7 +1,8 @@
 """Replay every recorded tool call of csa's review gate through the fixed rules of one csa source tree.
 
-Usage: python -I gate_replay.py <src dir> <out.jsonl>
-Reads ~/.cli-subagents/jobs/*/{spec.json,events.jsonl,review-context.json}. Only the fixed rules run
+Usage: python -I gate_replay.py <src dir> <out.jsonl> [jobs dir]
+Reads {spec.json,events.jsonl,review-context.json} from each job under the supplied directory
+or ~/.cli-subagents/jobs by default. Only the fixed rules run
 (no reviewer calls): the verdict is approve, deny or review (= would go to the reviewer chain).
 Paths are never opened beyond what the gate itself does.
 """
@@ -15,7 +16,7 @@ from cli_subagents.agy_review import context as gate_context  # noqa: E402
 from cli_subagents.agy_review import rules  # noqa: E402
 from cli_subagents import opencode_review  # noqa: E402
 
-jobs = Path.home() / ".cli-subagents" / "jobs"
+jobs = Path(sys.argv[3]) if len(sys.argv) > 3 else Path.home() / ".cli-subagents" / "jobs"
 
 
 def agy_calls(events: Path):

@@ -16,6 +16,7 @@ from broker_security import (
     default_secret_path,
 )
 from hook_command import hook_command, python_command_prefix
+from review_gate import paths_overlap, runtime_protected_roots
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,11 @@ def gated_executor_workspace(
     broker_path = Path(__file__).with_name("reviewed_exec.cmd").resolve()
     if not broker_path.is_file():
         raise FileNotFoundError(f"reviewed command broker is missing: {broker_path}")
+    resolved_project = project_root.resolve()
+    if any(paths_overlap(resolved_project, root) for root in runtime_protected_roots()):
+        raise ValueError(
+            "project_root cannot overlap the active Antigravity adapter or Python runtime"
+        )
     # Antigravity only loads workspace hooks from trusted workspace trees. The
     # caller has explicitly selected project_root as the active workspace, so
     # create the short-lived harness beneath it and remove it on exit.

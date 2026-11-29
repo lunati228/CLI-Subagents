@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import io
 import json
 import os
@@ -95,7 +96,7 @@ def _start(args: argparse.Namespace) -> dict[str, Any]:
 
 
 _RELAY_KEYS = frozenset(("model", "effort", "access", "account", "cwd", "timeout", "window", "override", "resume"))
-# What a continuation takes from the job it resumes; a relay may not change these.
+# Settings taken from the original job, except for an explicit Antigravity model switch.
 _RESUME_FIXED = ("model", "effort", "access", "account", "cwd")
 
 
@@ -103,7 +104,7 @@ def _resume(args: argparse.Namespace, options: dict[str, Any], text: str) -> dic
     """The relay option `resume=<job>`: continue that job's conversation (or message it while it runs).
 
     For a relay that has no job of its own yet, e.g. after a PC restart or when the job's
-    first relay died. The task text is the follow-up; the job keeps its own settings.
+    first relay died. The task text is the follow-up. A stopped Antigravity job accepts an explicit model.
     """
 
     job_id = options["resume"]
@@ -112,7 +113,7 @@ def _resume(args: argparse.Namespace, options: dict[str, Any], text: str) -> dic
     if runtime != args.runtime:
         raise ValueError(f"job {job_id} ran in {runtime}; resume it with the cli-subagents-{runtime} relay "
                          f"(or csa run --runtime {runtime})")
-    fixed = [key for key in _RESUME_FIXED if key in options]
+    fixed = [key for key in _RESUME_FIXED if key in options and not (key == "model" and runtime == "antigravity")]
     if fixed:
         raise ValueError(f"resume={job_id} continues that job with its own {', '.join(fixed)}; "
                          f"remove the {', '.join(key + '=' for key in fixed)} line(s)")
@@ -120,7 +121,7 @@ def _resume(args: argparse.Namespace, options: dict[str, Any], text: str) -> dic
         if key in options:
             setattr(args, key, options[key])
     result = tools.continue_job(job_id, text, override=options.get("override"),
-                                timeout_seconds=options.get("timeout"))
+                                timeout_seconds=options.get("timeout"), model=options.get("model"))
     new_job = result.get("new_job")
     return {"job_id": new_job["job_id"] if new_job else job_id}
 _RELAY_OPTION = re.compile(r"([a-zA-Z_][a-zA-Z0-9_-]*)(=|:[ \t]*)(.*)")
@@ -614,10 +615,14 @@ def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
             print(f"Every {args.runtime} account is cooling down after a usage limit.")
             return 1
         account = ranked[0]
-    setup = runtime.prepare(runtime_config, account, _probe_spec(args.runtime))
-    argv, env = runtime.interactive(runtime_config, account, setup)
-    print(f"Starting {args.runtime} on account '{account.name}'", file=sys.stderr)
-    return subprocess.call([*argv, *extra], env=env)
+    spec = _probe_spec(args.runtime)
+    prepare_attempt = getattr(runtime, "prepare_attempt", None)
+    preparation = (prepare_attempt(runtime_config, account, spec) if prepare_attempt
+                   else nullcontext(runtime.prepare(runtime_config, account, spec)))
+    with preparation as setup:
+        argv, env = runtime.interactive(runtime_config, account, setup)
+        print(f"Starting {args.runtime} on account '{account.name}'", file=sys.stderr)
+        return subprocess.call([*argv, *extra], env=env)
 
 
 # Entry point -----------------------------------------------------------------

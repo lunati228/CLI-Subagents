@@ -22,7 +22,6 @@ from cli_subagents.fsutil import make_private_dir
 
 REVIEW_TIMEOUT = 75  # seconds for one reviewer call, before the chain's time budget cuts it
 CLAUDE_REVIEWER_MODEL = "haiku"
-AGY_REVIEWER_MODEL = "gemini-4-hydrogen-low"
 # Seconds the whole chain may take for one gate check. agy gives its hook 90 s
 # (agy_review.install.HOOK_TIMEOUT); OpenCode's plugin waits REVIEW_HOOK_SECONDS.
 AGY_REVIEW_BUDGET = 80
@@ -95,14 +94,16 @@ def _claude(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, uns
 
 def _agy(entry: ReviewerEntry, base: dict[str, Any], *, own: OwnAgy | None, dry: bool,
          warnings: list[str]) -> dict[str, Any]:
-    model = entry.model or AGY_REVIEWER_MODEL
+    model = {"model": entry.model} if entry.model else {}
     if entry.account is None and own is not None:
         command, folder = own
         if not command:
             raise Unavailable("the agy CLI isn't installed")
+        if not dry and not folder:
+            raise Unavailable("its reviewer folder could not be prepared")
         env = {"HOME": folder, "USERPROFILE": folder} if folder else {}
-        return {} if dry else {**base, "command": _canonical_command(command), "model": model, "env": env}
-    from cli_subagents.runtimes.antigravity import AntigravityRuntime
+        return {} if dry else {**base, **model, "command": _canonical_command(command), "env": env}
+    from cli_subagents.runtimes.antigravity import AntigravityRuntime, GOOGLE_LOGIN_ENV, SSH_ENV, XDG_ENV, file_login_env
 
     agy_config = load_config().runtime("antigravity")
     account = agy_config.find(entry.account or "primary")
@@ -119,7 +120,9 @@ def _agy(entry: ReviewerEntry, base: dict[str, Any], *, own: OwnAgy | None, dry:
     folder = runtime.standalone_reviewer_home(agy_config, account, warnings)
     if folder is None:
         raise Unavailable("its reviewer folder could not be prepared")
-    return {**base, "command": _canonical_command(command), "model": model, "env": {"HOME": str(folder), "USERPROFILE": str(folder)}}
+    env = ({"HOME": str(folder), "USERPROFILE": str(folder)} if account.is_primary else file_login_env(folder))
+    return {**base, **model, "command": _canonical_command(command), "env": env,
+            "unset_env": [*GOOGLE_LOGIN_ENV, *SSH_ENV, *XDG_ENV]}
 
 
 def _codex(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unset_env: Iterable[str],

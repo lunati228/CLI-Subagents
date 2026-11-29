@@ -57,6 +57,8 @@ a duplicate worker while the original job is still running. A stopped job
 started again: if its relay is gone, start a new relay of the same type whose
 message begins with `resume=JOB`, then a blank line and the follow-up
 (`csa jobs --resumable` lists the job ids).
+For a stopped Antigravity worker, add `model=NAME` before the blank line if
+the user explicitly asks to change models in the same conversation.
 
 ## MCP tools
 

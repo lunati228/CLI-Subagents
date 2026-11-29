@@ -10,6 +10,13 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import sys
+
+_ADAPTER_DIR = str(Path(__file__).resolve().parents[1])
+if _ADAPTER_DIR not in sys.path:
+    sys.path.insert(0, _ADAPTER_DIR)
+
+from workspace_policy import harden_private_dir, validate_project_root
 
 
 def inside(path: Path, root: Path) -> bool:
@@ -51,11 +58,10 @@ def prepare(
     agy_cmd: str | None = None,
 ) -> dict:
     bridge = bridge_dir.resolve(strict=True)
+    validate_project_root(workspace_root, "Workspace")
     workspace = workspace_root.resolve(strict=True)
     state = state_dir.resolve()
     output = output_dir.resolve()
-    if not workspace.is_dir():
-        raise ValueError("Workspace must be a directory")
     if any(char.isspace() or char in '\"()' for char in str(bridge)):
         raise ValueError("The AGY hook runner requires an adapter path without spaces, quotes, or parentheses")
     if ")" in str(workspace):
@@ -138,11 +144,13 @@ def prepare(
     if not write:
         return report
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    harden_private_dir(state)
     contents = {"broker-secret.bin": broker_secret, "runtime-secret.txt": runtime_secret, "broker-tokens.json": (json.dumps(tokens) + "\n").encode()}
     for name, content in contents.items():
         if name not in existing:
             write_new_private(state / name, content)
     (state / "approvals").mkdir(exist_ok=True, mode=0o700)
+    harden_private_dir(state / "approvals")
     output.mkdir(parents=True, exist_ok=True)
     write_json(output / "mcp.json", {"mcpServers": {"antigravity_agents": registration}})
     write_json(output / "agy-settings.patch.json", {"permissions": {"allow": rules}, "trustedWorkspaces": [str(workspace)], "useG1Credits": False})

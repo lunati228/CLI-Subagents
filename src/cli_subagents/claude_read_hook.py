@@ -52,7 +52,7 @@ def validate(payload: dict[str, Any]) -> dict[str, Any] | None:
 
     def path_ok(value: str) -> bool:
         nonlocal reason
-        _normal, _resolved, secret = paths.check(value, base=cwd, homes=homes)
+        _normal, _resolved, secret = paths.check(value, base=cwd, homes=homes, deny_short_names=True)
         if secret:
             reason = secret
             return False

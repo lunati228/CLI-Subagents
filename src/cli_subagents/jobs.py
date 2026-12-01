@@ -30,6 +30,8 @@ from cli_subagents.fsutil import (
     file_lock,
     kill_tree,
     make_private_dir,
+    pid_alive,
+    process_started_at,
     python_executable,
     read_json,
     read_text,
@@ -37,6 +39,7 @@ from cli_subagents.fsutil import (
     same_process,
     spawn_detached,
     write_json,
+    write_private,
     write_text,
 )
 from cli_subagents.hosts import detect_host, host_context
@@ -342,7 +345,7 @@ def resume_point(job_id: str) -> tuple[str, str | None] | None:
     """
 
     folder = job_dir(job_id)
-    status = read_json(folder / "status.json", {}) or {}
+    status = load_status(folder) or {}
     closed = read_json(folder / "inbox-closed.json", {}) or {}
     attempts = [item for item in status.get("attempts") or [] if isinstance(item, dict)]
     last_account = next((item.get("account") for item in reversed(attempts) if item.get("account")), None)
@@ -411,9 +414,95 @@ def read_spec(job_id: str) -> JobSpec:
     return JobSpec.from_dict(data)
 
 
+DAMAGED_NOTE = ("status.json was unreadable (torn by an unclean shutdown); csa rebuilt it from spec.json and the "
+                "event log and marked the job lost")
+DAMAGED_COPY = "status.damaged"
+
+
+def load_status(folder: Path, *, repair: bool = True) -> dict[str, Any] | None:
+    """A job folder's status.json; None when there is none.
+
+    A file that exists but can't be parsed (a hard restart can keep a rename without its
+    data) never blocks other jobs: while the runner named in runner.pid still runs, this
+    returns a stand-in it overwrites on its next update; once it is gone, the record is
+    rebuilt from spec.json and events.jsonl as a lost job and, with `repair`, saved.
+    """
+
+    path = folder / "status.json"
+    try:
+        text = read_text(path)  # retries a file held open for a moment; other errors propagate
+    except FileNotFoundError:
+        return None
+    except UnicodeDecodeError:
+        text = ""  # torn bytes that aren't even UTF-8
+    try:
+        status = json.loads(text.removeprefix("\ufeff"))
+    except ValueError:
+        status = None
+    if isinstance(status, dict):
+        return status
+    if not path.exists():
+        return None
+    return _rebuilt_status(folder, repair)
+
+
+def _rebuilt_status(folder: Path, repair: bool) -> dict[str, Any]:
+    spec = read_json(folder / "spec.json", {})
+    spec = spec if isinstance(spec, dict) else {}
+    runtime = str(spec.get("runtime") or "")
+    now = time.time()
+    status: dict[str, Any] = {
+        "job_id": folder.name, "runtime": runtime or None, "override": spec.get("override"), "continues": None,
+        "state": "done", "outcome": LOST, "cwd": spec.get("cwd"), "account": spec.get("account"),
+        "assigned_account": spec.get("account"), "created_at": spec.get("created"), "updated_at": now,
+        "attempts": [], "warnings": [DAMAGED_NOTE], "damaged": True,
+        "message": "the job record was damaged (torn status.json after an unclean shutdown) and its runner is gone",
+    }
+    if _runner_pid_alive(folder):
+        status.update(state="running", outcome=None, warnings=[],
+                      message="status.json is unreadable; its runner is still alive and rewrites it on its next update")
+        return status
+    events = folder / "events.jsonl"
+    try:
+        status["finished_at"] = events.stat().st_mtime
+    except OSError:
+        status["finished_at"] = now
+    session = _session_from_events(folder, runtime)
+    if session:
+        status["session_id"] = session
+    if repair:
+        try:
+            if not (folder / DAMAGED_COPY).exists():
+                write_private(folder / DAMAGED_COPY, (folder / "status.json").read_bytes())
+            write_json(folder / "status.json", status)
+        except OSError:
+            pass  # rebuilt again on the next read
+    return status
+
+
+def _runner_pid_alive(folder: Path) -> bool:
+    """For a job without a readable status: does the runner named in runner.pid still run?
+
+    With no start stamp to compare, a process counts only if it started before the PID
+    file was written; a PID reused after a restart belongs to a later process.
+    """
+
+    pid = _runner_pid(folder)
+    if not pid or not pid_alive(pid):
+        return False
+    try:
+        written = (folder / "runner.pid").stat().st_mtime
+    except OSError:
+        return False
+    started = process_started_at(pid)
+    if started is None:
+        return time.time() - written < 7 * 3600  # no start time on this OS: trust it while a job could still run
+    return started <= written + 2
+
+
 def read_status(job_id: str) -> dict[str, Any]:
     folder = job_dir(job_id)
-    status = read_json(folder / "status.json")
+    status = load_status(folder)
     if not isinstance(status, dict):
         raise ValueError(f"unknown job: {job_id}")
     if status.get("state") in ACTIVE_STATES:
@@ -467,7 +556,9 @@ def _runner_pid(folder: Path) -> int | None:
 
 def update_status(job_id: str, **fields: Any) -> dict[str, Any]:
     folder = job_dir(job_id)
-    status = read_json(folder / "status.json", {}) or {}
+    status = load_status(folder, repair=False) or {}
+    if status.get("damaged") and status.get("state") in ACTIVE_STATES:
+        del status["damaged"], status["message"]  # the live runner's stand-in: its own fields replace it
     status.update(fields)
     status["updated_at"] = time.time()
     write_json(folder / "status.json", status)
@@ -613,6 +704,8 @@ def list_jobs(limit: int = 20, *, resumable_only: bool = False) -> list[dict[str
         entry["task"] = " ".join(str(spec.get("prompt") or "").split())[:100]
         entry["resumable"] = point is not None
         entry["continued_by"] = continued_by.get(job_id)
+        if status.get("damaged"):
+            entry["damaged"] = True
         if resumable_only and (not point or status.get("outcome") == SUCCESS or entry["continued_by"]):
             continue
         jobs.append(entry)

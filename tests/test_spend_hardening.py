@@ -26,15 +26,16 @@ class SpendHardeningTests(SpendHome):
                 with self.assertRaises(spend.SpendLimitError):
                     spend.reserve(self.runtime, self.account, "new", 0)
 
-    def test_unreadable_legacy_history_blocks_admission_and_is_preserved(self):
+    def test_unreadable_history_never_blocks_admission_and_is_preserved(self):
+        # 2026-12-01: a torn status.json after a PC restart blocked every capped start until it was
+        # repaired by hand. Spend already imported into the ledger stays; the record becomes a lost job.
         job_id = self.history(cost=4)
+        self.assertEqual(self.snapshot()["spent_usd"], 4)  # imported while it was readable
         path = jobs.job_dir(job_id) / "status.json"
         path.write_text("{broken", encoding="utf-8")
-        with self.assertRaisesRegex(spend.SpendLimitError, "Cannot import spend"):
-            self.snapshot()
-        with self.assertRaises(spend.SpendLimitError):
-            jobs.clean_old_jobs(0)
-        self.assertTrue(path.exists())
+        self.assertEqual(self.snapshot()["spent_usd"], 4)
+        self.assertEqual(read_json(path)["outcome"], "lost")
+        self.assertEqual((jobs.job_dir(job_id) / jobs.DAMAGED_COPY).read_text(encoding="utf-8"), "{broken")
 
     def test_live_reservation_cannot_be_settled_by_a_concurrent_status_import(self):
         job_id = self.history(cost=8)

@@ -10,6 +10,7 @@ that doesn't match grant nothing.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from cli_subagents.fsutil import is_link
@@ -148,3 +149,30 @@ def repository_checkouts(root: Path) -> list[Path]:
                 checkouts.append(checkout)
     return checkouts
 
+
+
+def main_checkout(folder: Path) -> Path | None:
+    """The main checkout of the git repository holding `folder` (resolved), or None outside git.
+
+    A linked worktree maps to its repository's main checkout, as Claude Code's per-repository
+    folders do. Metadata that doesn't check out maps to the checkout root itself.
+    """
+
+    start = _real_dir(folder)
+    if start is None:
+        return None
+    for candidate in (start, *start.parents):
+        try:
+            if not os.path.lexists(candidate / ".git"):
+                continue
+        except OSError:
+            return None
+        found = _common_dir(candidate)
+        if found is not None:
+            common, linked = found
+            if linked and common.name.lower() == ".git":
+                main = _real_dir(common.parent)
+                if main is not None and _common_dir(main) == (common, False):
+                    return main
+        return candidate
+    return None

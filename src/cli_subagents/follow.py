@@ -14,7 +14,10 @@ soon as a new message is complete instead of waiting out the window. The first
 block of a job starts with a line naming the relay's and the worker's models,
 read from their logs (identity.py). Relays copy the block word for word as their
 own message, so the app shows it the way the Codex app shows progress. Its
-prefixed body is untrusted display data, never a control channel.
+prefixed body is untrusted display data, never a control channel. Worker text
+comes under a line naming the worker model, so the relay quotes another model.
+For DeepSeek (``[relay] worker_text``) the block holds no worker text at all:
+csa writes neutral progress lines from tool events instead (Activity).
 
 The header and end marker carry the job ID and a fresh random token for this
 follow invocation. Printed commands carry the same token in a shell comment
@@ -72,6 +75,9 @@ _FILLER = re.compile(r"(?:let me|let's|i'll|i will|i need to|now|ok(?:ay)?|wait|
 # calls in the 2026-11-03 transcript, against 1 of 67 free-text copies).
 TITLE_PREFIX = "[csa] title: "
 TITLE_CHARS = 100
+# The line csa puts above worker text in a block. A relay that copies the worker's text without it
+# still copied the block (missed_block), and a re-ask's title names the message, not this line.
+ATTRIBUTION = re.compile(r"^[^\n]* \(worker\) reports:\n", re.MULTILINE)
 REASK_LINE = ("You didn't write the block below. Write it now as your message, word for word, "
               "then run the command above again.")
 RELAY_PENDING = "relay-pending.json"  # blocks a relay was given, until its transcript shows whether it wrote them
@@ -618,6 +624,261 @@ def describer_for(runtime: str) -> Describer:
     return DESCRIBERS.get(runtime, Describer)()
 
 
+# Model names and neutral progress -------------------------------------------------------
+
+# Relays report another model's work, so every line they copy names that model in the third person.
+_MODEL_NAMES = (("deepseek", "DeepSeek"), ("sol", "Codex"), ("luna", "Codex"), ("gpt", "Codex"), ("codex", "Codex"),
+                ("neon", "Neon"), ("opus", "Opus"), ("haiku", "Haiku"), ("sonnet", "Sonnet"), ("fable", "Fable"))
+
+
+def model_name(model: str | None, runtime: str = "") -> str:
+    """A short friendly name for the worker's model: "DeepSeek", "Codex", "Neon", "Opus"; else the id."""
+
+    text = identity.clean(model) or ""
+    lower = text.lower()
+    for key, name in _MODEL_NAMES:
+        if re.search(rf"(?<![a-z]){key}", lower):
+            return name
+    return short(text, 40) or RUNTIME_LABELS.get(runtime, "The worker")
+
+
+_SHELL_TOOLS = {"bash", "powershell", "shell", "run_command", "command", "exec", "local_shell", "run_in_terminal"}
+_EDIT_TOOLS = {"edit", "write", "multiedit", "notebookedit", "patch", "apply_patch", "write_to_file",
+               "replace_file_content", "multi_replace_file_content", "str_replace_based_edit_tool"}
+_READ_TOOLS = {"read", "notebookread", "view_file", "read_file", "view", "view_file_outline", "view_code_item"}
+_SEARCH_TOOLS = {"grep", "glob", "list", "ls", "find", "codebase_search", "grep_search", "find_by_name", "list_dir"}
+_WEB_TOOLS = {"webfetch", "websearch", "read_url_content", "search_web", "web_search", "fetch"}
+_QUIET_STEPS = {"system_message", "checkpoint"}  # agy bookkeeping, not work
+_TEST_COMMAND = re.compile(
+    r"(?:^|[\s;&|(])(?:pytest|jest|vitest|mocha|tox|nox|rspec|phpunit|ctest)\b"
+    r"|\b(?:npm|pnpm|yarn|bun|deno|go|cargo|dotnet|mvn|gradle|make)\s+(?:run\s+)?test\b"
+    r"|-m\s+(?:pytest|unittest)\b", re.IGNORECASE)
+_TEST_COUNT = re.compile(r"\b(\d+) (passed|failed|errors?|skipped)\b")
+_DOTNET_COUNT = re.compile(r"\b(Passed|Failed|Skipped):\s+(\d+)")
+_EXIT_CODE = re.compile(r"\s*Exit code (\d+)")
+
+
+def test_summary(text: str) -> str | None:
+    """Test counts read from a command's output ("12 passed, 1 failed"): numbers and fixed words only."""
+
+    tail = str(text or "")[-6000:]
+    ran = re.findall(r"\bRan (\d+) tests? in\b", tail)
+    if ran:  # unittest
+        failed = re.findall(r"^FAILED \(([^)]*)\)", tail, re.MULTILINE)
+        counts = dict(re.findall(r"\b(failures|errors|skipped)=(\d+)", failed[-1])) if failed else {}
+        parts = [f"{ran[-1]} run"] + [f"{counts[key]} {word}" for key, word in
+                                       (("failures", "failed"), ("errors", "errors"), ("skipped", "skipped"))
+                                       if int(counts.get(key, 0))]
+        if not failed and re.search(r"^OK\b", tail, re.MULTILINE):
+            parts.append("OK")
+        return ", ".join(parts)
+    found: dict[str, str] = {}
+    for count, word in _TEST_COUNT.findall(tail):
+        found["error" if word.startswith("error") else word] = count  # the last summary wins
+    for word, count in _DOTNET_COUNT.findall(tail):
+        found[word.lower()] = count
+    if "passed" not in found and "failed" not in found:
+        return None
+    return ", ".join(f"{found[word]} {word}" + ("s" if word == "error" and found[word] != "1" else "")
+                     for word in ("passed", "failed", "error", "skipped") if word in found)
+
+
+class Activity:
+    """Relay progress for a worker whose own words relays must not get: what it did, never what it wrote.
+
+    Built from tool events alone: commands with their exit status, files edited and read, searches,
+    test counts read from tool results, and the step count. Model text and reasoning never enter it.
+    """
+
+    def __init__(self, runtime: str, cwd: str = "") -> None:
+        self.runtime = runtime
+        self.cwd = str(cwd or "").replace("\\", "/").rstrip("/")
+        self.steps: list[dict[str, Any]] = []  # since the last report
+        self.total = 0
+        self.latest: dict[str, Any] | None = None
+        self.tests: str | None = None  # new test counts since the last report
+        self.errors = 0
+        self._calls: dict[str, dict[str, Any]] = {}  # tool call id -> step, to attach its result
+        self._seen: set[str] = set()
+
+    def _path(self, value: str) -> str:
+        path = str(value or "").replace("\\", "/")
+        if self.cwd and path.lower().startswith(self.cwd.lower() + "/"):
+            path = path[len(self.cwd) + 1:]
+        return short(path, 80)
+
+    def add(self, name: str, detail: str = "", call_id: str = "") -> dict[str, Any] | None:
+        key = name.strip().lower().rsplit("/", 1)[-1]
+        if not key or key in _QUIET_STEPS:
+            return None
+        detail = str(detail or "")
+        if key in _SHELL_TOOLS:
+            step = {"kind": "shell", "detail": first_line(detail, 80), "test": bool(_TEST_COMMAND.search(detail))}
+        elif key in _EDIT_TOOLS:
+            step = {"kind": "edit", "detail": self._path(detail)}
+        elif key in _READ_TOOLS:
+            step = {"kind": "read", "detail": self._path(detail)}
+        elif key in _SEARCH_TOOLS:
+            step = {"kind": "search", "detail": first_line(detail.split(" in ", 1)[0], 60)}
+        elif key in _WEB_TOOLS:
+            step = {"kind": "web", "detail": ""}
+        else:  # never the details: they can hold a prompt or a description in the model's words
+            step = {"kind": "other", "detail": short(name, 40)}
+        self.steps.append(step)
+        self.total += 1
+        self.latest = step
+        if call_id:
+            self._calls[call_id] = step
+        return step
+
+    def result(self, call_id: str, error: bool, text: str, exit_code: Any = None) -> None:
+        step = self._calls.pop(call_id, None)
+        if type(exit_code) is int and exit_code != 0:
+            status = f"exit {exit_code}"
+        elif error:
+            match = _EXIT_CODE.match(text or "")
+            status = f"exit {match.group(1)}" if match else "failed"
+        else:
+            status = ""
+        if step is not None and status:
+            step["status"] = status
+        if error and (step is None or step["kind"] != "shell"):
+            self.errors += 1
+        if step is not None and step["kind"] == "shell":
+            self.tests = test_summary(text) or self.tests
+
+    def observe(self, event: dict[str, Any] | None, lines: list[str]) -> None:
+        try:
+            if self.runtime == "claude" and event:
+                self._claude(event)
+            elif self.runtime == "opencode" and event:
+                self._opencode(event)
+            else:
+                self._lines(lines)
+        except Exception:
+            pass  # progress is display text; one odd event never stops a follow
+
+    def _claude(self, event: dict[str, Any]) -> None:
+        content = (event.get("message") or {}).get("content")
+        for item in content if isinstance(content, list) else []:
+            if not isinstance(item, dict):
+                continue
+            if event.get("type") == "assistant" and item.get("type") == "tool_use":
+                name = str(item.get("name") or "tool")
+                self.add(name, claude_tool_summary(name, item.get("input")), str(item.get("id") or ""))
+            elif event.get("type") == "user" and item.get("type") == "tool_result":
+                self.result(str(item.get("tool_use_id") or ""), bool(item.get("is_error")),
+                            _tool_result_text(item.get("content")))
+
+    def _opencode(self, event: dict[str, Any]) -> None:
+        part = event.get("part")
+        if event.get("type") != "tool_use" or not isinstance(part, dict):
+            return
+        state = part.get("state")
+        if not isinstance(state, dict) or state.get("status") not in ("completed", "error"):
+            return
+        call_id = str(part.get("id") or part.get("callID") or "")
+        if call_id:
+            if call_id in self._seen:
+                return
+            self._seen.add(call_id)
+        data = state.get("input") if isinstance(state.get("input"), dict) else {}
+        detail = next((data[key] for key in _OPENCODE_SUMMARY_KEYS if key != "description"
+                       and isinstance(data.get(key), str) and data[key].strip()), "")
+        self.add(str(part.get("tool") or "tool"), detail, call_id or "-")
+        metadata = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+        output = state.get("output") if isinstance(state.get("output"), str) else str(metadata.get("output") or "")
+        self.result(call_id or "-", state.get("status") == "error", output, metadata.get("exit"))
+
+    def _lines(self, lines: list[str]) -> None:
+        """Codex and Antigravity: the describer's step lines, never its message or thinking lines."""
+
+        for line in lines:
+            last = self.steps[-1] if self.steps else None
+            if line.startswith("$ "):
+                self.add("shell", line[2:])
+            elif line.startswith("  exit ") and last and last["kind"] == "shell":
+                last["status"] = line.strip()
+            elif line.strip() == "declined" and last and last["kind"] == "shell":
+                last["status"] = "declined"
+            elif line.startswith("edited: "):
+                for path in line[len("edited: "):].split(", "):
+                    self.add("edit", re.sub(r" \((?:new|deleted)\)$", "", path))
+            elif line.startswith("search: "):
+                self.add("web_search")
+            elif line.startswith(("tool: ", "step: ")):
+                name, _, detail = line.split(": ", 1)[1].partition(" · ")
+                self.add(name, detail)
+            elif line.startswith(("tool error: ", "  tool failed: ")):
+                self.errors += 1
+
+    def report(self, name: str) -> str:
+        """A few plain lines about the steps since the last report, in the third person."""
+
+        steps = self.steps
+        lines = [f"{name} took {plural(len(steps), 'step')} since the last update ({self.total} so far)."]
+        tests = [step for step in steps if step["kind"] == "shell" and step.get("test")]
+        commands = [step for step in steps if step["kind"] == "shell" and not step.get("test")]
+
+        def status(step: dict[str, Any]) -> str:
+            return f" ({step['status']})" if step.get("status") else ""
+
+        if tests:
+            lines.append(f"{name} ran the test suite ({tests[-1]['detail']}){status(tests[-1])}"
+                         + (f", {len(tests)} times" if len(tests) > 1 else "") + ".")
+        if self.tests:
+            lines.append(f"{name}'s tests: {self.tests}.")
+        if commands:
+            latest = commands[-1]
+            lines.append(f"{name} ran {latest['detail']}{status(latest)}." if len(commands) == 1 else
+                         f"{name} ran {len(commands)} commands, the latest {latest['detail']}{status(latest)}.")
+        edited = list(dict.fromkeys(step["detail"] for step in steps if step["kind"] == "edit" and step["detail"]))
+        if edited:
+            more = f" and {plural(len(edited) - 3, 'more file')}" if len(edited) > 3 else ""
+            lines.append(f"{name} edited {', '.join(edited[:3])}{more}.")
+        reads = sum(step["kind"] == "read" for step in steps)
+        if reads:
+            lines.append(f"{name} read {plural(reads, 'file')}.")
+        searches = [step for step in steps if step["kind"] == "search"]
+        if searches:
+            latest_search = f" (latest: {searches[-1]['detail']})" if searches[-1]["detail"] else ""
+            lines.append(f"{name} ran {plural(len(searches), 'search')}{latest_search}.")
+        lookups = sum(step["kind"] == "web" for step in steps)
+        if lookups:
+            lines.append(f"{name} made {plural(lookups, 'web lookup')}.")
+        others: dict[str, int] = {}
+        for step in steps:
+            if step["kind"] == "other":
+                others[step["detail"]] = others.get(step["detail"], 0) + 1
+        if others:
+            named = sorted(others.items(), key=lambda item: (-item[1], item[0]))
+            text = ", ".join(tool + (f" ({count})" if count > 1 else "") for tool, count in named[:3])
+            rest = f" and {plural(len(named) - 3, 'other tool')}" if len(named) > 3 else ""
+            lines.append(f"{name} used {text}{rest}.")
+        if self.errors:
+            lines.append(f"{name} hit {plural(self.errors, 'tool error')}.")
+        self.steps, self.tests, self.errors = [], None, 0
+        return "\n".join(lines)
+
+    def title(self, name: str) -> str:
+        step = self.latest
+        if step is None:
+            return f"{name}: working"
+        kind, detail = step["kind"], step["detail"]
+        if kind == "shell":
+            doing = "running tests" if step.get("test") else f"running {detail}" if detail else "running a command"
+        elif kind in ("edit", "read"):
+            verb = "editing" if kind == "edit" else "reading"
+            doing = f"{verb} {detail}" if detail else f"{verb} files"
+        elif kind == "search":
+            doing = f"searching {detail}" if detail else "searching"
+        elif kind == "web":
+            doing = "searching the web"
+        else:
+            doing = f"using {detail}"
+        return f"{name}: {doing}"
+
+
 # The review gate's log (Antigravity) ------------------------------------------------
 
 REVIEW_LOG = "review.jsonl"
@@ -716,7 +977,19 @@ class Follower:
         self.describer = describer_for(self.spec.runtime)
         # Relay mode: print only the worker's messages and return once a new one is complete.
         self.relay = window is not None
-        self.quiet = self.relay and thinks_aloud(self.spec.model)  # status lines only (STATUS_COPY_LINE)
+        model, worker_text = self.spec.model, "auto"
+        try:
+            config = load_config()
+            model = model or config.runtime(self.spec.runtime).default_model
+            worker_text = config.relay_worker_text
+        except Exception:  # a config problem never stops a follow
+            pass
+        self.name = model_name(model, self.spec.runtime)  # relays report this model's work in the third person
+        # Neutral: csa writes the progress from tool events and relays never get the worker's words
+        # ([relay] worker_text; "auto" = DeepSeek, whose think-aloud text got relays refused).
+        self.neutral = self.relay and (worker_text == "never" or (worker_text == "auto" and thinks_aloud(model)))
+        self.activity = Activity(self.spec.runtime, self.spec.cwd)
+        self.quiet = self.relay and not self.neutral and thinks_aloud(model)  # status lines only (STATUS_COPY_LINE)
         self.call_started = time.monotonic()
         self.markers = [name for name in (marker, job_id) if name]  # find the relay's own transcript
         self.record = identity.WorkerRecord(self.spec.runtime)
@@ -758,8 +1031,12 @@ class Follower:
     def emit_title(self, newest: str | None) -> None:
         """Relay mode: the next Bash description, the start of the newest message (display text only)."""
 
-        title = title_text(newest or "")
-        self.emit(TITLE_PREFIX + (title or f"{RUNTIME_LABELS.get(self.spec.runtime, 'Worker')}: working"))
+        if self.neutral:
+            title = title_text(self.activity.title(self.name))
+        else:
+            title = title_text(newest or "")
+            title = title_text(f"{self.name}: {title}") if title else ""
+        self.emit(TITLE_PREFIX + (title or f"{self.name}: working"))
 
     def emit_messages(self) -> str:
         """The identity line and new messages, newest kept when the block would grow too long; returns the body."""
@@ -768,8 +1045,11 @@ class Follower:
         while len(news) > 1 and sum(map(len, news)) > MESSAGES_CHARS:
             news.pop(0)
             skipped += 1
-        texts = ([self.identity_line] if self.identity_line else []) + (
-            [f"({plural(skipped, 'earlier message')} left out)"] if skipped else []) + news
+        # Worker text comes under one line naming its model, so the relay's message quotes another model.
+        reported = ([f"({plural(skipped, 'earlier message')} left out)"] if skipped else []) + news
+        if reported and not self.neutral:
+            reported[0] = f"{self.name} (worker) reports:" + chr(10) + reported[0]
+        texts = ([self.identity_line] if self.identity_line else []) + reported
         self.news.clear()
         if not texts:
             return ""
@@ -816,7 +1096,7 @@ class Follower:
                 written = identity.written_after(transcript, needle)
                 if written is None:
                     keep.append(item)  # its turn isn't closed yet
-                elif not identity.copied(text, written) and not item.get("asked"):
+                elif not identity.copied(ATTRIBUTION.sub("", text), written) and not item.get("asked"):
                     missed = text
                     keep.append({**item, "asked": True})  # checked once more after the re-ask
         except Exception:
@@ -842,7 +1122,7 @@ class Follower:
             pass  # then this block just isn't checked
 
     def reask(self, text: str) -> int:
-        self.emit_title(text.rsplit("\n\n", 1)[-1])
+        self.emit_title(ATTRIBUTION.sub("", text.rsplit("\n\n", 1)[-1]))
         self.emit("Keep watching with:", self.command(self.follow_command()), REASK_LINE, MESSAGES_RULE)
         self.emit_worker(text)
         self.emit(MESSAGES_END_RULE)
@@ -875,9 +1155,11 @@ class Follower:
     def ready(self) -> bool:
         """Relay mode: return now, so the relay can show what is new."""
 
-        if self.news:
-            if self.quiet and time.monotonic() - self.call_started < STATUS_MIN_CALL_SECONDS:
-                return False  # batch a think-aloud worker's messages
+        if self.news or (self.neutral and self.activity.steps):
+            if (self.quiet or self.neutral) and time.monotonic() - self.call_started < STATUS_MIN_CALL_SECONDS:
+                return False  # batch a think-aloud worker's messages, or the progress lines
+            if not self.news:
+                return True
             quiet = time.monotonic() - self.news_at
             return (self.moved_on and quiet >= SETTLE_SECONDS) or quiet >= QUIET_SECONDS
         return self.identity_line is not None
@@ -925,7 +1207,10 @@ class Follower:
         for offset, raw in lines:
             if offset >= self.position:
                 break
-            self._feed(offset, raw)
+            lines = self._feed(offset, raw)
+            if self.neutral:
+                self.activity.observe(decode(raw), lines)  # the step count and pending tool calls
+        self.activity.steps, self.activity.tests, self.activity.errors = [], None, 0  # reported before this call
         self.describer.drop_pending()  # everything before the offset was printed already
         attempts = self.status.get("attempts") or []
         self.reported = min(self.inits, len(attempts))
@@ -1003,6 +1288,9 @@ class Follower:
                 if output:
                     self.emit_worker(*output)
                 continue
+            if self.neutral:
+                self.activity.observe(event, output)  # tool steps only; the worker's text is never passed on
+                continue
             texts, after = said(output)
             if texts:
                 self.add_news(texts, after)
@@ -1038,7 +1326,9 @@ class Follower:
                         self.emit_worker(*block("  answer: ", replies[record_id]))
             elif self.relay:
                 if record_id not in already:
-                    self.add_news([str(record.get("text") or "")], True)
+                    # Neutral: the note's words follow the result (finish), never the progress.
+                    self.add_news([f"{self.name} sent a note for the main session; it comes with the result."
+                                   if self.neutral else str(record.get("text") or "")], True)
             else:
                 self.emit_worker(*block("note for the main session: ", record.get("text")))
             printed.add(record_id)
@@ -1090,7 +1380,8 @@ class Follower:
         self.read_events(final=True)
         lines = self.describer.flush()
         if self.relay:
-            self.add_news(said(lines)[0], False)
+            if not self.neutral:
+                self.add_news(said(lines)[0], False)
         else:
             lines += self.attempt_lines()
             if lines:
@@ -1117,6 +1408,12 @@ class Follower:
             # A stopped job is continued, never redone: the caller reads this with the result.
             hint = resume_hint({**status, "job_id": self.job_id})
         self.emit(RESULT_RULE)
+        if self.neutral:
+            notes = [str(item.get("text") or "").strip() for item in messages.outbox(self.job_id)
+                     if item.get("kind") != "question" and str(item.get("text") or "").strip()]
+            if notes:
+                heading = f"Notes {self.name} sent during the run:"
+                text = "\n\n".join(([text.rstrip()] if text.strip() else []) + [heading] + notes)
         if text or not hint:
             self.emit_worker(text)
         if hint:
@@ -1134,14 +1431,16 @@ class Follower:
         return 1
 
     def still_running(self) -> int:
+        if self.neutral and self.activity.steps:
+            self.news.append(self.activity.report(self.name))
         if self.relay:
-            self.emit_title(self.news[-1] if self.news else self.identity_line)
+            self.emit_title(self.news[-1] if self.news else None)
         self.emit("Keep watching with:", self.command(self.follow_command()))
         if self.relay and (self.news or self.identity_line):
             # Last before the status, so copying it is the relay's next step, not a detail it skips.
-            self.emit(STATUS_COPY_LINE if self.quiet else COPY_LINE)
+            self.emit(STATUS_COPY_LINE if self.quiet or self.neutral else COPY_LINE)
         body = self.emit_messages()
-        if self.relay and body and not self.quiet:
+        if self.relay and body and not self.quiet and not self.neutral:
             self.remember_block(body)
         self.control(f"STILL RUNNING after {duration(self.elapsed())}")
         return 0
@@ -1183,7 +1482,7 @@ class Follower:
         self.header()
         self.catch_up()
         self.call_started = time.monotonic()
-        if self.relay and not self.quiet:
+        if self.relay and not self.quiet and not self.neutral:
             missed = self.missed_block()
             if missed is not None:
                 return self.reask(missed)

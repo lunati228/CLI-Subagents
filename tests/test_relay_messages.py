@@ -47,10 +47,13 @@ class RelayMessageTests(TempHome):
         return out.getvalue().splitlines()
 
     def block(self, lines):
+        """The block's worker text, after the line that names the worker model (test_relay_neutral.py covers it)."""
+
         if MESSAGES_RULE not in lines:
             return None
         start, end = lines.index(MESSAGES_RULE), lines.index(MESSAGES_END_RULE)
-        return lines[start + 1:end]
+        self.assertRegex(lines[start + 1], r"^\| [A-Za-z ]+ \(worker\) reports:$")
+        return lines[start + 2:end]
 
     def done(self, job, result, outcome="success"):
         jobs.write_text(jobs.job_dir(job) / "result.md", result)
@@ -199,7 +202,7 @@ class RelayMessageTests(TempHome):
                                        claude_tool("y")])
         lines = self.watch(job)
         [title] = [line for line in lines if line.startswith(TITLE_PREFIX)]
-        self.assertEqual(title, TITLE_PREFIX + "Done with step 2")
+        self.assertEqual(title, TITLE_PREFIX + "Claude Code: Done with step 2")
         self.assertLess(lines.index(title), lines.index("Keep watching with:"))
         quiet = self.watch(job, start=(jobs.job_dir(job) / "events.jsonl").stat().st_size)
         self.assertIn(TITLE_PREFIX + "Claude Code: working", quiet)

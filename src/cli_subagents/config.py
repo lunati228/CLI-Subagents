@@ -263,6 +263,9 @@ class Config:
     max_jobs: int | None = None  # cap on running jobs across all runtimes
     sandbox: SandboxSettings = field(default_factory=SandboxSettings)
     reviewers: list[ReviewerEntry] | None = None  # [review] reviewers: the shared review chain
+    # [relay] worker_text: whether relays get the worker's own messages while it runs. "auto": not for
+    # DeepSeek (csa writes neutral progress lines instead), "always": every worker's, "never": no worker's.
+    relay_worker_text: str = "auto"
 
     def runtime(self, name: str) -> RuntimeConfig:
         if name not in self.runtimes:
@@ -607,7 +610,22 @@ def load_config(path: Path | None = None) -> Config:
         max_jobs=_opt_int(data.get("max_jobs")),
         sandbox=_sandbox_from(data.get("sandbox")),
         reviewers=shared,
+        relay_worker_text=_relay_from(data.get("relay")),
     )
+
+
+RELAY_WORKER_TEXT = ("auto", "always", "never")
+
+
+def _relay_from(data: Any) -> str:
+    if data is None:
+        return "auto"
+    if not isinstance(data, dict) or set(data) - {"worker_text"}:
+        raise ValueError("[relay] takes only worker_text")
+    value = data.get("worker_text", "auto")
+    if value not in RELAY_WORKER_TEXT:
+        raise ValueError('[relay] worker_text must be "auto", "always" or "never"')
+    return value
 
 
 def _flag(value: Any, where: str) -> bool:
@@ -677,6 +695,8 @@ def dump_config(config: Config) -> str:
         lines += ["", "[sandbox.claude]", f"mode = {_toml_value(claude.mode)}",
                   f"additional_dirs = {_toml_strings(claude.additional_dirs)}",
                   f"timeout_seconds = {claude.timeout_seconds}"]
+    if config.relay_worker_text != "auto":
+        lines += ["", "[relay]", f"worker_text = {_toml_value(config.relay_worker_text)}"]
     if config.reviewers is not None:
         lines += ["", "[review]"] + (["reviewers = []"] if not config.reviewers else [])
         lines += _reviewer_lines("review", config.reviewers)

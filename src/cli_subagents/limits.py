@@ -41,9 +41,8 @@ CONTINUATION_WAITS = (
 
 
 def continue_later(job: str) -> str:
-    return (f"This continues job {job}: continue it later (SendMessage to its relay, `csa message {job}`, "
-            f"subagent_message, or a new relay with the option line resume={job}); never start a new job for "
-            "the same work, which would redo everything the worker already read.")
+    return (f"This continues job {job}: continue it later (`csa message {job} --watch`, or subagent_message); "
+            "never start a new job for the same work, which would redo everything the worker already read.")
 
 
 def continuation_refusal(message: str, job: str) -> str:
@@ -73,9 +72,16 @@ class Counts:
     unassigned: dict[str, int] = field(default_factory=dict)  # runtime -> unpinned jobs still waiting for an account
 
     records: list[tuple[dict, dict]] = field(default_factory=list)
+    damaged: list[str] = field(default_factory=list)  # jobs whose status.json could not be parsed
 
     def on_account(self, runtime: str, account: str) -> int:
         return self.running.get((runtime, account), 0)
+
+    def notes(self) -> list[str]:
+        if not self.damaged:
+            return []
+        return [f"csa found an unreadable status.json in job(s) {', '.join(sorted(self.damaged))}; once a job's "
+                "runner is gone, csa marks it lost and it no longer counts toward any cap"]
 
 
 def _read_text(path) -> str:
@@ -94,7 +100,15 @@ def count_active(now: float | None = None) -> Counts:
     if not folder.is_dir():
         return counts
     for path in folder.iterdir():
-        status = read_json(path / "status.json") if path.is_dir() else None
+        if not path.is_dir():
+            continue
+        status = read_json(path / "status.json")
+        if status is None and (path / "status.json").exists():
+            from cli_subagents.jobs import load_status  # jobs imports this module
+
+            status = load_status(path)  # a torn file: lost once its runner is gone, never a blocker
+            if isinstance(status, dict) and status.get("damaged"):
+                counts.damaged.append(path.name)
         if not isinstance(status, dict) or status.get("state") not in ACTIVE_STATES:
             continue
         if (path / "inbox-closed.json").exists():
@@ -404,6 +418,7 @@ def admit(
         raise _refusal(config, f"{name} {detail}, so {cap} jobs at a time (max_jobs_by_room); {running} are running. {tail}")
     current = room(config, runtime_name, counts, pinned=account, model=model, now=now, override=override)
     admission = Admission(effort=effort)
+    admission.warnings += counts.notes()
     if current.accounts and not waits:
         chosen, limits = current.accounts[0]
         admission.account = chosen.name

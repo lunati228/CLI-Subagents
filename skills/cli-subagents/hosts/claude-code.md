@@ -4,27 +4,25 @@
 
 The plugin is installed from a terminal with `csa setup`, or with `claude plugin marketplace add lunati228/CLI-Subagents` and `claude plugin install cli-subagents@cli-subagents`; no slash command is needed. It loads after a restart or `/reload-plugins`.
 
-The plugin adds four agent types for your Agent tool: `cli-subagents:cli-subagents-claude` (orange), `cli-subagents:cli-subagents-codex` (green), `cli-subagents:cli-subagents-antigravity` (blue) and `cli-subagents:cli-subagents-opencode` (purple). Each is a small Haiku relay that starts the job with `csa run --follow` and prints the worker's steps as they happen, so the user can open it in the agent list and watch. Start them in the background; the description `<model> · <access> · <task>` is what the user sees. They need `csa` on PATH. In auto mode, Claude Code's safety check decides on each `csa` call; in other modes the user approves `csa` Bash calls (an allow rule such as `Bash(csa:*)` saves the prompts).
+Run jobs with `csa` in the Bash tool: `csa run --watch ... --prompt-file <file>` with `run_in_background: true` starts a job and its heartbeat, `csa peek <JOB>` looks at it, `csa message <JOB> --watch` talks to it (see the main skill). They need `csa` on PATH. In auto mode, Claude Code's safety check decides on each `csa` call; in other modes the user approves `csa` Bash calls (an allow rule such as `Bash(csa:*)` saves the prompts).
+
+The plugin also adds four viewer agent types for your Agent tool: `cli-subagents:cli-subagents-claude` (orange), `cli-subagents:cli-subagents-codex` (green), `cli-subagents:cli-subagents-antigravity` (blue) and `cli-subagents:cli-subagents-opencode` (purple). Each is a small Haiku agent that mirrors one running job in the agent list for the user (prompt `view=<JOB>`), for jobs at effort high or above only.
 
 The plugin's MCP tools appear as `mcp__plugin_cli-subagents_cli-subagents__subagent_start` and so on (or `mcp__cli-subagents__...` if the server was added by hand). `/cli-subagents:delegate <task>` runs the whole loop.
 
 ## Waiting
 
-`subagent_wait` may run up to an hour. After about two minutes Claude Code moves the call to the background and notifies you when it returns, so start jobs, call `subagent_wait`, and keep working on anything that doesn't depend on them.
+Don't poll. A background `csa run --watch` or `csa message --watch` exits when the job finishes, fails, is cancelled or asks you something, and Claude Code tells you then. Background commands have no time limit in an interactive session; in a `-p` run they stop after 30 minutes, so add `--max-wait 1700` there and watch again after STILL RUNNING. Claude Code stops background commands when it exits; the jobs keep running, so after a restart run `csa watch <JOB>` again (`csa jobs` lists them).
 
-The plugin's hooks also work without a wait. After `subagent_start`, a background hook wakes an idle session when the job finishes or asks a question. After a resume or compact, a hook lists finished jobs whose result nobody collected; read one with `subagent_result`. Each result is delivered once.
+For jobs started with `subagent_start`, a plugin hook wakes an idle session when the job finishes or asks a question, and `subagent_wait` may run up to an hour in the background. After a resume or compact, a hook lists finished jobs whose result nobody collected; read one with `csa result <JOB>` or `subagent_result`. Each result is delivered once.
 
 ## Stopping a job
 
-A relay agent and its worker are two processes. csa starts the worker detached, so it survives a restart of Claude Code. TaskStop, or Stop in the agent list, ends only the relay. The worker keeps running and spending the account's quota, and you lose the one agent that knows its job ID, because the relay's messages never reach you.
-
-To stop the work, SendMessage "cancel" to the relay. It runs `csa cancel` on its job and finishes with the output.
-
-If the relay is already gone, find the job in `subagent_list` by its runtime, `cwd` and start time. The list holds every session's jobs, so don't take the first running one. Then call `subagent_cancel` with that ID. In auto mode, Claude Code's safety check may refuse a cancel the user didn't clearly ask for, for example when they asked you to redo the work another way. Don't look for another route around the refusal: give the user the job ID and `csa cancel <ID>`, or ask them to confirm the cancel.
+csa starts the worker detached, so it survives a restart of Claude Code. Stopping the background watch (or a viewer agent) doesn't stop the job: run `csa cancel <JOB>`. If you lost the job id, find it with `csa jobs` by its runtime, `cwd`, task and start time. The list holds every session's jobs, so don't take the first running one. In auto mode, Claude Code's safety check may refuse a cancel the user didn't clearly ask for, for example when they asked you to redo the work another way. Don't look for another route around the refusal: give the user the job ID and `csa cancel <ID>`, or ask them to confirm the cancel.
 
 ## Continuing a job after a restart
 
-A worker runs detached, so it keeps running when Claude Code restarts; when the PC is switched off, it stops and `subagent_list` shows the job as `lost`. Either way the job keeps its conversation, but its relay is gone. Find the job with `subagent_list` (`resumable_only: true`) or `csa jobs --resumable`, by its task, runtime, `cwd` and start time, and start a new relay of the same type whose prompt begins with `resume=<JOB>`, then a blank line and the follow-up. The same works when a relay died while its worker kept running. Never start a new job for the same work.
+A worker runs detached, so it keeps running when Claude Code restarts; when the PC is switched off, it stops and `csa jobs` shows the job as `lost`. Either way the job keeps its conversation. Find it with `csa jobs --resumable`, then `csa peek <JOB>`: if it, or the newest job of its chain, still runs, run `csa watch <JOB>` in the background; if it stopped, continue it with `csa message <JOB> --watch "<follow-up>"`. Never start a new job for the same work.
 
 ## Where the shared setup lives
 

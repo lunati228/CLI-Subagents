@@ -193,6 +193,19 @@ def take_for_host(job_id: str) -> list[dict[str, Any]]:
     return _take_unseen(job_id, "outbox.jsonl", "outbox-delivered.json")
 
 
+def delivered(job_id: str) -> set[str]:
+    """Outbox entries the main session was already shown (read-only)."""
+
+    return set(read_json(channel_dir(job_id) / "outbox-delivered.json", []) or [])
+
+
+def mark_delivered(job_id: str, ids: set[str]) -> None:
+    """The main session was shown exactly these outbox entries."""
+
+    if ids:
+        _mark_seen(job_id, "outbox-delivered.json", ids)
+
+
 def has_new_for_host(job_id: str) -> bool:
     folder = channel_dir(job_id)
     seen = set(read_json(folder / "outbox-delivered.json", []) or [])
@@ -227,6 +240,17 @@ def mark_followed(job_id: str, ids: set[str]) -> None:
     if ids:
         _mark_seen(job_id, "outbox-followed.json", ids)
         _mark_seen(job_id, "outbox-delivered.json", ids)
+
+
+def viewed(job_id: str) -> set[str]:
+    """Outbox entries a viewer relay (`csa follow --view`) already showed: its own cursor, never the host's."""
+
+    return set(read_json(channel_dir(job_id) / "outbox-viewed.json", []) or [])
+
+
+def mark_viewed(job_id: str, ids: set[str]) -> None:
+    if ids:
+        _mark_seen(job_id, "outbox-viewed.json", ids)
 
 
 def open_questions(job_id: str) -> list[dict[str, Any]]:

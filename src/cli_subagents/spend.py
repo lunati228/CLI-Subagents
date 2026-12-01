@@ -17,7 +17,7 @@ import re
 from typing import Any
 
 from cli_subagents.config import NAME_RE, Account, RuntimeConfig, jobs_dir, load_config, state_dir
-from cli_subagents.fsutil import file_lock, process_start_time, read_json, read_text, same_process, write_json
+from cli_subagents.fsutil import file_lock, process_start_time, read_text, same_process, write_json
 from cli_subagents.runtimes.base import AttemptResult
 
 MIN_BUDGET_USD = 1.0
@@ -153,11 +153,17 @@ def _import_attempts(runtime: RuntimeConfig | str, ledger: dict[str, Any], now: 
             status = json.loads(read_text(path))
         except FileNotFoundError:
             continue  # normal retention may have removed an already-persisted job
-        except (ValueError, UnicodeError) as exc:
-            spec = read_json(path.parent / "spec.json", {})
-            if isinstance(spec, dict) and spec.get("runtime") not in (None, _name(runtime)):
+        except (ValueError, UnicodeError):
+            # A torn record (an unclean shutdown) must not block every capped job. Every attempt is
+            # reserved in this ledger before it runs (and settled into it when it ends), _recover settles a
+            # dead reservation at its whole grant, and older history was imported by earlier snapshots, so
+            # the rebuilt record (lost, no attempts) adds nothing. Only a pre-ledger record torn before any
+            # snapshot imported it would go uncounted.
+            from cli_subagents.jobs import load_status  # jobs imports this module through limits
+
+            status = load_status(path.parent)
+            if status is None:
                 continue
-            raise SpendLimitError(f"Cannot import spend from {path}; repair the job history before starting capped jobs or cleaning it") from exc
         if not isinstance(status, dict) or status.get("runtime") != _name(runtime):
             continue
         attempts = [attempt for attempt in (status.get("attempts") or []) if isinstance(attempt, dict) and attempt.get("account")]

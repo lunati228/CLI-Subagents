@@ -154,9 +154,11 @@ def _import_attempts(runtime: RuntimeConfig | str, ledger: dict[str, Any], now: 
         except FileNotFoundError:
             continue  # normal retention may have removed an already-persisted job
         except (ValueError, UnicodeError):
-            # A torn record (an unclean shutdown) must not block every capped job. Its attempts were
-            # reserved in this ledger before they ran, and _recover settles a dead reservation at its
-            # whole grant, so the rebuilt record (lost, no attempts) adds nothing and hides nothing.
+            # A torn record (an unclean shutdown) must not block every capped job. Every attempt is
+            # reserved in this ledger before it runs (and settled into it when it ends), _recover settles a
+            # dead reservation at its whole grant, and older history was imported by earlier snapshots, so
+            # the rebuilt record (lost, no attempts) adds nothing. Only a pre-ledger record torn before any
+            # snapshot imported it would go uncounted.
             from cli_subagents.jobs import load_status  # jobs imports this module through limits
 
             status = load_status(path.parent)

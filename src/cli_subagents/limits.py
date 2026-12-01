@@ -80,8 +80,8 @@ class Counts:
     def notes(self) -> list[str]:
         if not self.damaged:
             return []
-        return [f"csa found an unreadable status.json in job(s) {', '.join(sorted(self.damaged))}; a job whose "
-                "runner is gone was marked lost and no longer counts toward any cap"]
+        return [f"csa found an unreadable status.json in job(s) {', '.join(sorted(self.damaged))}; once a job's "
+                "runner is gone, csa marks it lost and it no longer counts toward any cap"]
 
 
 def _read_text(path) -> str:

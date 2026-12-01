@@ -1,0 +1,14 @@
+# relay_cost.py run 2026-12-01T16:14Z, python 3.12.10, sha256 (first 16 hex) 57dc928f964c5071, input: the owner's Claude Code transcripts on this PC (~/.claude/projects; not committed: they hold private prompts)
+DeepSeek relay transcripts: 415 (2026-10-23 to 2026-12-01)
+relay models: ['claude-haiku-5-5']
+Haiku requests per relay: median 21, mean 35.6, max 359, total 14769
+relay run time per relay: median 17.6 min, total 320.2 h
+requests per relay hour: 46
+input_tokens: total 30,226, median per relay 42
+cache_creation_input_tokens: total 16,883,149, median per relay 22,124
+cache_read_input_tokens: total 560,352,905, median per relay 329,587
+output_tokens: total 4,796,048, median per relay 8,355
+tokens per relay (all four kinds): median 360,922
+est. cost at Haiku 5.5 list prices: total $10.11, median $0.0104 per relay, $0.032 per relay hour
+relays whose transcript shows a reasoning_extraction refusal: 4
+how the relay transcripts end: finished: 385; interrupted: 16; the seat's usage limit: 5; never finished (stopped or its session ended): 5; API error (refusal): 4

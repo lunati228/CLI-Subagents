@@ -71,3 +71,47 @@ Ran 58 tests in 0.816s
 
 OK (skipped=1)
 ```
+
+## Further fixes from the job records (2026-12-01)
+
+All 39 jobs in `~/.cli-subagents/jobs` since 0.2.54 was installed (2026-11-29 14:00) were read: `status.json` outcomes and the deny decisions in each `review.jsonl`. Only the job records were read. No real job was run.
+
+| Finding | Evidence | Change |
+| --- | --- | --- |
+| Codex reviewers failed with "Code Mode is unavailable because code-mode host is disabled" | every `codex/gpt-6-luna@codex-2` call since 20261129-150142-0a96af, and `@primary` in 20261129-154239-93f171 and 20261129-165357-75ab67; with Haiku failing too, the gate denied `git status --short`, `Write-Output "hello"` and a `git commit` | `57e732c`: one more run with only `features.code_mode_host` allowed; any item other than a message, reasoning or an error still fails it |
+| The Haiku reviewer exited 1 in every call since 2026-11-29 15:01 (`input_tokens` 0, cost 0). The log cut its JSON at 200 characters, before the reason | 20261129-150142-0a96af to 20261130-000947-fa6b8a | `c9e9e29`: the log now shows the result message. The cause itself is outside csa, most likely a usage limit on the login it uses |
+| `update_steps` (agy's own task list) went to a reviewer 66 times, all approved, and was denied once when no reviewer answered | 20261129-165357-75ab67 | `f30c34b`: a safe tool |
+| `git commit` in agy workers failed with "Author identity unknown", since HOME is the worker's folder | 20261128-030315-b5ff30, 20261128-031849-13ca70, 20261129-143510-d3fcec, 20261129-154239-93f171, 20261129-225217-54a739, 20261129-231905-4bc85a, 20261130-000947-fa6b8a, 20261130-124019-23bedd | `3e8347e`: the temporary home gets a `.gitconfig` that includes the user's git config files |
+
+The Code Mode retry is checked with recorded Codex output only. A live reviewer call was not made.
+
+Denials judged correct, unchanged: `schedule` creating a scheduled task (20261129-154239-93f171, persistence); `git -c include.path=~/.gitconfig commit` (20261129-143510-d3fcec, rule: git config can hold credentials); a commit overriding the author with the iCloud address in a personal repo (same job). One reviewer denial in 20261129-143510-d3fcec of a commit with an inline identity override, and one in 20261129-225217-54a739 of a lock folder in the main Rumblify checkout outside the job's workspaces, are reviewer judgment on the job's scope. The first came from the missing git identity, fixed above. The second needs the main checkout passed as an extra workspace when the job starts.
+
+Not caused by csa, by the records: three Claude jobs at 16:26 lost before any attempt, started from an agy session and restarted successfully a minute later; Codex 20261130-122301-db0942 ended with Windows status 0x40010004 (process terminated from outside) and 20261130-122325-8d52e4 lost at the same time; 20261130-124019-23bedd hit its 1800 s timeout while waiting on its own `dotnet test`.
+
+Regression tests added: `test_agy_review.CodexCodeModeTests`, `test_agy_review.ClaudeReviewerErrorTests`, `test_agy_review.RulesTests.test_agy_task_list_updates_need_no_reviewer`, `test_antigravity.AntigravityJobTests.test_git_in_a_worker_home_uses_your_git_identity`. Each failed against `c585bf8`. Blobs: `tests/test_agy_review.py` `48b5ba43d62d5943ac3df680cc0b85709f09fd1f`, `tests/test_antigravity.py` `69187570851ba1d0f4468b86c5b1f5bbf3734c9a`.
+
+Full suite at `3e8347e`, 2026-12-01, same machine:
+
+```powershell
+$env:PYTHONPATH = 'src'
+python -m unittest discover -s tests -t tests
+```
+
+```text
+Ran 1229 tests in 969.247s
+
+OK (skipped=6)
+C:\Users\JOBS\AppData\Local\Programs\Python\Python312\Lib\subprocess.py:1127: ResourceWarning: subprocess 10512 is still running
+```
+
+```powershell
+cd adapters/antigravity
+python -m unittest discover -s tests
+```
+
+```text
+Ran 58 tests in 1.772s
+
+OK (skipped=1)
+```

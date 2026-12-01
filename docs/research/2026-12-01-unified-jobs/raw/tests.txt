@@ -1,0 +1,20 @@
+# full suite start 2026-12-01T18:12Z
+# commit 44f16a1 plus uncommitted version bump, changelog and proof note; python 3.12.10 Windows-11-10.0.26300-SP0
+# PYTHONPATH=src python -m unittest discover -s tests -t tests
+# last lines:
+Ran 1287 tests in 813.400s
+OK (skipped=6)
+real	13m35.144s
+
+# After 406d16b (viewer frontmatter, one new test) the relay instruction tests ran again:
+# PYTHONPATH=src;tests python -m unittest test_relay_messages.RelayInstructionTests test_codex_agents test_antigravity_agents test_relay_shells
+Ran 49 tests in 12.607s
+
+OK (skipped=1)
+
+# adapter suite 2026-12-01T18:13Z, commit 44f16a1
+# cd adapters/antigravity && python -m unittest discover -s tests
+----------------------------------------------------------------------
+Ran 58 tests in 0.886s
+
+OK (skipped=1)

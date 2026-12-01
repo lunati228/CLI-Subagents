@@ -319,11 +319,11 @@ class OverrideTests(TempHome):
         schema = next(item for item in tools.DEFINITIONS if item["name"] == "subagent_start")["inputSchema"]
         override = schema["properties"]["override"]
         self.assertEqual((override["type"], override["minLength"], override["pattern"]), ("string", 1, r"\S"))
+        # 0.2.58: relays only view jobs; the manager starts them, so the skill carries the override rule.
+        skill = (HERE.parent / "skills" / "cli-subagents" / "SKILL.md").read_text(encoding="utf-8")
+        for text in ('--override "user asked for 6 Codex agents"', "Never set override on your own judgment",
+                     "how much of the 5-hour window is left"):
+            self.assertIn(text, skill)
         for path in (HERE.parent / "agents").glob("cli-subagents-*.md"):
             with self.subTest(path=path.name):
-                text = path.read_text(encoding="utf-8")
-                self.assertIn("`override=...`", text)
-                self.assertIn("--relay-file", text)
-                self.assertIn("csa reads the complete value literally from the file", text)
-                self.assertIn("Never set override on your own judgment", text)
-                self.assertIn("how much of the 5-hour window is left", text)
+                self.assertNotIn("override=", path.read_text(encoding="utf-8"))

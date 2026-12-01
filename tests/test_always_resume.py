@@ -118,7 +118,7 @@ class ResumeTests(TempHome):
         with self.assertRaises(tools.ToolError) as caught:
             self.message({"job_id": job, "text": "continue"})
         self.assertIn("usage limit", str(caught.exception))
-        self.assertIn(f"resume={job}", str(caught.exception))
+        self.assertIn(f"csa message {job}", str(caught.exception))
 
     def test_cli_message_override_flag_and_relay_override_line(self):
         job = self.stopped_job()
@@ -159,7 +159,7 @@ class ResumeTests(TempHome):
         with self.assertRaises(tools.ToolError) as caught:
             self.message({"job_id": job, "text": "continue"})
         text = str(caught.exception)
-        self.assertIn(f"resume={job}", text)
+        self.assertIn(f"csa message {job}", text)
         self.assertIn("never start a new job", text)
 
     def test_continuation_that_never_ran_keeps_the_session_for_the_next_try(self):
@@ -295,7 +295,7 @@ class ResumeTests(TempHome):
         context = hooks.pending_context({"cwd": str(self.project)})
         text = context["hookSpecificOutput"]["additionalContext"]
         self.assertIn(f"{job}: lost", text)
-        self.assertIn(f"resume={job}", text)
+        self.assertIn(f"csa message {job} --watch", text)
         self.message({"job_id": job, "text": "continue"})
         self.assertIsNone(hooks.pending_context({"cwd": str(self.project)}))  # continued: no longer listed
 
@@ -311,8 +311,9 @@ class ResumeTests(TempHome):
     def test_shipped_docs_say_to_continue_not_restart(self):
         root = HERE.parent
         skill = (root / "skills" / "cli-subagents" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertTrue("resume=" in skill, "SKILL.md does not document resume=")
+        self.assertIn("csa message <JOB> --watch", skill, "SKILL.md does not document how to continue")
+        self.assertIn("Peek first", skill, "SKILL.md does not say to peek before resuming")
         self.assertTrue("never start a new job for the same work" in skill.lower(), "SKILL.md lacks the rule")
         for path in (root / "agents").glob("cli-subagents-*.md"):
-            with self.subTest(path=path.name):
-                self.assertIn("resume=JOB", path.read_text(encoding="utf-8"))
+            with self.subTest(path=path.name):  # viewers: the manager continues jobs, never a relay
+                self.assertIn("Never start, message, answer, resume or cancel a job", path.read_text(encoding="utf-8"))

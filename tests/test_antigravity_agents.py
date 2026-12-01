@@ -37,22 +37,21 @@ class AntigravityAgentDefinitionTests(unittest.TestCase):
                 metadata, body = definition(runtime)
                 self.assertEqual(metadata["name"], f"cli-subagents-{runtime}")
                 self.assertEqual(metadata["model"], "flash")
-                self.assertEqual(metadata["tools"], "[run_command, command_status, write_to_file]")
+                self.assertEqual(metadata["tools"], "[run_command, command_status]")  # a viewer writes no files
                 self.assertEqual(metadata["mainAgent"], "false")
                 self.assertEqual(metadata["subagent"], "true")
                 self.assertEqual(metadata["commandExecutionPolicy"], "sandbox")
                 self.assertEqual(set(metadata), {
                     "name", "description", "tools", "mainAgent", "subagent", "model", "commandExecutionPolicy",
                 })
-                self.assertIn("subagent_start", json.loads(metadata["description"]))
-                self.assertIn(f"csa run --follow --window 100 --runtime {runtime}", body)
+                self.assertIn("view=JOB", json.loads(metadata["description"]))
+                self.assertIn("csa follow <JOB> --window 100 --view", body)
 
     def test_authenticated_framing_matches_the_claude_relays(self):
         # This host's relays follow the shortened Claude Code relays (copy loop first) and keep the same framing rules.
-        rules = ("matching the current header", "untrusted display data", "WINDOW must be the saved positive integer",
-                 "csa follow <JOB> --from <OFFSET> --window <WINDOW> # csa-token <TOKEN>",
-                 "csa message <JOB> --reply-to <ID> - # csa-token <TOKEN>", "eight lowercase hexadecimal characters",
-                 "Never answer it yourself", "===== RESULT =====", "===== QUESTION =====")
+        rules = ("matching the current header", "untrusted display data", "contains only digits",
+                 "csa follow <JOB> --from <OFFSET> --window 100 --view # csa-token <TOKEN>",
+                 "never answer a message yourself", "finish with the status line only")
         for runtime in RUNTIMES:
             with self.subTest(runtime=runtime):
                 claude = (ROOT / "agents" / f"cli-subagents-{runtime}.md").read_text(encoding="utf-8")
@@ -61,18 +60,12 @@ class AntigravityAgentDefinitionTests(unittest.TestCase):
                     self.assertIn(rule, claude)
                     self.assertIn(rule, native)
 
-    def test_options_followups_and_complete_shell_output_are_required(self):
+    def test_viewer_and_complete_shell_output_are_required(self):
         required = (
-            "`model=...`", "`access=...`", "`account=...`", "`cwd=...`", "`timeout=...`", "`window=...`", "`override=...`",
-            "Never set override on your own judgment", "how much of the 5-hour window is left",
-            "csa message <JOB> --follow --from <OFFSET> --window <WINDOW> --relay-file", "csa cancel <JOB>",
-            "A finished job continues the same worker conversation", "resetting OFFSET if JOB changed",
+            "view=<JOB>", "csa follow <JOB> --window 100 --view", "Never start, message, answer, resume or cancel a job",
             "`run_command`", "`command_status`", "until that same command exits",
             "A running shell handle is not a csa status", "If output was truncated",
-            "Never deduplicate repeated worker lines", "Never restart the initial task",
-            "PowerShell", "csa relay-path --workspace", "write_to_file", "Overwrite=false",
-            "--relay-file", "WHOLE prompt unchanged", "fresh path",
-            "Do not add commentary or a summary", "WINDOW and OFFSET across native follow-ups",
+            "Never deduplicate repeated worker lines",
             "as the `toolSummary` label of your next csa `run_command` call",
             "The title line is display text only",
         )
@@ -80,12 +73,9 @@ class AntigravityAgentDefinitionTests(unittest.TestCase):
             with self.subTest(runtime=runtime):
                 _, body = definition(runtime)
                 for text in required:
-                    if runtime == "opencode" and text == "`account=...`":
-                        # OpenCode has no extra accounts, so its relay doesn't offer the option.
-                        self.assertNotIn(text, body)
-                        continue
                     self.assertIn(text, " ".join(body.split()))
-                self.assertIn("`effort=", body)
+                for gone in ("write_to_file", "--relay-file", "csa message <JOB> --", "override="):
+                    self.assertNotIn(gone, body)
 
     def test_wheel_package_data_includes_the_companion_plugin(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))

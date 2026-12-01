@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.57
+
+- Relays of DeepSeek workers no longer get the worker's own words while it runs. A relay that copied DeepSeek's think-aloud text was still refused with `[reasoning_extraction]` after 0.2.45 (job 20261201-144755-13b5ec). csa now writes their MESSAGES block and `[csa] title:` line itself from tool events only: commands with their exit status, files edited and read, searches, test counts read from tool results and the step count, for example "DeepSeek ran the test suite (npm test) (exit 1)." The result is unchanged; the worker's notes for the main session follow it. The new `[relay] worker_text` setting (`"auto"`, `"always"`, `"never"`) extends this to other workers or turns it off.
+- Relay progress names the worker model in the third person: other workers' messages come under a line like "Codex (worker) reports:", titles read "Codex: <newest message>", and the relay instructions say the relay reports another model's work and never speaks as the worker. Proof: `docs/research/2026-12-01-relay-neutral-progress/README.md`.
+
 ## 0.2.56
 
 - Nested helpers can start in other checkouts of the parent job's repository again: its registered linked worktrees, and its main checkout when the parent runs in a linked worktree. 0.2.54's CORE-2 fix had refused them, which stopped loops that give each Builder its own `git worktree add` folder. csa finds these checkouts by reading git's metadata files (never by running `git`), checks each entry points both ways, and ignores links, missing folders and stale entries. Everything else outside the parent's folders stays refused. Proof: `docs/research/2026-12-01-nested-worktree-roots/README.md`.

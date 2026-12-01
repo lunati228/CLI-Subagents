@@ -124,7 +124,7 @@ class ReaskTests(TempHome):
         third, end = self.skipped_once()
         lines = third.splitlines()
         self.assertIn(REASK_LINE, lines)
-        self.assertEqual(lines[lines.index(MESSAGES_RULE) + 1:lines.index(MESSAGES_END_RULE)], ["| " + MESSAGE])
+        self.assertEqual(lines[lines.index(MESSAGES_RULE) + 1:lines.index(MESSAGES_END_RULE)], ["| Codex (worker) reports:", "| " + MESSAGE])
         self.assertIn(f"--from {end} --window 1 #", lines[lines.index(REASK_LINE) - 1])
         self.assertTrue(lines[-1].startswith("[csa] STILL RUNNING"))
         # Skipped again (with a sentence about it instead): csa moves on instead of looping.
@@ -153,7 +153,7 @@ class ReaskTests(TempHome):
         self.transcribe(calls(), tool_result(second))  # the first block was skipped
         third = self.watch(start=second_end)
         lines = third.splitlines()
-        self.assertEqual(lines[lines.index(MESSAGES_RULE) + 1:lines.index(MESSAGES_END_RULE)], ["| " + MESSAGE])
+        self.assertEqual(lines[lines.index(MESSAGES_RULE) + 1:lines.index(MESSAGES_END_RULE)], ["| Codex (worker) reports:", "| " + MESSAGE])
         self.assertIn(f"--from {second_end} --window 1 #", lines[lines.index(REASK_LINE) - 1])
 
     def test_blocks_sharing_a_first_line_are_told_apart(self):

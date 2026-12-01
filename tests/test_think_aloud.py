@@ -104,9 +104,11 @@ class OpenCodeLaunchTests(TempHome):
 
 
 class RelayStatusTests(TempHome):
+    """The 0.2.45 status lines, kept for `[relay] worker_text = "always"` (the default gives DeepSeek neutral progress)."""
+
     def setUp(self):
         super().setUp()
-        self.write_config()
+        self.write_config(extra='\n[relay]\nworker_text = "always"')
         os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
 
     def make_job(self, model, records):
@@ -131,7 +133,7 @@ class RelayStatusTests(TempHome):
                                        claude_tool("pytest")])
         with patch.object(follow_module, "STATUS_MIN_CALL_SECONDS", 0.0):
             lines = self.watch(job)
-        self.assertEqual(self.block(lines), ["| Found the bug in parser.py."])
+        self.assertEqual(self.block(lines), ["| DeepSeek (worker) reports:", "| Found the bug in parser.py."])
         self.assertIn(STATUS_COPY_LINE, lines)
         self.assertNotIn(COPY_LINE, lines)
         self.assertFalse((jobs.job_dir(job) / RELAY_PENDING).exists())  # never re-asked
@@ -142,14 +144,14 @@ class RelayStatusTests(TempHome):
             start = time.monotonic()
             lines = self.watch(job)
         self.assertGreaterEqual(time.monotonic() - start, 3.0)
-        self.assertEqual(self.block(lines), ["| Reading the parser."])
+        self.assertEqual(self.block(lines), ["| DeepSeek (worker) reports:", "| Reading the parser."])
 
     def test_a_claude_block_is_unchanged(self):
         job = self.make_job("claude-opus-5-5", [claude_text("Let me check.\n\nFound it."), claude_tool("pytest")])
         start = time.monotonic()
         lines = self.watch(job)
         self.assertLess(time.monotonic() - start, 10)
-        self.assertEqual(self.block(lines), ["| Let me check.", "| ", "| Found it."])
+        self.assertEqual(self.block(lines), ["| Opus (worker) reports:", "| Let me check.", "| ", "| Found it."])
         self.assertIn(COPY_LINE, lines)
 
 

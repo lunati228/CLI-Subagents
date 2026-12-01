@@ -205,6 +205,15 @@ The estimate can be higher than the invoice, so this accounting errs on the safe
 
 The relay agents use `--window 100`; supply `window=SECONDS` in the relay's initial prompt to change it. A shorter window makes SendMessage reach a relay sooner while the worker is silent, at the cost of more relay turns. In relay mode csa never waits longer than 150 seconds per call, whatever the window, because Claude Code moves a background subagent's Bash command to the background after 180 seconds, and the relay then loses that call's status line. Without `--window`, terminal use streams every event with the existing 540-second watch limit (`--max-wait` changes it). This is a command option, not a `config.toml` key.
 
+## Relay worker text
+
+```toml
+[relay]
+worker_text = "auto"   # "auto" (default), "always" or "never"
+```
+
+Decides whether relay agents get the worker's own messages while it runs. DeepSeek writes its reasoning as visible text between tool calls, and Anthropic refused Claude relays that copied it (`reasoning_extraction`). With `"auto"`, a worker whose model id contains `deepseek` (any runtime) gets neutral progress instead: csa builds the MESSAGES block and the `[csa] title:` line from the job's tool events only (commands run with their exit status, files edited and read, searches, test counts read from tool results, the step count), in the third person with the model's name, for example `DeepSeek is editing src/foo.ts`. No model text is passed on during the run; the worker's notes for the main session follow its result, and questions are relayed as before. Every other worker's messages are passed on as before, under a `<Model> (worker) reports:` line. `"never"` gives every worker neutral progress; `"always"` passes every worker's text on, DeepSeek's as cut-down status lines (the 0.2.45 to 0.2.56 behaviour). The final result is never changed.
+
 ## Limits
 
 CLI Subagents counts active jobs in `~/.cli-subagents/jobs` before it starts one. That covers nested subagents and other chat sessions on the same machine. With the default `when_full = "refuse"`, a full explicit account, plan, runtime or global cap refuses the start at once. The message names the cap and what to do instead. Accounts using only `max_jobs_per_account` queue extra jobs in the runner instead.

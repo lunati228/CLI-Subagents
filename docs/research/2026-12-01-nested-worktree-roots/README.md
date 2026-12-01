@@ -67,4 +67,31 @@ OK
 ```
 
 The CORE-2 test `tests/test_runner_robustness.py::CoreHardeningTests::test_nested_helper_must_stay_within_parent_authorized_roots`
-still passes. Full-suite results are in the commit that bumps the version (see CHANGELOG 0.2.56).
+still passes.
+
+Full suite at `ab1cc25` (`PYTHONPATH=src python -m unittest discover -s tests -t tests`):
+
+```
+Ran 1241 tests in 1487.951s
+FAILED (failures=1, errors=2, skipped=6)
+```
+
+The three were timeouts under load (the run took 25 minutes):
+`test_messages...test_worker_server_lists_only_worker_tools_and_pings_progress`,
+`test_opencode_reviewer...test_the_approval_covers_one_run_of_the_same_command_in_the_same_folder` (node harness
+timed out after 60 s) and `test_runner_robustness...test_complete_events_are_readable_while_the_worker_is_running`
+(8 s wait). None touches the nested-helper check. Rerun alone, with the CORE-2 test:
+
+```
+Ran 4 tests in 12.209s
+OK
+```
+
+A first rerun had one error and passed on the second run, so at least one of them is flaky.
+
+Antigravity adapter (`cd adapters/antigravity && python -m unittest discover -s tests`):
+
+```
+Ran 58 tests in 18.479s
+OK (skipped=1)
+```

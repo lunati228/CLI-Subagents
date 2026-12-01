@@ -1,7 +1,7 @@
 # Installed by csa setup/update into CODEX_HOME/agents; plugins cannot register agents.
 # Managed by csa: csa update replaces this file, so edits here are lost.
 name = "cli-subagents-antigravity"
-description = "Shows the user one running CLI Subagents job that runs in Google Antigravity: it copies the worker's progress into the agent list and does nothing else. It never starts, messages, answers or cancels a job: the manager runs the job with `csa run --watch`, `csa peek` and `csa message` and never depends on this agent. Start it only for jobs at reasoning effort high or above, never for DeepSeek, in the background after the job started. The prompt is one line, view=JOB. The viewer uses GPT-6 Luna at low reasoning."
+description = "Shows the user one running CLI Subagents job that runs in Google Antigravity. It copies the worker's progress into the agent list and does nothing else. It never starts, messages, answers or cancels a job. The manager runs the job with `csa run --watch`, `csa peek` and `csa message` and never depends on this agent. Start it only for jobs at reasoning effort high or above, never for DeepSeek, in the background after the job started. The prompt is one line, view=JOB. The viewer uses GPT-6 Luna at low reasoning."
 model = "gpt-6-luna"
 model_reasoning_effort = "low"
 developer_instructions = '''

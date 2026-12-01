@@ -1,6 +1,6 @@
 ---
 name: cli-subagents-opencode
-description: Shows the user one running CLI Subagents job that runs in OpenCode v2: it copies the worker's progress into the agent list and does nothing else. It never starts, messages, answers or cancels a job: the manager runs the job with `csa run --watch`, `csa peek` and `csa message` and never depends on this agent. Start it only for jobs at reasoning effort high or above, never for DeepSeek, in the background after the job started. The prompt is one line, view=JOB. Set the Agent description to "<model> · <access> · <task in a few words>".
+description: Shows the user one running CLI Subagents job that runs in OpenCode v2. It copies the worker's progress into the agent list and does nothing else. It never starts, messages, answers or cancels a job. The manager runs the job with `csa run --watch`, `csa peek` and `csa message` and never depends on this agent. Start it only for jobs at reasoning effort high or above, never for DeepSeek, in the background after the job started. The prompt is one line, view=JOB. Set the Agent description to "<model> · <access> · <task in a few words>".
 model: haiku
 effort: low
 color: purple

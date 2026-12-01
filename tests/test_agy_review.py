@@ -978,6 +978,69 @@ class ReviewerCallTests(TempCase):
                 reviewer.ask_codex({"kind": "codex", "command": ["codex"]}, "prompt")
 
 
+class CodexCodeModeTests(unittest.TestCase):
+    """Jobs 20261129-165357-75ab67 and 20261129-154239-93f171: every Codex reviewer on codex-2 failed with
+    "Code Mode is unavailable because code-mode host is disabled", so the gate denied `git status`."""
+
+    REFUSAL = "\n".join([
+        json.dumps({"type": "thread.started", "thread_id": "01a22804-7aa8-7170-9698-4ba9cd30b069"}),
+        json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "error", "message": (
+            "Code Mode is unavailable because code-mode host is disabled. Enable `features.code_mode_host` "
+            "and install `codex-code-mode-host`.")}}),
+    ])
+
+    @staticmethod
+    def answer(*items: dict) -> str:
+        events = [{"type": "item.completed", "item": item} for item in items]
+        events += [{"type": "item.completed", "item": {"type": "agent_message", "text": ALLOW}},
+                   {"type": "turn.completed"}]
+        return "\n".join(json.dumps(event) for event in events)
+
+    def run_codex(self, second: str) -> tuple[str, list[list[str]]]:
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **_kwargs):
+            calls.append(argv)
+            if len(calls) == 1:
+                raise ReviewError("the reviewer exited with code 1", output=self.REFUSAL)
+            return second
+
+        with mock.patch.object(reviewer, "_run", fake_run):
+            return reviewer.ask_codex({"kind": "codex", "command": ["codex"]}, "prompt"), calls
+
+    def test_a_required_code_mode_host_is_allowed_on_a_second_run(self) -> None:
+        text, calls = self.run_codex(self.answer({"type": "reasoning", "text": "thinking"}))
+        self.assertEqual(text, ALLOW)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("features.code_mode_host=false", calls[0])
+        self.assertNotIn("features.code_mode_host=false", calls[1])
+        for feature in ("code_mode", "shell_tool", "unified_exec", "apps", "plugins"):
+            self.assertIn(f"features.{feature}=false", calls[1])
+
+    def test_with_the_host_any_other_item_type_fails_closed(self) -> None:
+        with self.assertRaisesRegex(ReviewError, "tried to use a tool"):
+            self.run_codex(self.answer({"type": "code_mode_cell", "code": "1 + 1"}))
+
+    def test_other_failures_are_not_retried(self) -> None:
+        calls = []
+
+        def fake_run(argv, **_kwargs):
+            calls.append(argv)
+            raise ReviewError("the reviewer exited with code 1", output='{"type": "error", "message": "auth"}')
+
+        with mock.patch.object(reviewer, "_run", fake_run), self.assertRaises(ReviewError):
+            reviewer.ask_codex({"kind": "codex", "command": ["codex"]}, "prompt")
+        self.assertEqual(len(calls), 1)
+
+    def test_run_keeps_the_output_of_a_failed_reviewer(self) -> None:
+        fake_proc = mock.Mock(returncode=1)
+        fake_proc.communicate.return_value = (self.REFUSAL.encode(), b"")
+        with mock.patch.object(reviewer.subprocess, "Popen", return_value=fake_proc), \
+                self.assertRaises(ReviewError) as caught:
+            reviewer._run(["codex"], env={}, cwd=".", stdin="", timeout=5)
+        self.assertIn(reviewer.CODE_MODE_HOST_REQUIRED, caught.exception.output)
+
+
 class ReviewerKillTests(TempCase):
     """A timed-out reviewer takes its own child processes with it, and Windows cleanup never uses PATH."""
 

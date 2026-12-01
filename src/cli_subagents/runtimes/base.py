@@ -22,6 +22,10 @@ BUDGET = "budget"
 NO_ACCOUNT = "no_account"
 LOST = "lost"
 
+
+class AccountSetupBusy(TimeoutError):
+    """An account's setup lock could not be acquired before the worker started."""
+
 # Environment variables that identify or authenticate the *host* session.
 # A worker must never inherit them, or it may run as the host's account.
 HOST_ENV_PREFIXES = ("CLAUDE", "ANTHROPIC_", "OPENCODE_", "CODEX_COMPANION_", "CODEX_THREAD", "CLI_SUBAGENTS_", "AGY_REVIEW_")

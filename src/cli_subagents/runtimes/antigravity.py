@@ -1,13 +1,12 @@
 """Antigravity adapter: `agy -p --output-format stream-json` workers (Gemini and other models).
 
-Every worker runs in a folder this adapter manages, used as its HOME
-(USERPROFILE on Windows, the XDG folders too on macOS and Linux for extra
-accounts). AGY has no setting to move its config folder, so this is the only way
-to give a worker its own hooks.json, settings.json and mcp_config.json without
-touching the user's ~/.gemini. The shared setup (rules, skills, plugins,
-instructions) is linked from the primary ~/.gemini.
+Managed workers run with HOME (USERPROFILE on Windows) pointing at a temporary
+folder with their own hooks.json and mcp_config.json. The account's settings,
+login and conversations stay in the shared antigravity-cli directory. Extra
+accounts also keep their XDG folders on macOS and Linux. The shared setup (rules,
+skills, plugins, instructions) is linked from the primary ~/.gemini.
 
-* The primary account runs in `homes/antigravity/primary`. agy keeps its login in
+* The primary account keeps its state in `homes/antigravity/primary`. agy keeps its login in
   the OS keyring, which it finds from any HOME (verified on Windows with agy 1.3.6).
   Where the primary's login is a token file in the real home (agy does that when it
   has no keyring, typical on Linux servers), the worker can't use another folder:
@@ -37,10 +36,11 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 from typing import Any, Iterator
 
-from cli_subagents import agy_review, mcp_translate, plans, sync
+from cli_subagents import agy_review, mcp_translate, sync
 from cli_subagents.agy_review import store as review_store
 from cli_subagents.config import Account, RuntimeConfig, home as csa_home, homes_dir, jobs_dir, state_dir
 from cli_subagents.fsutil import (
@@ -59,6 +59,7 @@ from cli_subagents.fsutil import (
     write_text,
 )
 from cli_subagents.hosts import parent_note
+from cli_subagents.jobs import job_dir
 from cli_subagents.runtimes.base import (
     AUTH,
     ERROR,
@@ -66,6 +67,7 @@ from cli_subagents.runtimes.base import (
     SUCCESS,
     USAGE_LIMIT,
     WORKER_TOOLS_NOTE,
+    AccountSetupBusy,
     AttemptResult,
     JobSpec,
     Launch,
@@ -274,6 +276,24 @@ def _link_folder(target: Path, link: Path) -> bool:
         return True
     except OSError:
         return False
+
+
+def _write_git_config(worker: Path) -> None:
+    """Point git in a worker's temporary home at your own git config.
+
+    git finds its global config through HOME, which is the temporary home, so commits failed with
+    "Author identity unknown". The include reads your files as they are; `git config --global` in the
+    worker writes to this temporary file, never to yours.
+    """
+
+    user = Path.home()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    # git reads the XDG file first and ~/.gitconfig after it, so the later one wins on a clash.
+    sources = [(Path(xdg).expanduser() if xdg else user / ".config") / "git" / "config", user / ".gitconfig"]
+    paths = [path.as_posix().replace("\\", "\\\\").replace('"', '\\"') for path in sources if path.is_file()]
+    if paths:
+        lines = ["[include]", *(f'\tpath = "{path}"' for path in paths)]
+        (worker / ".gitconfig").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
 def _inside_account_root(path: Path, root: Path) -> bool:
@@ -491,7 +511,7 @@ class AntigravityRuntime:
         return env
 
     def worker_home(self, config: RuntimeConfig, account: Account) -> Path | None:
-        """The folder a job runs in, or None when the primary must use the real home (file login)."""
+        """The account's state folder, or None when the primary must use the real home."""
 
         if not account.is_primary:
             return Path(account.home).expanduser()
@@ -500,9 +520,7 @@ class AntigravityRuntime:
         return homes_dir() / "antigravity" / PRIMARY_FOLDER
 
     def worker_env(self, config: RuntimeConfig, account: Account, home: Path | None) -> dict[str, str]:
-        if not account.is_primary:
-            return self.account_env(config, account)
-        env = clean_environment()
+        env = self.account_env(config, account)
         if home is not None:
             env["HOME"] = str(home)
             env["USERPROFILE"] = str(home)
@@ -601,7 +619,7 @@ class AntigravityRuntime:
         # The primary's home is the [antigravity] primary path (~/.gemini/antigravity-cli by default),
         # but its jobs run in homes/antigravity/primary unless its login is a token file in the real home.
         gemini = home.parent if home.name == "antigravity-cli" else home
-        if has_file_login(gemini.parent):
+        if has_file_login(gemini.parent, include_legacy=False):
             return Path.home() / ".gemini" / "antigravity-cli"
         return homes_dir() / "antigravity" / PRIMARY_FOLDER / ".gemini" / "antigravity-cli"
 
@@ -777,12 +795,23 @@ class AntigravityRuntime:
             self._write_generated(dest, content, report, root=home)
 
     def prepare(self, config: RuntimeConfig, account: Account, spec: JobSpec) -> dict[str, Any]:
-        with self.prepare_attempt(config, account, spec) as report:
-            return report
+        """Sync the persistent account folder for account commands and interactive launches."""
+        return self._prepare(config, account, spec)
 
     @contextmanager
     def prepare_attempt(self, config: RuntimeConfig, account: Account, spec: JobSpec) -> Iterator[dict[str, Any]]:
-        """Keep the shared configuration stable until the worker has exited."""
+        """Keep this launch's MCP config and hooks in a private home until it exits."""
+        if self.worker_home(config, account) is None:
+            yield self._prepare(config, account, spec)
+            return
+        job = job_dir(spec.job_id)
+        make_private_dir(job)
+        with TemporaryDirectory(prefix="agy-", dir=job, ignore_cleanup_errors=True) as worker:
+            yield self._prepare(config, account, spec, worker=Path(worker))
+
+    def _prepare(
+        self, config: RuntimeConfig, account: Account, spec: JobSpec, *, worker: Path | None = None
+    ) -> dict[str, Any]:
         report = sync.new_report()
         home = self.worker_home(config, account)
         if home is None:
@@ -790,37 +819,83 @@ class AntigravityRuntime:
                 "your primary Antigravity login is a token file in your home folder, so its jobs run there "
                 "without the review gate and without the parent channel"
             )
-            yield report
-            return
+            return report
+        home = home.resolve()
         root = gemini_root(config)
         if same_path(home, root.parent) or same_path(home, Path.home()):
             raise RuntimeError(f"{home} is your own home folder; an extra Antigravity account needs its own folder")
-        physical_home = os.path.normcase(str(home.resolve()))
+        physical_home = os.path.normcase(str(home))
         lock_id = hashlib.sha256(os.fsencode(physical_home)).hexdigest()
-        with file_lock(state_dir() / "sync" / f"antigravity-home-{lock_id}.lock", timeout=30):
+        gemini = home / ".gemini"
+        shared_plans = self._plans(root, report, primary=account.is_primary)
+        with ExitStack() as locks:
+            try:
+                locks.enter_context(file_lock(state_dir() / "sync" / f"antigravity-home-{lock_id}.lock", timeout=30))
+            except TimeoutError as exc:
+                raise AccountSetupBusy(str(exc)) from exc
             make_private_dir(home)  # holds the account's login file (extra accounts)
-            gemini = home / ".gemini"
             for check_dir in (gemini, gemini / "config", gemini / "antigravity-cli"):
                 if not _inside_account_root(check_dir, home):
                     raise RuntimeError(
                         f"Antigravity account folder {home} contains a linked .gemini path redirecting outside it"
                     )
-            for folder, plan in self._plans(root, report, primary=account.is_primary):
-                part = sync.new_report()
-                sync.sync(root / folder if folder else root, gemini / folder if folder else gemini, plan, part)
-                prefix = f"{folder}/" if folder else ""
-                for key, values in part.items():
-                    report[key] += [value if key in ("conflicts", "warnings") else prefix + value for value in values]
-            self._sync_identity_files(root, gemini, account, report)
-            report["review_gate"] = self._write_hooks(root, gemini, report)
+            for folder, plan in shared_plans:
+                if worker is None or folder == "antigravity-cli":
+                    self._sync_folder(root, gemini, folder, plan, report)
             self._write_settings(root, gemini, account, report)
-            report["parent_channel"] = self._write_mcp_config(config, root, gemini, spec, report, account)
-            report["worker_home"] = str(home)
-            if report["review_gate"] and self._uses_own_agy_reviewer(config) and spec.job_id != PROBE_JOB:
-                reviewer_home = self._prepare_reviewer_home(account, home, report)
-                if reviewer_home is not None:
-                    report["reviewer_home"] = str(reviewer_home)
-            yield report
+            if worker is not None:
+                self._link_worker_state(gemini, worker / ".gemini")
+                if self._uses_own_agy_reviewer(config):
+                    reviewer_home = self._prepare_reviewer_home(account, home, report)
+                    if reviewer_home is not None:
+                        report["reviewer_home"] = str(reviewer_home)
+            else:
+                # Interactive sessions and account sync share this folder. It carries no job identity.
+                self._sync_identity_files(root, gemini, account, report)
+                report["review_gate"] = self._write_hooks(root, gemini, report)
+                report["parent_channel"] = self._write_mcp_config(config, root, gemini, None, report)
+        if worker is not None:
+            private_gemini = worker / ".gemini"
+            for folder, plan in shared_plans:
+                if folder != "antigravity-cli":
+                    self._sync_folder(root, private_gemini, folder, plan, report)
+            self._sync_identity_files(root, private_gemini, account, report)
+            report["review_gate"] = self._write_hooks(root, private_gemini, report)
+            if not self._write_mcp_config(config, root, private_gemini, spec, report):
+                raise RuntimeError("could not write the Antigravity worker's MCP configuration")
+            report["parent_channel"] = True
+            _write_git_config(worker)
+            report["worker_home"] = str(worker)
+            report["account_home"] = str(home)
+        return report
+
+    @staticmethod
+    def _sync_folder(root: Path, gemini: Path, folder: str, plan: sync.SyncPlan, report: dict[str, Any]) -> None:
+        part = sync.new_report()
+        sync.sync(root / folder, gemini / folder, plan, part)
+        prefix = f"{folder}/" if folder else ""
+        for key, values in part.items():
+            report[key] += [value if key in ("conflicts", "warnings") else prefix + value for value in values]
+
+    @staticmethod
+    def _link_worker_state(gemini: Path, private_gemini: Path) -> None:
+        """Keep the account's login, conversations and project state at their existing paths."""
+        for relative in ("antigravity-cli", "config/projects", "antigravity"):
+            source = gemini / relative
+            if not _inside_account_root(source, gemini.parent):
+                raise RuntimeError(f"Antigravity account path {source} redirects outside its folder")
+            make_private_dir(source)
+            if not _link_folder(source, private_gemini / relative):
+                raise RuntimeError(f"could not link {source} into the Antigravity worker's folder")
+        for name in ("oauth_creds.json", "google_accounts.json", "mcp-oauth-tokens.json"):
+            source = gemini / name
+            if source.is_file() and _inside_account_root(source, gemini.parent):
+                # Modern agy stores its login in antigravity-cli. Retain references to legacy files.
+                target = private_gemini / name
+                try:
+                    target.symlink_to(source)
+                except OSError:
+                    target.hardlink_to(source)
 
     def _write_generated(
         self, path: Path, content: str, report: dict[str, Any], same: Any = None, *, root: Path | None = None
@@ -966,15 +1041,12 @@ class AntigravityRuntime:
         return servers
 
     def _write_mcp_config(
-        self, config: RuntimeConfig, root: Path, gemini: Path, spec: JobSpec, report: dict[str, Any],
-        account: Account | None = None,
+        self, config: RuntimeConfig, root: Path, gemini: Path, spec: JobSpec | None, report: dict[str, Any],
     ) -> bool:
         """Write the folder's config/mcp_config.json: the user's servers, the parent session's, and csa-parent.
 
-        agy has no flag for per-run MCP servers, and whether it passes its environment on to
-        MCP servers is unverified, so the job id is written into the file. The file is
-        rewritten under the worker home's lock, which is held until that worker exits.
-        The channel is configured for single-slot accounts. Returns True when installed.
+        The account folder has only the user's servers. A worker also gets the parent session's
+        servers and its own csa-parent channel. Returns True when that channel is installed.
         """
 
         source = root / "config" / "mcp_config.json"
@@ -991,13 +1063,12 @@ class AntigravityRuntime:
             for name, server in servers.items()
             if name != PARENT_SERVER and not _is_self_server(name, server)
         }
-        for name, server in self._parent_mcp_servers(config, spec, report).items():
-            if name not in shared and not _is_self_server(name, server) and name != PARENT_SERVER:
-                shared[name] = server  # your own Gemini servers win on a name clash
-        slots = plans.account_cap(config, account) if account is not None else config.max_jobs_per_account
-        channel = spec.job_id != PROBE_JOB and slots == 1
-        if channel:
+        if spec is not None:
+            for name, server in self._parent_mcp_servers(config, spec, report).items():
+                if name not in shared and not _is_self_server(name, server) and name != PARENT_SERVER:
+                    shared[name] = server  # your own Gemini servers win on a name clash
             shared[PARENT_SERVER] = parent_server(spec.job_id)
+        channel = spec is not None
         content = json.dumps({**data, "mcpServers": shared}, indent=2) + "\n"
 
         destination = gemini / "config" / "mcp_config.json"
@@ -1092,6 +1163,8 @@ class AntigravityRuntime:
             "log": str(job / "review.jsonl"),
             "cache": str(job / "review-cache.json"),
         }
+        if setup.get("account_home"):
+            data["agent_homes"] = [setup["account_home"]]
         return agy_review.write_context(job / "review-context.json", data)
 
     # Launch ---------------------------------------------------------------
@@ -1102,11 +1175,11 @@ class AntigravityRuntime:
         command = self.find_binary(config)
         if not command:
             raise RuntimeError("agy binary not found; install Antigravity CLI or set [antigravity] binary")
-        home = self.worker_home(config, account)
+        home = Path(setup["worker_home"]) if setup.get("worker_home") else None
         warnings: list[str] = []
         gated_access = spec.access in GATED_ACCESS
-        gate = gated_access and home is not None
-        if gate and not setup.get("review_gate"):
+        gate = gated_access and setup.get("review_gate") and home is not None
+        if gated_access and self.worker_home(config, account) is not None and not gate:
             raise RuntimeError("could not install the Antigravity review gate for this managed account")
         sandbox = config.sandbox and spec.access == "edit"
         if gated_access and not gate:

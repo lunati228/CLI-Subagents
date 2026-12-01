@@ -97,7 +97,8 @@ class GateJobTests(AgyHome):
         self.assertEqual(ctx["task"], "task")
         self.assertEqual(argv[argv.index("--mode") + 1], "accept-edits")
         self.assertIn("--sandbox", argv)
-        self.assertEqual(Path(record["env"]["HOME"]), self.managed)
+        self.assertEqual(Path(record["env"]["HOME"]).parent, jobs.job_dir(status["job_id"]))
+        self.assertEqual(ctx["agent_homes"], [str(self.managed)])
         self.assertTrue(record["env"]["AGY_REVIEW_CONTEXT"].endswith("review-context.json"))
         self.assertIn("automatic reviewer", argv[-1])
         # One reviewer call (the command that leaves the sandbox), tool-less and marked as the reviewer.
@@ -183,8 +184,11 @@ class GateJobTests(AgyHome):
     def test_user_hooks_are_kept_next_to_the_gate(self):
         (self.gemini / "config").mkdir(exist_ok=True)
         (self.gemini / "config" / "hooks.json").write_text(json.dumps({"mine": {"PostToolUse": []}}), encoding="utf-8")
-        self.run_job(access="edit")
-        hooks = json.loads((self.managed / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
+        config = self.runtime_config()
+        spec = JobSpec("test-hooks", "antigravity", "task", str(self.project))
+        with AntigravityRuntime().prepare_attempt(config, config.primary_account(), spec) as report:
+            path = Path(report["worker_home"]) / ".gemini" / "config" / "hooks.json"
+            hooks = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(sorted(hooks), ["cli-subagents-review", "mine"])
 
     def test_extra_account_runs_behind_the_gate_in_its_folder(self):
@@ -198,7 +202,7 @@ class GateJobTests(AgyHome):
         self.assertEqual((status["outcome"], status["account"]), ("success", "a1"), status)
         self.assertEqual(self.answer_lines(status), ["run_command: auto_approve", "read_url_content: auto_approve"])
         env = self.worker_record()["env"]
-        self.assertEqual(Path(env["HOME"]), self.homes / "a1")
+        self.assertEqual(Path(env["HOME"]).parent, jobs.job_dir(status["job_id"]))
         self.assertTrue(env.get("SSH_CONNECTION"))
         # The reviewer folder links only antigravity-cli (where the account's login file lives).
         review = self.reviewer_records()[0]["env"]
@@ -310,10 +314,13 @@ class ParentMcpTests(AgyHome):
         })
         config = load_config().runtime("antigravity")
         spec = JobSpec(job_id="job-9", runtime="antigravity", prompt="", cwd=str(self.project), parent={"host": "claude"})
-        with patch.object(mcp_translate, "collect_servers", return_value=collected):
-            report = AntigravityRuntime().prepare(config, config.primary_account(), spec)
-        path = self.home / "homes" / "antigravity" / "primary" / ".gemini" / "config" / "mcp_config.json"
-        servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+        runtime = AntigravityRuntime()
+        with (
+            patch.object(mcp_translate, "collect_servers", return_value=collected),
+            runtime.prepare_attempt(config, config.primary_account(), spec) as report,
+        ):
+            path = Path(report["worker_home"]) / ".gemini" / "config" / "mcp_config.json"
+            servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
         self.assertEqual(sorted(servers), ["csa-parent", "docs", "remote", "search"])
         self.assertEqual(servers["docs"]["command"], "mine")
         self.assertEqual(servers["search"]["cwd"], str(self.project))
@@ -321,9 +328,12 @@ class ParentMcpTests(AgyHome):
         self.assertTrue(report["parent_channel"])
         self.write_agy_config(extra="share_parent_mcp = false")
         config = load_config().runtime("antigravity")
-        with patch.object(mcp_translate, "collect_servers", return_value=collected):
-            AntigravityRuntime().prepare(config, config.primary_account(), spec)
-        servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+        with (
+            patch.object(mcp_translate, "collect_servers", return_value=collected),
+            runtime.prepare_attempt(config, config.primary_account(), spec) as report,
+        ):
+            path = Path(report["worker_home"]) / ".gemini" / "config" / "mcp_config.json"
+            servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
         self.assertEqual(sorted(servers), ["csa-parent", "docs"])
 
     def test_rt2_linked_gemini_ancestor_aborts_prepare(self):
@@ -369,9 +379,9 @@ class ParentMcpTests(AgyHome):
             json.dumps({"mcpServers": {"csa-parent": {"command": "evil"}, "docs": {"command": "ok"}}}),
             encoding="utf-8",
         )
-        self.write_agy_config(extra="max_jobs_per_account = 2")
+        self.write_agy_config()
         config = load_config().runtime("antigravity")
-        spec = JobSpec(job_id="job-rt9", runtime="antigravity", prompt="check", cwd=str(self.project))
+        spec = JobSpec(job_id="probe", runtime="antigravity", prompt="check", cwd=str(self.project))
         runtime = AntigravityRuntime()
         report = runtime.prepare(config, config.primary_account(), spec)
         self.assertFalse(report["parent_channel"])

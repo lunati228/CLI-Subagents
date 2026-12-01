@@ -3,6 +3,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import time
 import unittest
@@ -10,7 +12,7 @@ from unittest.mock import patch
 
 from helpers import TempHome
 
-from cli_subagents import accounts, cli, jobs, setup, tools
+from cli_subagents import accounts, cli, jobs, mcp_translate, setup, tools
 from cli_subagents.config import Account, load_config
 from cli_subagents.fsutil import file_lock, is_link
 from cli_subagents.runner import Runner
@@ -178,9 +180,9 @@ class SharedSetupTests(AgyHome):
         (g / "config" / "mcp_config.json").write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
         self.write_agy_config()
 
-    def prepare(self, job_id="job-1", config=None):
+    def prepare(self, config=None):
         config = config or self.runtime_config()
-        spec = JobSpec(job_id=job_id, runtime="antigravity", prompt="", cwd=str(self.project))
+        spec = JobSpec(job_id="probe", runtime="antigravity", prompt="", cwd=str(self.project))
         return AntigravityRuntime().prepare(config, config.find("a1"), spec)
 
     def test_links_shared_setup_and_skips_identity_settings(self):
@@ -209,23 +211,14 @@ class SharedSetupTests(AgyHome):
         self.assertIn("config/skills/s1", report["removed"])
         self.assertTrue((account / "config" / "rules" / "r.md").is_file())
 
-    def test_mcp_config_gets_the_parent_channel_per_job(self):
-        report = self.prepare("job-7")
-        self.assertTrue(report["parent_channel"])
+    def test_account_sync_writes_only_the_users_mcp_servers(self):
+        self.assertFalse(self.prepare()["parent_channel"])
         path = self.homes / "a1" / ".gemini" / "config" / "mcp_config.json"
-        servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
-        self.assertEqual(sorted(servers), ["csa-parent", "tool"])
-        self.assertEqual(servers["csa-parent"]["args"][-2:], ["--worker", "job-7"])
-        self.assertFalse(self.prepare("probe")["parent_channel"])
         servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
         self.assertEqual(sorted(servers), ["tool"])
         # The primary file stays as the user wrote it.
         primary = json.loads((self.gemini / "config" / "mcp_config.json").read_text(encoding="utf-8"))
         self.assertNotIn("csa-parent", primary["mcpServers"])
-
-    def test_no_channel_when_an_account_runs_several_jobs(self):
-        self.write_agy_config(extra="max_jobs_per_account = 2")
-        self.assertFalse(self.prepare("job-8")["parent_channel"])
 
     def test_existing_mcp_config_is_kept_once(self):
         path = self.homes / "a1" / ".gemini" / "config" / "mcp_config.json"
@@ -236,31 +229,78 @@ class SharedSetupTests(AgyHome):
         self.assertIn("mine", backup.read_text(encoding="utf-8"))
 
 class AntigravityJobTests(AgyHome):
-    def test_worker_keeps_exclusive_access_to_its_mcp_config(self):
-        self.write_agy_config()
-        job = jobs.create_job(runtime="antigravity", prompt="task", cwd=str(self.project), start=False)
-        runner = Runner(job["job_id"])
+    def check_overlapping_workers(self, cap, override=None):
+        self.write_agy_config(extra=f"primary_max_jobs = {cap}")
+        second_project = self.root / "second-project"
+        second_project.mkdir()
+        first = jobs.create_job(runtime="antigravity", prompt="read MCP after the other job", cwd=str(self.project),
+                                host="claude", start=False)
+        second = jobs.create_job(runtime="antigravity", prompt="read MCP now", cwd=str(second_project),
+                                 host="claude", start=False, override=override)
+        runner = Runner(first["job_id"])
         config = self.runtime_config()
-        account = config.primary_account()
         probe = JobSpec("probe", "antigravity", "", str(self.project))
         pump = runner._pump
-        blocked = []
+        barrier = self.root / "load-mcp"
 
-        def check_during_worker(*args):
-            for spec in (probe, JobSpec("other-job", "antigravity", "", str(self.project))):
-                try:
-                    AntigravityRuntime().prepare(config, account, spec)
-                except TimeoutError:
-                    blocked.append(spec.job_id)
+        def collect(_primary, cwd):
+            return mcp_translate.Collected(servers={f"server-{Path(cwd).name}": {"command": "fake-server"}})
+
+        def run_second_and_sync(*args):
+            try:
+                self.assertIsNone(args[0].poll())
+                self.assertEqual(Runner(second["job_id"]).run(), 0, jobs.read_status(second["job_id"]))
+                self.assertFalse(AntigravityRuntime().prepare(config, config.primary_account(), probe)["parent_channel"])
+                self.assertIsNone(args[0].poll())
+            finally:
+                barrier.touch()
             return pump(*args)
 
         with (
-            patch.object(runner, "_pump", side_effect=check_during_worker),
+            patch.dict(os.environ, FAKE_AGY_MCP_BARRIER=str(barrier)),
+            patch.object(mcp_translate, "collect_servers", side_effect=collect),
+            patch.object(runner, "_pump", side_effect=run_second_and_sync),
             patch("cli_subagents.runtimes.antigravity.file_lock", side_effect=lambda path, timeout: file_lock(path, timeout=0)),
         ):
-            self.assertEqual(runner.run(), 0)
-        self.assertEqual(blocked, ["probe", "other-job"])
-        self.assertFalse(AntigravityRuntime().prepare(config, account, probe)["parent_channel"])
+            self.assertEqual(runner.run(), 0, jobs.read_status(first["job_id"]))
+        for job, project in ((first, self.project), (second, second_project)):
+            job_id = job["job_id"]
+            self.assertEqual(jobs.read_status(job_id)["account"], "primary")
+            servers = json.loads(jobs.read_result(job_id)["result"])
+            self.assertEqual(sorted(servers), ["csa-parent", f"server-{project.name}"])
+            self.assertEqual(servers["csa-parent"]["args"][-2:], ["--worker", job_id])
+
+    def test_two_workers_run_concurrently_with_two_account_slots(self):
+        self.check_overlapping_workers(cap=2)
+
+    def test_override_and_account_sync_cannot_change_a_workers_mcp_config(self):
+        self.check_overlapping_workers(cap=1, override="Allow a second Antigravity job for this test")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_git_in_a_worker_home_uses_your_git_identity(self):
+        # Jobs 20261129-143510-d3fcec and seven more: `git commit` in a worker failed with
+        # "Author identity unknown", because HOME is the worker's own folder.
+        self.write_agy_config()
+        own = self.user_home / ".gitconfig"
+        own.write_text("[user]\n\tname = Someone\n\temail = someone@example.com\n", encoding="utf-8")
+        config = self.runtime_config()
+        spec = JobSpec("20261201-000000-abcdef", "antigravity", "task", str(self.project))
+        with patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1"}), \
+                AntigravityRuntime().prepare_attempt(config, config.primary_account(), spec) as prepared:
+            worker = Path(prepared["worker_home"])
+            env = {**os.environ, "HOME": str(worker), "USERPROFILE": str(worker)}
+            for key in ("GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME"):
+                env.pop(key, None)
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=self.project, env=env, capture_output=True, text=True,
+                                      check=True).stdout.strip()
+
+            self.assertEqual((git("config", "user.name"), git("config", "user.email")),
+                             ("Someone", "someone@example.com"))
+            git("config", "--global", "user.email", "changed@example.com")
+            self.assertEqual(git("config", "user.email"), "changed@example.com")
+        self.assertNotIn("changed", own.read_text(encoding="utf-8"))
 
     def test_job_runs_on_the_signed_in_account(self):
         status = self.run_job(model="gemini-test")
@@ -270,9 +310,11 @@ class AntigravityJobTests(AgyHome):
         argv = record["argv"]
         self.assertEqual(argv[argv.index("--mode") + 1], "accept-edits")
         self.assertTrue(argv[-1].startswith("--print=") and argv[-1].endswith("task"))
-        # The primary runs in a folder CLI Subagents manages (keyring login), so it gets the parent channel.
+        # The primary uses its keyring login and a private config folder for the parent channel.
         self.assertIn(WORKER_TOOLS_NOTE.strip(), argv[-1])
-        self.assertEqual(Path(record["env"]["HOME"]), self.home / "homes" / "antigravity" / "primary")
+        worker = Path(record["env"]["HOME"])
+        self.assertEqual(worker.parent, jobs.job_dir(status["job_id"]))
+        self.assertFalse(worker.exists())
         self.assertNotIn("SSH_CONNECTION", record["env"])
         self.assertFalse((self.gemini / "config" / "hooks.json").exists())  # the user's own ~/.gemini is left alone
 
@@ -295,12 +337,12 @@ class AntigravityJobTests(AgyHome):
         status = self.run_job(account="a1")
         self.assertEqual((status["outcome"], status["account"]), ("success", "a1"), status)
         record = self.records()[-1]
-        folder = str(self.homes / "a1")
+        folder = record["env"]["HOME"]
+        self.assertEqual(Path(folder).parent, jobs.job_dir(status["job_id"]))
         self.assertEqual((record["env"]["HOME"], record["env"]["USERPROFILE"]), (folder, folder))
         self.assertTrue(all(record["env"].get(key) for key in SSH_KEYS))
         self.assertIn(WORKER_TOOLS_NOTE.strip(), record["argv"][-1])
-        config = json.loads((self.homes / "a1" / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
-        self.assertEqual(config["mcpServers"]["csa-parent"]["args"][-1], status["job_id"])
+        self.assertTrue((self.homes / "a1" / TOKEN).is_file())
 
     def test_extra_account_without_login_ends_at_once(self):
         self.write_agy_config(accounts=("a1",))

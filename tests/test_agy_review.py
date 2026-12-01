@@ -438,6 +438,14 @@ class RulesTests(TempCase):
                 self.assertEqual(verdict.action, "approve")
                 self.assertTrue(verdict.quiet)
 
+    def test_agy_task_list_updates_need_no_reviewer(self) -> None:
+        # 66 update_steps calls went to a reviewer, which approved each; job 20261129-165357-75ab67 had one
+        # denied when no reviewer answered.
+        steps = {"steps": [{"status": "in_progress", "title": "Research"}, {"status": "pending", "title": "Fix"}]}
+        verdict = self.decide("update_steps", steps)
+        self.assertEqual(verdict.action, "approve")
+        self.assertTrue(verdict.quiet)
+
     def test_read_outside_goes_to_review(self) -> None:
         self.assertEqual(self.decide("view_file", {"AbsolutePath": str(self.other / "x.txt")}).action, "review")
 
@@ -976,6 +984,83 @@ class ReviewerCallTests(TempCase):
         with mock.patch.object(reviewer, "_run", return_value=stream):
             with self.assertRaises(ReviewError):
                 reviewer.ask_codex({"kind": "codex", "command": ["codex"]}, "prompt")
+
+
+class CodexCodeModeTests(unittest.TestCase):
+    """Jobs 20261129-165357-75ab67 and 20261129-154239-93f171: every Codex reviewer on codex-2 failed with
+    "Code Mode is unavailable because code-mode host is disabled", so the gate denied `git status`."""
+
+    REFUSAL = "\n".join([
+        json.dumps({"type": "thread.started", "thread_id": "01a22804-7aa8-7170-9698-4ba9cd30b069"}),
+        json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "error", "message": (
+            "Code Mode is unavailable because code-mode host is disabled. Enable `features.code_mode_host` "
+            "and install `codex-code-mode-host`.")}}),
+    ])
+
+    @staticmethod
+    def answer(*items: dict) -> str:
+        events = [{"type": "item.completed", "item": item} for item in items]
+        events += [{"type": "item.completed", "item": {"type": "agent_message", "text": ALLOW}},
+                   {"type": "turn.completed"}]
+        return "\n".join(json.dumps(event) for event in events)
+
+    def run_codex(self, second: str) -> tuple[str, list[list[str]]]:
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **_kwargs):
+            calls.append(argv)
+            if len(calls) == 1:
+                raise ReviewError("the reviewer exited with code 1", output=self.REFUSAL)
+            return second
+
+        with mock.patch.object(reviewer, "_run", fake_run):
+            return reviewer.ask_codex({"kind": "codex", "command": ["codex"]}, "prompt"), calls
+
+    def test_a_required_code_mode_host_is_allowed_on_a_second_run(self) -> None:
+        text, calls = self.run_codex(self.answer({"type": "reasoning", "text": "thinking"}))
+        self.assertEqual(text, ALLOW)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("features.code_mode_host=false", calls[0])
+        self.assertNotIn("features.code_mode_host=false", calls[1])
+        for feature in ("code_mode", "shell_tool", "unified_exec", "apps", "plugins"):
+            self.assertIn(f"features.{feature}=false", calls[1])
+
+    def test_with_the_host_any_other_item_type_fails_closed(self) -> None:
+        with self.assertRaisesRegex(ReviewError, "tried to use a tool"):
+            self.run_codex(self.answer({"type": "code_mode_cell", "code": "1 + 1"}))
+
+    def test_other_failures_are_not_retried(self) -> None:
+        calls = []
+
+        def fake_run(argv, **_kwargs):
+            calls.append(argv)
+            raise ReviewError("the reviewer exited with code 1", output='{"type": "error", "message": "auth"}')
+
+        with mock.patch.object(reviewer, "_run", fake_run), self.assertRaises(ReviewError):
+            reviewer.ask_codex({"kind": "codex", "command": ["codex"]}, "prompt")
+        self.assertEqual(len(calls), 1)
+
+    def test_run_keeps_the_output_of_a_failed_reviewer(self) -> None:
+        fake_proc = mock.Mock(returncode=1)
+        fake_proc.communicate.return_value = (self.REFUSAL.encode(), b"")
+        with mock.patch.object(reviewer.subprocess, "Popen", return_value=fake_proc), \
+                self.assertRaises(ReviewError) as caught:
+            reviewer._run(["codex"], env={}, cwd=".", stdin="", timeout=5)
+        self.assertIn(reviewer.CODE_MODE_HOST_REQUIRED, caught.exception.output)
+
+
+class ClaudeReviewerErrorTests(unittest.TestCase):
+    """The Haiku reviewer exited 1 in every gated job since 2026-11-29 15:01; the log kept only the first
+    200 characters of its JSON, which cut off the reason."""
+
+    def test_a_failed_claude_run_reports_its_result_message(self) -> None:
+        output = json.dumps({"type": "result", "subtype": "success", "is_error": True, "duration_api_ms": 0,
+                             "result": "You've hit your limit", "stop_reason": "stop_sequence",
+                             "session_id": "x" * 36, "total_cost_usd": 0, "usage": {"input_tokens": 0}})
+        error = ReviewError("the reviewer exited with code 1: " + output[:200], output=output)
+        with mock.patch.object(reviewer, "_run", side_effect=error), \
+                self.assertRaisesRegex(ReviewError, "the Claude reviewer failed: You've hit your limit"):
+            reviewer.ask_claude({"kind": "claude", "command": ["claude"]}, "prompt")
 
 
 class ReviewerKillTests(TempCase):

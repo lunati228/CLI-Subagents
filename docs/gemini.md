@@ -63,7 +63,7 @@ The whole generated prompt travels as a command-line argument and is limited to 
 
 ## Messages
 
-Workers get `message_parent`, `ask_parent` and `check_parent_messages` from a `csa-parent` MCP server, which CLI Subagents writes into the `config/mcp_config.json` of the folder the worker runs in, with the job's id, before each job. `agy` has no flag for an MCP server added for one run, so workers normally run in folders CLI Subagents manages: your primary account in `~/.cli-subagents/homes/antigravity/primary` (its login stays in the OS keyring, which `agy` finds from any folder), an extra account in its own folder. Your own `~/.gemini` is left alone. The parent channel requires an effective account cap of exactly 1: account `max_jobs` (or `primary_max_jobs` for the primary), then the plan preset, then `max_jobs_per_account`. A higher cap gets no channel. A worker or interactive session holds the managed home's configuration lock until it exits. Another launch or account sync waits up to 30 seconds for that home. The primary file-login fallback also has no parent channel; see [Limits](#limits-1).
+Workers get `message_parent`, `ask_parent` and `check_parent_messages` through `csa-parent`. Each managed worker has a temporary home with its own `config/mcp_config.json`, which includes that job's ID. The account setup lock is released before the worker starts. If setup waits 30 seconds for the lock, failover can try another account with room. The primary file-login fallback has no parent channel. See [Limits](#limits-1).
 
 Jobs started from Claude Code also get that session's MCP servers in the same file (`share_parent_mcp = true`, the default). Your own Gemini servers win when a name appears in both.
 
@@ -75,7 +75,7 @@ This is at your own risk. Google's [Antigravity FAQ](https://antigravity.google/
 
 ### How it works
 
-`agy` has no setting for its config folder, and it keeps its login in the OS keyring (Windows Credential Manager, macOS Keychain, Secret Service on Linux), where every login of your user would share it. So each extra account gets its own folder under `~/.cli-subagents/homes/antigravity/`, and `agy` runs with `HOME` and `USERPROFILE` pointing there (on macOS and Linux the XDG folders too). CLI Subagents also sets `SSH_CONNECTION`, `SSH_CLIENT` and `SSH_TTY`. When `agy` thinks it runs over SSH, it stores its login in a file in that folder instead of the keyring, so each folder keeps its own login. Your primary account keeps its keyring login: its jobs run in `homes/antigravity/primary` without the SSH variables, and `agy` finds the keyring login from there.
+Each extra account gets a folder under `~/.cli-subagents/homes/antigravity/`. During sign-in, `agy` runs with `HOME` and `USERPROFILE` pointing there. CLI Subagents sets `SSH_CONNECTION`, `SSH_CLIENT` and `SSH_TTY` so `agy` stores a file login there. Workers link the account's `antigravity-cli` directory into their temporary home, so they share the account's login and conversations. On macOS and Linux, the extra account's XDG folders also stay in its account folder. Your primary account uses the OS keyring and keeps its conversation state in `homes/antigravity/primary`.
 
 This relies on `agy` behaviour that Google doesn't document. If a later `agy` stops honouring it, the login won't stick in the folder: `csa doctor --runtime antigravity` then shows the account as not logged in, and its jobs end with the outcome `auth` and the login command to run.
 
@@ -86,14 +86,15 @@ Your setup in `~/.gemini` is linked into each account folder, so there is still 
 | `GEMINI.md`, `AGENTS.md`, `config/GEMINI.md`, `config/AGENTS.md` | hard links |
 | `config/rules/`, `antigravity-cli/rules/` | one folder link each |
 | `config/skills/`, `antigravity-cli/skills/`, `antigravity-cli/plugins/` | one link per entry; the cli-subagents plugin is left out so workers can't start subagents |
-| `config/config.json` | a hard link, unless it sets `enableAdc`, which can select a login of its own (you get a warning instead) |
-| `config/hooks.json` | written before each job: your hooks plus the review gate |
+| `config/config.json` | copied unless it sets `enableAdc`, which can select a login of its own |
+| `config/hooks.json` | written in the worker's temporary home with your hooks and the review gate |
 | `antigravity-cli/settings.json` | written before each job: your settings with `toolPermission` set to `request-review`; left out when they set `modelProvider` |
-| `config/mcp_config.json` | written before each job: your MCP servers (without cli-subagents), the Claude session's servers, and `csa-parent` |
+| `config/mcp_config.json` | written in the worker's temporary home with your MCP servers, the Claude session's servers and `csa-parent` |
+| `.gitconfig` (next to `.gemini`) | written in the worker's temporary home; it includes your `~/.gitconfig` and `~/.config/git/config`, so git keeps your name and e-mail, while `git config --global` in the worker only changes this file |
 
-The folder your primary account's jobs run in gets the same setup; there the settings are shared even when they set `modelProvider` or `enableAdc`, since it's the same account. If a folder had its own `settings.json`, `hooks.json` or `mcp_config.json` before, the first job keeps a copy next to it (`*.before-cli-subagents`).
+Managed primary jobs get the same setup, including settings with `modelProvider` or `enableAdc`. When sync first replaces an account's existing `settings.json`, `hooks.json` or `mcp_config.json`, it keeps a copy beside the file (`*.before-cli-subagents`).
 
-Each account keeps its own login, conversations, project settings (`config/projects/`) and MCP OAuth tokens. Every job refreshes the links; `csa accounts sync NAME --runtime antigravity` does it by hand.
+Every job refreshes its setup. `csa accounts sync NAME --runtime antigravity` refreshes the persistent account folder used by `csa launch`. The account folder's MCP config contains the shared user servers.
 
 ### Steps
 

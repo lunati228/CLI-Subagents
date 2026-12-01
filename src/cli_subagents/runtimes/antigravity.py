@@ -278,6 +278,24 @@ def _link_folder(target: Path, link: Path) -> bool:
         return False
 
 
+def _write_git_config(worker: Path) -> None:
+    """Point git in a worker's temporary home at your own git config.
+
+    git finds its global config through HOME, which is the temporary home, so commits failed with
+    "Author identity unknown". The include reads your files as they are; `git config --global` in the
+    worker writes to this temporary file, never to yours.
+    """
+
+    user = Path.home()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    # git reads the XDG file first and ~/.gitconfig after it, so the later one wins on a clash.
+    sources = [(Path(xdg).expanduser() if xdg else user / ".config") / "git" / "config", user / ".gitconfig"]
+    paths = [path.as_posix().replace("\\", "\\\\").replace('"', '\\"') for path in sources if path.is_file()]
+    if paths:
+        lines = ["[include]", *(f'\tpath = "{path}"' for path in paths)]
+        (worker / ".gitconfig").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+
 def _inside_account_root(path: Path, root: Path) -> bool:
     """True when `path` stays inside `root` with no linked ancestor between `root` and `path`."""
 
@@ -846,6 +864,7 @@ class AntigravityRuntime:
             if not self._write_mcp_config(config, root, private_gemini, spec, report):
                 raise RuntimeError("could not write the Antigravity worker's MCP configuration")
             report["parent_channel"] = True
+            _write_git_config(worker)
             report["worker_home"] = str(worker)
             report["account_home"] = str(home)
         return report

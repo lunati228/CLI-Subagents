@@ -3,6 +3,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import time
 import unittest
@@ -273,6 +275,32 @@ class AntigravityJobTests(AgyHome):
 
     def test_override_and_account_sync_cannot_change_a_workers_mcp_config(self):
         self.check_overlapping_workers(cap=1, override="Allow a second Antigravity job for this test")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_git_in_a_worker_home_uses_your_git_identity(self):
+        # Jobs 20261129-143510-d3fcec and seven more: `git commit` in a worker failed with
+        # "Author identity unknown", because HOME is the worker's own folder.
+        self.write_agy_config()
+        own = self.user_home / ".gitconfig"
+        own.write_text("[user]\n\tname = Someone\n\temail = someone@example.com\n", encoding="utf-8")
+        config = self.runtime_config()
+        spec = JobSpec("20261201-000000-abcdef", "antigravity", "task", str(self.project))
+        with patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1"}), \
+                AntigravityRuntime().prepare_attempt(config, config.primary_account(), spec) as prepared:
+            worker = Path(prepared["worker_home"])
+            env = {**os.environ, "HOME": str(worker), "USERPROFILE": str(worker)}
+            for key in ("GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME"):
+                env.pop(key, None)
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=self.project, env=env, capture_output=True, text=True,
+                                      check=True).stdout.strip()
+
+            self.assertEqual((git("config", "user.name"), git("config", "user.email")),
+                             ("Someone", "someone@example.com"))
+            git("config", "--global", "user.email", "changed@example.com")
+            self.assertEqual(git("config", "user.email"), "changed@example.com")
+        self.assertNotIn("changed", own.read_text(encoding="utf-8"))
 
     def test_job_runs_on_the_signed_in_account(self):
         status = self.run_job(model="gemini-test")

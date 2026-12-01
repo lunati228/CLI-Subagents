@@ -90,6 +90,7 @@ Your setup in `~/.gemini` is linked into each account folder, so there is still 
 | `config/hooks.json` | written in the worker's temporary home with your hooks and the review gate |
 | `antigravity-cli/settings.json` | written before each job: your settings with `toolPermission` set to `request-review`; left out when they set `modelProvider` |
 | `config/mcp_config.json` | written in the worker's temporary home with your MCP servers, the Claude session's servers and `csa-parent` |
+| `.gitconfig` (next to `.gemini`) | written in the worker's temporary home; it includes your `~/.gitconfig` and `~/.config/git/config`, so git keeps your name and e-mail, while `git config --global` in the worker only changes this file |
 
 Managed primary jobs get the same setup, including settings with `modelProvider` or `enableAdc`. When sync first replaces an account's existing `settings.json`, `hooks.json` or `mcp_config.json`, it keeps a copy beside the file (`*.before-cli-subagents`).
 

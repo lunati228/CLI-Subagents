@@ -446,6 +446,24 @@ def process_start_time(pid: int | None) -> int | None:
     return None
 
 
+def process_started_at(pid: int | None) -> float | None:
+    """When a running process started, in seconds since the epoch, or None when unknown."""
+
+    stamp = process_start_time(pid)
+    if stamp is None:
+        return None
+    if os.name == "nt":
+        return stamp / 10_000_000 - 11_644_473_600  # FILETIME: 100 ns units since 1601
+    if Path(f"/proc/{int(pid)}/stat").exists():  # pragma: no cover - Linux only
+        try:
+            boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text(encoding="ascii").splitlines()
+                        if line.startswith("btime "))
+            return boot + stamp / os.sysconf("SC_CLK_TCK")
+        except (OSError, ValueError, StopIteration):
+            return None
+    return float(stamp)  # pragma: no cover - `ps -o lstart` is already epoch seconds
+
+
 def same_process(pid: int | None, started: int | None, *, require_match: bool = False) -> bool:
     """True if `pid` is alive and is the process whose start stamp was recorded.
 

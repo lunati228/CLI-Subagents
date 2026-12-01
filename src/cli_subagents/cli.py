@@ -518,7 +518,7 @@ def cmd_follow(args: argparse.Namespace) -> int:
 
     if args.from_offset is not None and args.from_offset < 0:
         raise ValueError("--from must be 0 or more")
-    return follow(args.job_id, args.from_offset, _follow_wait(args), window=args.window)
+    return follow(args.job_id, args.from_offset, _follow_wait(args), window=args.window, view=args.view)
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
@@ -783,6 +783,10 @@ def build_parser() -> argparse.ArgumentParser:
     follow_parser.add_argument("--from", dest="from_offset", type=int, metavar="OFFSET",
                                help="Continue at this byte offset, as printed by an earlier follow (default: from the start).")
     follow_parser.add_argument("--max-wait", type=float, help="Stop watching after this many seconds (default 540).")
+    follow_parser.add_argument(
+        "--view", action="store_true",
+        help="Viewer relay: show the job without taking part. Questions and notes stay for the manager (nothing is "
+        "marked delivered), the result is not claimed, and a question doesn't end the call.")
 
     status = sub.add_parser("status", help="Show a job's state.")
     status.add_argument("job_id")

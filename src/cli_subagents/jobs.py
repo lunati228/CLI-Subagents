@@ -42,6 +42,7 @@ from cli_subagents.fsutil import (
     write_private,
     write_text,
 )
+from cli_subagents import context as shared_context
 from cli_subagents.hosts import detect_host, host_context
 from cli_subagents.runtimes import get_runtime
 from cli_subagents.runtimes.base import ACCESS_LEVELS, CANCELLED, ERROR, LOST, SUCCESS, JobSpec
@@ -228,6 +229,9 @@ def _create_job(
         model, default_effort = plans.normalize_model(runtime, runtime_config.default_model, effort)
         effort = effort or default_effort
     pool = quota.pool_for(runtime_config, model)
+    # Keep the shared-context block in Codex's and Antigravity's own files current before the
+    # runner links them into the account folder (an existing block only; nothing is added).
+    shared_context.refresh_quietly(config)
     spec = JobSpec(
         job_id=new_job_id(),
         runtime=runtime,

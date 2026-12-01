@@ -23,6 +23,7 @@ import sysconfig
 import time
 from typing import Any, Callable
 
+from cli_subagents import context as shared_context
 from cli_subagents.config import NAME_RE, Account, Config, config_lock, load_config, save_config, state_dir
 from cli_subagents.fsutil import (copy_exclusive, file_lock, find_program, is_link, no_window_kwargs, same_path,
                                   write_json, write_private)
@@ -821,8 +822,32 @@ def ensure_sandbox(config: Config, report: Report, sandbox: bool = True) -> None
         report.failed.append(f"Sandbox: the install stopped with an unexpected error: {type(exc).__name__}: {exc}")
 
 
+def setup_shared_context(config: Config, hosts: list[str], report: Report) -> None:
+    """Point Codex's and Antigravity's own instruction files at the Claude Code setup (`csa context`)."""
+
+    targets = tuple(host for host in shared_context.TARGETS if host in hosts)
+    if not targets:
+        return
+    claude = shared_context.claude_dir(config)
+    if not claude.is_dir():
+        report.notes.append(f"Shared context skipped: no Claude Code folder at {claude}.")
+        return
+    try:
+        lines = shared_context.install(config, targets, report.dry_run)
+    except (OSError, ValueError) as exc:
+        report.failed.append(f"Shared context: {exc}")
+        return
+    for line in lines:
+        if line.startswith(("Installed", "Replaced", "Added", "Refreshed", "Would")):
+            report.done.append(line)
+        elif " unchanged" in line or line.startswith("Antigravity already"):
+            report.unchanged.append(line)
+        else:
+            report.notes.append(line)
+
+
 def run_setup(config: Config, hosts: list[str], accounts: list[str], dry_run: bool = False,
-              claude_route: str = "auto", sandbox: bool = True) -> tuple[int, Report]:
+              claude_route: str = "auto", sandbox: bool = True, context: bool = True) -> tuple[int, Report]:
     report = Report(dry_run=dry_run)
     if not hosts or "auto" in hosts:
         detected = detect_hosts(config)
@@ -838,6 +863,8 @@ def run_setup(config: Config, hosts: list[str], accounts: list[str], dry_run: bo
             sync_claude_sandbox_hooks(config, report)
             sync_relay_inbox_rule(config, report)
         _check_primary_login(config, host, report)
+    if context:
+        setup_shared_context(config, hosts, report)
     setup_accounts(config, accounts, report)
     ensure_sandbox(config, report, sandbox)
     _check_csa_on_path(report)
@@ -1028,6 +1055,11 @@ def run_update(config: Config, hosts: list[str], dry_run: bool = False, package:
     if "claude" in candidates:
         sync_claude_sandbox_hooks(config, report)
         sync_relay_inbox_rule(config, report)
+    if not dry_run:
+        try:
+            report.done += shared_context.refresh(config)
+        except (OSError, ValueError) as exc:
+            report.failed.append(f"Shared context: {exc}")
     if not found:
         report.unchanged.append("No host has the cli-subagents plugin installed. Run `csa setup` to install it.")
     ensure_sandbox(config, report, sandbox)

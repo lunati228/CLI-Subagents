@@ -13,7 +13,7 @@ import sys
 import time
 from typing import Any
 
-from cli_subagents import __version__, accounts, jobs, rules, setup, spend, sync, tools
+from cli_subagents import __version__, accounts, context, jobs, rules, setup, spend, sync, tools
 from cli_subagents.config import NAME_RE, Account, config_lock, homes_dir, load_config, save_config
 from cli_subagents.fsutil import make_private_dir
 from cli_subagents.runtimes import AVAILABLE as RUNTIMES, get_runtime
@@ -311,7 +311,7 @@ def _login(runtime_config, runtime, account: Account) -> int:
 def cmd_setup(args: argparse.Namespace) -> int:
     code, report = setup.run_setup(
         load_config(), args.host or ["auto"], args.account, dry_run=args.dry_run, claude_route=args.claude_route,
-        sandbox=not args.no_sandbox,
+        sandbox=not args.no_sandbox, context=not args.no_context,
     )
     print()
     print(setup.format_report(report))
@@ -699,6 +699,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--home", dest="csa_home", help="Use this folder instead of ~/.cli-subagents (sets CLI_SUBAGENTS_HOME).")
     sub = parser.add_subparsers(dest="command", required=True)
     rules.add_parser(sub)
+    context.add_parser(sub)
 
     mcp_parser = sub.add_parser("mcp", help="Run the MCP server on stdio.")
     mcp_parser.add_argument("--worker", help=argparse.SUPPRESS)
@@ -736,6 +737,11 @@ def build_parser() -> argparse.ArgumentParser:
     setup_parser.add_argument(
         "--no-sandbox", action="store_true",
         help="Don't install or check csa's MXC sandbox for workers (Windows; about 540 MB to download once).",
+    )
+    setup_parser.add_argument(
+        "--no-context", action="store_true",
+        help="Don't add or refresh the shared-context block that points Codex and Antigravity at your Claude Code "
+        "instructions, skills and notes (see `csa context`).",
     )
     setup_parser.add_argument(
         "--claude-route", choices=("auto", "cli", "settings"), default="auto",
@@ -926,6 +932,7 @@ def main(argv: list[str] | None = None) -> int:
             return run_job(args.job_id)
         handlers = {
             "rules": rules.command,
+            "context": context.command,
             "accounts": cmd_accounts,
             "setup": cmd_setup,
             "update": cmd_update,

@@ -253,6 +253,17 @@ class RelayInstructionTests(unittest.TestCase):
                         # The host relays add their own shell-execution section.
                         self.assertLess(len(text), 7500)
 
+    def test_claude_code_frontmatter_stays_plain_yaml(self):
+        # A ": " inside an unquoted YAML value can stop Claude Code from loading the agent.
+        root = Path(__file__).resolve().parents[1]
+        for path in (root / "agents").glob("cli-subagents-*.md"):
+            with self.subTest(path=path.name):
+                front = path.read_text(encoding="utf-8").split("---\n")[1]
+                for line in front.splitlines():
+                    key, _, value = line.partition(": ")
+                    self.assertNotIn(": ", value, f"{key} holds ': '")
+                    self.assertNotIn(" #", value, f"{key} holds ' #'")
+
     def test_the_twelve_viewers_share_one_text_apart_from_the_host_sections(self):
         root = Path(__file__).resolve().parents[1]
 

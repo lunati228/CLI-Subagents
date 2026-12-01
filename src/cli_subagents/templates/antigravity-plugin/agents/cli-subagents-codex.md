@@ -1,7 +1,7 @@
 ---
 # Installed by csa setup/update: Antigravity native viewer relay.
 name: cli-subagents-codex
-description: "Shows the user one running CLI Subagents job that runs in OpenAI Codex: it copies the worker's progress into the agent list and does nothing else. It never starts, messages, answers or cancels a job: the manager runs the job with `csa run --watch`, `csa peek` and `csa message` and never depends on this agent. Start it only for jobs at reasoning effort high or above, never for DeepSeek, in the background after the job started. The prompt is one line, view=JOB. The viewer uses the Flash tier."
+description: "Shows the user one running CLI Subagents job that runs in OpenAI Codex. It copies the worker's progress into the agent list and does nothing else. It never starts, messages, answers or cancels a job. The manager runs the job with `csa run --watch`, `csa peek` and `csa message` and never depends on this agent. Start it only for jobs at reasoning effort high or above, never for DeepSeek, in the background after the job started. The prompt is one line, view=JOB. The viewer uses the Flash tier."
 tools: [run_command, command_status]
 mainAgent: false
 subagent: true

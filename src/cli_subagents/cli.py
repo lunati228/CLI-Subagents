@@ -32,6 +32,15 @@ def _read_stdin() -> str:
     return sys.stdin.read().removeprefix("﻿")
 
 
+def _read_file(path: str) -> str:
+    """A task or message the caller wrote to a file: UTF-8, a byte order mark dropped."""
+
+    try:
+        return Path(path).expanduser().read_text(encoding="utf-8").removeprefix("\ufeff")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"cannot read {path}: {exc}") from None
+
+
 def _job_arguments(parser: argparse.ArgumentParser, *, optional_prompt: bool = False) -> None:
     parser.add_argument("prompt", nargs="?" if optional_prompt else None, help="The task. Use '-' to read it from stdin.")
     parser.add_argument("--runtime", default="claude", choices=RUNTIMES)
@@ -50,11 +59,17 @@ def _job_arguments(parser: argparse.ArgumentParser, *, optional_prompt: bool = F
     parser.add_argument("--timeout", type=int, default=1800, help="Seconds (default 1800).")
     parser.add_argument("--add-dir", action="append", default=[])
     parser.add_argument("--resume-job")
+    parser.add_argument("--prompt-file", metavar="PATH",
+                        help="Read the task from this UTF-8 file (kept as is) instead of the prompt argument.")
 
 
 def _start(args: argparse.Namespace) -> dict[str, Any]:
     relay_file = getattr(args, "relay_file", None)
     relay = getattr(args, "relay", False) or relay_file is not None
+    if getattr(args, "prompt_file", None) is not None:
+        if args.prompt is not None or relay:
+            raise ValueError("--prompt-file cannot be combined with a prompt, --relay or --relay-file")
+        args.prompt = _read_file(args.prompt_file)
     if relay_file is not None:
         if args.prompt is not None or getattr(args, "relay", False):
             raise ValueError("--relay-file cannot be combined with a prompt or --relay")
@@ -455,6 +470,8 @@ def cmd_relay_path(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    if args.watch and args.follow:
+        raise ValueError("--watch and --follow cannot be combined")
     try:
         status = _start(args)
     except (ValueError, RuntimeError, OSError, tools.ToolError) as exc:
@@ -463,10 +480,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         from cli_subagents.follow import failed_start
 
         return failed_start(str(exc))
+    if args.watch:
+        from cli_subagents.watch import watch
+
+        print(f"[csa] started job {status['job_id']}")
+        sys.stdout.flush()
+        return watch(status["job_id"], every=args.every, max_wait=args.max_wait, result_chars=args.result_chars)
     if args.follow:
         from cli_subagents.follow import follow
 
-        return follow(status["job_id"], None, args.max_wait, window=args.window, marker=_relay_marker(args))
+        return follow(status["job_id"], None, _follow_wait(args), window=args.window, marker=_relay_marker(args))
     print(f"Started {status['job_id']}", file=sys.stderr)
     status = jobs.wait_for(status["job_id"], args.timeout + 960)
     result = jobs.read_result(status["job_id"], 1_000_000)
@@ -476,6 +499,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(result["result"])
     print(json.dumps(tools.summarize(result), indent=2, default=str), file=sys.stderr)
     return 0 if result.get("outcome") == "success" else 1
+
+
+def _follow_wait(args: argparse.Namespace) -> float:
+    from cli_subagents.follow import DEFAULT_MAX_WAIT
+
+    return DEFAULT_MAX_WAIT if args.max_wait is None else args.max_wait
 
 
 def _relay_marker(args: argparse.Namespace) -> str | None:
@@ -489,7 +518,21 @@ def cmd_follow(args: argparse.Namespace) -> int:
 
     if args.from_offset is not None and args.from_offset < 0:
         raise ValueError("--from must be 0 or more")
-    return follow(args.job_id, args.from_offset, args.max_wait, window=args.window)
+    return follow(args.job_id, args.from_offset, _follow_wait(args), window=args.window)
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    from cli_subagents.watch import watch
+
+    return watch(args.job_id, every=args.every, max_wait=args.max_wait, result_chars=args.result_chars)
+
+
+def cmd_peek(args: argparse.Namespace) -> int:
+    from cli_subagents import peek
+
+    data = peek.snapshot(args.job_id, tool_calls=args.tools, text=not args.no_text)
+    _print(data if args.json else peek.render(data))
+    return 0
 
 
 def cmd_message(args: argparse.Namespace) -> int:
@@ -504,12 +547,18 @@ def cmd_message(args: argparse.Namespace) -> int:
 
 
 def _message(args: argparse.Namespace) -> int:
+    if args.watch and args.follow:
+        raise ValueError("--watch and --follow cannot be combined")
     if args.from_offset is not None:
         if not args.follow:
             raise ValueError("--from requires --follow")
         if args.from_offset < 0:
             raise ValueError("--from must be 0 or more")
-    if args.relay_file is not None:
+    if args.text_file is not None:
+        if args.text is not None or args.relay_file is not None:
+            raise ValueError("--text-file cannot be combined with message text or --relay-file")
+        text = _read_file(args.text_file)
+    elif args.relay_file is not None:
         if args.text is not None:
             raise ValueError("--relay-file cannot be combined with message text")
         from cli_subagents.relay_input import consume
@@ -527,6 +576,17 @@ def _message(args: argparse.Namespace) -> int:
     if override:
         arguments["override"] = override
     result = tools.call("subagent_message", arguments)
+    if args.watch:
+        from cli_subagents.watch import watch
+
+        new_job = result.get("new_job")
+        if new_job:
+            print(f"[csa] job {args.job_id} had stopped; continued its conversation as job {new_job['job_id']}")
+        else:
+            print(f"[csa] {result.get('delivered')} (message {result.get('message_id')}) · job {result['job_id']}")
+        sys.stdout.flush()
+        return watch(new_job["job_id"] if new_job else result["job_id"], every=args.every, max_wait=args.max_wait,
+                     result_chars=args.result_chars)
     if args.follow:
         from cli_subagents.follow import follow
 
@@ -534,7 +594,7 @@ def _message(args: argparse.Namespace) -> int:
         job_id = new_job["job_id"] if new_job else args.job_id
         # A continuation has its own event log; an old job's offset cannot apply.
         start = None if new_job else args.from_offset
-        return follow(job_id, start, args.max_wait, window=args.window, marker=_relay_marker(args))
+        return follow(job_id, start, _follow_wait(args), window=args.window, marker=_relay_marker(args))
     _print(result)
     return 0
 
@@ -712,7 +772,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--follow", action="store_true",
         help="Print the worker's steps as they happen, then the result (see csa follow).",
     )
-    run_parser.add_argument("--max-wait", type=float, default=540, help="With --follow: stop watching after this many seconds (default 540).")
+    run_parser.add_argument("--max-wait", type=float, help="With --follow: stop watching after this many seconds "
+                            "(default 540). With --watch: no limit unless given.")
     follow_parser = sub.add_parser(
         "follow", help="Print a job's steps as they happen, then its result.",
         description="Prints one line per worker event and ends with one marker: DONE or FAILED (with the result), "
@@ -721,7 +782,7 @@ def build_parser() -> argparse.ArgumentParser:
     follow_parser.add_argument("job_id")
     follow_parser.add_argument("--from", dest="from_offset", type=int, metavar="OFFSET",
                                help="Continue at this byte offset, as printed by an earlier follow (default: from the start).")
-    follow_parser.add_argument("--max-wait", type=float, default=540, help="Stop watching after this many seconds (default 540).")
+    follow_parser.add_argument("--max-wait", type=float, help="Stop watching after this many seconds (default 540).")
 
     status = sub.add_parser("status", help="Show a job's state.")
     status.add_argument("job_id")
@@ -749,8 +810,10 @@ def build_parser() -> argparse.ArgumentParser:
     message.add_argument("--from", dest="from_offset", type=int, metavar="OFFSET",
                          help="With --follow: continue at this event offset if the same job is still running; "
                          "a new continuation always starts from the beginning.")
-    message.add_argument("--max-wait", type=float, default=540,
-                         help="With --follow: stop watching after this many seconds (default 540).")
+    message.add_argument("--max-wait", type=float,
+                         help="With --follow: stop watching after this many seconds (default 540). "
+                         "With --watch: no limit unless given.")
+    message.add_argument("--text-file", metavar="PATH", help="Read the message from this UTF-8 file (kept as is).")
     from cli_subagents.follow import DEFAULT_WINDOW
 
     for watcher in (run_parser, follow_parser, message):
@@ -758,6 +821,36 @@ def build_parser() -> argparse.ArgumentParser:
                              help="Relay mode: print only the worker's messages, return as soon as a new one is "
                              "complete or after this many seconds, and repeat the window in continuations "
                              f"(bare --window: {DEFAULT_WINDOW}; omitted: print every event, keep --max-wait behavior).")
+    watch_parser = sub.add_parser(
+        "watch", help="Wait quietly for a job; exit when it ends or asks something (run it in the background).",
+        description="The heartbeat for a manager: no model calls, one short neutral line every --every seconds, "
+        "and an exit with a short summary and the next command when the job finishes, fails, is cancelled or "
+        "asks the manager a question. Run it as a background task; it never exits early while the job runs.",
+    )
+    watch_parser.add_argument("job_id")
+    watch_parser.add_argument("--max-wait", type=float,
+                              help="Exit with STILL RUNNING after this many seconds (default: no limit; for hosts "
+                              "whose background tasks have a time limit).")
+    peek_parser = sub.add_parser(
+        "peek", help="Read-only look at a job: state, liveness, current step, last tool calls, last message.",
+        description="Never disturbs the job: no inbox writes, no delivery, no locks. Shows whether the job (or the "
+        "newest job of its chain) still runs, so check it before you resume a job.",
+    )
+    peek_parser.add_argument("job_id")
+    peek_parser.add_argument("--tools", type=int, default=8, help="How many recent tool calls to show (default 8).")
+    peek_parser.add_argument("--no-text", action="store_true", help="Leave out the worker's own words (messages, notes).")
+    peek_parser.add_argument("--json", action="store_true", help="Print the snapshot as JSON.")
+    for parser_with_watch in (run_parser, message, watch_parser):
+        if parser_with_watch is not watch_parser:
+            parser_with_watch.add_argument(
+                "--watch", action="store_true",
+                help="Then wait for the job like `csa watch` (run the command in the background).")
+        parser_with_watch.add_argument(
+            "--every", type=float, default=300,
+            help="Watching: one progress line every this many seconds (default 300; 0 for none).")
+        parser_with_watch.add_argument(
+            "--result-chars", type=int, default=1500,
+            help="Watching: how much of the result to print at the end (default 1500).")
     jobs_parser = sub.add_parser("jobs", help="List recent jobs.")
     jobs_parser.add_argument("--limit", type=int, default=20)
     jobs_parser.add_argument("--resumable", action="store_true",
@@ -839,6 +932,8 @@ def main(argv: list[str] | None = None) -> int:
             "wait": lambda a: _print(tools.call("subagent_wait", {"job_ids": a.job_ids, "timeout_seconds": a.timeout})) or 0,
             "message": cmd_message,
             "follow": cmd_follow,
+            "watch": cmd_watch,
+            "peek": cmd_peek,
             "relay-path": cmd_relay_path,
         }
         if args.command == "launch":

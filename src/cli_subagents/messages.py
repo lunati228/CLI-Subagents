@@ -193,6 +193,12 @@ def take_for_host(job_id: str) -> list[dict[str, Any]]:
     return _take_unseen(job_id, "outbox.jsonl", "outbox-delivered.json")
 
 
+def delivered(job_id: str) -> set[str]:
+    """Outbox entries the main session was already shown (read-only)."""
+
+    return set(read_json(channel_dir(job_id) / "outbox-delivered.json", []) or [])
+
+
 def has_new_for_host(job_id: str) -> bool:
     folder = channel_dir(job_id)
     seen = set(read_json(folder / "outbox-delivered.json", []) or [])

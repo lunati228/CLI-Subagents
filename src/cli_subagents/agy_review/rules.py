@@ -28,7 +28,8 @@ WRITE_TOOLS = {"write_to_file", "replace_file_content", "multi_replace_file_cont
 COMMAND_TOOLS = {"run_command"}
 # Tools that only touch agy's own UI state, wait, ask, search the web or look at an already open page.
 SAFE_TOOLS = {
-    "finish", "wait", "wait_5_seconds", "ask_question", "list_permissions", "manage_task", "command_status",
+    "finish", "wait", "wait_5_seconds", "ask_question", "list_permissions", "manage_task", "update_steps",
+    "command_status",
     "search_web", "generate_image", "list_resources", "search_marketplace", "list_plugin_accounts",
     "define_subagent", "invoke_subagent", "manage_subagents", "list_browser_pages", "read_browser_page",
     "browser_get_dom", "capture_browser_screenshot", "capture_browser_console_logs", "browser_list_network_requests",

@@ -183,6 +183,11 @@ def _safe_skill_dir(directory: Path, allowed_roots: list[Path]) -> bool:
     return True
 
 
+# Project instruction files a host reads from parent folders, relative to that folder.
+PARENT_INSTRUCTION_NAMES = {"claude.md", ".claude/claude.md", "claude.local.md", ".claude/rules", "agents.md",
+                            "agents.override.md", "gemini.md", ".agents/rules"}
+
+
 def _validated_parent_context(
     parent: dict[str, Any], workspaces: list[str], warnings: list[str]
 ) -> tuple[list[str], list[str], list[str]]:
@@ -199,11 +204,26 @@ def _validated_parent_context(
         lexical = Path(os.path.abspath(value))
         return not any(_inside(lexical, root) for root in allowed_roots)
 
+    def roots_for(path: Path) -> list[Path]:
+        # A project file of a parent folder (a workspace-level CLAUDE.md, say) may resolve only
+        # inside that parent folder; everything else stays inside the workspaces.
+        lexical = Path(os.path.abspath(path))
+        for root in allowed_roots:
+            for ancestor in root.parents:
+                try:
+                    relative = lexical.relative_to(ancestor)
+                except ValueError:
+                    continue
+                if relative.as_posix().lower() in PARENT_INSTRUCTION_NAMES:
+                    return [ancestor]
+        return allowed_roots
+
     instructions: list[str] = []
     skills: list[str] = []
     read_paths: list[str] = []
     for value in parent.get("instructions") or []:
         path = Path(value)
+        roots = roots_for(path)
         if is_trusted_global(value, global_inst):
             selected = str(path / "**" / "*.md") if _safe_is_dir(path) else str(path)
             if selected not in instructions:
@@ -211,7 +231,7 @@ def _validated_parent_context(
             read_paths.append(str(path))
             continue
         if _safe_is_dir(path):
-            verified = _safe_dir_markdown_files(path, allowed_roots)
+            verified = _safe_dir_markdown_files(path, roots)
             if verified is None:
                 warnings.append(f"skipped project instruction folder outside permitted roots: {value}")
                 continue
@@ -219,7 +239,7 @@ def _validated_parent_context(
                 if item not in instructions:
                     instructions.append(item)
                 read_paths.append(item)
-        elif _safe_resolved(path, allowed_roots) is not None:
+        elif _safe_resolved(path, roots) is not None:
             if str(path) not in instructions:
                 instructions.append(str(path))
             read_paths.append(str(path))

@@ -1,0 +1,64 @@
+# Live checks, 2026-12-01, Windows 11, csa from this branch (PYTHONPATH=src) on the owner's real ~/.cli-subagents.
+# Task files: <scratch>/task.md, task2.md, task3.md (in the proof note). <scratch>/tiny holds a.txt, b.md, c.py.
+
+## 1. Free DeepSeek through OpenCode (background: csa run --watch --every 20 --runtime opencode --model opencode/deepseek-v4.1-flash-free --effort max --access read --cwd <scratch>/tiny --prompt-file <scratch>/task.md)
+[csa] started job 20261201-170546-eb76d0
+[csa] watching job 20261201-170546-eb76d0 · OpenCode · opencode/deepseek-v4.1-flash-free · effort max · account primary
+[csa] peek: csa peek 20261201-170546-eb76d0 · message: csa message 20261201-170546-eb76d0 "<text>"
+[csa] FAILED · usage_limit · job 20261201-170546-eb76d0 · 3s · primary: OpenCode's shared free-model limit was reached; it resets at 2026-12-02 00:00 UTC. Changing accounts does not add free quota; models outside the free tier are not blocked.
+Continue it (it keeps its conversation; never start a new job for the same work): csa message 20261201-170546-eb76d0 --watch "<follow-up>" (in the background). Peek first: csa peek 20261201-170546-eb76d0
+
+[exited with code 1]
+
+## 1b. csa peek right after (job already stopped)
+Job 20261201-170546-eb76d0 · OpenCode · opencode/deepseek-v4.1-flash-free (effort max) · account primary · access read
+State: done · usage_limit · 3s · runner 25716 gone
+Message: primary: OpenCode's shared free-model limit was reached; it resets at 2026-12-02 00:00 UTC. Changing accounts does not add free quota; models outside the free tier are not blocked.
+Stopped (usage_limit): continue it with csa message 20261201-170546-eb76d0 --watch "<follow-up>"; it keeps its conversation. Never start a new job for the same work.
+Event log: ~\.cli-subagents\jobs\20261201-170546-eb76d0\events.jsonl
+
+## 2. Paid DeepSeek (background: csa run --watch --every 15 --runtime claude --account deepseek --model deepseek/deepseek-v4.1-flash-1017 --effort max --access read --cwd <scratch>/tiny --prompt-file <scratch>/task2.md)
+### 2a. While it ran: csa message 20261201-170614-3cdcfa "Also name the longest file by character count in your final answer."
+{
+  "job_id": "20261201-170614-3cdcfa",
+  "delivered": "queued for the running subagent",
+  "message_id": "761b859b"
+}
+### 2b. Then csa peek 20261201-170614-3cdcfa --tools 5
+Job 20261201-170614-3cdcfa · Claude Code · deepseek/deepseek-v4.1-flash-1017 (effort max) · account deepseek · access read
+State: running · 7s · runner 23384 alive · worker 23528 alive
+Still running: watch it (csa watch 20261201-170614-3cdcfa) or message it (csa message 20261201-170614-3cdcfa <text>); don't resume it.
+Now: DeepSeek: searching * (2 steps so far)
+Last 2 tool calls:
+  Bash · ls -p "<scratch>/... (failed) -> PreToolUse:Bash hook error: Read-only job: the command or its options are not plainly read-only
+  Glob · * -> a.txt
+Event log: ~\.cli-subagents\jobs\20261201-170614-3cdcfa\events.jsonl
+### 2c. The background watch's whole output
+[csa] started job 20261201-170614-3cdcfa
+[csa] watching job 20261201-170614-3cdcfa · Claude Code · deepseek/deepseek-v4.1-flash-1017 · effort max · account deepseek
+[csa] peek: csa peek 20261201-170614-3cdcfa · message: csa message 20261201-170614-3cdcfa "<text>"
+[csa] DONE · success · job 20261201-170614-3cdcfa · 14s · 7 steps · account deepseek
+===== RESULT =====
+3 files: `a.txt` ("alpha"), `b.md` ("bravo bravo"), `c.py` ("print(1)"). All read.
+
+Longest by character count: `b.md` — 12 characters including its trailing newline (11 without).
+===== END RESULT =====
+Follow up in the same conversation: csa message 20261201-170614-3cdcfa --watch "<text>" (in the background)
+
+[exited with code 0]
+
+## 3. Continue the finished job (background: csa message 20261201-170614-3cdcfa --watch --every 15 "Reply with only the number of files, nothing else.")
+[csa] job 20261201-170614-3cdcfa had stopped; continued its conversation as job 20261201-170639-d0ebec
+[csa] watching job 20261201-170639-d0ebec · Claude Code · deepseek/deepseek-v4.1-flash-1017 · effort max · account deepseek
+[csa] peek: csa peek 20261201-170639-d0ebec · message: csa message 20261201-170639-d0ebec "<text>"
+[csa] DONE · success · job 20261201-170639-d0ebec · 2s · 0 steps · account deepseek
+===== RESULT =====
+3
+===== END RESULT =====
+Follow up in the same conversation: csa message 20261201-170639-d0ebec --watch "<text>" (in the background)
+
+[exited with code 0]
+
+## 4. Antigravity, cheapest Hydrogen (csa run --watch --runtime antigravity --model gemini-4-hydrogen-low --access read --cwd <scratch>/tiny --prompt-file <scratch>/task3.md)
+csa: No antigravity account allows model 'gemini-4-hydrogen-low' (allowed: gemini-4-neon-medium, gemini-4-neon-high, gemini-4-neon-xhigh, claude-opus-5-5-medium, claude-opus-5-5-high; from models). Start this with runtime claude or codex or opencode, or use one of those models.
+exit 2

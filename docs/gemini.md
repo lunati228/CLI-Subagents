@@ -14,29 +14,20 @@ There is nothing else to configure. Jobs run on the account you signed in with i
 
 ## Native agents when Antigravity is the host
 
-Run `csa setup --host antigravity` and start a new session. Setup installs the
-main plugin and a companion plugin with `cli-subagents-claude`,
+Run `csa setup --host antigravity` and start a new session. The main agent
+runs jobs with the `subagent_*` MCP tools: start, short waits, `subagent_peek`
+to look without disturbing a job, `subagent_message` to answer or continue it.
+Setup also installs a companion plugin with `cli-subagents-claude`,
 `cli-subagents-codex`, `cli-subagents-antigravity` and `cli-subagents-opencode`
-native relay agents. The
-main agent invokes them with `invoke_subagent`; each runs `csa run --follow`
-in a conversation you can open in the app or the CLI's `/agents` panel. Send
-later messages to the same relay to continue the worker conversation.
+native viewer agents. Invoked with `invoke_subagent` and the prompt
+`view=<JOB>`, a viewer runs `csa follow <JOB> --window 100 --view` in a
+conversation you can open in the app or the CLI's `/agents` panel, and copies
+the worker's messages. It never starts, messages or answers the job. Use one
+only for jobs at effort high or above.
 
-Each relay runs `csa relay-path --workspace`, creates the returned file with
-`write_to_file` (`Overwrite=false`), then passes its path to `csa run --relay-file`.
-Answers and follow-ups use fresh files with `csa message --relay-file`. The UTF-8
-payload stays out of shell commands. The managed `.csa-relay-inbox/` is inside
-the caller's workspace so the file tool uses inherited workspace permissions.
-csa writes a `.gitignore` containing `*` there before issuing any payload path,
-so leftovers stay out of Git; cleanup keeps that file.
-csa validates and deletes each file, limits it to 16 MiB and cleans up stale
-payloads after 24 hours on the next allocation. See the
-[transport research](research/relay-length-limit.md).
-
-The relay uses Antigravity's `flash` tier; prompt `model` and `effort` options
-select the external worker. Native definitions cannot pin an exact model ID,
-so check the resolved relay model and effort in the app. See
-[host setup](hosts.md#antigravity) and the
+The viewer uses Antigravity's `flash` tier and only `run_command` and
+`command_status`. Native definitions cannot pin an exact model ID, so check the
+resolved viewer model in the app. See [host setup](hosts.md#antigravity) and the
 [research and app checks](research/antigravity-native-agents.md).
 
 ## Using it
@@ -109,7 +100,7 @@ An unpinned `resume_job` first tries the account that ran the previous job. If i
 
 The window starts at the previous turn's recorded end. Set `resume_cache_minutes` under `[antigravity]` to change the 60-minute default. `opus_resume_cache_minutes` defaults to 5 for `claude-opus-*`. Set either window to `0` to skip cache-based waiting for those models. A resume without a model uses the previous job's model when recorded.
 
-For a stopped Antigravity job, you can add `model=gemini-4-neon-high` alongside `resume=JOB` in a new relay, or use `csa run --runtime antigravity --resume-job JOB --model gemini-4-neon-high`. This sends the requested model and the original conversation ID to `agy`. A model switch tries the owner first and skips waiting for the old model's prompt cache. If the conversation cannot be copied or `agy` refuses the resume, csa reports the error and keeps the original resume point and model for a retry. Compatibility with existing Opus thinking blocks still needs a live check.
+For a stopped Antigravity job, you can use `csa run --runtime antigravity --resume-job JOB --model gemini-4-neon-high` (or `model=gemini-4-neon-high` with `resume=JOB` in an older relay). This sends the requested model and the original conversation ID to `agy`. A model switch tries the owner first and skips waiting for the old model's prompt cache. If the conversation cannot be copied or `agy` refuses the resume, csa reports the error and keeps the original resume point and model for a retry. Compatibility with existing Opus thinking blocks still needs a live check.
 
 In rotation, accounts without a login file are skipped. A job pinned to one ends with `auth`. With `failover = "off"`, unpinned new jobs use the primary account and continuations stay with their previous account.
 

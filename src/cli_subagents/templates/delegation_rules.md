@@ -31,15 +31,15 @@ If a later step waits on a cross-CLI result, still start it there.
 Tell the user what waits and suggest the home model as the faster option.
 Switch for speed when the user asks. A subagent reports "a later step waits" to its parent.
 
-Start the chosen model as the `cli-subagents` skill describes: the matching relay agent
-(`cli-subagents:cli-subagents-codex`, `cli-subagents:cli-subagents-antigravity`, `cli-subagents:cli-subagents-claude`
-or `cli-subagents:cli-subagents-opencode` when OpenCode v2 is installed)
-through the Agent tool, in the background, at every depth.
-Never run `csa run`, `csa start` or `csa follow` in your own shell, and never call the start tool directly
-while these agents exist: the user can't see such jobs in the agent list, and you stay blocked waiting on them.
-Use the description `<model> · <access> · <task>`. Take the relay's `model=`, `effort=` and `access=` lines
-from the chosen entry (`read` for research and reviews, `edit` for changes), and start the worker task with its depth line.
-If the host has no relay agents, use the CLI Subagents start tool with the same options.
+Start the chosen model as the `cli-subagents` skill describes, at every depth: write the task to a file and run
+`csa run --watch --runtime <runtime> --model <model> --effort <effort> --access <read|edit> --cwd <project> --prompt-file <file>`
+as a background command, so you are told when it ends or asks something. Check on it with `csa peek <job>`,
+talk to it with `csa message <job> --watch`, and peek before you continue a stopped job.
+Take `--model`, `--effort` and `--access` from the chosen entry (`read` for research and reviews, `edit` for changes),
+and start the worker task with its depth line.
+Add a viewer agent (`cli-subagents:cli-subagents-<runtime>`, prompt `view=<job>`) only for jobs at effort high or above,
+never for DeepSeek; it only shows the job to the user. Without background shell commands, use the CLI Subagents MCP
+tools (start, wait, peek, message) with the same options.
 OpenCode free models are for personal projects only. They share a daily IP allowance;
 on a free-limit result, use the home model or wait until UTC midnight. Extra accounts add no free quota.
 
@@ -48,8 +48,8 @@ on a free-limit result, use the home model or wait until UTC midnight. Extra acc
 Never set override on your own judgment; use it only when the user asked for more jobs in this conversation,
 or confirmed after you warned them and told them how much of the 5-hour window is left.
 Use csa's reported usage and reset time; say when the window is unknown.
-Pass the user's own words as a relay option line `override=<their words>`, the start tool's `override` field,
-or `--override "<their words>"` on `csa run` or `csa start`. Empty values are rejected.
+Pass the user's own words as `--override "<their words>"` on `csa run` or `csa start`,
+or the start tool's `override` field. Empty values are rejected.
 It bypasses only csa's job caps, quota steps, usage ceiling, pool budgets and queueing.
 Real usage-limit cooldowns, model and effort restrictions, login, depth and access still apply.
 Override jobs still count toward later starts; each new start needs its own override.

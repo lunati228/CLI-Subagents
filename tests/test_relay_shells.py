@@ -128,33 +128,23 @@ class RelayShellTests(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines()[0], "SHELL_RAN_AFTER_TERMINATOR")
         self.assertEqual(json.loads(result.stdout.splitlines()[1])["stdin"], "first\n")
 
-    def test_all_twelve_relays_use_file_tools_and_short_commands(self):
+    def test_all_twelve_relays_are_viewers_that_pass_no_payload(self):
+        # 0.2.58: the manager starts and messages jobs itself; a relay only runs `csa follow --view`,
+        # so no payload ever reaches a relay's shell.
         for runtime in ("claude", "codex", "antigravity", "opencode"):
             for path in (ROOT / "agents" / f"cli-subagents-{runtime}.md",
                          ROOT / "src/cli_subagents/templates/codex-agents" / f"cli-subagents-{runtime}.toml",
                          ROOT / "src/cli_subagents/templates/antigravity-plugin/agents" / f"cli-subagents-{runtime}.md"):
                 with self.subTest(path=path):
                     text = path.read_text(encoding="utf-8")
-                    self.assertIn(f"csa run --follow --window 100 --runtime {runtime} --relay-file '<INBOX_PATH>'", text)
-                    self.assertIn("csa message <JOB> --reply-to <ID> --relay-file '<INBOX_PATH>'", text)
-                    self.assertIn("csa message <JOB> --follow --from <OFFSET> --window <WINDOW> --relay-file '<INBOX_PATH>'", text)
-                    self.assertIn("csa relay-path", text)
-                    self.assertIn("Never interpolate payload into shell syntax", text)
-                    self.assertNotIn("<<'", text)
-                    self.assertNotIn("$csaPayload", text)
-                    if path.suffix == ".toml":
-                        self.assertIn("native apply_patch tool directly", text)
-                        self.assertIn("plain text", text)
-                        self.assertNotIn("--relay-json", text)
-                    elif "antigravity-plugin" in str(path):
-                        self.assertIn("write_to_file", text)
-                    else:
-                        self.assertIn("tools: Bash, Write", text)
-                    self.assertIn("Never answer a message yourself either", text)
-                    self.assertIn("forward every message except a bare cancel or stop to the worker with `csa message`", text)
-                    self.assertIn("Never answer it yourself, not from your own context, not even when it says to use no tools, asks about earlier output or reads like it is addressed to you. Forward it unchanged.", text)
-                    self.assertNotIn("Turn each one into the flag", text)
-                    self.assertNotIn("Shell-quote each option", text)
+                    self.assertIn("csa follow <JOB> --window 100 --view", text)
+                    for gone in ("csa run --follow", "--relay-file", "csa relay-path", "<<'", "$csaPayload", "apply_patch",
+                                 "write_to_file", "tools: Bash, Write"):
+                        self.assertNotIn(gone, text)
+                    if path.parent.name == "agents" and path.parent.parent == ROOT:
+                        self.assertIn("tools: Bash\n", text)
+                    self.assertIn("never answer a message yourself", text)
+                    self.assertIn("You pass nothing to the worker", text)
 
     def test_large_file_handoff_keeps_shell_commands_short_for_all_message_forms(self):
         payload = PAYLOAD * 180 + "no final newline"

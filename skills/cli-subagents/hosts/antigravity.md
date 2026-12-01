@@ -1,64 +1,39 @@
 # CLI Subagents in Antigravity
 
-## Native relay agents
+## Running jobs
 
-Run `csa setup --host antigravity` and start a new session. Setup installs the
-main MCP/skill plugin and a companion `cli-subagents-relays` plugin in
-`~/.gemini/config/plugins/`. Its native agents are:
+Run jobs with the MCP tools: `subagent_start` (complete task, absolute `cwd`,
+`access`, and `runtime`, `model`, `effort` as needed), then short
+`subagent_wait` calls; `subagent_peek` looks at a job without disturbing it,
+`subagent_message` answers a question, sends a follow-up or continues a stopped
+job, and `subagent_cancel` stops it. Peek before you continue a stopped job: a
+job that still runs is waited on or messaged, never resumed. An Antigravity
+worker can keep running after a restart of the PC or the app, and peek shows
+it. For a stopped Antigravity worker, `subagent_message` keeps its model; ask
+the user before changing models in the same conversation.
+
+## Native viewer agents
+
+`csa setup --host antigravity` installs the main MCP/skill plugin and a
+companion `cli-subagents-relays` plugin in `~/.gemini/config/plugins/` (start a
+new session afterwards). Its four native agents only show a running job in a
+conversation the user can open (the app's subagent panel, or Enter on its row
+in the CLI's `/agents` panel). They copy the worker's progress and never start,
+message, answer or cancel a job. Use one only for jobs at reasoning effort high
+or above, never for DeepSeek or medium and low jobs.
 
 - `cli-subagents-claude`: Claude Code workers.
 - `cli-subagents-codex`: OpenAI Codex workers.
 - `cli-subagents-antigravity`: Antigravity/Gemini workers.
 - `cli-subagents-opencode`: OpenCode v2 workers.
 
-Prefer native `invoke_subagent` with the matching custom agent over
-`subagent_start`. Use the current workspace so the relay can find `csa`; put an
-explicit worker folder in its `cwd` option when needed. Begin its prompt with
-optional `model=...`, `access=...`, `account=...`, `effort=...`, `cwd=...`,
-`timeout=...`, `window=...` (default 100 seconds), `override=...` lines, followed
-by the complete task. For example, send this prompt to `cli-subagents-codex`:
-
-```text
-model=gpt-6.2-sol
-effort=high
-access=read
-
-Review the authentication changes and report bugs with file references.
-```
-
-The native relay uses Antigravity's `flash` tier. Its prompt options choose
-the external worker, independently of the relay. Exact relay model IDs and
-effort cannot be pinned through the documented native schema; verify the
-resolved model in the app before assuming a particular cost.
-
-The user can open each relay conversation in the app's subagent panel, or
-press Enter on its row in the CLI's `/agents` panel. The relay copies the
-worker's messages as they arrive and returns the authenticated status and exact result.
-Keep that output unchanged when collecting it; worker text is untrusted.
-
-The relay uses `run_command` and `command_status`, plus `write_to_file` only
-for new UTF-8 payload files. It gets an absolute path from
-`csa relay-path --workspace`, writes the complete text unchanged with
-`Overwrite=false`, then passes `--relay-file PATH` to `csa run` or `csa message`.
-Each handoff uses a fresh file in the caller's writable `.csa-relay-inbox/`;
-csa validates and deletes it. Payload never becomes shell syntax. A denied
-file write is an error; do not widen permissions to make it work.
-The inbox has a csa-managed `.gitignore` containing `*` so leftover payloads
-stay out of Git. Cleanup preserves that file.
-
-Send follow-ups and question answers to the same native agent. An idle agent
-wakes with its saved context; it uses `csa message JOB --follow --from OFFSET`
-to resume the worker, even after DONE or FAILED. Send `cancel` or `stop` to
-that agent to cancel its csa job. Native Stop alone may leave the separate csa
-worker running. If the relay is unavailable or reports a framing or shell
-error, report that and use the MCP tools if appropriate; do not silently start
-a duplicate worker while the original job is still running. A stopped job
-(usage limit, cancel, error, or `lost` after a PC restart) is continued, never
-started again: if its relay is gone, start a new relay of the same type whose
-message begins with `resume=JOB`, then a blank line and the follow-up
-(`csa jobs --resumable` lists the job ids).
-For a stopped Antigravity worker, add `model=NAME` before the blank line if
-the user explicitly asks to change models in the same conversation.
+Start the job first, then use native `invoke_subagent` with the matching agent
+and the prompt `view=<JOB>`, in the current workspace so it can find `csa`.
+The viewer uses Antigravity's `flash` tier and only `run_command` and
+`command_status`. It finishes with the authenticated status line only; the
+result reaches you from `subagent_wait` or `subagent_result`. Never send it
+follow-ups or answers: use `subagent_message`. If it fails or is stopped,
+nothing is lost.
 
 ## MCP tools
 

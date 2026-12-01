@@ -29,13 +29,13 @@ flowchart LR
 
 ## What you get
 
-- Subagents that feel built in. Start one, keep working, and get the result back when it's done. In Claude Code they appear in the agent list like native subagents, colored by CLI and labeled with the model and task, and you can open one to watch each step and its reasoning as the worker goes. `csa setup --host codex` also installs native Codex relay agents, with a separate thread for each job; see [host support](docs/hosts.md#codex) for the app verification still due. Claude Code's hooks also wake an idle session when a subagent finishes or asks a question, and list any uncollected results after you resume.
+- Subagents that feel built in. Start one, keep working, and get the result back when it's done. In Claude Code one background command per job does it: `csa run --watch` starts the job and waits without model calls, then exits with a short summary when the job finishes or asks you something. `csa peek` shows what a job is doing without disturbing it, and `csa message` talks to it directly. For long, high-effort jobs you can add a viewer agent that mirrors the worker's progress in the agent list, colored by CLI; `csa setup --host codex` installs the same viewers as native Codex agents. See [Claude Code](docs/claude-code.md#running-jobs-one-background-command-per-job). Claude Code's hooks also wake an idle session when an MCP-started subagent finishes or asks a question, and list any uncollected results after you resume.
 - Two-way messages. A subagent can send progress notes or ask a question and wait for the answer; you can send it follow-ups while it works, and each message is delivered once.
-- Jobs you can always continue. A job that stopped (usage limit, cancel, timeout, or the PC switched off) keeps its worker conversation and continues where it stopped, with its override, waiting for a free slot when a cap is full. When its relay is gone, a new relay continues it with `resume=JOB`; `csa jobs --resumable` lists those jobs.
+- Jobs you can always continue. A job that stopped (usage limit, cancel, timeout, or the PC switched off) keeps its worker conversation and continues where it stopped, with its override, waiting for a free slot when a cap is full. `csa message JOB --watch "<follow-up>"` continues it; `csa peek JOB` first shows whether it, or the newest job of its chain, still runs, and csa refuses to resume a job that does. `csa jobs --resumable` lists those jobs.
 - One setup for every account. Your MCP servers, skills, plugins, agents, `CLAUDE.md`, project memory and settings are shared from your normal config folder through links and launch flags, not copied. Only the login differs per account.
 - Automatic account switching. Claude Code and Codex report each account's 5-hour and weekly usage, and new work goes to the account with the most room. If a Claude, Codex or Gemini account hits its limit mid-task, the job continues on the next account (a Claude conversation moves with its transcript). Failover is on by default and can be turned off per CLI.
 - Limits handled for you. Plan presets and extra caps are opt-in. By default, `max_jobs_per_account = 1` runs one worker per account and queues extra jobs. `usage_ceiling = 0.95` blocks new starts on accounts with known usage at or above 95%. Set a plan or extra caps to refuse starts that would go over them, with one line that says what to do instead.
-- Only the user can authorize more parallel jobs with `override=<their words>` (relay or MCP) or `--override "..."` (`csa run` / `csa start`). Never set override on your own judgment; use it only when the user asked for more jobs in this conversation, or confirmed after you warned them and told them how much of the 5-hour window is left. It bypasses csa's caps and queueing; real usage-limit cooldowns, model and effort restrictions, login, depth and access still apply. See [configuration](docs/configuration.md#a-user-authorized-override).
+- Only the user can authorize more parallel jobs with `--override "<their words>"` (`csa run` / `csa start`) or the MCP `override` field. Never set override on your own judgment; use it only when the user asked for more jobs in this conversation, or confirmed after you warned them and told them how much of the 5-hour window is left. It bypasses csa's caps and queueing; real usage-limit cooldowns, model and effort restrictions, login, depth and access still apply. See [configuration](docs/configuration.md#a-user-authorized-override).
 - Optional delegation rules. Preview a template with model tiers with `csa rules`, then choose whether to install it. See [Delegation rules](docs/delegation.md).
 - Mixing CLIs. A Claude Code session can hand a task to Codex, Gemini (through Antigravity) or OpenCode. The subagent gets the parent's MCP servers and instruction-file paths. OpenCode v2 needs no csa setup: it becomes available when `opencode` is on PATH, unless `[opencode] enabled = false` turns it off. It keeps your OpenCode default model, or uses `opencode/deepseek-v4.1-flash-free` when none is set. Free models are for personal projects only; see [OpenCode](docs/opencode.md).
 - Safety checks. `read` jobs get read-only tools. Claude and Codex `edit` jobs use their own review modes. Gemini workers run behind csa's fixed rules plus a chain of separate reviewer models (Claude Haiku at medium effort, then GPT-6 Luna at medium effort on `codex-2`, then GPT-6 Luna at medium effort on the primary Codex account by default), with Antigravity's sandbox for `edit` jobs. On supported Windows, OpenCode `edit` workers' shell commands run in csa's [MXC sandbox](#sandbox); the review gate applies fixed rules, then the reviewer chain. Ordinary builds and tests inside the sandbox can pass the fixed rules; other commands need review. Skipping permissions is an explicit choice per job.
@@ -55,7 +55,7 @@ flowchart LR
    | Host | Command |
    |---|---|
    | Claude Code | `/plugin install cli-subagents --marketplace lunati228/CLI-Subagents` in a session, or `claude plugin install cli-subagents --marketplace lunati228/CLI-Subagents` in a terminal |
-   | Codex | `csa setup --host codex` installs the plugin and native relay agents |
+   | Codex | `csa setup --host codex` installs the plugin and native viewer agents |
    | Antigravity | `agy plugin install https://github.com/lunati228/CLI-Subagents` |
    | Any MCP client | Server command `csa` with argument `mcp` |
 
@@ -190,8 +190,8 @@ src/cli_subagents/      Core: jobs, account pool, shared setup, messages, MCP se
   agy_review/           The review gate reused by Antigravity and OpenCode workers
   sandbox/              The MXC sandbox for workers on Windows: install, policy, launcher
 .claude-plugin/         Claude Code and Codex plugin manifest and marketplace
-agents/                 Relay agents that show jobs in Claude Code's agent list
-src/cli_subagents/templates/codex-agents/   Native Codex relay definitions installed by setup/update
+agents/                 Viewer agents that show running jobs in Claude Code's agent list
+src/cli_subagents/templates/codex-agents/   Native Codex viewer definitions installed by setup/update
 plugin.json, mcp_config.json   Antigravity plugin
 skills/cli-subagents/   The skill that teaches the host agent how to use subagents
 commands/               /cli-subagents:delegate

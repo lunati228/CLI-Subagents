@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.59
+
+- Antigravity workers can start helpers of their own, under the same rules as Codex and Claude workers. With `max_depth = 2`, a worker one level below your session gets a `subagents` MCP server in its own temporary home with the job tools (start, wait, peek, message, result and the rest) and a short note on how to use them. Its helpers run one level down with no tools of their own, get at most the worker's access and folders, and count toward every cap, pool and spend cap. Two jobs on one account each get their own entry.
+- The review gate lets a job's own `subagents` calls through without a reviewer, as it does for `csa-parent`; other MCP servers are reviewed as before.
+- Nothing the Antigravity worker sees names the product: `csa mcp --neutral` rewrites the tool descriptions, errors and hints (`csa peek <job>` becomes `subagent_peek`), and `--host antigravity` caps its waits at 240 seconds as for Codex.
+- The server gets your real `HOME` back and drops the SSH variables of an extra account's file login, which agy passes on to its MCP servers. Without that, an Antigravity helper started from a worker on an extra account asked for a login (found by the load test).
+- Proof: `docs/research/2026-12-01-agy-helpers/README.md` (unit tests, a load test with six Antigravity parents, and a live Neon job whose free DeepSeek helper counted the files in a folder).
+
 ## 0.2.58
 
 - One way to run jobs, the same for every model and tier: the manager runs each job itself, with no relay in between. `csa run --watch` (with `--prompt-file`) starts a job and waits for it as one background command: no model calls, one neutral line every 5 minutes, and an exit with a short summary and the next command when the job finishes, fails, is cancelled or asks a question. `csa watch <job>` does the same for a running job, and `csa message <job> --watch` (with `--text-file`) answers, follows up or continues a stopped job and waits again.

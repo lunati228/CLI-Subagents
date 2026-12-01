@@ -7,6 +7,7 @@ tools/list and tools/call. No third-party dependencies.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import traceback
@@ -30,13 +31,23 @@ WORKER_INSTRUCTIONS = (
     "Tools to talk to the main session that started you: send progress notes, ask a blocking question "
     "when you can't decide something yourself, and read follow-up instructions it sent."
 )
+# For a worker that may start helpers and must not see the product name (see tools.neutralize).
+NEUTRAL_INSTRUCTIONS = (
+    "Start helper subagents for parts of your task: subagent_start with a complete task, then subagent_wait, "
+    "which returns when a helper finishes or sends a message or question. subagent_peek looks at a helper "
+    "without disturbing it, subagent_message answers or follows up, subagent_result gives the final answer."
+)
+NEUTRAL_SERVER_NAME = "subagents"
 
 
 class Server:
-    def __init__(self, write: Callable[[dict[str, Any]], None], worker_job: str | None = None) -> None:
+    def __init__(self, write: Callable[[dict[str, Any]], None], worker_job: str | None = None, *,
+                 host: str | None = None, neutral: bool = False) -> None:
         self._write = write
         self._worker_job = worker_job
         self._client: str | None = None
+        self._host = host  # the CLI that started this server, when its client name may not say
+        self._neutral = neutral and not worker_job
 
     def handle(self, message: dict[str, Any]) -> None:
         method = message.get("method")
@@ -52,10 +63,14 @@ class Server:
             result = self._dispatch(method, params)
             self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
         except _RpcError as exc:
-            self._write({"jsonrpc": "2.0", "id": request_id, "error": {"code": exc.code, "message": str(exc)}})
+            self._write({"jsonrpc": "2.0", "id": request_id, "error": {"code": exc.code, "message": self._text(str(exc))}})
         except Exception as exc:  # pragma: no cover - defensive
             traceback.print_exc(file=sys.stderr)
-            self._write({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": f"{type(exc).__name__}: {exc}"}})
+            self._write({"jsonrpc": "2.0", "id": request_id,
+                         "error": {"code": -32603, "message": self._text(f"{type(exc).__name__}: {exc}")}})
+
+    def _text(self, text: str) -> str:
+        return tools.neutral_text(text) if self._neutral else text
 
     def _dispatch(self, method: str, params: dict[str, Any]) -> Any:
         if method == "initialize":
@@ -66,13 +81,13 @@ class Server:
             return {
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "cli-subagents", "version": __version__},
-                "instructions": WORKER_INSTRUCTIONS if self._worker_job else INSTRUCTIONS,
+                "serverInfo": {"name": NEUTRAL_SERVER_NAME if self._neutral else "cli-subagents", "version": __version__},
+                "instructions": WORKER_INSTRUCTIONS if self._worker_job else NEUTRAL_INSTRUCTIONS if self._neutral else INSTRUCTIONS,
             }
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": tools.definitions(self._worker_job)}
+            return {"tools": tools.definitions(self._worker_job, neutral=self._neutral)}
         if method == "tools/call":
             name = params.get("name")
             arguments = params.get("arguments") or {}
@@ -85,14 +100,17 @@ class Server:
                     self._write({
                         "jsonrpc": "2.0",
                         "method": "notifications/progress",
-                        "params": {"progressToken": token, "progress": count, "message": message},
+                        "params": {"progressToken": token, "progress": count, "message": self._text(message)},
                     })
             try:
-                value = tools.call(str(name), arguments, progress=progress, worker_job=self._worker_job, client=self._client)
+                value = tools.call(str(name), arguments, progress=progress, worker_job=self._worker_job,
+                                   client=self._host or self._client)
                 is_error = False
             except tools.ToolError as exc:
                 value = {"error": str(exc)}
                 is_error = True
+            if self._neutral:
+                value = tools.neutralize(value)
             return {
                 "content": [{"type": "text", "text": json.dumps(value, indent=2, ensure_ascii=False, default=str)}],
                 "isError": is_error,
@@ -106,7 +124,8 @@ class _RpcError(Exception):
         self.code = code
 
 
-def serve(stdin=None, stdout=None, worker_job: str | None = None) -> None:
+def serve(stdin=None, stdout=None, worker_job: str | None = None, *, host: str | None = None,
+          neutral: bool = False) -> None:
     stdin = stdin or sys.stdin.buffer
     stdout = stdout or sys.stdout.buffer
     lock = threading.Lock()
@@ -117,7 +136,7 @@ def serve(stdin=None, stdout=None, worker_job: str | None = None) -> None:
             stdout.write(data)
             stdout.flush()
 
-    server = Server(write, worker_job)
+    server = Server(write, worker_job, host=host, neutral=neutral)
     threads: list[threading.Thread] = []
     for raw in stdin:
         line = raw.strip()
@@ -139,8 +158,13 @@ def serve(stdin=None, stdout=None, worker_job: str | None = None) -> None:
         thread.join(timeout=5)
 
 
-def main(worker_job: str | None = None) -> int:
+def main(worker_job: str | None = None, *, host: str | None = None, neutral: bool = False) -> int:
+    # Variables the worker's CLI passed on that the real environment doesn't have (see
+    # runtimes.antigravity._restored_env): the jobs this server starts must not inherit them.
+    for key in os.environ.pop("CLI_SUBAGENTS_UNSET_ENV", "").split(","):
+        if key.strip():
+            os.environ.pop(key.strip(), None)
     if worker_job is None:
         tools.startup()
-    serve(worker_job=worker_job)
+    serve(worker_job=worker_job, host=host, neutral=neutral)
     return 0

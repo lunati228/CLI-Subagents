@@ -1041,6 +1041,20 @@ class CodexCodeModeTests(unittest.TestCase):
         self.assertIn(reviewer.CODE_MODE_HOST_REQUIRED, caught.exception.output)
 
 
+class ClaudeReviewerErrorTests(unittest.TestCase):
+    """The Haiku reviewer exited 1 in every gated job since 2026-11-29 15:01; the log kept only the first
+    200 characters of its JSON, which cut off the reason."""
+
+    def test_a_failed_claude_run_reports_its_result_message(self) -> None:
+        output = json.dumps({"type": "result", "subtype": "success", "is_error": True, "duration_api_ms": 0,
+                             "result": "You've hit your limit", "stop_reason": "stop_sequence",
+                             "session_id": "x" * 36, "total_cost_usd": 0, "usage": {"input_tokens": 0}})
+        error = ReviewError("the reviewer exited with code 1: " + output[:200], output=output)
+        with mock.patch.object(reviewer, "_run", side_effect=error), \
+                self.assertRaisesRegex(ReviewError, "the Claude reviewer failed: You've hit your limit"):
+            reviewer.ask_claude({"kind": "claude", "command": ["claude"]}, "prompt")
+
+
 class ReviewerKillTests(TempCase):
     """A timed-out reviewer takes its own child processes with it, and Windows cleanup never uses PATH."""
 

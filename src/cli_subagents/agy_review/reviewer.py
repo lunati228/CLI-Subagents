@@ -290,7 +290,15 @@ def ask_claude(config: dict[str, Any], prompt: str) -> str:
     if config.get("effort"):
         argv += ["--effort", str(config["effort"])]
     timeout = float(config.get("timeout") or DEFAULT_TIMEOUT)
-    output = _run(argv, env=reviewer_env(config), cwd=str(config.get("work_dir") or os.getcwd()), stdin=prompt, timeout=timeout)
+    try:
+        output = _run(argv, env=reviewer_env(config), cwd=str(config.get("work_dir") or os.getcwd()), stdin=prompt,
+                      timeout=timeout)
+    except ReviewError as exc:
+        # claude exits 1 with a JSON result that names the cause (a usage limit, a missing login).
+        data = _json_object(exc.output)
+        if data.get("is_error") and data.get("result"):
+            raise ReviewError(f"the Claude reviewer failed: {str(data['result'])[:200]}") from exc
+        raise
     start = output.find("{")
     try:
         data = json.loads(output[start:]) if start >= 0 else None
@@ -301,6 +309,15 @@ def ask_claude(config: dict[str, Any], prompt: str) -> str:
     if data.get("is_error"):
         raise ReviewError(f"the Claude reviewer failed: {str(data.get('result') or data.get('subtype'))[:200]}")
     return str(data.get("result") or "")
+
+
+def _json_object(text: str) -> dict[str, Any]:
+    start = (text or "").find("{")
+    try:
+        data = json.loads(text[start:]) if start >= 0 else None
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 # Codex features that give the model tools. All are turned off for the reviewer; the

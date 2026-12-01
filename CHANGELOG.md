@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.60
+
+- Sessions you open yourself in Codex (app or CLI) or Antigravity (app or `agy`) start with your Claude Code context. `csa setup` adds a short managed block to `CODEX_HOME/AGENTS.md` and `~/.gemini/GEMINI.md` that points at your global `CLAUDE.md` and rules, the `CLAUDE.md` files of the working folder and its parents, your Claude skills and the folder's project notes (with Claude Code's folder-name rule), and maps Claude Code tool names to the app's own. Nothing is copied, and text outside the markers is never changed. `csa context` shows, installs, checks or removes it; `csa setup --no-context` skips it. Job starts and `csa update` rewrite a block of an older version and never add one.
+- Antigravity reads your Claude skills folder directly: setup adds one entry to its discovery manifest `~/.gemini/config/skills.json`, leaving out names its own skill folders already have. Codex has no setting for another skills folder, so the block's pointer covers it there.
+- The note for a worker in another CLI drops the global files and skill folders when the worker's own global file already has a current block, and keeps the job folder's part. It now also names the instruction files of parent folders (a workspace-level `CLAUDE.md`, for example), which it used to miss, and the folder's Claude Code project notes. OpenCode workers accept those parent files too, each only inside its own folder.
+- Proof: `docs/research/2026-12-01-shared-context/README.md` (sources for what each app reads, tests, and a check of the prompt Codex 0.172.0 builds from a block).
+
 ## 0.2.59
 
 - Antigravity workers can start helpers of their own, under the same rules as Codex and Claude workers. With `max_depth = 2`, a worker one level below your session gets a `subagents` MCP server in its own temporary home with the job tools (start, wait, peek, message, result and the rest) and a short note on how to use them. Its helpers run one level down with no tools of their own, get at most the worker's access and folders, and count toward every cap, pool and spend cap. Two jobs on one account each get their own entry.

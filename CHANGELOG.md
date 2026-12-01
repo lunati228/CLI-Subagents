@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.56
+
+- Nested helpers can start in other checkouts of the parent job's repository again: its registered linked worktrees, and its main checkout when the parent runs in a linked worktree. 0.2.54's CORE-2 fix had refused them, which stopped loops that give each Builder its own `git worktree add` folder. csa finds these checkouts by reading git's metadata files (never by running `git`), checks each entry points both ways, and ignores links, missing folders and stale entries. Everything else outside the parent's folders stays refused. Proof: `docs/research/2026-12-01-nested-worktree-roots/README.md`.
+
 ## 0.2.55
 
 - Antigravity jobs can share an account up to its configured limits. Each managed worker gets its own MCP config and parent channel.

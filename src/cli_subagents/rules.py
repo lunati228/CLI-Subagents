@@ -102,16 +102,17 @@ def render(args: argparse.Namespace) -> str:
     return f"{START}\n{body}\n{END}"
 
 
-def _span(data: bytes) -> tuple[int, int] | None:
-    start, end = START.encode(), END.encode()
+def _span(data: bytes, markers: tuple[str, str] = (START, END), label: str = "Rules") -> tuple[int, int] | None:
+    start, end = markers[0].encode(), markers[1].encode()
     if start not in data and end not in data:
         return None
     if data.count(start) != 1 or data.count(end) != 1 or data.index(end) < data.index(start):
-        raise ValueError("Rules markers are incomplete or repeated. Fix them before changing the block.")
+        raise ValueError(f"{label} markers are incomplete or repeated. Fix them before changing the block.")
     return data.index(start), data.index(end) + len(end)
 
 
-def update_file(path: Path, block: str | None, dry_run: bool = False) -> str:
+def update_file(path: Path, block: str | None, dry_run: bool = False, *, markers: tuple[str, str] = (START, END),
+                label: str = "delegation rules", backup_suffix: str = ".csa-rules-backup") -> str:
     """Change only marker bytes. Preserve all existing bytes outside them."""
     # A symlinked instruction file (a dotfiles repository, say) is written through, not replaced by a copy.
     target = path.resolve() if path.is_symlink() else path
@@ -119,10 +120,10 @@ def update_file(path: Path, block: str | None, dry_run: bool = False) -> str:
     original = target.read_bytes() if existed else b""
     if original.startswith((b"\xff\xfe", b"\xfe\xff")):
         raise ValueError("The instruction file is UTF-16. Save it as UTF-8 first.")
-    span = _span(original)
+    span = _span(original, markers, "Rules" if markers == (START, END) else label[0].upper() + label[1:])
     if block is None:
         if span is None:
-            return f"No delegation rules in {path}; nothing changed."
+            return f"No {label} in {path}; nothing changed."
         updated = original[:span[0]] + original[span[1]:]
         action = "Removed"
     else:
@@ -138,11 +139,11 @@ def update_file(path: Path, block: str | None, dry_run: bool = False) -> str:
             updated = original[:span[0]] + rendered + original[span[1]:]
             action = "Replaced"
     if updated == original:
-        return f"Delegation rules in {path} are unchanged."
+        return f"{label[0].upper() + label[1:]} in {path} are unchanged."
     if dry_run:
         verb = {"Installed": "install", "Replaced": "replace", "Removed": "remove"}[action]
-        return f"Would {verb} delegation rules in {path}; no files written."
-    backup = target.with_name(f"{target.name}.csa-rules-backup")
+        return f"Would {verb} {label} in {path}; no files written."
+    backup = target.with_name(f"{target.name}{backup_suffix}")
     backup_created = False
     if existed:
         try:
@@ -153,7 +154,7 @@ def update_file(path: Path, block: str | None, dry_run: bool = False) -> str:
             pass
     write_private(target, updated)
     note = f" Backup: {backup}." if backup_created else ""
-    return f"{action} delegation rules in {path}.{note}"
+    return f"{action} {label} in {path}.{note}"
 
 
 def command(args: argparse.Namespace) -> int:

@@ -1,0 +1,386 @@
+"""Shared context: point Codex and Antigravity at the user's Claude Code setup.
+
+A session opened by hand in Codex (app or CLI) or Antigravity (app or agy) reads its own global
+instruction file: `CODEX_HOME/AGENTS.md` and `~/.gemini/GEMINI.md`. csa keeps a short managed block
+there, between markers, that names the user's Claude Code instructions, skills and project notes.
+Nothing is copied: the block points at the originals, and text outside the markers is never touched.
+Antigravity can also read another skills folder through a discovery manifest
+(`~/.gemini/config/skills.json`), so csa adds one entry there for the Claude skills folder.
+Codex has no such setting, so the block's pointer covers its skills.
+
+`csa setup` installs or refreshes both; each job start refreshes a block or entry that is
+already there when it is stale, and never adds one; `csa context` shows, installs or removes them.
+"""
+
+from __future__ import annotations
+
+import argparse
+from importlib.resources import files
+import json
+import os
+from pathlib import Path
+import re
+from typing import Any
+
+from cli_subagents import rules
+from cli_subagents.config import Config, load_config
+from cli_subagents.fsutil import write_private
+
+# Raise when the block's wording or layout changes, so csa rewrites stale blocks.
+CONTEXT_VERSION = 1
+START = "<!-- cli-subagents:context:start -->"
+END = "<!-- cli-subagents:context:end -->"
+VERSION_LINE = ("<!-- cli-subagents:context:version {version}; Claude Code folder: {claude}; "
+                "managed by `csa context`, edits inside are replaced -->")
+VERSION_RE = re.compile(r"<!-- cli-subagents:context:version (\d+); Claude Code folder: (.+?); managed by")
+TARGETS = ("codex", "antigravity")
+LABEL = "shared context"
+BACKUP = ".csa-context-backup"
+SLUG_MAX = 200  # Claude Code shortens longer project folder names and adds a hash
+
+
+# Paths ------------------------------------------------------------------------
+
+def claude_dir(config: Config) -> Path:
+    return Path(config.runtime("claude").primary).expanduser()
+
+
+def gemini_dir(config: Config) -> Path:
+    primary = Path(config.runtime("antigravity").primary).expanduser()
+    return primary.parent if primary.name == "antigravity-cli" else primary
+
+
+def target_file(config: Config, target: str) -> Path:
+    if target == "codex":
+        return Path(config.runtime("codex").primary).expanduser() / "AGENTS.md"
+    if target == "antigravity":
+        return gemini_dir(config) / "GEMINI.md"
+    raise ValueError(f"unknown target: {target}")
+
+
+def manifest_file(config: Config) -> Path:
+    return gemini_dir(config) / "config" / "skills.json"
+
+
+def memory_slug(path: str | Path) -> str:
+    """Claude Code's folder name under `projects/` for an absolute path."""
+
+    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
+
+
+def memory_dir(cwd: str | Path, claude: Path) -> Path | None:
+    """Claude Code's project notes folder for a working folder, when it exists.
+
+    Claude Code keys the folder on the git repository's main checkout (worktrees share it), or
+    on the folder itself outside git.
+    """
+
+    from cli_subagents.worktrees import main_checkout
+
+    try:
+        folder = Path(cwd).resolve()
+    except (OSError, RuntimeError):
+        return None
+    root = main_checkout(folder) or folder
+    projects = claude / "projects"
+    slug = memory_slug(root)
+    candidates = [projects / slug]
+    if len(slug) > SLUG_MAX:
+        try:
+            candidates = sorted(item for item in projects.iterdir() if item.name.startswith(slug[:SLUG_MAX] + "-"))
+        except OSError:
+            candidates = []
+        if len(candidates) != 1:
+            return None
+    memory = candidates[0] / "memory"
+    try:
+        return memory if memory.is_dir() else None
+    except OSError:
+        return None
+
+
+# The block ---------------------------------------------------------------------
+
+def render_block(claude: Path) -> str:
+    if os.name == "nt":
+        example = r"C:\Projects\app"
+    else:
+        example = "/home/me/projects/app"
+    template = files("cli_subagents").joinpath("templates", "shared_context.md").read_text(encoding="utf-8")
+    body = template.format(
+        claude_md=claude / "CLAUDE.md",
+        rules_dir=claude / "rules",
+        skills_dir=claude / "skills",
+        projects_dir=claude / "projects",
+        sep=os.sep,
+        example_path=example,
+        example_slug=memory_slug(example),
+    ).strip()
+    return f"{START}\n{VERSION_LINE.format(version=CONTEXT_VERSION, claude=claude)}\n{body}\n{END}"
+
+
+def _normalize(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def read_block(path: Path) -> str | None:
+    """The managed block in a file (markers included), or None when there is none or it can't be read."""
+
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    start, end = START.encode(), END.encode()
+    if data.count(start) != 1 or data.count(end) != 1 or data.index(end) < data.index(start):
+        return None
+    block = data[data.index(start):data.index(end) + len(end)]
+    return _normalize(block.decode("utf-8", errors="replace"))
+
+
+def block_state(path: Path, expected: str) -> str:
+    """One of: current, stale (a block that differs), none (no block) or missing (no file)."""
+
+    if not path.exists():
+        return "missing"
+    block = read_block(path)
+    if block is None:
+        return "none"
+    return "current" if block == _normalize(expected) else "stale"
+
+
+def block_covers(path: Path, paths: list[str]) -> bool:
+    """True when the file holds a block of the current version that names every one of `paths`.
+
+    A worker whose own global file says this needs no per-job note for those paths.
+    """
+
+    block = read_block(path)
+    if block is None:
+        return False
+    found = VERSION_RE.search(block)
+    if not found or int(found.group(1)) != CONTEXT_VERSION:
+        return False
+    text = os.path.normcase(block)
+    return all(f"`{os.path.normcase(str(item))}`" in text or f"`{os.path.normcase(str(item))}{os.sep}" in text
+               for item in paths)
+
+
+def has_own_text(path: Path) -> bool:
+    """True when the file has text of the user's own outside the block."""
+
+    try:
+        text = _normalize(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return False
+    block = read_block(path)
+    if block is not None:
+        text = text.replace(block, "")
+    return bool(text.strip())
+
+
+# Antigravity's skills manifest ---------------------------------------------------
+
+def _skill_names(folder: Path) -> set[str]:
+    try:
+        return {entry.name for entry in folder.iterdir() if entry.is_dir()}
+    except OSError:
+        return set()
+
+
+def manifest_entry(config: Config) -> dict[str, Any]:
+    """The skills.json entry for the Claude skills folder.
+
+    It leaves out folders that aren't skills and names that Antigravity's own skill folders
+    already have, so the user's portable skills there keep winning.
+    """
+
+    skills = claude_dir(config) / "skills"
+    gemini = gemini_dir(config)
+    own = _skill_names(gemini / "config" / "skills") | _skill_names(gemini / "antigravity-cli" / "skills") \
+        | _skill_names(gemini / "skills")
+    exclude = set()
+    for name in _skill_names(skills):
+        if name in own or not (skills / name / "SKILL.md").is_file():
+            exclude.add(name)
+    entry: dict[str, Any] = {"path": str(skills)}
+    if exclude:
+        entry["exclude"] = sorted(exclude)
+    return entry
+
+
+def _same(left: Any, right: str) -> bool:
+    return isinstance(left, str) and os.path.normcase(os.path.normpath(left)) == os.path.normcase(os.path.normpath(right))
+
+
+def _read_manifest(path: Path) -> dict[str, Any] | None:
+    """The manifest as a dict ({} when missing); None when it exists but isn't a JSON object csa can edit."""
+
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_bytes().removeprefix(b"\xef\xbb\xbf").decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("entries", []), list):
+        return None
+    return data
+
+
+def update_manifest(config: Config, install: bool, dry_run: bool = False, only_existing: bool = False) -> str:
+    """Add, refresh or remove the Claude skills entry in Antigravity's skills.json; other entries stay."""
+
+    path = manifest_file(config)
+    data = _read_manifest(path)
+    if data is None:
+        return f"Left {path} alone: it isn't a JSON object csa can edit."
+    entry = manifest_entry(config)
+    entries = list(data.get("entries") or [])
+    index = next((i for i, item in enumerate(entries) if isinstance(item, dict) and _same(item.get("path"), entry["path"])), None)
+    if only_existing and index is None:
+        return f"No Claude skills entry in {path}; nothing changed."
+    if install:
+        if not (claude_dir(config) / "skills").is_dir():
+            return f"No Claude skills folder at {entry['path']}; left {path} alone."
+        if index is None:
+            entries.append(entry)
+            action = "Added the Claude skills folder to"
+        elif entries[index] == entry:
+            return f"Antigravity already reads the Claude skills folder through {path}."
+        else:
+            entries[index] = entry
+            action = "Refreshed the Claude skills entry in"
+    else:
+        if index is None:
+            return f"No Claude skills entry in {path}; nothing changed."
+        del entries[index]
+        action = "Removed the Claude skills entry from"
+    if dry_run:
+        future = {"Added": "add", "Refreshed": "refresh", "Removed": "remove"}[action.split()[0]]
+        return f"Would {future} {action.split(' ', 1)[1]} {path}; no files written."
+    updated = dict(data)
+    updated["entries"] = entries
+    if not install and updated == {"entries": []}:
+        path.unlink()
+        return f"{action} {path} and removed the file, which held nothing else."
+    if path.exists():
+        backup = path.with_name(path.name + BACKUP)
+        try:
+            with backup.open("xb") as handle:
+                handle.write(path.read_bytes())
+        except FileExistsError:
+            pass
+    write_private(path, (json.dumps(updated, indent=2) + "\n").encode("utf-8"))
+    return f"{action} {path}."
+
+
+# Install, refresh, remove -----------------------------------------------------------
+
+def install(config: Config, targets: tuple[str, ...] = TARGETS, dry_run: bool = False) -> list[str]:
+    block = render_block(claude_dir(config))
+    lines = []
+    for target in targets:
+        path = target_file(config, target)
+        lines.append(rules.update_file(path, block, dry_run, markers=(START, END), label=LABEL, backup_suffix=BACKUP))
+        if has_own_text(path):
+            lines.append(f"{path} also has text of your own outside the block; csa leaves it as it is.")
+        if target == "antigravity":
+            lines.append(update_manifest(config, True, dry_run))
+    return lines
+
+
+def remove(config: Config, targets: tuple[str, ...] = TARGETS, dry_run: bool = False) -> list[str]:
+    lines = []
+    for target in targets:
+        path = target_file(config, target)
+        lines.append(rules.update_file(path, None, dry_run, markers=(START, END), label=LABEL, backup_suffix=BACKUP))
+        if target == "antigravity":
+            lines.append(update_manifest(config, False, dry_run))
+    return lines
+
+
+def block_version(path: Path) -> tuple[int, Path] | None:
+    """The version and Claude Code folder an installed block names, or None."""
+
+    block = read_block(path)
+    found = VERSION_RE.search(block) if block else None
+    return (int(found.group(1)), Path(found.group(2))) if found else None
+
+
+def refresh(config: Config) -> list[str]:
+    """Rewrite blocks of another version and stale manifest entries. Adds nothing new.
+
+    A refresh keeps the Claude Code folder the block already names, so a job started with other
+    settings (a test, another CLAUDE_CONFIG_DIR) never repoints it; `csa context --install` does that.
+    """
+
+    changed = []
+    for target in TARGETS:
+        path = target_file(config, target)
+        installed = block_version(path)
+        if installed is not None and installed[0] != CONTEXT_VERSION:
+            changed.append(rules.update_file(path, render_block(installed[1]), markers=(START, END), label=LABEL,
+                                             backup_suffix=BACKUP))
+    manifest = _read_manifest(manifest_file(config))
+    if manifest:
+        entry = manifest_entry(config)
+        current = [item for item in manifest.get("entries") or [] if isinstance(item, dict) and _same(item.get("path"), entry["path"])]
+        if current and current[0] != entry:
+            changed.append(update_manifest(config, True, only_existing=True))
+    return changed
+
+
+def refresh_quietly(config: Config) -> None:
+    """Job-start refresh. Skipped inside a worker, whose environment points at an account folder."""
+
+    if os.environ.get("CLI_SUBAGENTS_JOB_ID") or os.environ.get("CLI_SUBAGENTS_DEPTH"):
+        return
+    try:
+        refresh(config)
+    except Exception:  # never stop a job start over the shared context
+        pass
+
+
+def status(config: Config) -> list[str]:
+    block = render_block(claude_dir(config))
+    words = {"current": "current", "stale": "differs from the current block (`csa context --install` rewrites it)",
+             "none": "no block", "missing": "no file"}
+    lines = [f"{target}: {target_file(config, target)}: {words[block_state(target_file(config, target), block)]}"
+             for target in TARGETS]
+    manifest = _read_manifest(manifest_file(config))
+    entry = manifest_entry(config)
+    found = manifest is not None and any(
+        isinstance(item, dict) and _same(item.get("path"), entry["path"]) for item in manifest.get("entries") or [])
+    lines.append(f"antigravity skills: {manifest_file(config)}: "
+                 + ("reads the Claude skills folder" if found else "no Claude skills entry"))
+    return lines
+
+
+# Command ---------------------------------------------------------------------------
+
+def add_parser(subparsers) -> None:
+    parser = subparsers.add_parser(
+        "context", help="Show, install or remove the shared-context block in Codex's and Antigravity's instruction files.")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--show", action="store_true", help="Print the block (the default).")
+    actions.add_argument("--status", action="store_true", help="Say where the block is installed and whether it is current.")
+    actions.add_argument("--install", action="store_true", help="Install or refresh the block (and Antigravity's skills entry).")
+    actions.add_argument("--remove", action="store_true", help="Remove only the block and csa's skills entry.")
+    parser.add_argument("--target", choices=("all", *TARGETS), default="all", help="Which app (default: all).")
+    parser.add_argument("--dry-run", action="store_true", help="Print what would change; write nothing.")
+
+
+def command(args: argparse.Namespace) -> int:
+    config = load_config()
+    targets = TARGETS if args.target == "all" else (args.target,)
+    if args.status:
+        print("\n".join(status(config)))
+        return 0
+    if not args.install and not args.remove:
+        print(render_block(claude_dir(config)))
+        return 0
+    try:
+        lines = install(config, targets, args.dry_run) if args.install else remove(config, targets, args.dry_run)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Cannot change the shared context: {exc}") from exc
+    print("\n".join(lines))
+    return 0

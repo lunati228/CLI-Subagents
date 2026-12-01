@@ -1182,7 +1182,8 @@ class AntigravityRuntime:
         job = jobs_dir() / spec.job_id
         root = gemini_root(config)
         parent = spec.parent or {}
-        read_paths = [str(item) for item in [*(parent.get("instructions") or []), *(parent.get("skills") or [])]]
+        read_paths = [str(item) for item in [*(parent.get("instructions") or []), *(parent.get("skills") or []),
+                                               *([parent["memory"]] if parent.get("memory") else [])]]
         for base in (home / ".gemini", root):
             read_paths += [str(base / relative) for relative in SETUP_READ_PATHS]
         data = {
@@ -1240,7 +1241,7 @@ class AntigravityRuntime:
         if sandbox:
             extra += SANDBOX_NOTE
         note = WORKER_NOTE.rstrip("]\n") + extra + "]\n\n" if extra else WORKER_NOTE
-        text = note + ("" if spec.resume_session else parent_note(spec.parent, "antigravity")) + prompt
+        text = note + ("" if spec.resume_session else parent_note(spec.parent, "antigravity", (home / ".gemini" if home else gemini_root(config)) / "GEMINI.md")) + prompt
         if len(text) > MAX_PROMPT_CHARS:
             raise RuntimeError(
                 f"prompt is {len(text)} characters; Antigravity takes at most {MAX_PROMPT_CHARS}. "

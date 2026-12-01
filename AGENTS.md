@@ -16,7 +16,7 @@ csa doctor --runtime <runtime>   # repeat for each runtime set up
 
 Plain `csa doctor` checks Claude only. Run `csa doctor --runtime <runtime>` for each runtime set up (`claude`, `codex`, `antigravity`).
 
-`csa setup` installs the plugin into every installed host (`--host claude|codex|antigravity` limits it), registers and syncs account folders that are already logged in, and prints a "Still needed from you" list. It is safe to run again. Use a `codex:` or `claude:` prefix on `--account` when the folder's runtime is ambiguous.
+`csa setup` installs the plugin into every installed host (`--host claude|codex|antigravity` limits it), registers and syncs account folders that are already logged in, and prints a "Still needed from you" list. It is safe to run again. When a Claude Code folder exists, it also adds a managed block to `CODEX_HOME/AGENTS.md` and `~/.gemini/GEMINI.md` that points those apps at the user's Claude Code instructions, skills and notes, and an entry for the Claude skills folder to `~/.gemini/config/skills.json`; text outside the block is never changed. `--no-context` skips it, and `csa context --remove` takes it out again. Use a `codex:` or `claude:` prefix on `--account` when the folder's runtime is ambiguous.
 
 On Windows 11 24H2/25H2 and later, `csa setup` also installs the [sandbox](docs/sandbox.md) for OpenCode shell commands: it downloads Microsoft's MXC release once (about 540 MB), verifies it and keeps about 37 MB. Tell the user before running it; `--no-sandbox` skips it, and `[sandbox] enabled = false` turns the sandbox off.
 
@@ -61,6 +61,7 @@ The tests use fake CLIs (`tests/fake_claude.py`, `fake_codex.py`, `fake_agy.py`,
 | `src/cli_subagents/jobs.py`, `runner.py` | Job records and the background runner |
 | `src/cli_subagents/accounts.py`, `config.py` | Account pool, cooldowns, `~/.cli-subagents/config.toml` |
 | `src/cli_subagents/sync.py`, `fsutil.py` | Linking the shared setup into account folders |
+| `src/cli_subagents/context.py`, `hosts.py` | The shared-context block in Codex's and Antigravity's own instruction files (`csa context`); the host's context paths for a worker's note |
 | `src/cli_subagents/mcp_server.py`, `tools.py`, `messages.py`, `hooks.py` | MCP server, tools, parent messages, Claude Code hooks |
 | `src/cli_subagents/runtimes/` | Claude Code, Codex and Antigravity adapters |
 | `src/cli_subagents/agy_review/` | The review gate for Antigravity workers (PreToolUse hook, fixed rules, reviewer, policy). Self-contained: no imports from the rest of the package |

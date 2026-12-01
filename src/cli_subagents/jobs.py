@@ -166,9 +166,11 @@ def _create_job(
         closed = read_json(job_dir(resume_job) / "inbox-closed.json", {}) or {}
         if previous.get("state") in ACTIVE_STATES:
             if not closed.get("session_id"):
-                raise ValueError(
-                    f"job {resume_job} is still running; wait for it to finish, or send it a follow-up with subagent_message"
-                )
+                raise ValueError(still_running(resume_job))
+        elif worker_alive(previous):
+            # A worker can outlive its runner (a restart killed only the runner): a second
+            # conversation turn on the same session would race it.
+            raise ValueError(still_running(resume_job, f"its worker process {previous.get('child_pid')} is still alive"))
         if previous.get("runtime") != runtime:
             raise ValueError("resume_job belongs to a different runtime")
         point = resume_point(resume_job)
@@ -291,6 +293,24 @@ def _create_job(
         if resume_job:
             record_continuation(resume_job, spec.job_id)
     return status
+
+
+def still_running(job_id: str, why: str = "") -> str:
+    """The refusal for resuming a job that still runs: watch it or message it instead."""
+
+    return (f"job {job_id} is still running{f' ({why})' if why else ''}: watch it (`csa watch {job_id}`) or message "
+            f"it (`csa message {job_id} <text>`, subagent_message) instead of resuming it. "
+            f"`csa peek {job_id}` shows what it is doing.")
+
+
+def worker_alive(status: dict[str, Any]) -> bool:
+    """The worker process a status names is still the same running process (positive identity match)."""
+
+    try:
+        pid, started = status.get("child_pid"), status.get("child_started")
+        return bool(pid and started is not None and same_process(int(pid), int(started), require_match=True))
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def record_continuation(parent_job_id: str, child_job_id: str) -> None:

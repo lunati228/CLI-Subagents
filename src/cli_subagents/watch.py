@@ -93,19 +93,24 @@ class Watcher:
     def spec_folder(self):
         return jobs.job_dir(self.job_id)
 
-    def new_question(self) -> dict[str, Any] | None:
-        """An open question the manager hasn't been shown yet (it is marked shown when returned)."""
+    def new_questions(self) -> list[dict[str, Any]]:
+        """Open questions the manager hasn't been shown yet, oldest first.
+
+        They and the unseen notes are marked shown, and nothing else: an entry is marked only
+        when this watch prints it, so no question is lost to another reader.
+        """
 
         if not messages.has_new_for_host(self.job_id):
-            return None
+            return []
         open_ids = {item["id"] for item in messages.open_questions(self.job_id)}
-        pending = [item for item in messages.outbox(self.job_id) if item.get("id") in open_ids]
         delivered = messages.delivered(self.job_id)
-        fresh = [item for item in pending if item.get("id") not in delivered]
+        unseen = [item for item in messages.outbox(self.job_id) if item.get("id") not in delivered]
+        fresh = [item for item in unseen if item.get("id") in open_ids]
         if not fresh:
-            return None
-        self.notes = [item for item in messages.take_for_host(self.job_id) if item.get("kind") != "question"]
-        return fresh[0]
+            return []
+        self.notes = [item for item in unseen if item.get("kind") != "question"]
+        messages.mark_delivered(self.job_id, {str(item["id"]) for item in fresh + self.notes})
+        return fresh
 
     # Lines
 
@@ -147,7 +152,10 @@ class Watcher:
     def finished(self) -> int:
         job = self.job_id
         self.read_events(final=True)
-        notes = [item for item in messages.take_for_host(job) if item.get("kind") != "question"]
+        open_ids = {item["id"] for item in messages.open_questions(job)}
+        unseen = messages.take_for_host(job)
+        notes = [item for item in unseen if item.get("kind") != "question"]
+        unanswered = [item for item in unseen if item.get("id") in open_ids]
         result = jobs.read_result(job, self.result_chars)
         jobs.claim_delivery(job)  # the manager reads it here: no wake-up hook or pending notice for it
         outcome = self.status.get("outcome") or "error"
@@ -168,6 +176,8 @@ class Watcher:
             label = f" (first {self.result_chars} of {total} characters)" if result.get("result_truncated") else ""
             lines += [f"===== RESULT{label} =====", text, "===== END RESULT ====="]
         lines += self.notes_lines(notes)
+        for item in unanswered[-MAX_NOTES:]:
+            lines.append(f"Unanswered question [{item.get('id')}]: " + short(item.get("text"), NOTE_CHARS))
         if outcome == SUCCESS:
             if result.get("result_truncated"):
                 lines.append(f"Read it all: csa result {job} --max-chars 80000")
@@ -180,13 +190,19 @@ class Watcher:
         self.emit(*lines)
         return 0 if outcome == SUCCESS else 1
 
-    def question(self, record: dict[str, Any]) -> int:
+    def question(self, records: list[dict[str, Any]]) -> int:
+        """Print the newest question in full and earlier unanswered ones briefly (a worker that gave up
+        waiting may have asked again)."""
+
+        record = records[-1]
         job, question_id = self.job_id, str(record.get("id") or "")
         text = str(record.get("text") or "").strip()
         if len(text) > QUESTION_CHARS:
             text = text[: QUESTION_CHARS - 3] + "..."
         lines = [f"[csa] QUESTION · job {job} · id {question_id} · {self.elapsed()}",
                  "===== QUESTION =====", text, "===== END QUESTION ====="]
+        for earlier in records[-1 - MAX_NOTES:-1]:
+            lines.append(f"Earlier unanswered question [{earlier.get('id')}]: " + short(earlier.get("text"), NOTE_CHARS))
         lines += self.notes_lines(self.notes)
         lines += [f"Answer and keep watching (in the background): csa message {job} --reply-to {question_id} --watch "
                   "\"<answer>\" (or --text-file PATH)",
@@ -211,9 +227,9 @@ class Watcher:
                 if self.status.get("state") not in jobs.ACTIVE_STATES:
                     return self.finished()
                 self.read_events()
-                record = self.new_question()
-                if record is not None:
-                    return self.question(record)
+                questions = self.new_questions()
+                if questions:
+                    return self.question(questions)
             except OSError:
                 pass  # a file being replaced or locked for a moment; the next poll reads it
             now = time.monotonic()

@@ -158,6 +158,31 @@ class WatchTests(JobFiles):
         thread.join(5)
         self.assertIn("[csa] DONE", out.getvalue())
 
+    def test_every_unseen_question_is_shown_and_only_what_was_shown_is_marked(self):
+        # Review finding: two open questions (the worker asked again after its first wait timed out)
+        # were both marked delivered although the watch printed only the first.
+        job = self.make_job()
+        first = messages.post_from_worker(job, "Which database?", kind="question")
+        second = messages.post_from_worker(job, "Still need the database choice", kind="question")
+        answered = messages.post_from_worker(job, "Old question", kind="question")
+        messages.post_to_worker(job, "done already", reply_to=answered["id"])
+        out = io.StringIO()
+        self.assertEqual(watch_module.watch(job, every=0, out=out), 0)
+        text = out.getvalue()
+        self.assertIn(f"[csa] QUESTION · job {job} · id {second['id']}", text)
+        self.assertIn(f"Earlier unanswered question [{first['id']}]: Which database?", text)
+        self.assertNotIn("Old question", text)
+        delivered = messages.delivered(job)
+        self.assertEqual(delivered, {first["id"], second["id"]})  # the answered one was not printed, nor marked
+
+    def test_unanswered_questions_come_with_the_end_summary(self):
+        job = self.make_job()
+        question = messages.post_from_worker(job, "Port 8080 or 9090?", kind="question")
+        self.finish(job, "used 8080")
+        out = io.StringIO()
+        watch_module.watch(job, every=0, out=out)
+        self.assertIn(f"Unanswered question [{question['id']}]: Port 8080 or 9090?", out.getvalue())
+
     def test_max_wait_returns_still_running(self):
         job = self.make_job()
         code = watch_module.watch(job, every=0, max_wait=0.2, out=(out := io.StringIO()))

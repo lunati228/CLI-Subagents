@@ -4,6 +4,10 @@
 
 - Antigravity jobs can share an account up to its configured limits. Each managed worker gets its own MCP config and parent channel.
 - If Antigravity account setup times out waiting for its lock, failover tries another available account. A resume carries the conversation over using the existing transfer support.
+- A Codex gate reviewer whose account serves the model only through Code Mode no longer fails every review. It runs once more with only the Code Mode host allowed, and any tool item in its output still fails it.
+- A Claude gate reviewer that exits with an error now names the reason (for example a usage limit) in the review log.
+- agy's `update_steps` (its own task list) passes the gate without a reviewer.
+- Antigravity workers find your git name and e-mail. Their temporary home gets a `.gitconfig` that includes your own git config files.
 
 ## 0.2.54
 

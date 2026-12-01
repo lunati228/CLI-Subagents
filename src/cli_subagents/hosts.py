@@ -61,70 +61,145 @@ def _existing(paths: list[Path], *, root: Path | None = None) -> list[str]:
     return seen
 
 
+MAX_PARENT_LEVELS = 64
+
+
+def _key(path: str | Path) -> str:
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
+def _checkout_root(folder: Path) -> Path | None:
+    for candidate in (folder, *folder.parents):
+        try:
+            if os.path.lexists(candidate / ".git"):
+                return candidate
+        except OSError:
+            return None
+    return None
+
+
+def _project_folders(project: Path, host: str) -> list[Path]:
+    """The working folder and the parent folders whose project files the host reads, farthest first.
+
+    Claude Code reads CLAUDE.md files from every parent folder; csa stops at the home folder when
+    the working folder is inside it, else at the drive root. Codex and Antigravity stop at the git
+    checkout root (only the working folder outside git).
+    """
+
+    try:
+        start = project.resolve()
+    except (OSError, RuntimeError):
+        return [project]
+    if host == "claude":
+        user_home = Path.home().resolve()
+        inside_home = start == user_home or user_home in start.parents
+        stop = user_home if inside_home else Path(start.anchor or start)
+    else:
+        stop = _checkout_root(start) or start
+    folders = [start]
+    for parent in start.parents:
+        if len(folders) >= MAX_PARENT_LEVELS or _key(folders[-1]) == _key(stop):
+            break
+        folders.append(parent)
+    folders.reverse()
+    return folders
+
+
 def host_context(host: str, cwd: str, env: dict[str, str] | None = None) -> dict[str, Any]:
-    """Instruction files and skill folders the host's main session uses for this project."""
+    """Instruction files, skill folders and project notes the host's main session uses for this folder."""
 
     env = dict(os.environ if env is None else env)
     project = Path(cwd)
     home = Path.home()
     global_instructions: list[Path] = []
-    project_instructions: list[Path] = []
     global_skills: list[Path] = []
     project_skills: list[Path] = []
+    names: tuple[str, ...] = ()
+    memory: str | None = None
     if host == "claude":
         config = Path(env.get("CLAUDE_CONFIG_DIR") or home / ".claude")
         global_instructions = [config / "CLAUDE.md", config / "rules"]
-        project_instructions = [
-            project / "CLAUDE.md",
-            project / ".claude" / "CLAUDE.md",
-            project / "CLAUDE.local.md",
-            project / ".claude" / "rules",
-        ]
+        names = ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md", ".claude/rules")
         global_skills = [config / "skills"]
         project_skills = [project / ".claude" / "skills"]
+        from cli_subagents.context import memory_dir
+
+        found = memory_dir(project, config)
+        memory = str(found) if found is not None else None
     elif host == "codex":
         codex_home = Path(env.get("CODEX_HOME") or home / ".codex")
         global_instructions = [codex_home / "AGENTS.md"]
-        project_instructions = [project / "AGENTS.md", project / "AGENTS.override.md"]
+        names = ("AGENTS.md", "AGENTS.override.md")
         global_skills = [codex_home / "skills"]
         project_skills = [project / ".agents" / "skills", project / ".codex" / "skills"]
     elif host == "antigravity":
         global_instructions = [home / ".gemini" / "GEMINI.md"]
-        project_instructions = [project / "GEMINI.md", project / "AGENTS.md", project / ".agents" / "rules"]
+        names = ("GEMINI.md", "AGENTS.md", ".agents/rules")
         global_skills = [home / ".gemini" / "antigravity-cli" / "skills"]
         project_skills = [project / ".agents" / "skills"]
     g_inst = _existing(global_instructions)
-    p_inst = _existing(project_instructions, root=project)
     g_skills = _existing(global_skills)
+    global_keys = {_key(item) for item in [*g_inst, *g_skills]}
+    user_home = _key(home)
+    p_inst: list[str] = []
+    if names:
+        for folder in _project_folders(project, host):
+            # A .claude folder with a projects/ folder (the home folder's, say) is a Claude Code config
+            # folder holding a global setup, not a project's.
+            config_folder = _key(folder) == user_home or os.path.isdir(folder / ".claude" / "projects")
+            wanted = [name for name in names if not (config_folder and name.startswith(".claude/"))]
+            for item in _existing([folder / name for name in wanted], root=folder):
+                if _key(item) not in global_keys and item not in p_inst:
+                    p_inst.append(item)
     p_skills = _existing(project_skills, root=project)
     return {
         "host": host,
-        "instructions": [*g_inst, *(item for item in p_inst if item not in g_inst)],
-        "skills": [*g_skills, *(item for item in p_skills if item not in g_skills)],
+        "instructions": [*g_inst, *p_inst],
+        "skills": [*g_skills, *(item for item in p_skills if _key(item) not in global_keys)],
         "global_instructions": g_inst,
         "global_skills": g_skills,
+        "memory": memory,
     }
 
 
 HOST_LABELS = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity CLI"}
 
 
-def parent_note(parent: dict[str, Any] | None, runtime: str) -> str:
-    """Extra prompt text for a worker whose CLI differs from its main session's."""
+def parent_note(parent: dict[str, Any] | None, runtime: str, global_file: Path | None = None) -> str:
+    """Extra prompt text for a worker whose CLI differs from its main session's.
+
+    `global_file` is the instruction file the worker's CLI reads for all projects. When csa's
+    shared-context block there already names the parent's global files and skills, the note
+    leaves them out and keeps only what belongs to this folder.
+    """
 
     if not parent or parent.get("host") in (None, "unknown", runtime):
         return ""
-    instructions = parent.get("instructions") or []
-    skills = parent.get("skills") or []
-    if not instructions and not skills:
+    instructions = list(parent.get("instructions") or [])
+    skills = list(parent.get("skills") or [])
+    memory = parent.get("memory")
+    covered = [*(parent.get("global_instructions") or []), *(parent.get("global_skills") or [])]
+    if global_file is not None and covered:
+        from cli_subagents.context import block_covers
+
+        if block_covers(Path(global_file), covered):
+            dropped = {_key(item) for item in covered}
+            instructions = [item for item in instructions if _key(item) not in dropped]
+            skills = [item for item in skills if _key(item) not in dropped]
+    if not instructions and not skills and not memory:
         return ""
     label = HOST_LABELS.get(str(parent["host"]), str(parent["host"]))
     lines = [f"You were started by a {label} session, which works with this context:"]
     if instructions:
-        lines.append("Instruction files and folders (read these first and follow them where they apply): " + ", ".join(instructions))
+        lines.append(
+            "Instruction files and folders (read these first and follow them where they apply; nearer folders "
+            "take precedence): " + ", ".join(instructions)
+        )
     if skills:
         lines.append(
             "Skill folders (each skill is a folder with a SKILL.md; use one when its description fits your task): "
             + ", ".join(skills)
         )
+    if memory:
+        lines.append(f"Project notes for this folder: {memory} (read MEMORY.md there first).")
     return "\n".join(lines) + "\n\n"

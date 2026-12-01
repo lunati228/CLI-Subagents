@@ -43,6 +43,10 @@ After `csa setup` or `agy plugin install https://github.com/lunati228/CLI-Subage
 
 Keep each `subagent_wait` short (a few minutes) and call it again while jobs run. Messages and results are kept until you collect them.
 
+## Antigravity workers that start helpers
+
+With `max_depth = 2`, an Antigravity worker you start can start helpers too. It gets the job tools from its own `subagents` MCP server (no product name in its descriptions or answers), and the review gate lets its calls to that server through. Its helpers get at most its access and folders and can't start helpers of their own. Tell it in the task which models its helpers should use, or point it to your delegation rules: csa doesn't choose them. See [Gemini helpers](../../../docs/gemini.md#helpers-of-their-own).
+
 ## Where the shared setup lives
 
 Antigravity workers run on the signed-in account. Extra Google accounts are at the user's own risk (Google's terms rule out automated account rotation on consumer plans); once added, jobs switch between them automatically unless the user set `failover = "off"`. Each extra account gets the setup below through links, and `account` pins a job to one. Your Antigravity setup lives in:

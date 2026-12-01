@@ -1,0 +1,246 @@
+{
+  "elapsed_seconds": 28.6,
+  "parents": {
+    "A1 Claude helper": {
+      "job": "20261201-212508-e22f79",
+      "exit": 0,
+      "outcome": "success",
+      "account": "primary",
+      "gate": [
+        "call_mcp_tool: auto_approve",
+        "call_mcp_tool: auto_approve"
+      ],
+      "calls": [
+        [
+          "subagent_start",
+          {
+            "job_id": "20261201-212510-0eaaa2",
+            "state": "queued",
+            "outcome": null
+          }
+        ],
+        [
+          "subagent_wait",
+          [
+            [
+              "20261201-212510-0eaaa2",
+              "success"
+            ]
+          ]
+        ]
+      ]
+    },
+    "A2 Claude helper": {
+      "job": "20261201-212508-bb4b12",
+      "exit": 0,
+      "outcome": "success",
+      "account": "g1",
+      "gate": [
+        "call_mcp_tool: auto_approve",
+        "call_mcp_tool: auto_approve"
+      ],
+      "calls": [
+        [
+          "subagent_start",
+          {
+            "job_id": "20261201-212511-389034",
+            "state": "queued",
+            "outcome": null
+          }
+        ],
+        [
+          "subagent_wait",
+          [
+            [
+              "20261201-212511-389034",
+              "success"
+            ]
+          ]
+        ]
+      ]
+    },
+    "A3 Claude helper": {
+      "job": "20261201-212508-3b0679",
+      "exit": 0,
+      "outcome": "success",
+      "account": "primary",
+      "gate": [
+        "call_mcp_tool: auto_approve",
+        "call_mcp_tool: auto_approve"
+      ],
+      "calls": [
+        [
+          "subagent_start",
+          "Claude is at its limit: 2 of 2 subagents running (cap from max_jobs = 1 on the account). Start this with runtime codex or antigravity or opencode, or wait for o"
+        ],
+        [
+          "subagent_wait",
+          []
+        ]
+      ]
+    },
+    "A4 worktree and outside": {
+      "job": "20261201-212509-117d52",
+      "exit": 0,
+      "outcome": "success",
+      "account": "g1",
+      "gate": [
+        "call_mcp_tool: auto_approve",
+        "call_mcp_tool: auto_approve",
+        "call_mcp_tool: auto_approve"
+      ],
+      "calls": [
+        [
+          "subagent_start",
+          "a nested helper cannot access <scratch>\\outside: it is "
+        ],
+        [
+          "subagent_start",
+          {
+            "job_id": "20261201-212531-efe16c",
+            "state": "queued",
+            "outcome": null
+          }
+        ],
+        [
+          "subagent_wait",
+          [
+            [
+              "20261201-212531-efe16c",
+              "success"
+            ]
+          ]
+        ]
+      ]
+    },
+    "A5 edit helper from a read parent": {
+      "job": "20261201-212509-dba7f8",
+      "exit": 0,
+      "outcome": "success",
+      "account": "primary",
+      "gate": [
+        "call_mcp_tool: auto_approve"
+      ],
+      "calls": [
+        [
+          "subagent_start",
+          "a worker with access=read can't start a helper with access=edit"
+        ]
+      ]
+    },
+    "A6 Antigravity helper": {
+      "job": "20261201-212509-7583ca",
+      "exit": 0,
+      "outcome": "success",
+      "account": "g1",
+      "gate": [
+        "call_mcp_tool: auto_approve",
+        "call_mcp_tool: auto_approve"
+      ],
+      "calls": [
+        [
+          "subagent_start",
+          {
+            "job_id": "20261201-212526-9d0351",
+            "state": "queued",
+            "outcome": null
+          }
+        ],
+        [
+          "subagent_wait",
+          [
+            [
+              "20261201-212526-9d0351",
+              "success"
+            ]
+          ]
+        ]
+      ]
+    }
+  },
+  "helpers": [
+    {
+      "job": "20261201-212510-0eaaa2",
+      "runtime": "claude",
+      "account": "c1",
+      "depth": 2,
+      "can_delegate": false,
+      "access": "read",
+      "outcome": "success",
+      "cwd": "<scratch>\\project",
+      "result": "depth 2, job 20261201-212510-0eaaa2\ndepth-2 start refused: csa: this session is itself a CLI Subagents worker; nested delegation is disabled (max_depth = 2)"
+    },
+    {
+      "job": "20261201-212511-389034",
+      "runtime": "claude",
+      "account": "c2",
+      "depth": 2,
+      "can_delegate": false,
+      "access": "read",
+      "outcome": "success",
+      "cwd": "<scratch>\\project",
+      "result": "depth 2, job 20261201-212511-389034\ndepth-2 start refused: csa: this session is itself a CLI Subagents worker; nested delegation is disabled (max_depth = 2)"
+    },
+    {
+      "job": "20261201-212526-9d0351",
+      "runtime": "antigravity",
+      "account": "primary",
+      "depth": 2,
+      "can_delegate": false,
+      "access": "read",
+      "outcome": "success",
+      "cwd": "<scratch>\\project",
+      "result": "gemini done\ncall_mcp_tool: auto_approve\nmcp subagents/subagent_start: {\"error\": \"no MCP server named subagents\"}"
+    },
+    {
+      "job": "20261201-212531-efe16c",
+      "runtime": "claude",
+      "account": "c1",
+      "depth": 2,
+      "can_delegate": false,
+      "access": "read",
+      "outcome": "success",
+      "cwd": "<scratch>\\.worktrees\\project-wt",
+      "result": "depth 2, job 20261201-212531-efe16c\ndepth-2 start refused: csa: this session is itself a CLI Subagents worker; nested delegation is disabled (max_depth = 2)"
+    }
+  ],
+  "problems": [],
+  "jobs_by_depth": {
+    "1": 6,
+    "2": 4
+  },
+  "monitor": {
+    "samples": 36,
+    "max_running": {
+      "antigravity": 4,
+      "claude": 2
+    },
+    "max_per_account": {
+      "antigravity:g1": 2,
+      "antigravity:primary": 2,
+      "claude:c1": 1,
+      "claude:c2": 1
+    },
+    "unparsable_status_reads": {},
+    "peeks": 195,
+    "peek_errors": []
+  },
+  "claude_starts": {
+    "started": 2,
+    "refused_by_cap": [
+      "Claude is at its limit: 2 of 2 subagents running (cap from max_jobs = 1 on the account). Start this with runtime codex or antigravity or opencode, or wait for one to finish. Only if the user explicitly asked for more parallel jobs, start again with override=<their words>; otherwise ask the user (say how much of the 5-hour window is left) or use the home model."
+    ]
+  },
+  "a6_helper_answer": "gemini done\ncall_mcp_tool: auto_approve\nmcp subagents/subagent_start: {\"error\": \"no MCP server named subagents\"}",
+  "a6_helper_review": [
+    {
+      "tool": "call_mcp_tool",
+      "summary": "subagents/subagent_start",
+      "decision": "approve",
+      "source": "reviewer"
+    }
+  ],
+  "a6_helper_trusted_servers": [
+    "csa-parent"
+  ]
+}

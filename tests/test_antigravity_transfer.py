@@ -1,6 +1,7 @@
 """Cross-account resume for Antigravity: transfer_session copies a conversation to another account."""
 
 from argparse import Namespace
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -13,9 +14,9 @@ from helpers import TempHome
 from test_antigravity import AgyHome
 
 from cli_subagents import accounts, cli, jobs, limits, relay_input, runner as runner_module, tools
-from cli_subagents.config import Account, QuotaPool, load_config, save_config
+from cli_subagents.config import Account, QuotaPool, load_config, save_config, state_dir
 from cli_subagents.follow import follow
-from cli_subagents.fsutil import is_link
+from cli_subagents.fsutil import file_lock, is_link
 from cli_subagents.runtimes import antigravity
 from cli_subagents.runtimes.antigravity import AntigravityRuntime
 
@@ -348,6 +349,24 @@ class CrossAccountResumeTests(AgyHome):
         self.assertEqual(follow(second["job_id"], out=out), 0)
         self.assertEqual(sum(line.startswith("[csa] moving to a2: cache already cold")
                              for line in out.getvalue().splitlines()), 1)
+
+    def test_setup_lock_timeout_resumes_on_the_other_account(self):
+        first = self.prior_job()
+        owner_home = os.path.normcase(str((self.homes / "a1").resolve()))
+        lock_id = hashlib.sha256(os.fsencode(owner_home)).hexdigest()
+        lock = state_dir() / "sync" / f"antigravity-home-{lock_id}.lock"
+        with (
+            file_lock(lock),
+            patch.object(antigravity, "file_lock", side_effect=lambda path, timeout: file_lock(path, timeout=0)),
+        ):
+            status, _ = self.resume_with_clock(first)
+        self.assertEqual((status["outcome"], status["account"]), ("success", "a2"), status)
+        self.assertEqual([a["account"] for a in status["attempts"]], ["a1", "a2"])
+        self.assertTrue(status["attempts"][0]["before_start"])
+        self.assertEqual(status["attempts"][0]["outcome"], "no_account")
+        self.assertEqual(status["attempts"][1]["continued_from"], "a1")
+        self.assertEqual(jobs.resume_point(status["job_id"]), (SESSION, "a2"))
+        self.assertTrue((self.folder("a2") / "conversations" / f"{SESSION}.db").is_file())
 
     def test_free_owner_wins_even_with_a_cold_cache(self):
         first = self.prior_job(age_minutes=61)

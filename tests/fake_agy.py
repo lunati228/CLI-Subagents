@@ -9,6 +9,7 @@
                      runs every PreToolUse hook in HOME/.gemini/config/hooks.json for each call and
                      lists the decisions in its answer ("<name>: <decision>").
   FAKE_AGY_CONVERSATION  the id a new conversation reports (default conv-1)
+  FAKE_AGY_MCP_BARRIER  return the worker's MCP config, waiting for this file if the task asks to wait
   FAKE_AGY_REVIEW    the answer the fake gives as a reviewer (a plan-mode run whose prompt starts like
                      the review gate's prompt); default: allow, low risk.
 
@@ -81,6 +82,7 @@ def main():
         with open(record, "a", encoding="utf-8") as handle:
             handle.write(json.dumps({"argv": argv, "env": dict(os.environ), "stdin": "", "cwd": os.getcwd(), "reviewer": reviewer}) + "\n")
     home = Path(os.environ.get("USERPROFILE" if os.name == "nt" else "HOME") or os.environ.get("HOME") or ".")
+    account_home = (home / TOKEN).parent.resolve().parents[1]
     if os.environ.get("FAKE_AGY_SCENARIO") == "login_prompt":
         return wait_for_login()
     scenario = os.environ.get("FAKE_AGY_SCENARIO")
@@ -94,6 +96,15 @@ def main():
     new_conversation = os.environ.get("FAKE_AGY_CONVERSATION") or "conv-1"
     conversation = argv[argv.index("--conversation") + 1] if "--conversation" in argv else new_conversation
     emit({"event": "init", "conversation_id": conversation, "init": {"model": "gemini-test", "permission_mode": "request-review", "tools": ["a", "b"]}})
+    barrier = os.environ.get("FAKE_AGY_MCP_BARRIER")
+    if barrier and prompt.endswith("read MCP after the other job"):
+        deadline = time.monotonic() + 20
+        while not Path(barrier).exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    if barrier:
+        servers = json.loads((home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]
+        emit({"event": "result", "result": {"status": "SUCCESS", "response": json.dumps(servers)}})
+        return 0
     if reviewer:
         answer = os.environ.get("FAKE_AGY_REVIEW") or '{"decision":"allow","risk":"low","reason":"fake reviewer says fine"}'
         emit({"event": "result", "result": {"conversation_id": "review-1", "status": "SUCCESS", "response": answer + "\n", "num_turns": 1}})
@@ -111,8 +122,8 @@ def main():
         emit({"event": "result", "result": {"conversation_id": conversation, "status": "ERROR",
                                            "response": "Third-party quota reached. Resets in 147h42m"}})
         return 1
-    if os.environ.get("FAKE_AGY_SCENARIO") == "quota" or home.name in limited:
-        emit({"event": "step_update", "step_update": {"conversation_id": conversation, "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "half done on " + home.name}})
+    if os.environ.get("FAKE_AGY_SCENARIO") == "quota" or account_home.name in limited:
+        emit({"event": "step_update", "step_update": {"conversation_id": conversation, "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "half done on " + account_home.name}})
         emit({"event": "result", "result": {"conversation_id": conversation, "status": "ERROR", "error": "Baseline model quota reached"}})
         return 1
     if os.environ.get("FAKE_AGY_SCENARIO") == "denied":

@@ -438,6 +438,14 @@ class RulesTests(TempCase):
                 self.assertEqual(verdict.action, "approve")
                 self.assertTrue(verdict.quiet)
 
+    def test_agy_task_list_updates_need_no_reviewer(self) -> None:
+        # 66 update_steps calls went to a reviewer, which approved each; job 20261129-165357-75ab67 had one
+        # denied when no reviewer answered.
+        steps = {"steps": [{"status": "in_progress", "title": "Research"}, {"status": "pending", "title": "Fix"}]}
+        verdict = self.decide("update_steps", steps)
+        self.assertEqual(verdict.action, "approve")
+        self.assertTrue(verdict.quiet)
+
     def test_read_outside_goes_to_review(self) -> None:
         self.assertEqual(self.decide("view_file", {"AbsolutePath": str(self.other / "x.txt")}).action, "review")
 

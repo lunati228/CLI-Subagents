@@ -199,6 +199,13 @@ def delivered(job_id: str) -> set[str]:
     return set(read_json(channel_dir(job_id) / "outbox-delivered.json", []) or [])
 
 
+def mark_delivered(job_id: str, ids: set[str]) -> None:
+    """The main session was shown exactly these outbox entries."""
+
+    if ids:
+        _mark_seen(job_id, "outbox-delivered.json", ids)
+
+
 def has_new_for_host(job_id: str) -> bool:
     folder = channel_dir(job_id)
     seen = set(read_json(folder / "outbox-delivered.json", []) or [])

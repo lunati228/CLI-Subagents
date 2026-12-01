@@ -120,8 +120,28 @@ DEFINITIONS = [
     },
     {
         "name": "subagent_status",
-        "description": "State and progress of a job. Use wait_seconds instead of polling in a tight loop.",
+        "description": (
+            "State and progress of a job; it also hands you the job's new messages once. Use wait_seconds instead "
+            "of polling in a tight loop. For a closer look that changes nothing, use subagent_peek."
+        ),
         "inputSchema": _schema({"job_id": JOB_ID, "wait_seconds": WAIT}, ["job_id"]),
+    },
+    {
+        "name": "subagent_peek",
+        "description": (
+            "Read-only look at a job: state, whether its runner and worker processes still run (and the newest job "
+            "of its continuation chain), model, account, elapsed time, current step, the last tool calls with short "
+            "results, files it edited, open questions, its last message and the path of its full event log. It never "
+            "disturbs the job: no inbox writes, nothing marked delivered or claimed, no locks. Peek before you "
+            "resume a stopped job: a job that still runs is watched or messaged, never resumed."
+        ),
+        "inputSchema": _schema({
+            "job_id": JOB_ID,
+            "tool_calls": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8,
+                           "description": "How many recent tool calls to include."},
+            "include_text": {"type": "boolean", "default": True,
+                             "description": "false leaves out the worker's own words (its last message and notes)."},
+        }, ["job_id"]),
     },
     {
         "name": "subagent_result",
@@ -372,6 +392,12 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
         return summarize(jobs.wait_for(_job_id(arguments), _wait(arguments, client)))
     if name == "subagent_result":
         return _result(_job_id(arguments), int(arguments.get("max_chars") or 20000))
+    if name == "subagent_peek":
+        from cli_subagents import peek
+
+        include = arguments.get("include_text")
+        return peek.snapshot(_job_id(arguments), tool_calls=int(arguments.get("tool_calls") or 8),
+                             text=True if include is None else bool(include))
     if name == "subagent_cancel":
         return summarize(jobs.cancel(_job_id(arguments)))
     if name == "subagent_list":

@@ -1,79 +1,74 @@
 ---
 name: cli-subagents
-description: How to run subagents through CLI Subagents (the cli-subagents-* agent types in Claude Code; subagent_start, subagent_wait, subagent_result, subagent_message elsewhere). Use it like your built-in subagent tool whenever work can be delegated, run in parallel, reviewed independently, or moved to another of the user's accounts or another agent CLI (Claude Code, Codex, Antigravity, OpenCode). Skip it for trivial answers and tiny edits.
+description: How to run subagents through CLI Subagents (in Claude Code: `csa run --watch` in the background, `csa peek`, `csa message`, plus optional viewer agents; subagent_start, subagent_wait, subagent_peek, subagent_message elsewhere). Use it like your built-in subagent tool whenever work can be delegated, run in parallel, reviewed independently, or moved to another of the user's accounts or another agent CLI (Claude Code, Codex, Antigravity, OpenCode). Skip it for trivial answers and tiny edits.
 ---
 
 # CLI Subagents
 
 These tools are your subagent tool. Use them the way you would use a built-in "spawn a subagent" tool: hand over a self-contained task, keep working, collect the result, check it. Each subagent runs in Claude Code, Codex, Antigravity or OpenCode with the parent's MCP servers and instructions. Same-CLI accounts also share its plugins, skills and settings. Choosing a pooled account and switching at a quota limit happen on their own. OpenCode uses the user's one profile and does not rotate accounts after a free-model limit.
 
-## In Claude Code: always start a relay agent
+## One way to run a job
 
-In Claude Code, start every CLI Subagents job with your Agent tool and one of the four relay agent types. This holds at every depth where delegation is allowed.
+Every job runs the same way, for every model and tier: you (the manager) start it, keep a heartbeat on it, peek at it, message it and collect its result yourself, with no relay in between.
 
-| Runs in | `subagent_type` |
-|---|---|
-| Codex | `cli-subagents:cli-subagents-codex` |
-| Antigravity (Gemini) | `cli-subagents:cli-subagents-antigravity` |
-| OpenCode v2 | `cli-subagents:cli-subagents-opencode` |
-| Claude Code on another account | `cli-subagents:cli-subagents-claude` |
+In Claude Code, or any host whose shell runs commands in the background:
 
-Don't run `csa run`, `csa start` or `csa follow` in your own shell, and don't call `subagent_start`. A job started that way never appears in the user's agent list, and your turn is blocked while you wait on it. A relay agent appears with its own color, the user can open it and watch every step the worker takes (commands, edits, messages, reasoning), and you get the usual notice when it finishes.
+1. Write the complete task to a file (your scratchpad), then start the job and its heartbeat in one Bash call with `run_in_background: true`:
+
+   ```bash
+   csa run --watch --runtime codex --model gpt-6.2-sol --effort high --access edit --cwd <project> --prompt-file <task file>
+   ```
+
+   The first output line is `[csa] started job <JOB>`; read the output file once for JOB. The command makes no model calls and stays quiet: one neutral line every 5 minutes (`--every 0` for none). You are told when it exits: the job finished, failed, was cancelled, or asks you a question. Its last lines give the outcome, the question or the start of the result, and the exact command to run next. Start independent jobs one after another, one background command each, then keep working.
+2. Check on it whenever you like with `csa peek <JOB>`. It only reads: state, whether the runner and worker still run, model and account, elapsed time, current step, the last tool calls with short results, files edited, open questions, the last message (`--no-text` leaves the worker's words out) and the path of the full event log.
+3. Talk to it directly, in the background: `csa message <JOB> --watch "<text>"` sends a follow-up and waits again; add `--reply-to <ID>` to answer a question. Long text goes in a file: `--text-file PATH`. `csa cancel <JOB>` stops it, `csa result <JOB>` prints the whole result.
+4. Check the work before relying on it: read the diff, run the tests, confirm the files exist.
+
+Options: `--runtime` (`claude` by default, `codex`, `antigravity`, `opencode`), `--model`, `--effort`, `--access read|edit` (`full` only when the user asked), `--account NAME` only when needed, `--timeout SECONDS` (default 1800), `--override "<user's words>"` under the Limits rule below. In a `-p` run, background commands stop after 30 minutes: add `--max-wait 1700` and run `csa watch <JOB>` again after its STILL RUNNING line. Don't run `csa follow` yourself; it is for viewers.
+
+## Viewer relays, for the user only
+
+The four agent types are viewers: each mirrors one running job's progress in the app's agent list, so the user can open it and read along. Start one only for jobs at reasoning effort high or above (Opus, Sol, Neon or Fable at high, xhigh or max), never for DeepSeek and never for medium or low jobs: those get only the heartbeat. Start it after the job, in the background:
 
 ```text
 Agent tool:
   subagent_type: cli-subagents:cli-subagents-codex
   description: Sol 6.2 high · edit · fix the login test
   run_in_background: true
-  prompt: |
-    model=gpt-6.2-sol
-    effort=high
-    access=edit
-
-    <the complete, self-contained task>
+  prompt: view=20261201-101500-a1b2c3
 ```
 
-- Description: `<model> · <access> · <task in a few words>`. The user reads it to see what runs where.
-- Prompt: option lines first, one per line (`model=...`, `effort=...`, `access=read|edit`, and only when needed `account=NAME`, `cwd=PATH`, `timeout=SECONDS`, `override=USER_WORDS` under the Limits rule below), then a blank line and the complete task written as below. `access` defaults to `edit` in the Claude relay and `read` in the Codex, Antigravity and OpenCode relays.
-- Start it in the background and keep working. Don't poll or wait in a shell; the notice arrives when it finishes.
-- Its final message is the worker's result, unchanged. If the worker asks something, the agent stops and tells you; answer with SendMessage to that agent and it passes the answer on. While the job runs, anything you send except "cancel" goes to the worker as a follow-up, unchanged; the relay never answers it itself, whatever the text says. After the job has stopped, for any reason, SendMessage to the same relay continues the worker's conversation as a new job; the relay follows it and returns its result. See [Continuing a stopped job](#continuing-a-stopped-job).
-- To stop a job, SendMessage "cancel" to its relay. The relay runs `csa cancel` on its own job and finishes with the result. TaskStop, or Stop in the agent list, ends only the relay: the worker is a separate background process and keeps running on the account's quota. If the relay is already gone, see [Stopping a job](hosts/claude-code.md#stopping-a-job).
+| Job runs in | `subagent_type` |
+|---|---|
+| Codex | `cli-subagents:cli-subagents-codex` |
+| Antigravity (Gemini) | `cli-subagents:cli-subagents-antigravity` |
+| OpenCode v2 | `cli-subagents:cli-subagents-opencode` |
+| Claude Code on another account | `cli-subagents:cli-subagents-claude` |
+
+A viewer never starts, messages, answers or cancels a job, and you never route anything through it: questions and the result reach you from your heartbeat, and the viewer finishes with the status line only. If it dies, nothing is lost; start another one if the user wants it.
 
 ## Continuing a stopped job
 
 A job that stopped before it finished (usage limit, cancel, timeout, error, or `lost` because the PC, the app or its runner died) keeps its worker conversation. Always continue it, like resuming a native subagent; never start a new job for the same work. A new job re-reads everything the old one already read and spends the quota twice.
 
-- The relay is still there: SendMessage to it, for example "The limit reset. Continue where you stopped."
-- The relay is gone (a PC or app restart, or the relay stopped or hit its own limit): start a new relay of the same type whose prompt begins with `resume=JOB`, then a blank line and the follow-up. The optional settings are `override`, `timeout` and `window`. A stopped Antigravity job also accepts `model=NAME` when explicitly requested. If the job is still running, send the follow-up without a model option and the new relay follows it.
-- Without relays: `subagent_message` with the job id, or `csa message JOB "text"`.
-- Find the job with `subagent_list` (`resumable_only: true`) or `csa jobs --resumable`: stopped jobs nobody continued yet, with their task. Continue the newest job of a chain (`continued_by` names the next one).
+1. Peek first: `csa peek <JOB>` (`subagent_peek` elsewhere). Its verdict line says whether the job, or the newest job of its continuation chain, still runs. Antigravity workers often keep running after a restart of the PC or the app. A job that still runs is watched (`csa watch <JOB>` in the background) or messaged, never resumed; csa refuses to resume it.
+2. Continue it: `csa message <JOB> --watch "The usage limit reset. Continue where you stopped."` in the background (`subagent_message` elsewhere). It continues the conversation as a new job and watches that one.
+3. Find the job with `csa jobs --resumable` (`subagent_list` with `resumable_only: true`): stopped jobs nobody continued yet, with their task. Continue the newest job of a chain (`continued_by` names the next one).
 
-```text
-Agent tool:
-  subagent_type: cli-subagents:cli-subagents-codex
-  description: Sol 6.2 high · edit · resume the login fix
-  run_in_background: true
-  prompt: |
-    resume=20261121-101500-a1b2c3
+A continuation keeps the original job's override, so work the user already authorized beyond the caps goes on without asking again. A follow-up can carry a new one under the Limits rule: `override` on `subagent_message` or `--override` on `csa message`. Without an override, a continuation that only meets a full cap waits for a free slot instead of being refused. A cooldown, the usage ceiling or a budget can still refuse it; then continue it later the same way. Only a job that never started its worker has nothing to continue; start that one again.
 
-    The usage limit reset. Continue where you stopped.
-```
-
-A continuation keeps the original job's override, so work the user already authorized beyond the caps goes on without asking again. A follow-up can carry a new one under the Limits rule: `override` on `subagent_message`, `--override` on `csa message`, or an `override=USER_WORDS` first line in a relay follow-up. Without an override, a continuation that only meets a full cap waits for a free slot instead of being refused. A cooldown, the usage ceiling or a budget can still refuse it; then continue it later the same way. Only a job that never started its worker has nothing to continue; start that one again.
-
-A relay shows the worker's messages, the notes it writes between steps, as its own messages, word for word and one after another, like the Codex app. Its first message names the relay's model and the worker's, read from their logs, and says when the worker runs another model or effort than the one asked for. Each `csa follow` call returns as soon as a new message is complete. Only the worker's final result comes back to you; the copied messages stay in the relay's view.
-
-The relay gets a fresh absolute path from `csa relay-path`, writes the complete prompt with its host's file tool, then runs `csa run --follow --window 100 --runtime <runtime> --relay-file <path>`. csa validates the inbox file, reads UTF-8, deletes it and parses the same leading option lines as `--relay -`. Keep the blank separator before the task. Payload never appears in shell syntax, so its length and quotes cannot break a shell command. Answers and follow-ups use fresh files with `csa message --relay-file` and remain message text, even when they begin with `key=value`; the one exception is a first `override=USER_WORDS` line in a follow-up. Files are limited to 16 MiB; invalid files or options return an authenticated FAILED result. Claude uses Write in the csa home inbox with a narrow plugin permission hook. Codex and Antigravity use `csa relay-path --workspace` in the caller's writable workspace. csa writes a `.gitignore` containing `*` there before returning a payload path. Codex uses native apply_patch to write plain text; its line-ending normalization and final newline are acceptable. Keep quotes and Windows paths literal. Do not widen host permissions or fall back to embedding payload in a shell command if writing fails.
-
-The MCP tools below work everywhere. In Codex, `csa setup --host codex` installs the same four relays as native agents (`cli-subagents-codex` and so on); start them with Codex's own subagent tool as [the Codex note](hosts/codex.md) shows, and use the MCP tools there only when those agents are missing. In Antigravity, `csa setup --host antigravity` installs them as a companion plugin of subagents; start them as [the Antigravity note](hosts/antigravity.md) shows. In Claude Code, too, use the MCP tools only when the relay agent types are missing.
+In Codex and Antigravity, `csa setup` installs the same viewers as native agents; see [the Codex note](hosts/codex.md) and [the Antigravity note](hosts/antigravity.md).
 
 ## The loop with the MCP tools
 
+Use these where you can't run a background shell command (Codex and Antigravity hosts, other MCP clients), or when `csa` isn't on your PATH.
+
 1. Start: `subagent_start` with a complete task (`prompt`), the project folder (`cwd`, absolute) and `access` (`read` for analysis and review, `edit` for changes). Claude workers on `read` get read-only tools (file reading, search, web) plus shell commands with read-only options, including `git diff`; a worker hook rejects writes, execution helpers and named secret paths. Start several jobs before waiting if the work is independent.
 2. Wait: `subagent_wait` with the job IDs. It returns when a job finishes or a subagent sends a message or question. Call it again for the jobs still running.
-3. Answer: if a result shows `open_questions`, reply with `subagent_message` and `reply_to` set to the question id. To give a running subagent new instructions, send `subagent_message` without `reply_to`. In Claude Code a hook also wakes an idle session when a job finishes or asks something, so you can end your turn after starting jobs.
-4. Collect and check: finished jobs come back with `outcome` and `result`. `success` means the subagent finished. Collecting a result claims it and suppresses later automatic notifications. Explicit `subagent_result` or `csa follow` calls can return it again. Still read the diff, run the tests and confirm the files exist before relying on it.
-5. Follow up: `subagent_message` to a finished or stopped job continues the same conversation as a new job. Do this instead of starting a new job for the same work; see [Continuing a stopped job](#continuing-a-stopped-job).
+3. Look without disturbing: `subagent_peek` shows the same read-only snapshot as `csa peek`. Peek before you continue a stopped job.
+4. Answer: if a result shows `open_questions`, reply with `subagent_message` and `reply_to` set to the question id. To give a running subagent new instructions, send `subagent_message` without `reply_to`. In Claude Code a hook also wakes an idle session when a job finishes or asks something, so you can end your turn after starting jobs.
+5. Collect and check: finished jobs come back with `outcome` and `result`. `success` means the subagent finished. Collecting a result claims it and suppresses later automatic notifications. Explicit `subagent_result` or `csa result` calls can return it again. Still read the diff, run the tests and confirm the files exist before relying on it.
+6. Follow up: `subagent_message` to a finished or stopped job continues the same conversation as a new job. Do this instead of starting a new job for the same work; see [Continuing a stopped job](#continuing-a-stopped-job).
 
 ## Writing the task
 
@@ -101,7 +96,7 @@ Accounts marked `explicit_only` require an explicit `account`; automatic selecti
 
 Never set override on your own judgment; use it only when the user asked for more jobs in this conversation, or confirmed after you warned them and told them how much of the 5-hour window is left. Use csa's reported usage and reset time; if the window is unknown, say so. Otherwise ask the user or use the home model.
 
-Put the user's own words in `override`, for example the relay line `override=user asked for 6 Codex agents`, the `override` field on `subagent_start`, or `--override "user asked for 6 Codex agents"` on `csa run` or `csa start`. Empty values are rejected. This bypasses only csa's job caps, quota steps, usage ceiling, pool budgets and queueing. Account and pool cooldowns after real usage-limit errors, `models`, `max_effort`, login, depth and access still apply. Override jobs count toward later starts. The text is stored and shown in job lists, follow headers and status/result summaries. A new start needs its own override. A continuation of a stopped job keeps the original job's override unless its follow-up gives a new one.
+Put the user's own words in `override`, for example `--override "user asked for 6 Codex agents"` on `csa run` or `csa start`, or the `override` field on `subagent_start`. Empty values are rejected. This bypasses only csa's job caps, quota steps, usage ceiling, pool budgets and queueing. Account and pool cooldowns after real usage-limit errors, `models`, `max_effort`, login, depth and access still apply. Override jobs count toward later starts. The text is stored and shown in job lists, follow headers and status/result summaries. A new start needs its own override. A continuation of a stopped job keeps the original job's override unless its follow-up gives a new one.
 
 ## Outcomes
 
@@ -118,7 +113,7 @@ Put the user's own words in `override`, for example the relay line `override=use
 
 Read the note for the CLI you are running in once: [Claude Code](hosts/claude-code.md), [Codex](hosts/codex.md) or [Antigravity](hosts/antigravity.md). It covers how waiting works there and where to put new skills, MCP servers and instructions so every subagent shares them.
 
-- Claude Code: `subagent_wait` can run for up to an hour; Claude Code moves it to the background and notifies you when it returns.
+- Claude Code: `csa run --watch` and `csa message --watch` as background commands; Claude Code tells you when each exits.
 - Codex: waits end after 240 seconds; call `subagent_wait` again until the jobs finish.
 - Antigravity: keep waits to a few minutes and call again.
 

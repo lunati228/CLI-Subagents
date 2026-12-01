@@ -13,7 +13,7 @@ If Codex exits with `Selected model is at capacity`, csa retries on the same acc
 
 With no extra Codex accounts configured, workers run on your normal Codex login (`~/.codex`, or `CODEX_HOME`).
 
-When Codex is the host, `csa setup --host codex` installs four native relay agents (Claude, Codex, Antigravity and OpenCode). They allocate a path with `csa relay-path --workspace`, then use the native apply_patch tool to write the complete prompt as plain text in the caller's `.csa-relay-inbox/`. `csa run --relay-file <path>` consumes and deletes that file before parsing options. Answers and follow-ups use the same file handoff with `csa message`. Quotes and Windows paths stay literal; apply_patch may normalize line endings or add a final newline, which is acceptable for prompts. Before issuing a path, csa writes an inbox `.gitignore` containing `*` so leftover payloads stay out of Git. Only the short path reaches the shell. File writes use the parent's existing workspace permissions; a read-only host must allow the inbox write or the relay reports the error. See [host setup](hosts.md#codex) and the [transport research](research/relay-length-limit.md).
+When Codex is the host, it runs jobs with the MCP tools (`subagent_start`, `subagent_wait`, `subagent_peek`, `subagent_message`), and `csa setup --host codex` installs four native viewer agents (Claude, Codex, Antigravity and OpenCode) that show a running job in a subagent thread when started with the message `view=<JOB>`. Viewers only run `csa follow <JOB> --window 100 --view`; they never start, message or answer a job. See [host setup](hosts.md#codex).
 
 ## Extra accounts
 
@@ -102,7 +102,7 @@ reasoning_summary = "detailed"  # "concise", "auto", "none" or "off" also accept
 
 `"none"` requests no summaries; `"off"` adds no override and leaves Codex's defaults alone. These are the summary levels in the [official OpenAI configuration reference](https://developers.openai.com/codex/config-reference/), plus csa's `"off"` switch. Summaries depend on the model and account: on 2026-10-19, `gpt-6.1-sol` emitted one with `"detailed"` but none with its default or `"auto"`; `gpt-6-luna` on a free account emitted none even with `"detailed"`. A quiet reasoning stream does not mean the worker has stopped.
 
-Reasoning summaries are not copied by the relays; they show the worker's messages (`agent_message` items), the same text the Codex app shows between steps. A terminal follow still prints every event; see [follow windows](configuration.md#follow-windows).
+Reasoning summaries are not copied by the viewers; they show the worker's messages (`agent_message` items), the same text the Codex app shows between steps. A terminal follow still prints every event; see [follow windows](configuration.md#follow-windows).
 
 ## Using it
 

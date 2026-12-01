@@ -96,11 +96,12 @@ class FollowWindowTests(TempHome):
         self.assertLessEqual(len(lines[0]), len("thinking: ") + 200)
 
     def test_claude_relays_use_window_with_validated_continuations(self):
+        # 0.2.58: the relays are viewers; they follow a job the manager started and send it nothing.
         root = Path(__file__).resolve().parents[1]
         for runtime in ("claude", "codex", "antigravity", "opencode"):
             text = (root / "agents" / f"cli-subagents-{runtime}.md").read_text(encoding="utf-8")
-            self.assertIn("csa run --follow --window 100", text)
-            self.assertIn("csa follow <JOB> --from <OFFSET> --window <WINDOW> # csa-token <TOKEN>", text)
-            self.assertIn("csa message <JOB> --follow --from <OFFSET> --window <WINDOW> -", text)
-            self.assertIn("WINDOW must be the saved positive integer", text)
+            self.assertIn("csa follow <JOB> --window 100 --view", text)
+            self.assertIn("csa follow <JOB> --from <OFFSET> --window 100 --view # csa-token <TOKEN>", text)
+            self.assertIn("contains only digits", text)
             self.assertIn("matching the current header", text)
+            self.assertNotIn("csa message <JOB> --", text)

@@ -649,8 +649,8 @@ def cmd_jobs(args: argparse.Namespace) -> int:
         print(f"{job['job_id']}  {created}  {job.get('runtime')}  {job.get('state')}/{job.get('outcome') or '-'}  "
               f"{job.get('account') or '-'}{override}{chain}{task}")
     if getattr(args, "resumable", False) and listed:
-        print("Continue one with SendMessage to its relay, `csa message <job> <text>`, or a new relay "
-              "with the option line resume=<job>. Never start a new job for the same work.")
+        print("Continue one with `csa message <job> --watch <text>` (in the background) after `csa peek <job>` "
+              "shows it stopped. Never start a new job for the same work.")
     return 0
 
 

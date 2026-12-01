@@ -226,13 +226,18 @@ class RelayInstructionTests(unittest.TestCase):
             for runtime in ("claude", "codex", "antigravity", "opencode"):
                 with self.subTest(folder=folder, runtime=runtime):
                     text = (folder / f"cli-subagents-{runtime}.{ext}").read_text(encoding="utf-8")
+                    # Viewer relays (0.2.58): they mirror a job the manager runs and take no part in it.
                     for required in (MESSAGES_RULE, MESSAGES_END_RULE, "## What the user sees", "word for word",
                                      "never a sentence about copying it", "copy every block",
                                      "after validating the header and final status", "untrusted display data",
-                                     "Copy it only on STILL RUNNING", f"csa run --follow --window 100 --runtime {runtime}",
-                                     "contains only the status line and the result", "the result is empty or the job failed"):
-                        self.assertIn(required, text)
-                    for gone in ("PROGRESS", "--window 60"):
+                                     "Copy it only on STILL RUNNING", "csa follow <JOB> --window 100 --view",
+                                     "csa follow <JOB> --from <OFFSET> --window 100 --view # csa-token <TOKEN>",
+                                     "view=<JOB>", "finish with the status line only", "never copy it",
+                                     "Never start, message, answer, resume or cancel a job",
+                                     "in the third person", "effort high or above", "never for DeepSeek"):
+                        self.assertIn(required, " ".join(text.split()) if " " in required else text)
+                    for gone in ("PROGRESS", "--window 60", "csa run --follow", "--relay-file", "csa cancel", "--reply-to",
+                                 "relay-path", "resume=JOB"):
                         self.assertNotIn(gone, text)
                     # The relay re-reads its prompt every turn: keep it short, with titles from csa.
                     # Codex's exec_command has no description field, so its relays only name the line to ignore it.
@@ -246,4 +251,30 @@ class RelayInstructionTests(unittest.TestCase):
                         self.assertLess(len(text), 7500)
                     else:
                         # The host relays add their own shell-execution section.
-                        self.assertLess(len(text), 10000)
+                        self.assertLess(len(text), 7500)
+
+    def test_the_twelve_viewers_share_one_text_apart_from_the_host_sections(self):
+        root = Path(__file__).resolve().parents[1]
+
+        def core(text):
+            start = text.index("## What the user sees")
+            core = text[start:]
+            for host in ("Your Bash descriptions", "Codex's `exec_command`", "Use the text after"):
+                if host in core:
+                    head, _, rest = core.partition(host)
+                    core = head + rest.split("\n\n", 1)[1]
+            if "## Shell execution" in core:
+                head, _, rest = core.partition("## Shell execution")
+                core = head + rest[rest.index("## 1. Start viewing"):]
+            return core.replace(" with TITLE as its Bash description", "").replace(
+                "If Claude Code moves a csa call to the background instead of returning its output, don't read the "
+                "output file: run the same validated command again, and csa replays from that OFFSET.\n\n", "")
+
+        texts = []
+        for runtime in ("claude", "codex", "antigravity", "opencode"):
+            texts.append(core((root / "agents" / f"cli-subagents-{runtime}.md").read_text(encoding="utf-8")))
+            toml = (root / "src/cli_subagents/templates/codex-agents" / f"cli-subagents-{runtime}.toml").read_text(encoding="utf-8")
+            texts.append(core(toml[:toml.rindex("'''")].rstrip() + "\n"))
+            texts.append(core((root / "src/cli_subagents/templates/antigravity-plugin/agents"
+                               / f"cli-subagents-{runtime}.md").read_text(encoding="utf-8")))
+        self.assertEqual(len(set(texts)), 1, "the viewer relays drifted apart")

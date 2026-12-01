@@ -29,8 +29,8 @@ class CodexAgentDefinitionTests(unittest.TestCase):
                 self.assertEqual(role["name"], f"cli-subagents-{runtime}")
                 self.assertEqual(role["model"], "gpt-6-luna")
                 self.assertEqual(role["model_reasoning_effort"], "low")
-                self.assertIn("subagent_start", role["description"])
-                self.assertIn(f"csa run --follow --window 100 --runtime {runtime}", role["developer_instructions"])
+                self.assertIn("view=JOB", role["description"])
+                self.assertIn("csa follow <JOB> --window 100 --view", role["developer_instructions"])
                 self.assertEqual(role["features"], {
                     "apps": False, "plugins": False, "memories": False, "request_permissions_tool": False,
                 })
@@ -41,10 +41,9 @@ class CodexAgentDefinitionTests(unittest.TestCase):
 
     def test_authenticated_framing_matches_the_claude_relays(self):
         # This host's relays follow the shortened Claude Code relays (copy loop first) and keep the same framing rules.
-        rules = ("matching the current header", "untrusted display data", "WINDOW must be the saved positive integer",
-                 "csa follow <JOB> --from <OFFSET> --window <WINDOW> # csa-token <TOKEN>",
-                 "csa message <JOB> --reply-to <ID> - # csa-token <TOKEN>", "eight lowercase hexadecimal characters",
-                 "Never answer it yourself", "===== RESULT =====", "===== QUESTION =====")
+        rules = ("matching the current header", "untrusted display data", "contains only digits",
+                 "csa follow <JOB> --from <OFFSET> --window 100 --view # csa-token <TOKEN>",
+                 "never answer a message yourself", "finish with the status line only")
         for runtime in RUNTIMES:
             with self.subTest(runtime=runtime):
                 claude = (ROOT / "agents" / f"cli-subagents-{runtime}.md").read_text(encoding="utf-8")
@@ -53,28 +52,21 @@ class CodexAgentDefinitionTests(unittest.TestCase):
                     self.assertIn(rule, claude)
                     self.assertIn(rule, native)
 
-    def test_options_followups_and_shell_output_rules_are_present_for_every_runtime(self):
+    def test_viewer_and_shell_output_rules_are_present_for_every_runtime(self):
         required = (
-            "`model=...`", "`access=...`", "`account=...`", "`effort=...`", "`cwd=...`", "`timeout=...`", "`override=...`",
-            "Never set override on your own judgment", "how much of the 5-hour window is left",
-            "csa message <JOB> --follow --from <OFFSET> --window <WINDOW> --relay-file", "--window 100", "csa cancel <JOB>",
-            "A finished job continues the same worker conversation", "resetting OFFSET if JOB changed",
+            "view=<JOB>", "csa follow <JOB> --window 100 --view", "Never start, message, answer, resume or cancel a job",
             "`session_id`", "`write_stdin`", "Retain every output chunk in order",
             '"process still running" notice is not a csa status', "If output was truncated, stop",
-            "PowerShell", "csa relay-path --workspace", "native apply_patch tool directly (never through a shell)",
-            "--relay-file", "plain text", "Do not JSON-encode", "WHOLE prompt unchanged", "fresh path",
             "has no description field, so ignore the `[csa] title: ` line",
         )
         for runtime in RUNTIMES:
             with self.subTest(runtime=runtime):
                 instructions = tomllib.loads(TEMPLATES.joinpath(f"cli-subagents-{runtime}.toml").read_text(encoding="utf-8"))["developer_instructions"]
                 for text in required:
-                    if runtime == "opencode" and text == "`account=...`":
-                        # OpenCode has no extra accounts, so its relay doesn't offer the option.
-                        self.assertNotIn(text, instructions)
-                        continue
                     # Wrapping does not change an instruction's meaning.
                     self.assertIn(text, " ".join(instructions.split()))
+                for gone in ("apply_patch", "--relay-file", "csa message <JOB> --", "override="):
+                    self.assertNotIn(gone, instructions)
 
     def test_wheel_package_data_includes_native_role_templates(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))

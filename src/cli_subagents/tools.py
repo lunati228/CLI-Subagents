@@ -452,9 +452,9 @@ def resume_hint(status: dict[str, Any]) -> str | None:
             return None
     except ValueError:
         return None
-    return (f"Continue job {job_id} (it keeps its conversation): SendMessage to its relay, subagent_message, "
-            f"`csa message {job_id}`, or, when the relay is gone, a new relay of the same type with the option "
-            f"line resume={job_id}. Never start a new job for the same work.")
+    return (f"Continue job {job_id} (it keeps its conversation): `csa message {job_id} --watch \"<follow-up>\"` in the "
+            f"background, or subagent_message. Peek first (`csa peek {job_id}`, subagent_peek): a job that still runs "
+            "is watched or messaged, never resumed. Never start a new job for the same work.")
 
 
 def _call_worker(job_id: str, name: str, arguments: dict[str, Any], progress=None) -> Any:

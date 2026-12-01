@@ -41,9 +41,8 @@ CONTINUATION_WAITS = (
 
 
 def continue_later(job: str) -> str:
-    return (f"This continues job {job}: continue it later (SendMessage to its relay, `csa message {job}`, "
-            f"subagent_message, or a new relay with the option line resume={job}); never start a new job for "
-            "the same work, which would redo everything the worker already read.")
+    return (f"This continues job {job}: continue it later (`csa message {job} --watch`, or subagent_message); "
+            "never start a new job for the same work, which would redo everything the worker already read.")
 
 
 def continuation_refusal(message: str, job: str) -> str:

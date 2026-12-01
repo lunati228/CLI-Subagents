@@ -77,7 +77,7 @@ def _start(args: argparse.Namespace) -> dict[str, Any]:
 
         prompt = consume(relay_file)
     elif args.prompt is None:
-        raise ValueError("a prompt or --relay-file is required")
+        raise ValueError("a prompt, --prompt-file or --relay-file is required")
     else:
         prompt = None
     if relay and args.prompt == "-" and hasattr(sys.stdin, "reconfigure"):
@@ -759,7 +759,7 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--cwd", default=os.getcwd())
 
     for name, help_text in (("run", "Run a task and print the result."), ("start", "Start a task in the background.")):
-        _job_arguments(sub.add_parser(name, help=help_text), optional_prompt=name == "run")
+        _job_arguments(sub.add_parser(name, help=help_text), optional_prompt=True)  # or --prompt-file
     run_parser = sub.choices["run"]
     run_parser.add_argument("--relay", action="store_true",
                             help="Read leading relay key=value options and the task from stdin ('-').")

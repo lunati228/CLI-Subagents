@@ -379,6 +379,17 @@ class CommandLineTests(TempHome):
         self.assertEqual(jobs.read_spec(new).prompt, "now the second part")
         self.assertIn(f"[csa] DONE · success · job {new}", text)
 
+    def test_start_takes_a_prompt_file_too(self):
+        task = self.root / "task.md"
+        task.write_text("from a file", encoding="utf-8")
+        code, text = self.run_cli("start", "--cwd", str(self.project), "--prompt-file", str(task))
+        self.assertEqual(code, 0, text)
+        job = json.loads(text)["job_id"]
+        self.assertEqual(jobs.read_spec(job).prompt, "from a file")
+        jobs.wait_for(job, 30)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["start", "--cwd", str(self.project)]), 2)  # neither prompt nor file
+
     def test_peek_json_and_flag_conflicts(self):
         code, text = self.run_cli("run", "--watch", "--every", "0", "--cwd", str(self.project), "a task")
         job = text.splitlines()[0].split()[-1]

@@ -60,6 +60,17 @@ Jobs started from Claude Code also get that session's MCP servers in the same fi
 
 Follow-ups still reach an Antigravity worker. A `subagent_message` sent while the job runs is given to the worker by the runner as a follow-up turn once its current turn ends. A `subagent_message` sent to a finished job continues the same conversation as a new job.
 
+## Helpers of their own
+
+With `max_depth = 2`, an Antigravity worker one level below your session can start helpers, under the same rules as Codex and Claude workers. Its temporary home gets one more MCP server in `config/mcp_config.json`, named `subagents`, with the job tools (`subagent_start`, `subagent_wait`, `subagent_peek`, `subagent_message`, `subagent_result` and the rest), and its task note says how to use them. The entry carries the job's id, its depth and your real `HOME` (agy starts MCP servers with the worker's own temporary home and, on an extra account, the SSH variables of its file login; the server drops those, so a helper on your primary account doesn't ask for a login). Two jobs on one account each have their own file, so a worker's tools act only for its own job.
+
+- A helper runs one level down. There the entry, the note and the trust are gone, and csa refuses a start anyway (`max_depth`).
+- A helper gets at most the worker's access, and its folders must lie inside the worker's folders or other checkouts of the same repository. Caps, pools, spend caps and cooldowns apply as for any start.
+- Waits from an Antigravity worker end after 240 seconds, as for Codex; the worker calls `subagent_wait` again.
+- The gate approves calls to the job's own `subagents` server without a reviewer, as Codex approves its job tools. A server of yours with that name is left out of such a job (with a warning); in other jobs it stays and goes to review.
+- Nothing the worker sees names the product: the server runs with `--neutral`, which rewrites its descriptions, errors and hints (`csa peek <job>` becomes `subagent_peek`).
+- csa doesn't pick the helpers' models. The worker reads your instructions and chooses by your delegation rules, as Codex workers do.
+
 ## More than one Google account
 
 This is at your own risk. Google's [Antigravity FAQ](https://antigravity.google/docs/faq#can-i-use-antigravity-cli-headless-mode-in-third-party-coding-agents-or-automate-account-switching) says consumer plans don't support automating account switching. Nothing changes until you add an account. Once you do, jobs switch between your accounts automatically, as they do for Claude and Codex; set `failover = "off"` under `[antigravity]` to keep them on your main account.
@@ -76,11 +87,11 @@ Your setup in `~/.gemini` is linked into each account folder, so there is still 
 |---|---|
 | `GEMINI.md`, `AGENTS.md`, `config/GEMINI.md`, `config/AGENTS.md` | hard links |
 | `config/rules/`, `antigravity-cli/rules/` | one folder link each |
-| `config/skills/`, `antigravity-cli/skills/`, `antigravity-cli/plugins/` | one link per entry; the cli-subagents plugin is left out so workers can't start subagents |
+| `config/skills/`, `antigravity-cli/skills/`, `antigravity-cli/plugins/` | one link per entry; the cli-subagents plugin is left out, and a worker that may start helpers gets the `subagents` server instead ([Helpers of their own](#helpers-of-their-own)) |
 | `config/config.json` | copied unless it sets `enableAdc`, which can select a login of its own |
 | `config/hooks.json` | written in the worker's temporary home with your hooks and the review gate |
 | `antigravity-cli/settings.json` | written before each job: your settings with `toolPermission` set to `request-review`; left out when they set `modelProvider` |
-| `config/mcp_config.json` | written in the worker's temporary home with your MCP servers, the Claude session's servers and `csa-parent` |
+| `config/mcp_config.json` | written in the worker's temporary home with your MCP servers, the Claude session's servers, `csa-parent` and, when the worker may start helpers, `subagents` |
 | `.gitconfig` (next to `.gemini`) | written in the worker's temporary home; it includes your `~/.gitconfig` and `~/.config/git/config`, so git keeps your name and e-mail, while `git config --global` in the worker only changes this file |
 
 Managed primary jobs get the same setup, including settings with `modelProvider` or `enableAdc`. When sync first replaces an account's existing `settings.json`, `hooks.json` or `mcp_config.json`, it keeps a copy beside the file (`*.before-cli-subagents`).
@@ -120,7 +131,7 @@ A headless `agy` run can't ask you anything. Without help it refuses every actio
 The gate is a `PreToolUse` hook in the worker's folder. `agy` calls it before every tool call, and it answers "approve" or "deny":
 
 1. Fixed rules decide the clear cases at once, with no model call.
-   - Approved: reads inside the project (`add_dirs` included), ordinary workspace edits in edit jobs, reading the instruction files and skill folders of the session that started the job (so a worker started from Claude Code can read your `CLAUDE.md`), the `csa-parent` tools and plainly read-only commands such as `git status` or `ls`. In edit jobs, sandboxed commands pass unless the rules flag something risky. Edits to instruction files, `settings.json`, `hooks.json`, `.mcp.json`, CI workflows and editor or container configuration go to review unless a deny rule applies.
+   - Approved: reads inside the project (`add_dirs` included), ordinary workspace edits in edit jobs, reading the instruction files and skill folders of the session that started the job (so a worker started from Claude Code can read your `CLAUDE.md`), the `csa-parent` tools, the job's own `subagents` tools when it may start helpers, and plainly read-only commands such as `git status` or `ls`. In edit jobs, sandboxed commands pass unless the rules flag something risky. Edits to instruction files, `settings.json`, `hooks.json`, `.mcp.json`, CI workflows and editor or container configuration go to review unless a deny rule applies.
    - Denied: logins, keys and tokens (`~/.ssh`, `.env`, `*.pem`, credential stores, agent login files), CLI Subagents' own state, edits to `.git` and to agent configuration (`.agents`, `.gemini`, `.claude`, `.codex`), force pushes, publishing and deploying, deletes outside the project, credential tools, and encoded or downloaded code. In read jobs: every edit.
 2. A chain of reviewers judges the rest. Each is a separate model call with no tools that sees the action, a few facts about the job the original task, recent tool-call summaries and a written policy, and answers with one JSON object. The default chain is Claude Haiku at medium effort, then GPT-6 Luna at medium effort on `codex-2`, then GPT-6 Luna at medium effort on the primary Codex account. The next reviewer is asked only when one gives no verdict (a limit, a missing login or CLI, an error, a timeout or an answer that isn't the JSON). A denial is final, and so is an approval rated high or critical risk, which counts as a denial. If no reviewer gives a verdict, the action is denied.
 

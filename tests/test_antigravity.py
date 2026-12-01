@@ -229,8 +229,11 @@ class SharedSetupTests(AgyHome):
         self.assertIn("mine", backup.read_text(encoding="utf-8"))
 
 class AntigravityJobTests(AgyHome):
-    def check_overlapping_workers(self, cap, override=None):
+    def check_overlapping_workers(self, cap, override=None, delegate=False):
         self.write_agy_config(extra=f"primary_max_jobs = {cap}")
+        if delegate:
+            path = self.home / "config.toml"
+            path.write_text("max_depth = 2\n" + path.read_text(encoding="utf-8"), encoding="utf-8")
         second_project = self.root / "second-project"
         second_project.mkdir()
         first = jobs.create_job(runtime="antigravity", prompt="read MCP after the other job", cwd=str(self.project),
@@ -267,11 +270,17 @@ class AntigravityJobTests(AgyHome):
             job_id = job["job_id"]
             self.assertEqual(jobs.read_status(job_id)["account"], "primary")
             servers = json.loads(jobs.read_result(job_id)["result"])
-            self.assertEqual(sorted(servers), ["csa-parent", f"server-{project.name}"])
+            self.assertEqual(sorted(servers), ["csa-parent", f"server-{project.name}", *(["subagents"] if delegate else [])])
             self.assertEqual(servers["csa-parent"]["args"][-2:], ["--worker", job_id])
+            if delegate:
+                # Each worker's helper tools act for its own job: helpers check that job's access and folders.
+                self.assertEqual(servers["subagents"]["env"]["CLI_SUBAGENTS_JOB_ID"], job_id)
 
     def test_two_workers_run_concurrently_with_two_account_slots(self):
         self.check_overlapping_workers(cap=2)
+
+    def test_two_delegating_workers_on_one_account_each_get_their_own_helper_tools(self):
+        self.check_overlapping_workers(cap=2, delegate=True)
 
     def test_override_and_account_sync_cannot_change_a_workers_mcp_config(self):
         self.check_overlapping_workers(cap=1, override="Allow a second Antigravity job for this test")

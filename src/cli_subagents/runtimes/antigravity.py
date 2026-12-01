@@ -63,6 +63,7 @@ from cli_subagents.jobs import job_dir
 from cli_subagents.runtimes.base import (
     AUTH,
     ERROR,
+    NEUTRAL_DELEGATE_NOTE,
     PARENT_SERVER,
     SUCCESS,
     USAGE_LIMIT,
@@ -72,6 +73,7 @@ from cli_subagents.runtimes.base import (
     JobSpec,
     Launch,
     clean_environment,
+    delegate_server,
     parent_server,
 )
 from cli_subagents.runtimes.reviewers import AGY_REVIEW_BUDGET, build_chain
@@ -202,6 +204,9 @@ SYNCED_FOLDERS = ("", "config", "antigravity-cli")
 SELF_COMMANDS = {"csa", "csa.exe", "cli-subagents-mcp", "cli-subagents-mcp.exe"}
 SELF_NAMES = {"cli-subagents", "cli_subagents"}
 PROBE_JOB = "probe"  # job id used by csa accounts add/sync and csa launch: no worker, no channel
+# The job tools of a worker that may start helpers (depth below max_depth). A neutral name:
+# the model sees it, and agy workers never see the product name.
+DELEGATE_SERVER = "subagents"
 MCP_MARKER = ".cli-subagents-mcp-config"
 # Read paths in a worker folder (and their sources in ~/.gemini) that hold the shared setup.
 SETUP_READ_PATHS = (
@@ -229,6 +234,30 @@ def _is_self_server(name: str, server: Any) -> bool:
     args = server.get("args")
     args = [str(item) for item in args] if isinstance(args, list) else []
     return command in SELF_COMMANDS or any("cli_subagents" in item for item in args)
+
+
+def _restored_env() -> dict[str, str]:
+    """The real HOME and login variables for a worker's helper tools, which agy starts with the worker's own.
+
+    A worker runs with HOME in its temporary folder and, on an extra account, the SSH variables
+    that make agy keep its login in a file there (and XDG folders off Windows). Helpers started
+    with those would look for your setup in the wrong home, and an Antigravity helper on the
+    primary account would ask for a login. This runs in the job's runner, whose environment is
+    the real one: its values go back in, and the variables it doesn't have are listed in
+    CLI_SUBAGENTS_UNSET_ENV for the server to drop. Only these paths and markers are written;
+    API keys stay out of the file.
+    """
+
+    restored: dict[str, str] = {}
+    unset: list[str] = []
+    for key in ("HOME", "USERPROFILE", *SSH_ENV, *XDG_ENV):
+        value = os.environ.get(key)
+        if value is None:
+            unset.append(key)
+        else:
+            restored[key] = value
+    restored["CLI_SUBAGENTS_UNSET_ENV"] = ",".join(unset)
+    return restored
 
 
 def _identity_reason(path: Path, key: str) -> str | None:
@@ -864,6 +893,7 @@ class AntigravityRuntime:
             if not self._write_mcp_config(config, root, private_gemini, spec, report):
                 raise RuntimeError("could not write the Antigravity worker's MCP configuration")
             report["parent_channel"] = True
+            report["can_delegate"] = bool(spec.can_delegate)
             _write_git_config(worker)
             report["worker_home"] = str(worker)
             report["account_home"] = str(home)
@@ -1046,7 +1076,9 @@ class AntigravityRuntime:
         """Write the folder's config/mcp_config.json: the user's servers, the parent session's, and csa-parent.
 
         The account folder has only the user's servers. A worker also gets the parent session's
-        servers and its own csa-parent channel. Returns True when that channel is installed.
+        servers and its own csa-parent channel, and a worker that may start helpers (spec.can_delegate)
+        gets the job tools as DELEGATE_SERVER, with its job id and depth. Both entries are written into
+        this job's own temporary home only. Returns True when the channel is installed.
         """
 
         source = root / "config" / "mcp_config.json"
@@ -1068,6 +1100,14 @@ class AntigravityRuntime:
                 if name not in shared and not _is_self_server(name, server) and name != PARENT_SERVER:
                     shared[name] = server  # your own Gemini servers win on a name clash
             shared[PARENT_SERVER] = parent_server(spec.job_id)
+            if spec.can_delegate:
+                if DELEGATE_SERVER in shared:
+                    report["warnings"].append(
+                        f"your MCP server '{DELEGATE_SERVER}' is left out of this job: the worker's helper tools use that name"
+                    )
+                entry = delegate_server(spec.job_id, spec.depth, "antigravity")
+                entry["env"].update(_restored_env())
+                shared[DELEGATE_SERVER] = entry
         channel = spec is not None
         content = json.dumps({**data, "mcpServers": shared}, indent=2) + "\n"
 
@@ -1157,7 +1197,10 @@ class AntigravityRuntime:
             "write_protected_paths": [str(Path(HOST_IMPORT_ROOT).resolve())],
             "agent_home": str(home),
             "user_home": str(root.parent),
-            "trusted_mcp_servers": [PARENT_SERVER] if setup.get("parent_channel") else [],
+            "trusted_mcp_servers": [
+                *([PARENT_SERVER] if setup.get("parent_channel") else []),
+                *([DELEGATE_SERVER] if setup.get("parent_channel") and setup.get("can_delegate") else []),
+            ],
             "reviewers": self._reviewer_chain(config, job, warnings, setup.get("reviewer_home")),
             "review_budget": AGY_REVIEW_BUDGET,
             "log": str(job / "review.jsonl"),
@@ -1190,6 +1233,8 @@ class AntigravityRuntime:
         extra = ""
         if setup.get("parent_channel"):
             extra += WORKER_TOOLS_NOTE
+            if setup.get("can_delegate"):
+                extra += NEUTRAL_DELEGATE_NOTE.format(server=DELEGATE_SERVER)
         if gate:
             extra += GATE_NOTE
         if sandbox:

@@ -5,10 +5,17 @@
                     success_pause | success_quota | success_auth |
                     early_auth (stdout events, then the login prompt; keeps running)
   FAKE_AGY_LIMITED   comma-separated account folder names (HOME basenames) that report a quota error
-  FAKE_AGY_TOOLS     JSON list of tool calls ({"name", "args"}) the "model" makes. Like agy, the fake
+  FAKE_AGY_TOOLS     JSON list of tool calls ({"name", "args"}) the "model" makes (a task line
+                     "FAKE_AGY_TOOLS: <JSON>" overrides it for that job). Like agy, the fake
                      runs every PreToolUse hook in HOME/.gemini/config/hooks.json for each call and
                      lists the decisions in its answer ("<name>: <decision>").
   FAKE_AGY_CONVERSATION  the id a new conversation reports (default conv-1)
+  FAKE_AGY_MCP_ENV   JSON object. When set, an approved call_mcp_tool really runs: the fake starts that
+                     server from HOME/.gemini/config/mcp_config.json (command, args, env) like agy, with its
+                     own environment minus CLI_SUBAGENTS_* plus these variables (so tests can point nested
+                     runners at fake binaries), calls the tool over stdio and adds a line
+                     "mcp <server>/<tool>: <JSON result>" to its answer. "$JOB" in the arguments is the job id
+                     the last subagent_start returned.
   FAKE_AGY_MCP_BARRIER  return the worker's MCP config, waiting for this file if the task asks to wait
   FAKE_AGY_REVIEW    the answer the fake gives as a reviewer (a plan-mode run whose prompt starts like
                      the review gate's prompt); default: allow, low risk.
@@ -73,6 +80,49 @@ def run_hooks(home, call, conversation, step):
     return decision
 
 
+def call_mcp(home, args, state):
+    """One MCP round trip like agy's: start the configured server, initialize, call the tool, stop it."""
+
+    servers = json.loads((home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]
+    entry = servers.get(args.get("ServerName"))
+    if not entry:
+        return {"error": f"no MCP server named {args.get('ServerName')}"}
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("CLI_SUBAGENTS_")}
+    env.update(json.loads(os.environ["FAKE_AGY_MCP_ENV"]))
+    env.update(entry.get("env") or {})
+    arguments = json.loads(json.dumps(args.get("Arguments") or {}).replace("$JOB", state.get("job") or ""))
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "jetski"}, "capabilities": {}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": args.get("ToolName"), "arguments": arguments}},
+    ]
+    # Like agy, keep the server's stdin open until the answer arrives (a long wait runs in a thread).
+    server = subprocess.Popen([entry["command"], *entry.get("args", [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env)
+    try:
+        server.stdin.write("".join(json.dumps(item) + "\n" for item in requests))
+        server.stdin.flush()
+        for line in server.stdout:
+            message = json.loads(line)
+            if message.get("id") == 1:
+                state["server_info"] = message.get("result", {})
+            if message.get("id") == 2:
+                if "error" in message:
+                    return {"rpc_error": message["error"]}
+                value = json.loads(message["result"]["content"][0]["text"])
+                if args.get("ToolName") == "subagent_start" and isinstance(value, dict) and value.get("job_id"):
+                    state["job"] = value["job_id"]
+                return value
+        return {"error": "no answer", "stderr": server.stderr.read()[-500:]}
+    finally:
+        server.stdin.close()
+        try:
+            server.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            server.kill()
+
+
 def main():
     argv = sys.argv[1:]
     record = os.environ.get("FAKE_CLAUDE_RECORD")
@@ -132,13 +182,25 @@ def main():
         emit({"event": "result", "result": {"conversation_id": conversation, "status": "SUCCESS", "response": "", "denied_actions": [{"action": "command", "display_name": "RunCommand"}]}})
         return 0
     decisions = []
-    for step, call in enumerate(json.loads(os.environ.get("FAKE_AGY_TOOLS") or "[]"), start=2):
+    mcp_lines = []
+    state = {}
+    # Task lines "FAKE_AGY_SLEEP: <seconds>" and "FAKE_AGY_TOOLS: [...]" give one job its own pace and
+    # calls (the load test runs many at once).
+    pause = next((line.split(":", 1)[1] for line in prompt.splitlines() if line.startswith("FAKE_AGY_SLEEP:")), None)
+    if pause:
+        time.sleep(float(pause))
+    own = next((line.split(":", 1)[1] for line in prompt.splitlines() if line.startswith("FAKE_AGY_TOOLS:")), None)
+    for step, call in enumerate(json.loads(own or os.environ.get("FAKE_AGY_TOOLS") or "[]"), start=2):
         emit({"event": "step_update", "step_update": {"conversation_id": conversation, "step_index": step, "state": "ACTIVE", "step_type": "tool", "tool_name": call["name"], "tool_info": {"name": call["name"], "parameters": call.get("args") or {}}}})
-        decisions.append(f"{call['name']}: {run_hooks(home, call, conversation, step)}")
+        decision = run_hooks(home, call, conversation, step)
+        decisions.append(f"{call['name']}: {decision}")
+        if call["name"] == "call_mcp_tool" and decision in ("auto_approve", "allow") and os.environ.get("FAKE_AGY_MCP_ENV"):
+            value = call_mcp(home, call.get("args") or {}, state)
+            mcp_lines.append(f"mcp {call['args'].get('ServerName')}/{call['args'].get('ToolName')}: {json.dumps(value)}")
     emit({"event": "step_update", "step_update": {"conversation_id": conversation, "step_index": 1, "state": "ACTIVE", "step_type": "tool_call"}})
     emit({"event": "step_update", "step_update": {"conversation_id": conversation, "step_index": 90, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "gemini "}})
     emit({"event": "step_update", "step_update": {"conversation_id": conversation, "step_index": 90, "state": "DONE", "step_type": "agent_response", "text_delta": "done"}})
-    response = "gemini done\n" + "".join(line + "\n" for line in decisions)
+    response = "gemini done\n" + "".join(line + "\n" for line in decisions + mcp_lines)
     emit({"event": "result", "result": {"conversation_id": conversation, "status": "SUCCESS", "response": response, "num_turns": 1}})
     scenario = os.environ.get("FAKE_AGY_SCENARIO", "success")
     if scenario == "success_pause":

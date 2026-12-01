@@ -42,6 +42,7 @@ from cli_subagents.fsutil import (
 from cli_subagents.hosts import detect_host, host_context
 from cli_subagents.runtimes import get_runtime
 from cli_subagents.runtimes.base import ACCESS_LEVELS, CANCELLED, ERROR, LOST, SUCCESS, JobSpec
+from cli_subagents.worktrees import repository_checkouts
 
 ACTIVE_STATES = ("queued", "starting", "running")
 JOB_ID_CHARS = set("0123456789abcdefghijklmnopqrstuvwxyz-")
@@ -143,6 +144,9 @@ def _create_job(
                 raise ValueError("nested helper cannot start: parent job roots are invalid")
             parent_roots.append(Path(entry).expanduser().resolve())
         if parent_access != "full":
+            # Other checkouts of a parent root's repository (registered linked worktrees, and the main
+            # checkout when the parent runs in a linked one) share its git metadata, so they count too.
+            parent_roots += [checkout for root in list(parent_roots) for checkout in repository_checkouts(root)]
             for requested in (resolved_cwd, *resolved_dirs):
                 if not any(requested == root or requested.is_relative_to(root) for root in parent_roots):
                     raise ValueError(

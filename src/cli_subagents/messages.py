@@ -235,6 +235,17 @@ def mark_followed(job_id: str, ids: set[str]) -> None:
         _mark_seen(job_id, "outbox-delivered.json", ids)
 
 
+def viewed(job_id: str) -> set[str]:
+    """Outbox entries a viewer relay (`csa follow --view`) already showed: its own cursor, never the host's."""
+
+    return set(read_json(channel_dir(job_id) / "outbox-viewed.json", []) or [])
+
+
+def mark_viewed(job_id: str, ids: set[str]) -> None:
+    if ids:
+        _mark_seen(job_id, "outbox-viewed.json", ids)
+
+
 def open_questions(job_id: str) -> list[dict[str, Any]]:
     folder = channel_dir(job_id)
     answered = {record.get("reply_to") for record in _read(folder / "inbox.jsonl")}

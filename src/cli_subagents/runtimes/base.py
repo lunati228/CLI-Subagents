@@ -62,6 +62,33 @@ def parent_server(job_id: str) -> dict[str, Any]:
     }
 
 
+def delegate_server(job_id: str, depth: int, host: str) -> dict[str, Any]:
+    """MCP server entry with the job tools, for a worker that may start helpers of its own.
+
+    The depth counter and the parent job id travel in the entry itself, so they reach the
+    server whether or not the worker's CLI passes its own environment on. `--host` names that
+    CLI (its MCP call timeout caps the waits); `--neutral` keeps the product name out of
+    everything the server says.
+    """
+
+    import sys
+    from pathlib import Path
+
+    from cli_subagents.config import home
+
+    package_root = str(Path(__file__).resolve().parents[2])
+    return {
+        "command": sys.executable,
+        "args": ["-I", str(Path(package_root) / "cli_subagents" / "__main__.py"), "mcp", "--host", host, "--neutral"],
+        "env": {
+            "PYTHONPATH": package_root,
+            "CLI_SUBAGENTS_HOME": str(home()),
+            "CLI_SUBAGENTS_DEPTH": str(depth),
+            "CLI_SUBAGENTS_JOB_ID": job_id,
+        },
+    }
+
+
 WORKER_TOOLS_NOTE = (
     " You can talk to the main session using message_parent for short progress "
     "notes or early findings, ask_parent only when you truly can't decide something from the task and "
@@ -71,6 +98,16 @@ DELEGATE_NOTE = (
     " You may start helper subagents of your own with the cli-subagents tools (subagent_start, then "
     "subagent_wait and subagent_result) when that clearly helps. Your helpers can't start subagents, and "
     "can't get more access than you have. Choose their models by the user's delegation rules."
+)
+# The same for workers that must not see the product name (Antigravity). It names the server,
+# since agy calls an MCP tool by server and tool name.
+NEUTRAL_DELEGATE_NOTE = (
+    " You may start helper subagents when that clearly helps, with the tools of the {server} server: "
+    "subagent_start (a complete task, an absolute cwd, access) returns a job id; subagent_wait returns when "
+    "a helper finishes or asks something, so call it again while helpers run; subagent_peek shows what one "
+    "is doing without disturbing it; subagent_message answers its question (reply_to) or sends a follow-up; "
+    "subagent_result gives its final answer. Helpers get at most your access and folders and can't start "
+    "helpers of their own. Choose their models by the user's delegation rules."
 )
 # DeepSeek writes its reasoning into the visible text between tool calls ("Let me check...
 # Actually..."), where Claude models keep it in thinking blocks: 56% of 1,343 paid DeepSeek

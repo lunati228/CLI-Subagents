@@ -7,6 +7,7 @@ tools/list and tools/call. No third-party dependencies.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import traceback
@@ -158,6 +159,11 @@ def serve(stdin=None, stdout=None, worker_job: str | None = None, *, host: str |
 
 
 def main(worker_job: str | None = None, *, host: str | None = None, neutral: bool = False) -> int:
+    # Variables the worker's CLI passed on that the real environment doesn't have (see
+    # runtimes.antigravity._restored_env): the jobs this server starts must not inherit them.
+    for key in os.environ.pop("CLI_SUBAGENTS_UNSET_ENV", "").split(","):
+        if key.strip():
+            os.environ.pop(key.strip(), None)
     if worker_job is None:
         tools.startup()
     serve(worker_job=worker_job, host=host, neutral=neutral)

@@ -83,6 +83,10 @@ def _format_history(entries: Any) -> str:
 class ReviewError(Exception):
     """The reviewer couldn't give a usable answer; the gate denies."""
 
+    def __init__(self, message: str, output: str = "") -> None:
+        super().__init__(message)
+        self.output = output  # the reviewer's full stdout when it exited with an error
+
 
 def _clip(value: Any) -> Any:
     if isinstance(value, str):
@@ -223,7 +227,7 @@ def _run(argv: list[str], *, env: dict[str, str], cwd: str, stdin: str, timeout:
     if process.returncode not in (0, None):
         detail = (err.decode("utf-8", errors="replace").strip() or text.strip())[:200]
         suffix = f": {detail}" if detail else ""
-        raise ReviewError(f"the reviewer exited with code {process.returncode}{suffix}")
+        raise ReviewError(f"the reviewer exited with code {process.returncode}{suffix}", output=text)
     return text
 
 
@@ -309,15 +313,22 @@ CODEX_OFF_FEATURES = (
     "sleep_tool", "standalone_web_search",
 )
 CODEX_TOOL_ITEMS = {"command_execution", "file_change", "mcp_tool_call", "web_search", "collab_tool_call"}
+# Some Codex accounts serve a model only through Code Mode, and then refuse to start without its host:
+# "Code Mode is unavailable because code-mode host is disabled". The reviewer then runs once more with
+# the host allowed and every other tool feature still off, and accepts only these item types.
+CODE_MODE_HOST_REQUIRED = "Code Mode is unavailable"
+CODEX_HOST_MODE_ITEMS = {"agent_message", "reasoning", "error"}
 
 
-def codex_argv(config: dict[str, Any]) -> list[str]:
+def codex_argv(config: dict[str, Any], *, code_mode_host: bool = False) -> list[str]:
     argv = [
         *config.get("command"), "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
         "--ignore-rules", "-s", "read-only", "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
         "-c", f'model_reasoning_effort="{config.get("effort") or "low"}"', "-c", "mcp_servers={}",
     ]
     for feature in CODEX_OFF_FEATURES:
+        if code_mode_host and feature == "code_mode_host":
+            continue
         argv += ["-c", f"features.{feature}=false"]
     argv += [str(item) for item in config.get("args") or []]  # account options (file login for extra accounts)
     if config.get("model"):
@@ -329,8 +340,18 @@ def ask_codex(config: dict[str, Any], prompt: str) -> str:
     if not config.get("command"):
         raise ReviewError("no codex command configured for the reviewer")
     timeout = float(config.get("timeout") or DEFAULT_TIMEOUT)
-    output = _run(codex_argv(config), env=reviewer_env(config), cwd=str(config.get("work_dir") or os.getcwd()),
-                  stdin=prompt, timeout=timeout)
+    started = time.monotonic()
+    host = False
+    try:
+        output = _run(codex_argv(config), env=reviewer_env(config), cwd=str(config.get("work_dir") or os.getcwd()),
+                      stdin=prompt, timeout=timeout)
+    except ReviewError as exc:
+        left = timeout - (time.monotonic() - started)
+        if CODE_MODE_HOST_REQUIRED not in exc.output or left < MIN_TIMEOUT:
+            raise
+        host = True
+        output = _run(codex_argv(config, code_mode_host=True), env=reviewer_env(config),
+                      cwd=str(config.get("work_dir") or os.getcwd()), stdin=prompt, timeout=left)
     text, failure, completed = "", "", False
     for line in output.splitlines():
         line = line.strip()
@@ -344,7 +365,8 @@ def ask_codex(config: dict[str, Any], prompt: str) -> str:
             continue
         kind = event.get("type")
         item = event.get("item") if isinstance(event.get("item"), dict) else {}
-        if kind in ("item.started", "item.completed") and item.get("type") in CODEX_TOOL_ITEMS:
+        if kind in ("item.started", "item.completed") and (
+                item.get("type") in CODEX_TOOL_ITEMS or (host and item.get("type") not in CODEX_HOST_MODE_ITEMS)):
             raise ReviewError("the Codex reviewer tried to use a tool")
         if kind == "item.completed" and item.get("type") == "agent_message":
             text = str(item.get("text") or "")

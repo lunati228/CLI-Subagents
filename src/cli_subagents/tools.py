@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 import time
 from typing import Any
 
@@ -201,7 +202,7 @@ WORKER_DEFINITIONS = [
 ]
 
 
-def definitions(worker_job: str | None = None) -> list[dict[str, Any]]:
+def definitions(worker_job: str | None = None, *, neutral: bool = False) -> list[dict[str, Any]]:
     if worker_job:
         return WORKER_DEFINITIONS
     result = copy.deepcopy(DEFINITIONS)
@@ -210,7 +211,61 @@ def definitions(worker_job: str | None = None) -> list[dict[str, Any]]:
         runtime = definition["inputSchema"]["properties"].get("runtime")
         if runtime:
             runtime["enum"] = offered
-    return result
+        if neutral:
+            # Advice for a Claude Code host names the relay agents; a worker has no use for it.
+            definition["description"] = _CLAUDE_CODE_ADVICE.sub("", definition["description"]).strip()
+    return neutralize(result) if neutral else result
+
+
+# Workers that must not see the product name (Antigravity's) get the job tools from a server
+# started with --neutral: its descriptions, errors and results pass through neutralize().
+# Command hints become the matching tool; the name itself becomes a plain description. Paths
+# and identifiers (a folder named CLI-Subagents, cli_subagents.jobs) are left alone.
+_COMMAND_TOOLS = {
+    "watch": "subagent_wait", "wait": "subagent_wait", "follow": "subagent_wait", "peek": "subagent_peek",
+    "message": "subagent_message", "result": "subagent_result", "cancel": "subagent_cancel",
+    "status": "subagent_status", "run": "subagent_start", "start": "subagent_start", "jobs": "subagent_list",
+    "accounts": "subagent_accounts",
+}
+_CLAUDE_CODE_ADVICE = re.compile(r"\s*In Claude Code\b[^.]*\.")
+_QUOTED_COMMAND = re.compile(r"`csa (\w+)[^`]*`")
+_BARE_COMMAND = re.compile(r"(?<![\w\\/.-])csa (" + "|".join(_COMMAND_TOOLS) + r")\b")
+_EDGE_BEFORE, _EDGE_AFTER = r"(?<![\w\\/.-])", r"(?![\w\\/-]|\.\w)"
+_NAME = re.compile(
+    r"\[csa\]|(?:\b(?:an?|the) )?" + _EDGE_BEFORE + r"(?:CLI[ -]Subagents|csa)('s?)?" + _EDGE_AFTER, re.IGNORECASE
+)
+
+
+def _plain_name(match: re.Match[str]) -> str:
+    if match.group(0) == "[csa]":
+        return "[note]"
+    word = "the subagent service" + ("'s" if match.group(1) else "")
+    before = match.string[:match.start()].rstrip(" ")
+    return word[0].upper() + word[1:] if not before or before[-1] in ".:!?\n" else word
+
+
+_SHELL_FLAG = re.compile(r"(\bsubagent_\w+(?: \d{8}-\d{6}-[0-9a-f]{6})?) --watch\b")
+# "`csa message J`, or subagent_message" names the same tool twice once the command is replaced.
+_TWICE = re.compile(r"\b(subagent_\w+)(?: in the background)?(?:,? or |, )\1\b")
+
+
+def neutral_text(text: str) -> str:
+    text = _QUOTED_COMMAND.sub(lambda match: _COMMAND_TOOLS.get(match.group(1), "the subagent tools"), text)
+    text = _BARE_COMMAND.sub(lambda match: _COMMAND_TOOLS[match.group(1)], text)
+    text = _TWICE.sub(r"\1", _SHELL_FLAG.sub(r"\1", text))
+    return _NAME.sub(_plain_name, text)
+
+
+def neutralize(value: Any) -> Any:
+    """`value` with the product name taken out of every string in it (keys stay as they are)."""
+
+    if isinstance(value, str):
+        return neutral_text(value)
+    if isinstance(value, dict):
+        return {key: neutralize(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [neutralize(item) for item in value]
+    return value
 
 
 def startup() -> None:

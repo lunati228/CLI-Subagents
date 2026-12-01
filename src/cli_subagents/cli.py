@@ -702,6 +702,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     mcp_parser = sub.add_parser("mcp", help="Run the MCP server on stdio.")
     mcp_parser.add_argument("--worker", help=argparse.SUPPRESS)
+    # A delegating worker's own job tools (see runtimes.base.delegate_server).
+    mcp_parser.add_argument("--host", choices=("claude", "codex", "antigravity"), help=argparse.SUPPRESS)
+    mcp_parser.add_argument("--neutral", action="store_true", help=argparse.SUPPRESS)
 
     accounts_parser = sub.add_parser("accounts", help="List, add, log in, sync, reset or remove accounts.")
     accounts_parser.add_argument(
@@ -916,7 +919,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "mcp":
             from cli_subagents.mcp_server import main as serve
 
-            return serve(args.worker)
+            return serve(args.worker, host=args.host, neutral=args.neutral)
         if args.command == "_runner":
             from cli_subagents.runner import main as run_job
 

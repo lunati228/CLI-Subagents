@@ -79,6 +79,7 @@ from cli_subagents.runtimes.base import (
 from cli_subagents.runtimes.reviewers import AGY_REVIEW_BUDGET, build_chain
 
 MAX_PROMPT_CHARS = 24_000  # the prompt travels as one command-line argument
+USAGE_TIMEOUT_SECONDS = 5
 
 # agy rejects --effort for third-party models ("--effort is not supported for model ...", checked with
 # claude-sonnet-4-6 in agy 1.4.0), and ids like gemini-4-hydrogen-high or gpt-oss-120b-medium carry their level.
@@ -623,7 +624,7 @@ class AntigravityRuntime:
 
     def usage_command(self, config: RuntimeConfig) -> list[str] | None:
         # Older versions may interpret a bare positional argument as a prompt.
-        code, output = self._run_quiet(config, ["--version"], timeout=1)
+        code, output = self._run_quiet(config, ["--version"], timeout=2)
         version = re.match(r"^v?(\d+)\.(\d+)\.(\d+)\b", output.strip())
         if code == 0 and version and tuple(map(int, version.groups())) >= (1, 5, 23):
             command = self.find_binary(config)
@@ -633,7 +634,7 @@ class AntigravityRuntime:
 
     def usage_windows(self, config: RuntimeConfig, account: Account, command: list[str]) -> dict:
         completed = subprocess.run(
-            command, capture_output=True, timeout=2.5, env=self.account_env(config, account),
+            command, capture_output=True, timeout=USAGE_TIMEOUT_SECONDS, env=self.account_env(config, account),
             stdin=subprocess.DEVNULL, **no_window_kwargs(),
         )
         return quota_windows(json.loads(completed.stdout)) if completed.returncode == 0 else {}

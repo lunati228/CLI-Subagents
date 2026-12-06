@@ -41,12 +41,14 @@ class AntigravityUsageTests(TempHome):
         self.assertAlmostEqual(groups["Gemini Models"]["seven_day"]["utilization"], 0.0104460120201111)
         self.assertEqual(groups["Claude and GPT models"]["five_hour"], {"utilization": 0, "resets_at": None})
 
-    def test_refresh_uses_each_account_environment_and_caches_failures(self):
+    def test_refresh_uses_each_account_environment_and_retries_only_failures(self):
         extra = Account("extra", self.root / "extra")
         runtime = RuntimeConfig("antigravity", self.primary, accounts=[extra])
         payload = Path(__file__).with_name("fixtures").joinpath("agy-usage.json").read_bytes()
+        primary_calls = 0
 
         def agy(command, **kwargs):
+            nonlocal primary_calls
             if command[-1] == "--version":
                 return CompletedProcess(command, 0, "1.5.25", "")
             self.assertEqual(command[-2:], ["usage", "--json"])
@@ -54,16 +56,37 @@ class AntigravityUsageTests(TempHome):
             if home == str(extra.home):
                 return CompletedProcess(command, 0, payload)
             self.assertEqual(home, os.environ["USERPROFILE"])
-            return CompletedProcess(command, 1, b"", b"sign-in required")
+            primary_calls += 1
+            return (CompletedProcess(command, 1, b"", b"sign-in required") if primary_calls == 1
+                    else CompletedProcess(command, 0, payload))
 
-        with patch("cli_subagents.runtimes.antigravity.subprocess.run", side_effect=agy) as launch:
+        with (patch("cli_subagents.runtimes.antigravity.subprocess.run", side_effect=agy) as launch,
+              patch("cli_subagents.usage_view.time.time", return_value=2000) as clock):
             usage_view.refresh_antigravity(runtime)
+            self.assertFalse(accounts.load_usage("antigravity")["primary"].get("groups"))
+            clock.return_value += 59
             usage_view.refresh_antigravity(runtime)
-        self.assertEqual(launch.call_count, 3)
+            self.assertEqual(launch.call_count, 3)
+            clock.return_value += 2
+            usage_view.refresh_antigravity(runtime)
+        self.assertEqual(launch.call_count, 5)
         records = accounts.load_usage("antigravity")
-        self.assertEqual(records["primary"]["groups"], {})
+        self.assertIn("Gemini Models", records["primary"]["groups"])
         self.assertIn("Gemini Models", records["extra"]["groups"])
         self.assertGreater(records["extra"]["observed_at"], 0)
+
+    def test_failed_refresh_keeps_the_last_successful_observation(self):
+        runtime = RuntimeConfig("antigravity", self.primary)
+        groups = {"Gemini Models": {"seven_day": {"utilization": 0.1}}}
+        accounts.update_usage("antigravity", "primary", checked_at=1000, observed_at=1000, groups=groups)
+        with (patch("cli_subagents.usage_view.time.time", return_value=2000),
+              patch("cli_subagents.usage_view.AntigravityRuntime.usage_command", return_value=["agy"]),
+              patch("cli_subagents.usage_view.AntigravityRuntime.usage_windows", return_value={})):
+            usage_view.refresh_antigravity(runtime)
+        record = accounts.load_usage("antigravity")["primary"]
+        self.assertEqual(record["groups"], groups)
+        self.assertEqual(record["observed_at"], 1000)
+        self.assertEqual(record["checked_at"], 2000)
 
 
 if __name__ == "__main__":

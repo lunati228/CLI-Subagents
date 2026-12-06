@@ -5,7 +5,8 @@ Nothing here calls a model or starts a job.
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable
 import math
 import subprocess
 import time
@@ -14,7 +15,7 @@ from typing import Any
 
 from cli_subagents import accounts, openrouter, plans, quota, spend
 from cli_subagents.config import Account, Config, RuntimeConfig, state_dir
-from cli_subagents.fsutil import file_lock
+from cli_subagents.fsutil import file_lock, read_json, try_lock, unlock, write_json
 from cli_subagents.limits import NAMES
 from cli_subagents.runtimes.antigravity import AntigravityRuntime
 
@@ -23,6 +24,10 @@ MAX_ROLLOUTS_TRIED = 5
 WINDOW_LABELS = {"five_hour": "5h", "seven_day": "week", "primary": "5h", "secondary": "week"}
 SOURCES = {"claude": "claude rate-limit event", "codex": "codex rollout", "antigravity": "agy usage"}
 AGY_CACHE_SECONDS = 180
+AGY_RETRY_SECONDS = 60
+PRIMARY_LABELS = {"claude": "CLI seat", "codex": "Main", "antigravity": "Main"}
+SPEND_PERIOD_LABELS = {"day": "today", "week": "this week", "month": "this month",
+                       "total": "all time", "36500d": "all time"}
 
 
 def newest_rollouts(home: Path, limit: int = MAX_ROLLOUTS_TRIED) -> list[Path]:
@@ -52,18 +57,37 @@ def refresh_codex(config: Config) -> None:
     usage = accounts.load_usage("codex")
     for account in runtime.listed_accounts():
         try:
+            record = usage.get(account.name) or {}
+            detected_plan = None
             for path in newest_rollouts(account.home):
                 limits = last_rate_limits(path)
-                windows = usage_windows(limits) if limits else {}
+                if not limits:
+                    continue
+                raw_plan = limits.get("plan_type")
+                if detected_plan is None and isinstance(raw_plan, str):
+                    detected_plan = plans.normalize_plan(raw_plan)
+                windows = usage_windows(limits)
                 if not windows:
                     continue
                 observed = path.stat().st_mtime
-                record = usage.get(account.name) or {}
                 if observed > float(record.get("observed_at") or record.get("updated") or 0):
-                    accounts.update_usage("codex", account.name, windows=windows, observed_at=observed)
+                    accounts.update_usage("codex", account.name, windows=windows, observed_at=observed,
+                                          plan=detected_plan)
+                    detected_plan = None
                 break
+            if detected_plan and detected_plan != record.get("plan"):
+                accounts.update_usage("codex", account.name, plan=detected_plan)
         except Exception:
             continue  # a convenience: never fail a start over an unreadable file
+
+
+def _agy_refresh_due(record: dict[str, Any], now: float, checked_since: float) -> bool:
+    checked_at = record.get("checked_at") or 0
+    if not checked_at:
+        return True
+    if record.get("check_failed") or not record.get("groups"):
+        return now - checked_at >= AGY_RETRY_SECONDS
+    return now - checked_at >= AGY_CACHE_SECONDS or checked_at < checked_since
 
 
 def refresh_antigravity(config: RuntimeConfig, *, account: Account | None = None,
@@ -77,23 +101,27 @@ def refresh_antigravity(config: RuntimeConfig, *, account: Account | None = None
             usage = accounts.load_usage("antigravity")
             pending = [
                 item for item in ([account] if account else config.listed_accounts())
-                if (usage.get(item.name) or {}).get("checked_at", 0) < max(now - AGY_CACHE_SECONDS, checked_since)
+                if _agy_refresh_due(usage.get(item.name) or {}, now, checked_since)
             ]
             if not pending:
                 return
             command = runtime.usage_command(config)
 
-            def refresh(item: Account) -> None:
+            def read_groups(item: Account) -> dict:
                 try:
-                    groups = runtime.usage_windows(config, item, command) if command else {}
+                    return runtime.usage_windows(config, item, command) if command else {}
                 except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
-                    groups = {}
-                accounts.update_usage("antigravity", item.name, groups=groups,
-                                      checked_at=now, observed_at=time.time() if groups else 0)
+                    return {}
 
-            # Per-account calls have independent environments and share one timeout budget.
+            # Per-account calls have independent environments and run within one timeout budget.
             with ThreadPoolExecutor(max_workers=len(pending)) as pool:
-                list(pool.map(refresh, pending))
+                requests = {pool.submit(read_groups, item): item for item in pending}
+                for request in as_completed(requests):
+                    item, groups = requests[request], request.result()
+                    checked_at = time.time()
+                    observation = {"groups": groups, "observed_at": checked_at} if groups else {}
+                    accounts.update_usage("antigravity", item.name, checked_at=checked_at,
+                                          check_failed=not groups, **observation)
     except Exception:
         pass  # a refresh must never prevent admission
 
@@ -119,6 +147,17 @@ def _epoch(value: Any) -> int | None:
     return int(value) if value is not None else None
 
 
+def _spend_row(account: Account, period: str, used: float | None, cap: float) -> dict[str, Any]:
+    label = SPEND_PERIOD_LABELS.get(period)
+    if label is None:
+        amount = period[:-1]
+        unit = "day" if period.endswith("d") else "hour"
+        label = f"{amount} {unit}{'' if amount == '1' else 's'}"
+    name = "DeepSeek" if account.name == "deepseek" else account.name
+    return {"account": account.name, "period": period, "label": f"{name} · {label}",
+            "used_usd": used, "cap_usd": cap, "over_cap": used is not None and used >= cap}
+
+
 def snapshot(config: Config) -> dict[str, Any]:
     """Local usage feed, with a bounded refresh of the account observations."""
 
@@ -138,6 +177,9 @@ def snapshot(config: Config) -> dict[str, Any]:
             maximum = plans.account_cap(runtime, account)
             plan, _ = plans.effective_plan(runtime, account)
             record = usage.get(account.name) or {}
+            plan = plan or record.get("plan")
+            if plan is None and name == "claude" and account.is_primary and account.plan is None:
+                plan = plans.detect_claude_plan(account.home)
             ends = [accounts.cooldown_until(record, now)]
             ends.extend(accounts.cooldown_until(pool, now) for pool in (record.get("pools") or {}).values())
             until = max((value for value in ends if value is not None), default=None)
@@ -155,14 +197,23 @@ def snapshot(config: Config) -> dict[str, Any]:
                     label = WINDOW_LABELS.get(key)
                     if label is None or not isinstance(window, dict):
                         continue
+                    reset = _number(window.get("resets_at"))
+                    reset_passed = reset is not None and reset <= now
                     used = _number(window.get("utilization"))
-                    windows.append({
+                    left = round(max(0, min(100, (1 - used) * 100)), 10) if used is not None and not reset_passed else None
+                    row = {
                         "name": label, "group": group,
-                        "left_percent": round(max(0, min(100, (1 - used) * 100)), 10) if used is not None else None,
-                        "resets_at": _epoch(window.get("resets_at")),
-                    })
+                        "left_percent": left, "resets_at": _epoch(reset),
+                    }
+                    if reset_passed:
+                        row["reset_passed"] = True
+                    windows.append(row)
+            label = "OpenCode free" if name == "opencode" else account.name
+            if account.is_primary:
+                label = PRIMARY_LABELS.get(name, label)
             rows.append({
                 "runtime": name, "account": account.name, "plan": plan, "state": state,
+                "provider": name, "label": label,
                 "cooldown_until": _epoch(until), "running_jobs": running, "max_jobs": maximum,
                 "source": SOURCES.get(name) if windows else None,
                 "updated_at": _epoch(record.get("observed_at") or record.get("updated")) if windows else None,
@@ -170,17 +221,50 @@ def snapshot(config: Config) -> dict[str, Any]:
             })
             if spend.configured(account):
                 summary = spend.snapshot(runtime, account, now=now, wait_for_ledger=False)
-                caps.extend({
-                    "account": account.name, "period": cap["spend_period"],
-                    "used_usd": cap["spent_usd"], "cap_usd": cap["spend_cap_usd"],
-                } for cap in summary["spend_caps"])
+                caps.extend(_spend_row(account, cap["spend_period"], cap["spent_usd"], cap["spend_cap_usd"])
+                            for cap in summary["spend_caps"])
             if account.openrouter_weekly_cap_usd is not None:
-                caps.append({
-                    "account": account.name, "period": "week",
-                    "used_usd": openrouter.weekly_usage(account, now, cached_only=True),
-                    "cap_usd": account.openrouter_weekly_cap_usd,
-                })
+                used = openrouter.weekly_usage(account, now, cached_only=True)
+                caps.append(_spend_row(account, "week", used, account.openrouter_weekly_cap_usd))
     return {"generated_at": int(now), "accounts": rows, "spend": caps}
+
+
+def _read_snapshot(path: Path) -> dict[str, Any] | None:
+    try:
+        data = read_json(path)
+    except OSError:
+        return None
+    if (isinstance(data, dict) and isinstance(data.get("generated_at"), int)
+            and isinstance(data.get("accounts"), list) and isinstance(data.get("spend"), list)):
+        return data
+    return None
+
+
+def json_snapshot(load_config: Callable[[], Config], *, cached: bool) -> dict[str, Any]:
+    """Share one atomic snapshot across sessions. A warm read skips the writer lock."""
+
+    path = state_dir() / "usage-snapshot.json"
+    if cached and (saved := _read_snapshot(path)) is not None:
+        return saved
+    try:
+        lock = try_lock(path.with_suffix(".lock"), timeout=10)
+    except OSError:
+        lock = None
+    if lock is None:
+        if cached and (saved := _read_snapshot(path)) is not None:
+            return saved
+        return snapshot(load_config())
+    try:
+        if cached and (saved := _read_snapshot(path)) is not None:
+            return saved
+        data = snapshot(load_config())
+        try:
+            write_json(path, data)
+        except OSError:
+            pass  # a read-only state directory still permits a fresh report
+        return data
+    finally:
+        unlock(lock)
 
 
 def render(snapshot: dict[str, Any]) -> str:

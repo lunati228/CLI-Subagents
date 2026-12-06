@@ -21,13 +21,37 @@ def json_command(*args):
 
 
 class UsageFeedTests(TempHome):
+    def test_usage_cached_reuses_shared_snapshot_without_refresh_or_config(self):
+        data = json_command("usage")
+        path = state_dir() / "usage-snapshot.json"
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), data)
+        stamp = path.stat().st_mtime_ns
+        with (file_lock(path.with_suffix(".lock")),
+              patch.object(cli, "load_config", side_effect=AssertionError("config read"))):
+            cached = json_command("usage", "--cached")
+        self.assertEqual(cached, data)
+        self.assertEqual(path.stat().st_mtime_ns, stamp)
+
+    def test_usage_cached_builds_missing_or_damaged_snapshot_then_plain_replaces_it(self):
+        first = json_command("usage", "--cached")
+        path = state_dir() / "usage-snapshot.json"
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), first)
+        path.write_text("{", encoding="utf-8")
+        rebuilt = json_command("usage", "--cached")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), rebuilt)
+        write_json(path, {**rebuilt, "generated_at": 1})
+        refreshed = json_command("usage")
+        self.assertGreater(refreshed["generated_at"], 1)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), refreshed)
+
     def test_usage_feed_reads_spend_while_a_writer_holds_the_ledger(self):
         self.write_config(accounts=("api-key",))
         with (self.home / "config.toml").open("a", encoding="utf-8") as config:
             config.write('spend_cap_usd = 20\nspend_period = "week"\n')
         with file_lock(spend._path("claude").with_suffix(".lock")):
             data = json_command("usage")
-        self.assertEqual(data["spend"], [{"account": "api-key", "period": "week", "used_usd": 0.0, "cap_usd": 20.0}])
+        self.assertEqual(data["spend"], [{"account": "api-key", "period": "week", "used_usd": 0.0,
+                                          "cap_usd": 20.0, "label": "api-key · this week", "over_cap": False}])
 
     def test_usage_feed_shape_and_cached_spend(self):
         self.write_config(accounts=("deepseek",))
@@ -48,7 +72,7 @@ class UsageFeedTests(TempHome):
         self.assertEqual(set(data), {"generated_at", "accounts", "spend"})
         rows = {(row["runtime"], row["account"]): row for row in data["accounts"]}
         claude = rows["claude", "deepseek"]
-        self.assertEqual(set(claude), {"runtime", "account", "plan", "state", "cooldown_until",
+        self.assertEqual(set(claude), {"runtime", "provider", "label", "account", "plan", "state", "cooldown_until",
                                       "running_jobs", "max_jobs", "source", "updated_at", "windows"})
         self.assertEqual(claude["windows"], [{"name": "5h", "group": None, "left_percent": 10.0, "resets_at": None}])
         self.assertEqual(claude["state"], "ok")
@@ -61,9 +85,43 @@ class UsageFeedTests(TempHome):
         self.assertEqual(agy["updated_at"], observed)
         self.assertEqual(agy["source"], "agy usage")
         self.assertEqual(agy["state"], "cooldown")
+        self.assertEqual((agy["provider"], agy["label"]), ("antigravity", "Main"))
         self.assertEqual(rows["opencode", "primary"]["state"], "disabled")
         self.assertEqual(rows["opencode", "primary"]["windows"], [])
-        self.assertEqual(data["spend"], [{"account": "deepseek", "period": "week", "used_usd": 3.2, "cap_usd": 20.0}])
+        self.assertEqual(rows["opencode", "primary"]["label"], "OpenCode free")
+        self.assertEqual(data["spend"], [{"account": "deepseek", "period": "week", "used_usd": 3.2,
+                                          "cap_usd": 20.0, "label": "DeepSeek · this week", "over_cap": False}])
+
+    def test_usage_feed_resets_labels_and_plans(self):
+        self.write_config(accounts=("api-key",), extra='include_primary = true\nplan = "auto"')
+        path = self.home / "config.toml"
+        with path.open("a", encoding="utf-8") as config:
+            config.write('spend_caps = [{amount_usd = 1, window = "7d"}, {amount_usd = 2, window = "36500d"}]\n'
+                         f'[codex]\nplan = "pro"\ninclude_primary = true\n[[codex.accounts]]\n'
+                         f'name = "extra"\nhome = {json.dumps(str(self.root / "codex-extra"))}\n')
+        write_json(self.primary / ".claude.json", {"oauthAccount": {"userRateLimitTier": "default_claude_max_5x"}})
+        now = int(time.time())
+        accounts.update_usage("codex", "primary", plan="free",
+                              windows={"primary": {"utilization": 1, "resets_at": now - 1}})
+        rollout = self.root / "codex-extra" / "sessions" / "2026" / "12" / "06" / "rollout-fixture.jsonl"
+        rollout.parent.mkdir(parents=True)
+        rollout.write_text(json.dumps({"payload": {"rate_limits": {
+            "plan_type": "plus", "primary": {"used_percent": 20, "resets_at": now + 60},
+        }}}) + "\n", encoding="utf-8")
+        ledger = {"spend_caps": [{"spend_period": period, "spent_usd": used, "spend_cap_usd": cap}
+                                 for period, used, cap in [("7d", 0.5, 1), ("36500d", 3, 2)]]}
+        with patch.object(spend, "snapshot", return_value=ledger):
+            data = json_command("usage")
+        rows = {(row["runtime"], row["account"]): row for row in data["accounts"]}
+        self.assertEqual(rows["claude", "primary"]["label"], "CLI seat")
+        self.assertEqual(rows["claude", "primary"]["plan"], "max-5x")
+        self.assertEqual(rows["codex", "extra"]["plan"], "plus")
+        codex = rows["codex", "primary"]
+        self.assertEqual((codex["label"], codex["plan"]), ("Main", "pro"))
+        self.assertEqual(codex["windows"], [{"name": "5h", "group": None, "left_percent": None,
+                                             "resets_at": now - 1, "reset_passed": True}])
+        self.assertEqual([(cap["label"], cap["over_cap"]) for cap in data["spend"]],
+                         [("api-key · 7 days", False), ("api-key · all time", True)])
 
 
 class JobsFeedTests(JobFiles):
@@ -83,7 +141,7 @@ class JobsFeedTests(JobFiles):
         row = data["jobs"][0]
         self.assertEqual(set(row), {"job_id", "runtime", "account", "model", "effort", "access", "state", "title",
                                    "cwd", "parent_job", "session_id", "started_at", "updated_at", "heartbeat",
-                                   "heartbeat_at"})
+                                   "heartbeat_at", "outcome", "duration_seconds", "cost"})
         self.assertEqual(row["job_id"], active)
         self.assertEqual(row["title"], "task")
         self.assertEqual(row["state"], "waiting")
@@ -110,3 +168,81 @@ class JobsFeedTests(JobFiles):
         self.assertEqual(rows[child["job_id"]]["title"], "child task")
         self.assertEqual(rows[child["job_id"]]["state"], "queued")
         self.assertIsNone(rows[child["job_id"]]["session_id"])
+
+    def test_session_keeps_transitive_helpers_of_finished_jobs(self):
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "host-a"}):
+            parent = self.make_job()
+        helper, nested, unrelated = (self.make_job() for _ in range(3))
+        for job, parent_job in ((helper, parent), (nested, helper)):
+            path = jobs.job_dir(job) / "spec.json"
+            spec = json.loads(path.read_text(encoding="utf-8"))
+            write_json(path, {**spec, "parent_job": parent_job, "prompt": "\n[depth 2 of 2]\n\n  Build panel\nDetails"})
+        self.finish(parent)
+        self.finish(helper, outcome="usage_limit")
+        self.finish(unrelated)
+        self.assertEqual([row["job_id"] for row in json_command("jobs", "--session", "host-a")["jobs"]], [nested])
+        rows = {row["job_id"]: row for row in json_command("jobs", "--all", "--session", "host-a")["jobs"]}
+        self.assertEqual(set(rows), {parent, helper, nested})
+        self.assertEqual(rows[helper]["outcome"], "usage_limit")
+        self.assertEqual(rows[parent]["outcome"], "success")
+        self.assertIsNone(rows[parent]["heartbeat"])
+        self.assertAlmostEqual(rows[parent]["duration_seconds"], 75, delta=2)
+        self.assertEqual(rows[nested]["title"], "Build panel")
+
+    def test_shell_heartbeat_unwraps_commands(self):
+        def codex_shell(command, item_id):
+            return {"type": "item.started", "item": {"id": item_id, "type": "command_execution", "command": command}}
+
+        shell = r'"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -Command '
+        job = self.make_job("codex", model="codex", events=[codex_shell(shell + "'git status'", "item_0")])
+        self.assertEqual(json_command("jobs")["jobs"][0]["heartbeat"], "Codex: running git status")
+        self.append(job, [codex_shell(shell + "'$root = Get-Location\nGet-Item $root'", "item_1")])
+        self.assertEqual(json_command("jobs")["jobs"][0]["heartbeat"], "Codex: running a PowerShell command")
+
+    def test_job_cost_for_subscriptions_deepseek_and_missing_usage(self):
+        claude_usage = {"input_tokens": 1000, "output_tokens": 200, "cache_read_input_tokens": 4000,
+                        "cache_creation_input_tokens": 2000}
+        claude_result = {"type": "result", "usage": claude_usage, "total_cost_usd": 0.14}
+        claude = self.make_job(events=[claude_result])
+        deepseek = self.make_job(model="deepseek/deepseek-v4.1-flash-1017", account="deepseek",
+                                 events=[claude_result])
+        codex = self.make_job("codex", model="gpt-6.2-sol", events=[
+            {"type": "thread.started", "thread_id": "test-thread"},
+            {"type": "turn.completed", "usage": {"input_tokens": 200, "output_tokens": 20,
+                                                  "cached_input_tokens": 150}},
+            {"type": "turn.completed", "usage": {"input_tokens": 1000, "output_tokens": 100,
+                                                  "cached_input_tokens": 600, "cache_write_input_tokens": 100}},
+        ])
+        agy = self.make_job("antigravity", model="gemini-4-neon-medium", events=[
+            {"event": "result", "result": {"usage": {"input_tokens": 1000, "output_tokens": 200,
+                                                     "thinking_tokens": 50, "cache_read_tokens": 2000}}},
+        ])
+        missing = self.make_job("antigravity", model="gemini-4-hydrogen", events=[{"event": "result", "result": {}}])
+        unknown = self.make_job(model="unknown", events=[claude_result])
+        self.finish(claude)
+        rows = {row["job_id"]: row["cost"] for row in json_command("jobs", "--all")["jobs"]}
+        self.assertEqual(rows[claude], {"usd": 0.14, "kind": "api_estimate", "tokens": {
+            "input": 1000, "output": 200, "cache_read": 4000, "cache_write": 2000,
+        }})
+        self.assertEqual(rows[deepseek]["kind"], "billed")
+        self.assertAlmostEqual(rows[deepseek]["usd"], 0.00036456)
+        self.assertEqual(rows[codex]["tokens"], {"input": 300, "output": 100, "cache_read": 600, "cache_write": 100})
+        self.assertAlmostEqual(rows[codex]["usd"], 0.00191)
+        self.assertAlmostEqual(rows[agy]["usd"], 0.0063)
+        self.assertEqual(rows[missing], {"usd": None, "kind": "none", "tokens": dict.fromkeys(rows[claude]["tokens"])})
+        self.assertEqual(rows[unknown], {**rows[claude], "usd": None, "kind": "none"})
+
+    def test_resumed_antigravity_cost_uses_only_new_tokens(self):
+        def result(input_tokens):
+            return {"event": "result", "result": {"conversation_id": "conversation", "usage": {
+                "input_tokens": input_tokens, "output_tokens": input_tokens // 10, "cache_read_tokens": input_tokens,
+            }}}
+
+        model = "gemini-4-neon"
+        original = self.make_job("antigravity", model=model, events=[result(1000)])
+        self.finish(original)
+        continuation = self.make_job("antigravity", model=model, continues=original, events=[result(2500)])
+        row = json_command("jobs")["jobs"][0]
+        self.assertEqual(row["job_id"], continuation)
+        self.assertEqual(row["cost"]["tokens"], {"input": 1500, "output": 150, "cache_read": 1500,
+                                                  "cache_write": None})

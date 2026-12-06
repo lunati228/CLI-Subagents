@@ -640,8 +640,10 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 
 
 def cmd_usage(args: argparse.Namespace) -> int:
-    data = usage_view.snapshot(load_config())
-    _print(data if args.json else usage_view.render(data))
+    if args.json:
+        _print(usage_view.json_snapshot(load_config, cached=args.cached))
+    else:
+        _print(usage_view.render(usage_view.snapshot(load_config())))
     return 0
 
 
@@ -650,7 +652,7 @@ def cmd_jobs(args: argparse.Namespace) -> int:
         from cli_subagents.peek import job_feed
 
         limit = 20 if args.all and args.limit is None else args.limit
-        _print(job_feed(limit, include_finished=args.all))
+        _print(job_feed(limit, include_finished=args.all, session_id=args.session))
         return 0
     listed = jobs.list_jobs(20 if args.limit is None else args.limit, resumable_only=getattr(args, "resumable", False))
     for job in listed:
@@ -885,12 +887,14 @@ def build_parser() -> argparse.ArgumentParser:
     jobs_parser = sub.add_parser("jobs", help="List recent jobs.")
     jobs_parser.add_argument("--limit", type=int)
     jobs_parser.add_argument("--all", action="store_true", help="With --json, include recent finished jobs.")
+    jobs_parser.add_argument("--session", help="With --json, include only jobs in this host session and their helpers.")
     jobs_format = jobs_parser.add_mutually_exclusive_group()
     jobs_format.add_argument("--json", action="store_true", help="Print active jobs as JSON.")
     jobs_format.add_argument("--resumable", action="store_true",
                              help="Only stopped jobs that can be continued and that no later job continued.")
     usage_parser = sub.add_parser("usage", help="Show account usage and spend caps.")
     usage_parser.add_argument("--json", action="store_true", help="Print usage as JSON.")
+    usage_parser.add_argument("--cached", action="store_true", help="With --json, use the last saved usage snapshot.")
 
     launcher = sub.add_parser("launch", help="Open an interactive session on the best account with the shared setup.")
     launcher.add_argument("--runtime", default="claude", choices=RUNTIMES)
@@ -938,6 +942,12 @@ def main(argv: list[str] | None = None) -> int:
         index = argv.index("--")
         argv, extra = argv[:index], argv[index + 1 :]
     args = parse_args(argv)
+    if args.command == "jobs" and args.session is not None and not args.json:
+        print("csa: jobs --session requires --json", file=sys.stderr)
+        return 2
+    if args.command == "usage" and args.cached and not args.json:
+        print("csa: usage --cached requires --json", file=sys.stderr)
+        return 2
     if getattr(args, "csa_home", None):
         os.environ["CLI_SUBAGENTS_HOME"] = args.csa_home
     if args.command == "hook":

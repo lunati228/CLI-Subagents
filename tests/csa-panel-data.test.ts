@@ -1,53 +1,137 @@
 import { expect, test } from 'claude-code/testing'
+import type { AgentInfo } from 'claude-code'
 
-import { activeJob, appQuotaWindows, jobRow, parseJobs, parsePeek, parseUsage, quotaRows, sessionJobs } from '../hooks/csa-status/data'
+import {
+  activeJob, agentRows, ago, appRow, cleanTitle, costSummary, modelName, parseJobs, parsePeek, parseUsage,
+  relayJobId, sessionJobs, tidyLine, usageView,
+} from '../hooks/csa-status/data'
 import { job, now, peek, usage } from './csa-panel-fixtures'
 
-test('job scoping checks the session first and normalizes Windows cwd only for missing IDs', () => {
+const native = (id: string, extra: Partial<AgentInfo> = {}): AgentInfo => ({
+  id, description: `task ${id}`, type: 'general-purpose', status: 'running', kind: 'local_agent', taskStatus: 'running',
+  label: '', startTime: now * 1000 - 600_000, cwd: '/p', tokenCount: 0, tokenSamples: [], hasRow: true, ...extra,
+})
+
+test('job scoping checks the session first, normalizes Windows cwd only for missing IDs, and follows helpers', () => {
   const local = { ...job, job_id: 'local', session_id: 'me', cwd: '/elsewhere' }
   const foreign = { ...job, job_id: 'foreign', session_id: 'other' }
+  const helper = { ...job, job_id: 'helper', session_id: 'worker-session', parent_job: 'local' }
   const finished = { ...job, job_id: 'finished', state: 'done' }
-  const matched = sessionJobs([job, local, foreign, finished], 'me', 'c:/GitHub/demo-app/')
-  expect(matched.filter(activeJob).map(row => row.job_id)).toEqual([job.job_id, 'local'])
+  const matched = sessionJobs([job, local, foreign, finished, helper], 'me', 'c:/GitHub/demo-app/')
+  expect(matched.filter(activeJob).map(row => row.job_id)).toEqual([job.job_id, 'local', 'helper'])
   expect(sessionJobs([{ ...job, cwd: '/Repo' }], 'me', '/repo')).toEqual([])
 })
 
-test('job rows use epoch seconds and keep the latest heartbeat on one line', () => {
-  expect(jobRow({ ...job, heartbeat: 'Running\r\n the tests' }, now * 1000)).toEqual({
-    name: job.title,
-    detail: `${job.model} · running · 16m`,
-    heartbeat: 'Running the tests',
-  })
-  expect(jobRow({ ...job, started_at: null }, now * 1000).detail).toContain('age unavailable')
+test('titles drop the routing header and heartbeats read as what a command does', () => {
+  expect(cleanTitle('[depth 1 of 2: do not delegate further] fix the date parser')).toBe('Fix the date parser')
+  expect(cleanTitle('[depth 1 of 2: you may start up to 2 helpers; DeepSeek, api-key Hai')).toBe(null)
+  expect(tidyLine('Codex: running "C:\\\\WINDOWS\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe" -Command \'$r = 1\''))
+    .toBe('Codex: running a PowerShell command')
+  expect(tidyLine('Neon: running C:\\GitHub\\repo\\tools\\build.cmd  --fast')).toBe('Neon: running build.cmd --fast')
+  expect(modelName('gpt-6.2-sol')).toBe('Sol 6.2')
+  expect(modelName('claude-opus-5-5')).toBe('Opus 5.5')
+  expect(modelName('gemini-4-neon-medium')).toBe('Gemini 4 Neon')
+  expect(modelName('deepseek/deepseek-v4.1-flash-1017')).toBe('DeepSeek V4.1 Flash')
+  expect(modelName('opencode/deepseek-v4.1-flash-free')).toBe('DeepSeek V4.1 Flash (free)')
+  expect(ago(3 * 3600_000)).toBe('3h')
+  expect(ago((3 * 1440 + 14 * 60) * 60_000)).toBe('3d 14h')
 })
 
-test('quota rows keep unknown figures, mark expired figures and format the reset countdown', () => {
-  const rows = quotaRows(usage, now * 1000)
-  expect(rows.accounts[0]?.detail).toBe('pro · ok · stale')
-  expect(rows.accounts[0]?.windows[0]?.detail).toBe('10% left · resets in 3d 11h')
-  expect(rows.accounts[1]?.windows[0]?.detail).toBe('quota unknown · reset time unknown')
-  expect(quotaRows(usage, (now + 300001) * 1000).accounts[0]?.windows[0]?.detail).toBe('10% left · reset passed · stale')
-  expect(rows.spend).toEqual(['deepseek · week · $3.20 / $20.00'])
+test('a viewer relay and its csa job are one row with the job model, title and heartbeat, opening the transcript', () => {
+  const relay = native('relay', { type: 'cli-subagents:cli-subagents-codex', description: 'Sol 6.2 high · edit · csa panel data logic', model: 'claude-haiku-5-5' })
+  const codex = { ...job, job_id: 'sol', runtime: 'codex', model: 'gpt-6.2-sol', effort: 'high', title: 'Fill the quota windows' }
+  const { running } = agentRows([relay], [codex, job], { relay: 'sol' }, now * 1000)
+  expect(running).toHaveLength(2)
+  const row = running.find(r => r.key === 'job-sol')!
+  expect(row.title).toBe('Fill the quota windows')
+  expect(row.meta).toBe('Sol 6.2 high · Codex (free)')
+  expect(row.line).toBe(job.heartbeat)
+  expect(row.open).toEqual({ kind: 'view', agentId: 'relay' })
+  // A job without a viewer opens its details.
+  expect(running.find(r => r.key === `job-${job.job_id}`)!.open).toEqual({ kind: 'peek', jobId: job.job_id })
+  // A relay spawned before the mod loaded matches by runtime and start time.
+  const unrecorded = agentRows([{ ...relay, startTime: 1764999000 * 1000 + 30_000 }], [{ ...codex, started_at: 1764999000 }], {}, now * 1000)
+  expect(unrecorded.running).toHaveLength(1)
+  expect(relayJobId('view=20261207-143210-sol001')).toBe('20261207-143210-sol001')
+  expect(relayJobId('do the task')).toBe(null)
 })
 
-test('data readers reject malformed JSON shapes and accept empty CLI lists', () => {
+test('finished rows carry outcome and duration, never a heartbeat', () => {
+  const done = { ...job, job_id: 'done', state: 'done', outcome: 'success', duration_seconds: 2520, heartbeat: 'Codex: running "C:\\\\x.exe"' }
+  const limited = { ...job, job_id: 'limit', state: 'failed', outcome: 'usage_limit', duration_seconds: 240 }
+  const { finished } = agentRows([native('n1', { status: 'completed' })], [done, limited], {}, now * 1000)
+  const row = finished.find(r => r.key === 'job-done')!
+  expect(row.status).toBe('done')
+  expect(row.line).toBe(null)
+  expect(row.meta).toContain('· 42m')
+  expect(finished.find(r => r.key === 'job-limit')!.status).toBe('hit a usage limit')
+  expect(finished.find(r => r.key === 'native-n1')!.open).toEqual({ kind: 'view', agentId: 'n1' })
+})
+
+test('usage groups by provider, hides key-only accounts and treats a passed reset as refreshing', () => {
+  const feed = {
+    accounts: [
+      ...usage.accounts,
+      { ...usage.accounts[0]!, runtime: 'claude', account: 'api-key', label: 'api-key', windows: [] },
+      { ...usage.accounts[0]!, runtime: 'claude', account: 'primary', label: null, plan: 'plan unknown',
+        windows: [{ name: '5h', group: null, left_percent: 75, resets_at: now - 60 }] },
+    ],
+    spend: [...usage.spend, { account: 'api-key', period: '36500d', used_usd: 12.00, cap_usd: 300 }],
+  }
+  const view = usageView(parseUsage(feed), [{ kind: 'five_hour', percent: 6, resetsAt: new Date((now + 3600) * 1000).toISOString() }], now * 1000)
+  expect(view.sections.map(s => s.title)).toEqual(['Claude', 'Codex', 'Antigravity'])
+  const claude = view.sections[0]!.items
+  expect(claude.map(item => item.name)).toEqual(['This app', 'CLI seat'])
+  const seat = claude[1]!
+  expect(seat.kind === 'row' && seat.five).toEqual({ left: null, reset: 'refreshing' })
+  expect(seat.plan).toBe(null)
+  const codex = view.sections[1]!.items[0]!
+  expect(codex.kind === 'row' && [codex.name, codex.plan, codex.note]).toEqual(['Main', 'Pro', 'updated 2h 46m ago'])
+  expect(view.sections[2]!.items.map(item => item.kind)).toEqual(['heading', 'row'])
+  expect(view.spend.map(row => [row.label, row.isOver])).toEqual([['DeepSeek · this week', false], ['api-key · all time', false]])
+  expect(view.tightest).toEqual({ name: 'Main', window: 'weekly', left: 10, reset: '3d 11h' })
+})
+
+test('spend over its cap stands out, and app windows convert percent used', () => {
+  const view = usageView({ accounts: [], spend: [{ account: 'deepseek', period: 'week', used_usd: 24.50, cap_usd: 20, label: 'DeepSeek · this week', over_cap: true }] }, [], now * 1000)
+  expect(view.spend[0]).toMatchObject({ isOver: true, detail: '$24.50 of $20.00 · $4.50 over' })
+  expect(appRow([
+    { kind: 'five_hour', percent: 40, resetsAt: new Date((now + 7200) * 1000).toISOString() },
+    { kind: 'seven_day', percent: 100, resetsAt: null },
+  ], now * 1000)).toMatchObject({ five: { left: 60, reset: '2h' }, week: { left: 0, reset: null } })
+})
+
+test('the cost adds the session to its jobs by model and labels billed, estimated and missing figures', () => {
+  const jobs = [
+    { ...job, job_id: 'a', model: 'gpt-6.2-sol', cost: { usd: 6.2, kind: 'api_estimate' as const } },
+    { ...job, job_id: 'b', model: 'gpt-6.2-sol', cost: { usd: null, kind: 'none' as const } },
+    { ...job, job_id: 'c', model: 'deepseek/deepseek-v4.1-flash-1017', cost: { usd: 1.12, kind: 'billed' as const } },
+    { ...job, job_id: 'd', model: 'gemini-4-neon-high', cost: { usd: null, kind: 'none' as const } },
+    { ...job, job_id: 'e', model: 'gemini-4-neon-high' },
+  ]
+  const agent = native('n1', { model: 'claude-haiku-5-5', cost: { usd: 0.5 } })
+  const cost = costSummary(10, 'claude-opus-5-5', [agent], jobs)
+  expect(cost.total?.toFixed(2)).toBe('17.32')
+  expect(cost.billed.toFixed(2)).toBe('1.12')
+  expect(cost.lines.map(line => [line.model, line.where, line.usd, line.kind])).toEqual([
+    ['Opus 5.5', 'this chat', 9.5, 'app'],
+    ['Haiku 5.5', '1 subagent', 0.5, 'app'],
+    ['Sol 6.2', '2 csa jobs', 6.2, 'api_estimate'],
+    ['DeepSeek V4.1 Flash', '1 csa job', 1.12, 'billed'],
+    ['Gemini 4 Neon', '2 csa jobs', null, 'none'],
+  ])
+  expect(costSummary(null, null, [], []).total).toBe(null)
+})
+
+test('data readers reject malformed JSON shapes and accept empty CLI lists and older feeds', () => {
   expect(parseJobs({ generated_at: now, jobs: [job] })).toEqual([job])
   expect(parseJobs({ jobs: [{ ...job, started_at: 'yesterday' }] })).toBe(null)
   expect(parseJobs({ jobs: [{ ...job, job_id: '--help' }] })).toBe(null)
+  expect(parseJobs({ jobs: [{ ...job, cost: { usd: 1, kind: 'free money' } }] })).toBe(null)
   expect(parseJobs({ jobs: [] })).toEqual([])
   expect(parseUsage(usage)).toEqual({ accounts: usage.accounts, spend: usage.spend })
   expect(parseUsage({ ...usage, accounts: [{ ...usage.accounts[0], windows: null }] })).toBe(null)
   expect(parseUsage({ accounts: [], spend: [] })).toEqual({ accounts: [], spend: [] })
-})
-
-test('app windows convert percent used and ISO resets to the quota display', () => {
-  expect(appQuotaWindows([
-    { kind: 'five_hour', percent: 40, resetsAt: new Date((now + 7200) * 1000).toISOString() },
-    { kind: 'seven_day', percent: 100, resetsAt: null },
-  ], now * 1000)).toEqual([
-    { name: '5-hour', left: 60, detail: '60% left · resets in 2h 0m' },
-    { name: 'Weekly', left: 0, detail: '0% left · reset time unknown' },
-  ])
 })
 
 test('peek projects the selected job details and rejects unrelated or malformed reports', () => {

@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "target": "es2023", "module": "esnext", "moduleResolution": "bundler",
+    "jsx": "react", "jsxFactory": "h", "jsxFragmentFactory": "Fragment",
+    "skipLibCheck": true, "noCheck": true, "rootDir": "../../../../hooks/csa-status",
+    "outDir": "../../../../work/preview/js", "types": []
+  },
+  "files": ["../../../../hooks/csa-status/register.tsx"]
+}

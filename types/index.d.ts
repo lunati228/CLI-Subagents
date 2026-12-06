@@ -1,3 +1,11 @@
+export type CostKind = 'billed' | 'api_estimate' | 'none'
+export type JobCost = {
+  usd: number | null
+  kind: CostKind
+  tokens?: { input: number | null; output: number | null; cache_read: number | null; cache_write: number | null } | null
+}
+
+// The fields after `heartbeat` come from newer csa releases; an older feed leaves them out.
 export type Job = {
   job_id: string
   runtime: string
@@ -8,6 +16,12 @@ export type Job = {
   session_id: string | null
   started_at: number | null
   heartbeat: string | null
+  account?: string | null
+  effort?: string | null
+  parent_job?: string | null
+  outcome?: string | null
+  duration_seconds?: number | null
+  cost?: JobCost | null
 }
 
 export type QuotaWindow = {
@@ -15,6 +29,7 @@ export type QuotaWindow = {
   group: string | null
   left_percent: number | null
   resets_at: number | null
+  reset_passed?: boolean
 }
 
 export type Account = {
@@ -25,12 +40,22 @@ export type Account = {
   cooldown_until: number | null
   updated_at: number | null
   windows: QuotaWindow[]
+  label?: string | null
+  provider?: string | null
 }
 
-export type Spend = { account: string; period: string; used_usd: number | null; cap_usd: number | null }
+export type Spend = {
+  account: string
+  period: string
+  used_usd: number | null
+  cap_usd: number | null
+  label?: string | null
+  over_cap?: boolean
+}
 export type Usage = { accounts: Account[]; spend: Spend[] }
 export type Reading<T> = { at: number; data: T | null }
-export type JobsReading = Reading<Job[]> & { all: boolean }
+// `at`: the last read or refresh attempt; `generatedAt`: when csa made the figures (epoch seconds).
+export type QuotaReading = Reading<Usage> & { generatedAt: number | null; refreshing: boolean }
 
 export type Peek = {
   state: string
@@ -65,8 +90,12 @@ export type Snapshot = {
   costUsd: number | null
   limits: Limit[]
   nativeActive: number
+  // Viewer relays among the active native agents: counted only when csa itself can't be read.
+  relayActive?: number
   runs: WorkflowRun[]
 }
+
+export type GitState = { at: number; branch: string | null; isWorktree: boolean; ahead: number; behind: number; changed: number }
 
 export type TurnStat = {
   at: number
@@ -85,10 +114,20 @@ declare module 'claude-code' {
       warned: string[]
       lastTurn: TurnStat | null
       compactions: Compactions | null
-      jobs: JobsReading | null
-      quota: Reading<Usage> | null
+      // The newest jobs of every session (`--all`), read only while the pane shows them.
+      jobs: Reading<Job[]> | null
+      quota: QuotaReading | null
       allJobs: boolean
       jobDetail: JobDetail | null
+      // The session's jobs, read for the band even while the pane shows every job.
+      sessionJobs: Reading<Job[]> | null
+      // csa jobs shown by a viewer relay agent: the relay's agent id to its job id (`view=<job>`).
+      relays: Record<string, string>
+      showFinished: boolean
+      costOpen: boolean
+      // Why the last press on a row could not show its agent's transcript.
+      viewDenied: { id: string; reason: string } | null
+      git: GitState | null
       // Workflow runs by run id, from `agent.spawn` and each agent's own `turn.complete`
       // (`$.agent.list()` leaves workflow agents out): when last touched, finished counts, and the
       // agents still out, each with its spawn time.

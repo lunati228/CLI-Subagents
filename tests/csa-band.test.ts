@@ -118,14 +118,14 @@ test('a workflow run shows each active agent in the pane and counts spawns and a
   await $.agent.spawn(wf('wf_abc123', 2)) // w2
   await $.agent.spawn(wf('wf_abc123', 3)) // w3
   await completeTurn($, 't0')
-  expect(await bandText($)).toContain('3 active subagents')
+  expect(await bandText($)).toContain('3 subagents running')
   const rows = await viewText($, 'csa-agents')
   expect(rows).toContain('Workflow wf_abc123 · 3 active')
-  expect(rows.match(/claude-sonnet-5-5 · running/g)).toHaveLength(3)
+  expect(rows.match(/Sonnet 5\.5 · running/g)).toHaveLength(3)
 
   await agentAnswer($, 'w2')
   await agentAnswer($, 'w3', { isAborted: true, reason: 'aborted' })
-  expect(await bandText($)).toContain('1 active subagent')
+  expect(await bandText($)).toContain('1 subagent running')
   const text = await viewText($, 'csa-agents')
   expect(text).toContain('Workflow wf_abc123 · 1 active')
   expect(text).toContain('1/3 done · 1 failed')
@@ -148,7 +148,7 @@ test('an ordinary subagent is never folded into a run, and its answer touches no
   w.agents = [agent('w2', 'running')]
   await agentAnswer($, 'w2')
   const text = await viewText($, 'csa-agents')
-  expect(text).toContain('task w2')
+  expect(text).toContain('Task w2')
   expect(text).toContain('Workflow wf_one · 1 active')
   expect(text).toContain('0/1 done')
 })
@@ -218,19 +218,21 @@ test('the band summarizes active agents and the pane shows every agent and state
   await completeTurn($, 't0')
 
   const text = await bandText($)
-  expect(text).toContain('3 active subagents')
-  expect(text).not.toContain('task a1')
+  expect(text).toContain('3 subagents running')
+  expect(text).not.toContain('Task a1')
   const pane = await viewText($, 'csa-agents')
-  for (const id of ['a1', 'a2', 'a3', 't1', 'a4', 'a5']) expect(pane).toContain(`task ${id}`)
-  for (const state of ['running', 'waiting', 'pending', 'idle', 'completed']) expect(pane).toContain(` · ${state} · `)
+  for (const id of ['a1', 'a2', 'a3', 't1', 'a4', 'a5']) expect(pane).toContain(`Task ${id}`)
+  for (const state of ['waiting', 'pending', 'idle', 'done']) expect(pane).toContain(state)
+  expect(pane).toContain('Running · 5')
+  expect(pane).toContain('Finished · 1')
 })
 
 test('the idle teammate remains listed when there are no active agents', async ($, on) => {
   const w: World = { agents: [agent('t1', 'idle', { teammateId: 'rev@team' })], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
   world(on, w)
   await completeTurn($, 't0')
-  expect(await bandText($)).toContain('No active subagents')
-  expect(await viewText($, 'csa-agents')).toContain('task t1')
+  expect(await bandText($)).toContain('No subagents running')
+  expect(await viewText($, 'csa-agents')).toContain('Task t1')
 })
 
 test('server tools of the main loop are counted per turn', async ($, on) => {
@@ -286,7 +288,7 @@ test('the band keeps what the plugins beneath draw', async ($, on) => {
   expect(text).toContain('BENEATH-MARKER')
 })
 
-test('a narrow band keeps the three meters and cache status while secondary figures stay in Usage', async ($, on) => {
+test('a narrow band keeps the context and 5-hour meters and cache status while secondary figures stay in Usage', async ($, on) => {
   const reset = new Date(7 * 86400_000).toISOString()
   const w: World = {
     agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [],
@@ -298,14 +300,41 @@ test('a narrow band keeps the three meters and cache status while secondary figu
   await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed: ['context'] })
   const band = await mountBand($, 26)
   const found = [...await band.findAll({ type: 'Text' }), ...await band.findAll({ type: 'Button' })].map(item => item.text ?? '')
-  expect(found).toEqual(expect.arrayContaining(['Context', '5-hour', 'Weekly', 'Usage', 'Cache · 1h 1m idle · cold']))
-  expect(await band.findAll({ type: 'Svg' })).toHaveLength(3)
+  expect(found).toEqual(expect.arrayContaining(['Context', 'Cache', '5h', '80% left', 'Usage', '· cold, idle 1h 1m']))
+  expect(await band.findAll({ type: 'Svg' })).toHaveLength(2)
   expect(await band.find({ text: '50k / 1M' })).toBeUndefined()
-  expect(await band.find({ text: '3 prompts' })).toBeUndefined()
-  expect(await viewText($, 'csa-quota')).toContain('Context 50k / 1M tokens')
+  expect(found.join(' ')).not.toContain('3 prompts')
+  expect(found.join(' ')).not.toContain('week')
+  const usage = await viewText($, 'csa-quota')
+  expect(usage).toContain('Context 50k / 1M tokens')
+  expect(usage).toContain('Last turn 4s')
 })
 
-const panelWorld = (on: On, w: World, failure?: 'all' | 'peek') => {
+test('a wide band shows every figure on one row: context, cache, 5-hour and weekly, agents, session and cost', async ($, on) => {
+  const reset = new Date(2 * 3600_000).toISOString()
+  const w: World = {
+    agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [],
+    appLimits: [{ kind: 'five_hour', percentUsed: 20, resetsAt: reset }, { kind: 'seven_day', percentUsed: 10, resetsAt: reset }],
+  }
+  const clock = world(on, w)
+  await completeTurn($, 't0')
+  await clock.advance(4 * 60_000)
+  await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed: ['context'] })
+  const band = await mountBand($, 120)
+  const found = [...await band.findAll({ type: 'Text' }), ...await band.findAll({ type: 'Button' })].map(item => item.text ?? '')
+  expect(found).toEqual(expect.arrayContaining([
+    'Context', '5%', '50k / 1M', 'Cache', '· turn 4s', '· idle 4m', '5h', '80% left', '· week 90%',
+    'No subagents running', 'Usage', '20m · 3 prompts', '$1.50 ▾',
+  ]))
+  // Nothing twice.
+  expect(new Set(found.filter(Boolean)).size).toBe(found.filter(Boolean).length)
+  await band.press({ key: 'csa-cost' })
+  const open = await mountBand($, 120)
+  expect(await open.find({ text: 'This chat, all models' })).toBeDefined()
+  expect(await open.find({ text: 'this chat' })).toBeDefined()
+})
+
+const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now) => {
   const clock = world(on, w, now * 1000)
   const calls: string[] = []
   let pane: string | null = null
@@ -316,14 +345,21 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek') => {
     return { value: { isPlaced: true } } as never
   })
   on('ui.panes', () => ({ value: pane ? [{ id: pane, isPlaced: true, isShown: true }] : [] }) as never)
+  on('ui.view', (_$, e) => ({ value: e.agentId === 'gone' ? { deny: 'no agent holds the id' } : {} }) as never)
   on('process.run', (_$, { argv }) => {
     calls.push(argv.join(' '))
-    const jobs = [
+    let jobs = [
       { ...job, session_id: 'desktop-session' },
       { ...job, job_id: 'other', title: 'Other session job', session_id: 'other-session' },
     ]
     if (argv.includes('--all')) jobs.push({ ...job, job_id: 'done', title: 'Finished job', state: 'done', session_id: 'desktop-session' })
-    const data = argv[1] === 'jobs' ? { generated_at: now, jobs } : argv[1] === 'peek' ? peek : fullUsage
+    const session = argv.indexOf('--session')
+    if (session !== -1) {
+      jobs = [...jobs, { ...job, job_id: 'mine-done', title: 'My finished job', state: 'done', outcome: 'success', duration_seconds: 600,
+        session_id: 'desktop-session', cost: { usd: 2.25, kind: 'api_estimate' } }]
+        .filter(row => row.session_id === argv[session + 1])
+    }
+    const data = argv[1] === 'jobs' ? { generated_at: now, jobs } : argv[1] === 'peek' ? peek : { ...fullUsage, generated_at: usageAt }
     const failed = failure === 'all' || (failure === 'peek' && argv[1] === 'peek')
     return { value: { exitCode: failed ? 1 : 0, stdout: JSON.stringify(data) } } as never
   })
@@ -347,69 +383,99 @@ const viewText = async ($: Engine, id: string) => {
   return text
 }
 
-test('the band counts csa jobs and opens the complete agents pane', async ($, on) => {
+const jobCalls = (calls: string[]) => calls.filter(call => call.startsWith('csa jobs') || call.startsWith('csa peek'))
+
+test('the band counts csa jobs of this session and opens the agents pane with running and finished sections', async ($, on) => {
   const agents = [agent('live', 'running', { model: 'native-model', startTime: now * 1000 - 1_000_000 }), agent('finished', 'completed')]
   const { calls, clock } = panelWorld(on, { agents, weekly: 10, isNotifySent: false, toasts: [], notes: [] })
   await attachDesktop($)
   const band = await mountBand($)
-  expect(await band.find({ key: 'csa-agents', text: '2 active subagents' })).toBeDefined()
+  expect(await band.find({ key: 'csa-agents', text: '2 subagents running' })).toBeDefined()
+  // The session's cost plus its jobs' figures.
+  expect(await band.find({ key: 'csa-cost', text: '$3.75 ▾' })).toBeDefined()
   expect(await band.find({ text: job.heartbeat })).toBeUndefined()
   await band.press({ key: 'csa-agents' })
   const pane = await mountPane($, 'csa-agents')
   const text = await paneText(pane)
-  expect(text).toContain('native-model · running · 16m')
-  expect(text).toContain('task finished')
-  expect(text).toContain(job.model)
+  expect(text).toContain('Running · 2')
+  expect(text).toContain('native-model · subagent')
+  expect(text).toContain('16m')
+  expect(text).toContain('Task finished')
+  expect(text).toContain('Finished · 2')
+  expect(text).toContain('My finished job')
+  expect(text).toContain('DeepSeek V4.1 Flash (free) max · OpenCode (free)')
   expect(text).toContain(job.heartbeat)
   expect(text).not.toContain('Other session job')
-  await pane.press({ key: 'csa-all-jobs' })
-  expect(calls).toContain('csa jobs --json --all')
+  const allReads = () => calls.filter(call => call === 'csa jobs --json --all').length
+  const sessionReads = () => calls.filter(call => call === 'csa jobs --json --session desktop-session').length
+  // The all-sessions feed is read only while that scope is shown.
+  expect(allReads()).toBe(0)
+  expect(sessionReads()).toBeGreaterThan(0)
+  await pane.press({ key: 'csa-scope-all' })
+  expect(allReads()).toBe(1)
   expect(await paneText(pane)).toContain('Other session job')
   expect(await paneText(pane)).toContain('Finished job')
   await clock.advance(10_000)
-  expect(calls).toEqual(['csa jobs --json', 'csa jobs --json --all', 'csa jobs --json --all'])
-  await pane.press({ key: 'csa-all-jobs' })
+  expect(allReads()).toBe(2)
+  await pane.press({ key: 'csa-scope-session' })
   expect(await paneText(pane)).not.toContain('Other session job')
-  expect(await paneText(pane)).not.toContain('Finished job')
+  expect(await paneText(pane)).not.toContain('Finished job\n')
+  const sessionBefore = sessionReads()
+  await clock.advance(10_000)
+  expect(allReads()).toBe(2)
+  expect(sessionReads()).toBeGreaterThan(sessionBefore)
 })
 
-test('three native agents and one csa job use a single band control', async ($, on) => {
-  const agents = ['one', 'two', 'three'].map(id => agent(id, 'running'))
-  panelWorld(on, { agents, weekly: 10, isNotifySent: false, toasts: [], notes: [] })
+test('a viewer relay folds into its csa job: one row, the job model, and a press opens the transcript', async ($, on) => {
+  // The world's spawn answers agent id w1: the relay's id, recorded from its view=<job> prompt.
+  const relay = agent('w1', 'running', { type: 'cli-subagents:cli-subagents-opencode', model: 'claude-haiku-5-5', description: 'DeepSeek max · edit · fix the parser' })
+  panelWorld(on, { agents: [relay], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
+  await $.agent.spawn({ prompt: `view=${job.job_id}`, description: relay.description, subagentType: 'cli-subagents:cli-subagents-opencode' } as never)
   await attachDesktop($)
   const band = await mountBand($)
-  expect(await band.findAll({ type: 'Button' })).toHaveLength(2)
-  expect(await band.find({ key: 'csa-agents', text: '4 active subagents' })).toBeDefined()
-  expect(await band.find({ text: 'task three' })).toBeUndefined()
+  expect(await band.find({ key: 'csa-agents', text: '1 subagent running' })).toBeDefined()
   await band.press({ key: 'csa-agents' })
   const pane = await mountPane($, 'csa-agents')
   const text = await paneText(pane)
-  expect(text).toContain('task three')
-  expect(text).toContain(job.heartbeat)
+  expect(text).toContain('Running · 1')
+  expect(text).not.toContain('Haiku')
+  expect(text).toContain('Fix the date parser')
+  await pane.press({ key: `csa-open-job-${job.job_id}` })
+  expect(await paneText(pane)).not.toContain('Couldn')
 })
 
-test('clicking a csa job reads one peek and allows refresh and return', async ($, on) => {
+test('a press on an agent the app cannot show leaves a short note in the pane', async ($, on) => {
+  panelWorld(on, { agents: [agent('gone', 'running')], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
+  await attachDesktop($)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  await pane.press({ key: 'csa-open-native-gone' })
+  expect(await paneText(pane)).toContain("Couldn't show that agent: no agent holds the id")
+})
+
+test('clicking a csa job without a viewer reads one peek and allows refresh and return', async ($, on) => {
   const { calls, clock } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
   await attachDesktop($)
   const band = await mountBand($)
   await band.press({ key: 'csa-agents' })
   const pane = await mountPane($, 'csa-agents')
   const command = `csa peek ${job.job_id} --json`
-  expect(calls).toEqual(['csa jobs --json'])
-  await pane.press({ key: `csa-${job.job_id}` })
+  const before = jobCalls(calls).length
+  await pane.press({ key: `csa-open-job-${job.job_id}` })
   const detail = await paneText(pane)
-  expect(calls).toEqual(['csa jobs --json', command])
+  expect(jobCalls(calls).slice(before)).toEqual([command])
   expect(detail).toContain('DeepSeek V4.1 Flash · running')
   expect(detail).toContain(peek.now)
   expect(detail).toContain('4 tests passed')
   expect(detail).toContain(peek.last_note)
   expect(detail).toContain('No further edits needed.')
   await clock.advance(10_000)
-  expect(calls).toEqual(['csa jobs --json', command])
+  expect(jobCalls(calls).slice(before)).toEqual([command])
   await pane.press({ key: 'csa-refresh-job' })
-  expect(calls).toEqual(['csa jobs --json', command, command])
+  expect(jobCalls(calls).slice(before)).toEqual([command, command])
   await pane.press({ key: 'csa-back' })
-  expect(await paneText(pane)).toContain(job.title)
+  expect(await paneText(pane)).toContain('Fix the date parser')
   expect(await paneText(pane)).not.toContain('4 tests passed')
 })
 
@@ -419,60 +485,67 @@ test('a failed peek stays in the pane with a route back to the jobs', async ($, 
   const band = await mountBand($)
   await band.press({ key: 'csa-agents' })
   const pane = await mountPane($, 'csa-agents')
-  await pane.press({ key: `csa-${job.job_id}` })
+  await pane.press({ key: `csa-open-job-${job.job_id}` })
   expect(await paneText(pane)).toContain('Job details unavailable')
   await pane.press({ key: 'csa-back' })
   expect(await paneText(pane)).toContain(job.heartbeat)
 })
 
-test('quota refreshes only while visible, and closed band reads only jobs once a minute', async ($, on) => {
+test('Usage opens on the shared snapshot at once and refreshes in the background every 5 minutes', async ($, on) => {
   const w: World = {
     agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [],
     appLimits: [{ kind: 'five_hour', percentUsed: 40, resetsAt: new Date((now + 7200) * 1000).toISOString() }],
   }
-  const { calls, clock, hidePane } = panelWorld(on, w)
+  // The saved snapshot is ten minutes old.
+  const { calls, clock } = panelWorld(on, w, undefined, now - 600)
+  const usageCalls = () => calls.filter(call => call.startsWith('csa usage'))
   await attachDesktop($)
+  // The attach reads the saved snapshot; the slow refresh runs on a timer after it.
+  expect(usageCalls()).toEqual(['csa usage --json --cached'])
+  await clock.advance(1)
+  expect(usageCalls()).toEqual(['csa usage --json --cached', 'csa usage --json'])
   const band = await mountBand($)
-  expect(calls).toEqual(['csa jobs --json'])
-  await completeTurn($, 't1')
-  await completeTurn($, 't2')
-  await clock.advance(10_000)
-  expect(calls).toEqual(['csa jobs --json'])
-  expect(await band.find({ key: 'csa-quota', text: 'Usage' })).toBeDefined()
   await band.press({ key: 'csa-quota' })
   const quota = await mountPane($, 'csa-quota')
   const text = await paneText(quota)
-  for (const seat of ['Claude · this app', 'claude / cli-seat', 'codex / primary', 'codex / codex-2', 'antigravity / secondary', 'antigravity / agy-2']) {
+  for (const seat of ['Claude', 'This app', 'cli-seat', 'Codex', 'Main', 'codex-2', 'Antigravity', 'secondary', 'agy-2']) {
     expect(text).toContain(seat)
   }
-  expect(text).toContain('60% left · resets in 1h 59m')
-  expect(text).toContain('10% left')
-  expect(text).toContain('stale')
-  expect(text).toContain('Gemini Models')
-  expect(text).toContain('$3.20 / $20.00')
-  expect(text).toContain('api-key · 7d · $2.00 / $25.00')
-  expect(calls).toEqual(['csa jobs --json', 'csa usage --json'])
-  await clock.advance(30_000)
-  expect(calls).toEqual(['csa jobs --json', 'csa usage --json', 'csa usage --json'])
-  hidePane()
-  await clock.advance(30_000)
-  expect(calls).toEqual(['csa jobs --json', 'csa usage --json', 'csa usage --json', 'csa jobs --json'])
+  expect(text).toContain('60%')
+  expect(text).toContain('resets 1h 59m')
+  expect(text).toContain('Gemini models')
+  expect(text).toContain('Keys & spend')
+  expect(text).toContain('$3.20 of $20.00')
+  expect(text).toContain('api-key · 7 days')
+  expect(text).not.toContain('stale')
+  expect(text).not.toContain('plan unknown')
+  // Opening the pane needs no new read: the refresh already ran.
+  expect(usageCalls()).toHaveLength(2)
+  await clock.advance(60_000)
+  expect(usageCalls()).toHaveLength(2)
+  // The next 10-second tick after the 5 minutes starts the refresh.
+  await clock.advance(4 * 60_000 + 10_001)
+  expect(usageCalls()).toEqual(['csa usage --json --cached', 'csa usage --json', 'csa usage --json'])
+  await quota.press({ key: 'csa-refresh-usage' })
+  expect(usageCalls()).toHaveLength(4)
+  expect(await paneText(quota)).toContain('updated')
 })
 
 test('csa failures leave the native band and agents pane usable', async ($, on) => {
   const agents = [agent('live', 'running')]
-  panelWorld(on, { agents, weekly: 10, isNotifySent: false, toasts: [], notes: [] }, 'all')
+  const { clock } = panelWorld(on, { agents, weekly: 10, isNotifySent: false, toasts: [], notes: [] }, 'all')
   await attachDesktop($)
+  await clock.advance(1)
   const band = await mountBand($)
   expect(await band.find({ text: 'csa not available' })).toBeDefined()
-  expect(await band.find({ text: '1 active subagent' })).toBeDefined()
+  expect(await band.find({ text: '1 subagent running' })).toBeDefined()
   await band.press({ key: 'csa-agents' })
   const pane = await mountPane($, 'csa-agents')
-  expect(await paneText(pane)).toContain('task live')
+  expect(await paneText(pane)).toContain('Task live')
   expect(await paneText(pane)).toContain('csa not available')
   await band.press({ key: 'csa-quota' })
   const quota = await mountPane($, 'csa-quota')
   expect(await paneText(quota)).toContain('csa not available')
-  expect(await paneText(quota)).toContain('Claude · this app')
-  expect(await paneText(quota)).toContain('90% left')
+  expect(await paneText(quota)).toContain('This app')
+  expect(await paneText(quota)).toContain('90%')
 })

@@ -74,9 +74,9 @@ That's it. Ask your main session to use a subagent, or use `/cli-subagents:deleg
 
 ### Claude Desktop status band
 
-The Claude Code plugin includes **csa status** for the Desktop app's Code tab. Click **Agents** or **+N more** above the prompt to see native agents and csa jobs, including their latest heartbeats. **Show all jobs** adds jobs from other sessions and recent finished jobs. The band itself counts active jobs for this session. Jobs with no session ID are matched by working directory.
+The Claude Code plugin includes **csa status** for the Desktop app's Code tab. The band shows context, Claude's plan limits, prompt-cache idle time and the active subagent count. Click the count to see native agents and csa jobs, including their latest heartbeats. Click a csa job to see its recent tool calls and output, then click **Refresh** to read the latest snapshot. **Show all jobs** adds jobs from other sessions and recent finished jobs. Jobs with no session ID are matched by working directory.
 
-Click **Quota** to see account limits, reset countdowns and spend caps. The pane marks figures older than 30 minutes as stale. The Desktop Code engine needs `csa` on its PATH with the `jobs --json` and `usage --json` commands. If either read fails, the native status band stays usable and the affected view says **csa not available**.
+Click **Usage** for account limits, reset countdowns, spend caps and session details. **Claude · this app** shows the app's own limits. The other accounts come from csa, and their figures are marked stale after 30 minutes. The Desktop Code engine needs `csa` on its PATH with `jobs --json`, `usage --json` and `peek <job> --json`. The app's own account limits remain visible if csa is unavailable.
 
 If you already use `desktop-statusline`, disable it in **Installed** under `/plugin`. With both enabled, the bands can duplicate, and `desktop-statusline` 0.2.0 can hide the csa controls depending on hook order. To switch back, turn off **csa status band** in the CLI Subagents plugin's configuration and re-enable `desktop-statusline`. Reload plugins or reopen the Desktop Code session after changing the setup.
 

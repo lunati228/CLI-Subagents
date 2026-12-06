@@ -4,7 +4,10 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, ModelUsage, ProcessRunResult, Register, RenderInput } from 'claude-code'
 
 import type { Job, Limit, Snapshot, WorkflowRun } from '../../types'
-import { activeJob, ago, bar, heartbeatLine, jobName, jobRow, nativeAgentRow, parseJobs, parseUsage, quotaRows, sessionJobs } from './data'
+import {
+  activeJob, ago, appQuotaWindows, bar, jobName, jobRow, nativeAgentRow,
+  parseJobs, parsePeek, parseUsage, quotaRows, sessionJobs, windowLabel,
+} from './data'
 
 const snapshot = atom({ plugin: 'cli-subagents', key: 'snap' } as const, null)
 const warned = atom({ plugin: 'cli-subagents', key: 'warned' } as const, [])
@@ -24,17 +27,14 @@ const EARLY_MAX = 50
 let serverTurnId: string | null = null
 let serverTools: Record<string, number> = {}
 
-const AGENT_ICON: Record<string, string> = { pending: '⋯', queued: '⋯', running: '⏳', waiting: '⏸', idle: '💤' }
 const ACTIVE = ['pending', 'running', 'waiting']
 
 const REFRESH_MS = 60_000
 const WARN_AT = [95, 80]
-const LABELS: Record<string, string> = { five_hour: '5-hour', seven_day: 'Weekly' }
 const LABEL_CELLS = 8
 const PERCENT_CELLS = 5
 const DETAIL_GAP = 2
 const METER_GAP = 3
-const AGENT_ROWS = 3
 // Desktop metrics in CSS px, measured from screenshots of the band: a Box `width` cell, one
 // column of `bodyColumns`, and an average glyph of the band's proportional font. Bars are SVG
 // in px, so the limits row is fitted in px, keeping 5% spare for the estimate.
@@ -43,9 +43,9 @@ const COL_PX = 12.5
 const CHAR_PX = 13
 const SPARE = 0.95
 const MIN_BAR_PX = 60
+const MIN_COMPACT_BAR_PX = 40
 const MAX_BAR_PX = 180
 
-const label = (kind: string) => LABELS[kind] ?? kind.replace(/_/g, ' ')
 const tone = (percent: number) => (percent >= 95 ? 'error' : percent >= 80 ? 'warning' : undefined)
 const tokens = (n: number) =>
   n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : `${n}`
@@ -71,16 +71,6 @@ const cacheHit = (u: ModelUsage) => {
 
 const isOnDesktop = async ($: EngineInterface) => (await $.session.surfaces()).includes('desktop')
 
-// Each git command is written out in full at its call; this only reads the result.
-const output = async (run: Promise<ProcessRunResult>) => {
-  try {
-    const ran = await run
-    return ran.exitCode === 0 ? ran.stdout.trim() : null
-  } catch {
-    return null
-  }
-}
-
 const warn = async ($: EngineInterface, limits: Limit[], now: number) => {
   const seen = await read($, warned)
   const fresh: string[] = []
@@ -92,7 +82,7 @@ const warn = async ($: EngineInterface, limits: Limit[], now: number) => {
 
     fresh.push(key)
     const resets = limit.resetsAt ? ` · resets in ${until(limit.resetsAt, now)}` : ''
-    const text = `${label(limit.kind)} usage limit at ${limit.percent}%${resets}`
+    const text = `${windowLabel(limit.kind)} usage limit at ${limit.percent}%${resets}`
     // A system notification where the person's channel delivers one; the toast otherwise.
     if (!(await $.ui.notify(text, { title: 'Usage limit' })).isSent) $.ui.toast(text, { timeoutMs: 8000 })
   }
@@ -103,32 +93,25 @@ const warn = async ($: EngineInterface, limits: Limit[], now: number) => {
 const refresh = async ($: EngineInterface) => {
   if (!(await isOnDesktop($))) return
 
-  const [usage, cwd, now, agents, prompts, tracked] = await Promise.all([
+  const [usage, now, agents, prompts, tracked] = await Promise.all([
     // A local estimate (no API calls), asked for only its compaction window.
     $.session.usage({ breakdown: 'summary' }),
-    $.session.cwd(),
     $.clock.now(),
     $.agent.list(),
     $.session.turns(),
     read($, workflowRuns),
   ])
   // `$.agent.list()` leaves a workflow's agents out, so runs are counted from their own spawn and
-  // turn.complete events: one line per run while any agent is active and the run is not stale.
+  // turn.complete events while any agent is active and the run is not stale.
   const runs: WorkflowRun[] = []
   for (const [runId, run] of Object.entries(tracked)) {
-    const active = Object.values(run.active).filter(at => now - at <= AGENT_STALE_MS).length
-    if (active === 0) continue
-    runs.push({ runId, total: active + run.done + run.failed, active, done: run.done, failed: run.failed })
+    const active = Object.entries(run.active).flatMap(([id, entry]) => {
+      const agent = typeof entry === 'number' ? { at: entry, name: 'Workflow agent', model: 'model unavailable' } : entry
+      return now - agent.at <= AGENT_STALE_MS ? [[id, agent] as const] : []
+    })
+    if (active.length === 0) continue
+    runs.push({ runId, total: active.length + run.done + run.failed, active: Object.fromEntries(active), done: run.done, failed: run.failed })
   }
-  const [status, dirs] = await Promise.all([
-    output($.process.run(['git', 'status', '--porcelain=v2', '--branch'], { cwd, timeoutMs: 5000 })),
-    output($.process.run(['git', 'rev-parse', '--git-dir', '--git-common-dir'], { cwd, timeoutMs: 5000 })),
-  ])
-
-  const lines = status?.split('\n') ?? []
-  const head = lines.find(l => l.startsWith('# branch.head '))?.slice(14)
-  const ab = lines.find(l => l.startsWith('# branch.ab '))?.match(/\+(\d+) -(\d+)/)
-  const [gitDir, commonDir] = dirs?.split('\n') ?? []
   const limits = usage.rateLimits.map(r => ({
     kind: r.kind,
     percent: r.percentUsed,
@@ -143,21 +126,12 @@ const refresh = async ($: EngineInterface) => {
     at: now,
     startedAt: usage.startedAt,
     prompts,
-    dir: cwd.split('/').pop() || cwd,
-    branch: head && head !== '(detached)' ? head : null,
-    isWorktree: gitDir !== commonDir,
-    ahead: Number(ab?.[1] ?? 0),
-    behind: Number(ab?.[2] ?? 0),
-    changed: lines.filter(l => l && !l.startsWith('#')).length,
     contextPercent: contextTokens === undefined ? null : Math.round((contextTokens / contextWindow) * 100),
     contextTokens: contextTokens ?? null,
     contextWindow,
     costUsd: usage.cost?.usd ?? null,
     limits,
-    // Held and queued agents too, and teammates idle between turns; not finished ones.
-    agents: agents
-      .filter(a => ACTIVE.includes(a.status) || (a.status === 'idle' && a.teammateId))
-      .map(a => ({ type: a.type, description: a.description, status: a.status })),
+    nativeActive: agents.filter(a => ACTIVE.includes(a.status)).length,
     runs,
   }
 
@@ -171,11 +145,13 @@ const BAND_MS = 60_000
 const JOBS_PANE_MS = 10_000
 const QUOTA_PANE_MS = 30_000
 const COMMAND_TIMEOUT_MS = 5_000
+const USAGE_TIMEOUT_MS = 10_000 // The CLI can refresh uncached Antigravity accounts first.
 const UNAVAILABLE = 'csa not available'
 
 const jobs = atom({ plugin: 'cli-subagents', key: 'jobs' } as const, null)
 const quota = atom({ plugin: 'cli-subagents', key: 'quota' } as const, null)
 const allJobs = atom({ plugin: 'cli-subagents', key: 'allJobs' } as const, false)
+const jobDetail = atom({ plugin: 'cli-subagents', key: 'jobDetail' } as const, null)
 
 const payload = async (command: () => Promise<ProcessRunResult>): Promise<unknown> => {
   try {
@@ -194,8 +170,9 @@ const thisSession = async ($: EngineInterface, entries: Job[]) => {
 
 const bandJobs = async ($: EngineInterface) => {
   const current = await read($, jobs)
+  const entries = await thisSession($, (current?.data ?? []).filter(activeJob))
   return {
-    entries: await thisSession($, (current?.data ?? []).filter(activeJob)),
+    count: entries.length,
     unavailable: current?.data === null,
   }
 }
@@ -203,6 +180,23 @@ const bandJobs = async ($: EngineInterface) => {
 let panelsStarted = false
 let pollingJobs = false
 let pollingQuota = false
+let peekRequest = 0
+
+const loadJob = async ($: EngineInterface, id: string, title: string) => {
+  const request = ++peekRequest
+  await update($, jobDetail, before => request !== peekRequest ? before : ({
+    request, id, title, loading: true, data: before?.id === id ? before.data : null,
+  }))
+  if (request !== peekRequest) return
+  const result = await payload(() => $.process.run(['csa', 'peek', id, '--json'], { timeoutMs: COMMAND_TIMEOUT_MS }))
+  const data = parsePeek(result, id)
+  await update($, jobDetail, current => current?.request === request ? { ...current, loading: false, data } : current)
+}
+
+const clearJob = async ($: EngineInterface) => {
+  peekRequest++
+  await update($, jobDetail, () => null)
+}
 
 const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean) => {
   if (pollingJobs) return
@@ -227,7 +221,7 @@ const pollQuota = async ($: EngineInterface, now: number) => {
   try {
     const previous = await read($, quota)
     if (previous && now - previous.at < QUOTA_PANE_MS) return
-    const result = await payload(() => $.process.run(['csa', 'usage', '--json'], { timeoutMs: COMMAND_TIMEOUT_MS }))
+    const result = await payload(() => $.process.run(['csa', 'usage', '--json'], { timeoutMs: USAGE_TIMEOUT_MS }))
     await update($, quota, () => ({ at: now, data: parseUsage(result) }))
   } finally {
     pollingQuota = false
@@ -238,8 +232,9 @@ const tick = async ($: EngineInterface) => {
   if (!(await isOnDesktop($))) return
   const [panes, now] = await Promise.all([$.ui.panes(), $.clock.now()])
   const shown = panes.find(pane => pane.isShown)?.id
+  const agentsShown = shown === AGENTS_PANE && await read($, jobDetail) === null
   await Promise.all([
-    pollJobs($, now, shown === AGENTS_PANE),
+    pollJobs($, now, agentsShown),
     shown === QUOTA_PANE ? pollQuota($, now) : undefined,
   ])
 }
@@ -254,7 +249,8 @@ const startPanelPolling = async ($: EngineInterface) => {
 }
 
 const openPanel = async ($: EngineInterface, id: typeof AGENTS_PANE | typeof QUOTA_PANE) => {
-  const pane = await $.ui.open({ id, title: id === AGENTS_PANE ? 'Agents' : 'Quota', closeOnEscape: true })
+  if (id === AGENTS_PANE) await clearJob($)
+  const pane = await $.ui.open({ id, title: id === AGENTS_PANE ? 'Agents' : 'Usage', closeOnEscape: true })
   if (pane.isPlaced) await startPanelPolling($)
 }
 
@@ -263,7 +259,52 @@ const renderPane = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>)
   const now = await $.clock.now()
 
   if (e.requestId === AGENTS_PANE) {
-    const [native, current, showAll] = await Promise.all([$.agent.list().catch(() => []), read($, jobs), read($, allJobs)])
+    const detail = await read($, jobDetail)
+    if (detail !== null) {
+      const { id, title, loading, data } = detail
+      return (
+        <Box flexDirection="column" rowGap={1}>
+          <Box columnGap={2} alignItems="center">
+            <Button key="csa-back" label="Back to agents" onPress={() => clearJob($)} />
+            {loading ? <Text dimColor>{'Reading job details…'}</Text>
+              : <Button key="csa-refresh-job" label="Refresh" onPress={() => loadJob($, id, title)} />}
+          </Box>
+          <Text bold wrap="wrap">{title}</Text>
+          {!loading && data === null && <Text dimColor>{'Job details unavailable'}</Text>}
+          {data && (
+            <Box flexDirection="column" rowGap={1}>
+              <Box flexDirection="column">
+                <Text dimColor>{[data.model, data.state].filter(Boolean).join(' · ')}</Text>
+                {data.now && <Text wrap="wrap">{data.now}</Text>}
+                {data.message && data.message !== data.now && <Text wrap="wrap">{data.message}</Text>}
+              </Box>
+              <Box flexDirection="column">
+                <Text bold>{'Recent tool calls'}</Text>
+                {data.tools.length === 0 && <Text dimColor>{'No tool calls yet'}</Text>}
+                {data.tools.map((line, i) => <Text key={`tool-${i}`} wrap="wrap">{line}</Text>)}
+              </Box>
+              {data.lastNote && (
+                <Box flexDirection="column">
+                  <Text bold>{'Latest note'}</Text>
+                  <Text wrap="wrap">{data.lastNote}</Text>
+                </Box>
+              )}
+              {data.lastMessage && (
+                <Box flexDirection="column">
+                  <Text bold>{'Latest output'}</Text>
+                  <Text wrap="wrap">{data.lastMessage}</Text>
+                </Box>
+              )}
+            </Box>
+          )}
+        </Box>
+      )
+    }
+
+    const [native, current, showAll, snap] = await Promise.all([
+      $.agent.list().catch(() => []), read($, jobs), read($, allJobs), read($, snapshot),
+    ])
+    const runs = snap?.runs ?? []
     const entries = showAll
       ? current?.all ? current.data ?? [] : []
       : await thisSession($, (current?.data ?? []).filter(activeJob))
@@ -289,25 +330,54 @@ const renderPane = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>)
         {entries.map(job => {
           const row = jobRow(job, now)
           return (
-            <Box key={`csa-${job.job_id}`} flexDirection="column">
-              <Text>{row.name}</Text>
+            <Box key={`job-${job.job_id}`} flexDirection="column" alignItems="flex-start">
+              <Button key={`csa-${job.job_id}`} label={row.name} onPress={() => loadJob($, job.job_id, row.name)} />
               <Text dimColor>{`csa · ${job.runtime} · ${row.detail}`}</Text>
               {row.heartbeat && <Text wrap="wrap">{row.heartbeat}</Text>}
             </Box>
           )
         })}
+        {runs.map(run => (
+          <Box key={run.runId} flexDirection="column" rowGap={1}>
+            <Box flexDirection="column">
+              <Text bold>{`Workflow ${run.runId} · ${Object.keys(run.active).length} active`}</Text>
+              <Text dimColor>{`${run.done}/${run.total} done${run.failed > 0 ? ` · ${run.failed} failed` : ''}`}</Text>
+            </Box>
+            {Object.entries(run.active).map(([id, agent]) => (
+              <Box key={`workflow-${id}`} flexDirection="column" marginLeft={1}>
+                <Text>{agent.name}</Text>
+                <Text dimColor>{`${agent.model} · running · ${ago(now - agent.at)}`}</Text>
+              </Box>
+            ))}
+          </Box>
+        ))}
         {current?.data === null ? <Text dimColor>{UNAVAILABLE}</Text>
           : current === null || (showAll && !current.all) ? <Text dimColor>{'Reading csa jobs…'}</Text>
-          : entries.length + native.length === 0 ? <Text dimColor>{'No agents or jobs'}</Text> : null}
+          : entries.length + native.length + runs.length === 0 ? <Text dimColor>{'No agents or jobs'}</Text> : null}
       </Box>
     )
   }
 
-  const current = await read($, quota)
+  const [current, snap, turn, compact] = await Promise.all([
+    read($, quota), read($, snapshot), read($, lastTurn), read($, compactions),
+  ])
+  const appWindows = appQuotaWindows(snap?.limits ?? [], now)
   const rows = current?.data ? quotaRows(current.data, now) : null
+  const windowRows = (windows: typeof appWindows) => windows.map((window, i) => (
+    <Box key={`${window.name}-${i}`} flexDirection="column">
+      <Text>{window.name}</Text>
+      <Box columnGap={1} alignItems="center" flexWrap="wrap">
+        <Svg source={bar(window.left, 80, true)} alt={window.detail} width={80} height={8} />
+        <Text dimColor>{window.detail}</Text>
+      </Box>
+    </Box>
+  ))
   return (
     <Box flexDirection="column" rowGap={1}>
-      <Text bold>{'Quota'}</Text>
+      <Box flexDirection="column">
+        <Text bold>{'Claude · this app'}</Text>
+        {appWindows.length ? windowRows(appWindows) : <Text dimColor>{'Limits pending a response from Claude'}</Text>}
+      </Box>
       {rows === null ? <Text dimColor>{current ? UNAVAILABLE : 'Reading csa usage…'}</Text> : (
         <Box flexDirection="column" rowGap={1}>
           {rows.accounts.length === 0 && <Text dimColor>{'No csa accounts'}</Text>}
@@ -316,15 +386,7 @@ const renderPane = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>)
               <Text bold>{account.name}</Text>
               <Text dimColor={!account.stale} color={account.stale ? 'warning' : undefined}>{account.detail}</Text>
               {account.windows.length === 0 && <Text dimColor>{'No quota figures'}</Text>}
-              {account.windows.map((window, i) => (
-                <Box key={`${window.name}-${i}`} flexDirection="column">
-                  <Text>{window.name}</Text>
-                  <Box columnGap={1} alignItems="center">
-                      <Svg source={bar(window.left, 80, true)} alt={window.detail} width={80} height={8} />
-                    <Text dimColor>{window.detail}</Text>
-                  </Box>
-                </Box>
-              ))}
+              {windowRows(account.windows)}
             </Box>
           ))}
           {rows.spend.length > 0 && (
@@ -332,6 +394,25 @@ const renderPane = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>)
               <Text bold>{'Spend caps'}</Text>
               {rows.spend.map(line => <Text key={line}>{line}</Text>)}
             </Box>
+          )}
+        </Box>
+      )}
+      {snap && (
+        <Box flexDirection="column">
+          <Text bold>{'Session'}</Text>
+          <Text dimColor>{`${ago(now - snap.startedAt)} · ${snap.prompts} prompt${snap.prompts === 1 ? '' : 's'}${snap.costUsd === null ? '' : ` · $${snap.costUsd.toFixed(2)}`}`}</Text>
+          {snap.contextTokens !== null && <Text dimColor>{`Context ${tokens(snap.contextTokens)} / ${tokens(snap.contextWindow)} tokens`}</Text>}
+          {turn && turn.at >= snap.startedAt && (
+            <Box flexDirection="column">
+              <Text dimColor>{`Last turn ${elapsed(turn.durationMs)}${turn.model ? ` on ${turn.model}` : ''}${turn.cacheHit === null ? '' : ` · ${turn.cacheHit}% cache hit`}`}</Text>
+              {Object.entries(turn.serverTools ?? {}).map(([name, count]) => (
+                <Text key={name} dimColor>{`${name.replace(/_/g, ' ')} ×${count}`}</Text>
+              ))}
+            </Box>
+          )}
+          {compact && compact.since === snap.startedAt && (
+            <Text dimColor>{`Compacted ${compact.count}×${compact.before === null || compact.after === null
+              ? '' : ` · last ${tokens(compact.before)} → ${tokens(compact.after)}`}`}</Text>
           )}
         </Box>
       )}
@@ -426,9 +507,11 @@ export const register: Register = (on, options) => {
       // Newest runs last; keep the last MAX_RUNS. Agents out past AGENT_STALE_MS are let go here.
       await update($, workflowRuns, m => {
         const { [runId]: run, ...rest } = m
-        const kept = Object.fromEntries(Object.entries(run?.active ?? {}).filter(([, t]) => at - t <= AGENT_STALE_MS))
+        const kept = Object.fromEntries(Object.entries(run?.active ?? {})
+          .filter(([, agent]) => at - (typeof agent === 'number' ? agent : agent.at) <= AGENT_STALE_MS))
         const base = { at, done: run?.done ?? 0, failed: run?.failed ?? 0, active: kept }
-        const touched = answered ? { ...base, [answered]: base[answered] + 1 } : { ...base, active: { ...kept, [agentId]: at } }
+        const agent = { at, name: e.description || 'Workflow agent', model: spawned.model }
+        const touched = answered ? { ...base, [answered]: base[answered] + 1 } : { ...base, active: { ...kept, [agentId]: agent } }
         return Object.fromEntries([...Object.entries(rest), [runId, touched]].slice(-MAX_RUNS))
       })
       // Not an Agent tool call, so the tool.call hook below misses it.
@@ -488,9 +571,11 @@ export const register: Register = (on, options) => {
             </Box>
           </Box>
         )}
-        <Box marginLeft={DETAIL_GAP} flexShrink={0}>
-          <Text dimColor>{detail}</Text>
-        </Box>
+        {detail && (
+          <Box marginLeft={DETAIL_GAP} flexShrink={1}>
+            <Text dimColor wrap="truncate-end">{detail}</Text>
+          </Box>
+        )}
       </Box>
     )
 
@@ -506,124 +591,49 @@ export const register: Register = (on, options) => {
       return { details, barPx: Math.min(MAX_BAR_PX, barPx) }
     }
     const long = fit(true)
-    const { details, barPx: sharedBar } = long.barPx >= MIN_BAR_PX ? long : fit(false)
+    const { details: resetDetails, barPx: sharedBar } = long.barPx >= MIN_BAR_PX ? long : fit(false)
     const isStacked = sharedBar < MIN_BAR_PX
-    const longestPx = Math.max(0, ...details.map(d => d.length * CHAR_PX))
+    const longestPx = Math.max(0, ...resetDetails.map(detail => detail.length * CHAR_PX))
+    const roomForReset = availPx >= fixedPx + longestPx + MIN_COMPACT_BAR_PX
+    const details = roomForReset ? resetDetails : []
     const limitBar = isStacked
-      ? Math.max(40, Math.min(MAX_BAR_PX, Math.floor(availPx - fixedPx - longestPx)))
+      ? Math.max(MIN_COMPACT_BAR_PX, Math.min(MAX_BAR_PX, Math.floor(availPx - fixedPx - (roomForReset ? longestPx : 0))))
       : sharedBar
     const used = snap.contextTokens === null ? '' : `${tokens(snap.contextTokens)} / ${tokens(snap.contextWindow)}`
     const contextRoomPx = Math.floor(availPx - fixedPx - used.length * CHAR_PX)
-    const contextBar = Math.max(40, Math.min(isStacked ? limitBar : 2 * limitBar, contextRoomPx))
+    const roomForTokens = contextRoomPx >= MIN_COMPACT_BAR_PX
+    const contextBar = Math.max(MIN_COMPACT_BAR_PX, Math.min(isStacked ? limitBar : 2 * limitBar, roomForTokens ? contextRoomPx : availPx - fixedPx))
 
-    const where =
-      `📁 ${snap.dir}` +
-      (snap.branch === null ? '' : `   🌿 ${snap.branch}${snap.isWorktree ? ' 🌳' : ''}`) +
-      `${snap.ahead ? ` ↑${snap.ahead}` : ''}${snap.behind ? ` ↓${snap.behind}` : ''}` +
-      `${snap.changed ? `   ● ${snap.changed} changed` : ''}`
-    const session =
-      `session ${ago(snap.at - snap.startedAt)} · ${snap.prompts} prompt${snap.prompts === 1 ? '' : 's'}` +
-      (snap.costUsd === null ? '' : ` · $${snap.costUsd.toFixed(2)}`)
-
-    // Bottom line parts: dim unless they need attention (warning) or are live (agents).
-    const activity: { text: string; emphasis?: 'warning' | 'live' }[] = []
     const turn = await read($, lastTurn)
-    if (turn !== null && turn.at >= snap.startedAt) {
-      const idleMs = Math.max(0, snap.at - turn.at)
-      const isCold = idleMs >= cacheTtlMs
-      activity.push({ text: `Last turn ${elapsed(turn.durationMs)}${turn.model ? ` on ${turn.model}` : ''}` })
-      if (turn.cacheHit !== null) {
-        activity.push({ text: `cache ${turn.cacheHit}%`, emphasis: turn.cacheHit < 50 ? 'warning' : undefined })
-      }
-      // Older snapshots (before serverTools existed) carry none.
-      const used = Object.entries(turn.serverTools ?? {})
-      if (used.length > 0) activity.push({ text: `🔎 ${used.map(([n, k]) => `${n.replace(/_/g, ' ')} ×${k}`).join(', ')}` })
-      if (!e.props.isWorking) {
-        activity.push({ text: `idle ${ago(idleMs)}${isCold ? ' (cache cold)' : ''}`, emphasis: isCold ? 'warning' : undefined })
-      }
-    }
-    const c = await read($, compactions)
-    if (c !== null && c.since === snap.startedAt) {
-      const sizes = c.before === null || c.after === null ? '' : ` (last ${tokens(c.before)} → ${tokens(c.after)})`
-      activity.push({ text: `compacted ${c.count}×${sizes}` })
-    }
-    // Running agents get rows of their own (description truncated, type kept), so a
-    // long description never runs off the "Last turn" line.
+    const idleMs = turn && !e.props.isWorking && turn.at >= snap.startedAt ? Math.max(0, snap.at - turn.at) : null
+    const isCold = idleMs !== null && idleMs >= cacheTtlMs
     const csa = await bandJobs($)
-    const agents = [
-      ...snap.agents.map((a, i) => ({ key: `native-${i}`, ...a, heartbeat: null })),
-      ...csa.entries.map(job => ({
-        key: `job-${job.job_id}`, type: `csa · ${job.runtime}`, status: job.state,
-        description: jobName(job), heartbeat: heartbeatLine(job),
-      })),
-    ]
-    const agentRows = agents.slice(0, AGENT_ROWS)
-    const moreAgents = agents.length - agentRows.length
-    const openAgents = () => openPanel($, AGENTS_PANE)
+    const workflowActive = (snap.runs ?? []).reduce((total, run) => total + Object.keys(run.active).length, 0)
+    const active = (snap.nativeActive ?? 0) + csa.count + workflowActive
+    const agentsLabel = active === 0 ? 'No active subagents' : `${active} active subagent${active === 1 ? '' : 's'}`
     // The band is one site for every plugin: what the plugins beneath draw stays, under this one.
     const below = await next(e)
 
     return (
-      <Box flexDirection="column">
-        <Box flexDirection="row" justifyContent="space-between" width="100%">
-          <Text wrap="truncate-end">{where}</Text>
-          <Box marginLeft={2} flexShrink={0}>
-            <Text dimColor>{session}</Text>
-          </Box>
+      <Box flexDirection="column" rowGap={1}>
+        <Box flexDirection="column">
+          {meter('Context', snap.contextPercent, roomForTokens ? used : '', contextBar)}
+          {snap.limits.length > 0 && (
+            <Box flexDirection={isStacked ? 'column' : 'row'} columnGap={METER_GAP}>
+              {snap.limits.map((l, i) => meter(windowLabel(l.kind), l.percent, details[i] ?? '', limitBar))}
+            </Box>
+          )}
         </Box>
-        {meter('Context', snap.contextPercent, used, contextBar)}
-        {snap.limits.length > 0 && (
-          <Box flexDirection={isStacked ? 'column' : 'row'} columnGap={METER_GAP}>
-            {snap.limits.map((l, i) => meter(label(l.kind), l.percent, details[i] ?? '', limitBar))}
-          </Box>
-        )}
-        {activity.length > 0 && (
-          <Box flexDirection="row">
-            {activity.map((a, i) => (
-              <Box flexDirection="row">
-                {i > 0 && <Text dimColor>{' · '}</Text>}
-                <Text
-                  wrap="truncate-end"
-                  color={a.emphasis === 'warning' ? 'warning' : undefined}
-                  dimColor={a.emphasis === undefined}
-                >
-                  {a.text}
-                </Text>
-              </Box>
-            ))}
-          </Box>
-        )}
-        <Box flexDirection="row" columnGap={2} alignItems="center">
-          <Button key={AGENTS_PANE} label={`Agents (${agents.length})`} onPress={openAgents} plain />
-          <Button key={QUOTA_PANE} label="Quota" onPress={() => openPanel($, QUOTA_PANE)} plain />
+        <Box flexDirection="row" flexWrap="wrap" columnGap={2} alignItems="center">
+          <Button key={AGENTS_PANE} label={agentsLabel} onPress={() => openPanel($, AGENTS_PANE)} />
+          <Button key={QUOTA_PANE} label="Usage" onPress={() => openPanel($, QUOTA_PANE)} />
+          {idleMs !== null && (
+            <Text dimColor={!isCold} color={isCold ? 'warning' : undefined}>
+              {`Cache · ${ago(idleMs)} idle${isCold ? ' · cold' : ''}`}
+            </Text>
+          )}
           {csa.unavailable && <Text dimColor>{'csa not available'}</Text>}
         </Box>
-        {agentRows.map(a => (
-          <Box key={a.key} flexDirection="row" justifyContent="space-between" width="100%">
-            <Button key={`open-${a.key}`} onPress={openAgents} plain dimColor={a.status !== 'running'}>
-              <Text wrap="truncate-end">{`${AGENT_ICON[a.status] ?? '⏳'} ${a.description || a.type}`}</Text>
-              {a.heartbeat && <Text dimColor wrap="truncate-end">{` · ${a.heartbeat}`}</Text>}
-            </Button>
-            <Box marginLeft={2} flexShrink={0}>
-              <Text dimColor>{a.type.split(':').pop()}</Text>
-            </Box>
-          </Box>
-        ))}
-        {(snap.runs ?? []).map(r => (
-          <Box flexDirection="row" justifyContent="space-between" width="100%">
-            <Text wrap="truncate-end">{`⚙ workflow ${r.runId} · ${r.active} active`}</Text>
-            <Box marginLeft={2} flexShrink={0}>
-              <Text dimColor={r.failed === 0} color={r.failed > 0 ? 'warning' : undefined}>
-                {`${r.done}/${r.total} done${r.failed > 0 ? ` · ${r.failed} failed` : ''}`}
-              </Text>
-            </Box>
-          </Box>
-        ))}
-        {moreAgents > 0 && (
-          <Button key="csa-more-agents" onPress={openAgents} plain dimColor>
-            <Text>{`   +${moreAgents} more agent${moreAgents > 1 ? 's' : ''} running`}</Text>
-          </Button>
-        )}
         {below}
       </Box>
     )

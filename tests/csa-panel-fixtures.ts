@@ -33,3 +33,28 @@ export const usage = {
   ],
   spend: [{ account: 'deepseek', period: 'week', used_usd: 3.2, cap_usd: 20 }],
 }
+
+export const fullUsage = {
+  ...usage,
+  accounts: [
+    { ...usage.accounts[0]!, runtime: 'claude', account: 'cli-seat', plan: 'max' },
+    ...usage.accounts,
+    { ...usage.accounts[0]!, account: 'codex-2' },
+    { ...usage.accounts[1]!, account: 'agy-2' },
+  ],
+  spend: [
+    ...usage.spend,
+    { account: 'api-key', period: '7d', used_usd: 2, cap_usd: 25 },
+  ],
+}
+
+export const peek = {
+  job_id: job.job_id,
+  state: 'running',
+  model: job.model,
+  worker_model: 'DeepSeek V4.1 Flash',
+  now: 'Running the checks',
+  tool_calls: [{ tool: 'Bash', summary: 'Run the unit tests', status: 'done', result: '4 tests passed' }],
+  last_note: 'The date parser is ready for review.',
+  last_message: 'All checks passed.\nNo further edits needed.',
+}

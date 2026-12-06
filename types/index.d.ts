@@ -32,32 +32,39 @@ export type Usage = { accounts: Account[]; spend: Spend[] }
 export type Reading<T> = { at: number; data: T | null }
 export type JobsReading = Reading<Job[]> & { all: boolean }
 
-export type Limit = { kind: string; percent: number; resetsAt: string | null }
-
-export type Agent = {
-  type: string
-  description: string
-  status: 'pending' | 'running' | 'waiting' | 'idle' | 'completed' | 'failed' | 'killed'
+export type Peek = {
+  state: string
+  model: string | null
+  now: string | null
+  message: string | null
+  tools: string[]
+  lastNote: string | null
+  lastMessage: string | null
 }
 
-export type WorkflowRun = { runId: string; total: number; active: number; done: number; failed: number }
+export type JobDetail = { request: number; id: string; title: string; loading: boolean; data: Peek | null }
+
+export type Limit = { kind: string; percent: number; resetsAt: string | null }
+
+export type WorkflowAgent = { at: number; name: string; model: string }
+export type WorkflowRun = {
+  runId: string
+  total: number
+  active: Record<string, WorkflowAgent>
+  done: number
+  failed: number
+}
 
 export type Snapshot = {
   at: number
   startedAt: number
   prompts: number
-  dir: string
-  branch: string | null
-  isWorktree: boolean
-  ahead: number
-  behind: number
-  changed: number
   contextPercent: number | null
   contextTokens: number | null
   contextWindow: number
   costUsd: number | null
   limits: Limit[]
-  agents: Agent[]
+  nativeActive: number
   runs: WorkflowRun[]
 }
 
@@ -81,10 +88,11 @@ declare module 'claude-code' {
       jobs: JobsReading | null
       quota: Reading<Usage> | null
       allJobs: boolean
+      jobDetail: JobDetail | null
       // Workflow runs by run id, from `agent.spawn` and each agent's own `turn.complete`
       // (`$.agent.list()` leaves workflow agents out): when last touched, finished counts, and the
       // agents still out, each with its spawn time.
-      runTally: Record<string, { at: number; done: number; failed: number; active: Record<string, number> }>
+      runTally: Record<string, { at: number; done: number; failed: number; active: Record<string, number | WorkflowAgent> }>
     }
   }
 }

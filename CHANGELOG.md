@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- The Claude Code plugin adds a Desktop status band with an Agents pane for native agents and csa jobs, live job heartbeats, and a Quota pane for account limits, reset times and spend caps.
+- The Claude Code plugin adds a compact Desktop status band with an active subagent count, context and plan meters, and prompt-cache idle time. Open the agent list to view csa heartbeats, tool calls and recent output. The Usage pane shows the app's own limits alongside csa account limits and spend caps.
 
 ## 0.2.61
 

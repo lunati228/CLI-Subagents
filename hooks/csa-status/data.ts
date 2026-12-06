@@ -1,8 +1,11 @@
 import type { AgentInfo } from 'claude-code'
 
-import type { Account, Job, QuotaWindow, Spend, Usage } from '../../types'
+import type { Account, Job, Limit, Peek, QuotaWindow, Spend, Usage } from '../../types'
 
 const STALE_AFTER_SECONDS = 1800 // Matches usage_view.py.
+const WINDOW_LABELS: Record<string, string> = { '5h': '5-hour', five_hour: '5-hour', week: 'Weekly', seven_day: 'Weekly' }
+
+export const windowLabel = (name: string) => WINDOW_LABELS[name] ?? name.replace(/_/g, ' ')
 
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -14,7 +17,8 @@ const arrayOf = <T>(value: unknown, check: (row: unknown) => row is T): value is
   Array.isArray(value) && value.every(check)
 
 const isJob = (row: unknown): row is Job =>
-  record(row) && text(row.job_id) && text(row.runtime) && nullableText(row.model) &&
+  record(row) && text(row.job_id) && /^[a-z0-9][a-z0-9-]{0,63}$/.test(row.job_id) &&
+  text(row.runtime) && nullableText(row.model) &&
   text(row.state) && text(row.title) && text(row.cwd) && nullableText(row.session_id) &&
   nullableNumber(row.started_at) && nullableText(row.heartbeat)
 
@@ -37,6 +41,27 @@ export const parseUsage = (payload: unknown): Usage | null =>
   record(payload) && arrayOf(payload.accounts, isAccount) && arrayOf(payload.spend, isSpend)
     ? { accounts: payload.accounts, spend: payload.spend }
     : null
+
+const present = (value: unknown) => text(value) && value.trim() ? value : null
+
+export const parsePeek = (payload: unknown, id: string): Peek | null => {
+  if (!record(payload) || payload.job_id !== id || !text(payload.state) || !Array.isArray(payload.tool_calls)) return null
+  return {
+    state: payload.state,
+    model: present(payload.worker_model) ?? present(payload.model),
+    now: present(payload.now),
+    message: present(payload.message),
+    tools: payload.tool_calls.filter(record).map(call => {
+      const status = present(call.status)
+      return [
+        present(call.tool) ?? 'Tool', present(call.summary), status && `(${status})`,
+        present(call.error) ?? present(call.result),
+      ].filter(Boolean).join(' · ')
+    }),
+    lastNote: present(payload.last_note),
+    lastMessage: present(payload.last_message),
+  }
+}
 
 const isWindowsPath = (path: string) => /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/])/i.test(path)
 const comparablePath = (path: string) => isWindowsPath(path)
@@ -78,6 +103,28 @@ export const jobRow = (job: Job, now: number) => ({
 const countdown = (at: number, now: number) => ago((at - now) * 1000)
 const usd = (value: number | null) => value === null ? 'unknown' : `$${value.toFixed(2)}`
 
+const quotaWindowRow = (window: QuotaWindow, now: number) => {
+  const label = windowLabel(window.name)
+  const expired = window.resets_at !== null && window.resets_at <= now
+  const reset = window.resets_at === null ? 'reset time unknown'
+    : expired ? 'reset passed · stale' : `resets in ${countdown(window.resets_at, now)}`
+  const left = window.left_percent === null ? null : Math.max(0, Math.min(100, window.left_percent))
+  return {
+    name: window.group ? `${label} · ${window.group}` : label,
+    left,
+    detail: `${left === null ? 'quota unknown' : `${Number(left.toFixed(1))}% left`} · ${reset}`,
+  }
+}
+
+export const appQuotaWindows = (limits: Limit[], nowMs: number) =>
+  limits.map(limit => {
+    const resetMs = limit.resetsAt === null ? NaN : Date.parse(limit.resetsAt)
+    return quotaWindowRow({
+      name: limit.kind, group: null, left_percent: 100 - limit.percent,
+      resets_at: Number.isFinite(resetMs) ? resetMs / 1000 : null,
+    }, nowMs / 1000)
+  })
+
 export const quotaRows = (usage: Usage, nowMs: number) => {
   const now = nowMs / 1000
   const accounts = usage.accounts.map(account => {
@@ -89,18 +136,7 @@ export const quotaRows = (usage: Usage, nowMs: number) => {
       name: `${account.runtime} / ${account.account}`,
       detail: `${account.plan || 'plan unknown'} · ${account.state}${cooled}${stale ? ' · stale' : ''}`,
       stale,
-      windows: account.windows.map(window => {
-        const label = window.name === '5h' ? '5-hour' : window.name === 'week' ? 'Weekly' : window.name
-        const expired = window.resets_at !== null && window.resets_at <= now
-        const reset = window.resets_at === null ? 'reset time unknown'
-          : expired ? 'reset passed · stale' : `resets in ${countdown(window.resets_at, now)}`
-        const left = window.left_percent === null ? null : Math.max(0, Math.min(100, window.left_percent))
-        return {
-          name: window.group ? `${label} · ${window.group}` : label,
-          left,
-          detail: `${left === null ? 'quota unknown' : `${Number(left.toFixed(1))}% left`} · ${reset}`,
-        }
-      }),
+      windows: account.windows.map(window => quotaWindowRow(window, now)),
     }
   })
   const spend = usage.spend.map(item => `${item.account} · ${item.period} · ${usd(item.used_usd)} / ${usd(item.cap_usd)}`)

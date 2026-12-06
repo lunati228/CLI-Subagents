@@ -38,17 +38,17 @@ WAIT = {
     "maximum": MAX_WAIT_SECONDS,
     "description": "Wait up to this many seconds for the job to finish before returning.",
 }
-
 DEFINITIONS = [
     {
         "name": "subagent_start",
         "description": (
-            "Start a subagent: another installed agent CLI works on one task in the background, "
-            "under one of your accounts, with your shared MCP servers, plugins, skills and settings. "
+            "Start a background subagent in an installed agent CLI, with your shared MCP servers, plugins, skills and settings. "
+            "From a main session, use the host's native subagent tool for work on your current account. "
+            "CLI Subagents workers use subagent_start to start their helpers. "
             "Returns a job_id at once (or the result, if it finishes within wait_seconds). "
             "Give it a complete, self-contained task: goal, scope, files, and how to check the result. "
             "csa enforces the account limits itself: if a start is refused, follow the suggestion in the message. "
-            "In Claude Code, use the Agent tool with a cli-subagents-* agent type instead, so the user sees the job."
+            "In Claude Code, the cli-subagents skill explains how to start and watch these jobs from Bash."
         ),
         "inputSchema": _schema(
             {
@@ -58,6 +58,11 @@ DEFINITIONS = [
                 "account": {"type": "string", "description": "Run on this account only. Omit to let the pool pick."},
                 "model": {"type": "string", "description": "Model alias or ID, e.g. 'sonnet', 'opus', 'haiku'."},
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
+                "allow_same_account": {
+                    "type": "string", "minLength": 1, "pattern": "\\S",
+                    "description": "The user's own words explicitly requesting a job on the calling session's own "
+                    "account. Use only on the user's word. Job and quota limits still apply.",
+                },
                 "override": {
                     "type": "string", "minLength": 1, "pattern": "\\S",
                     "description": "The user's own words authorizing more parallel jobs, e.g. 'user asked for 6 Codex agents'. "
@@ -212,7 +217,7 @@ def definitions(worker_job: str | None = None, *, neutral: bool = False) -> list
         if runtime:
             runtime["enum"] = offered
         if neutral:
-            # Advice for a Claude Code host names the relay agents; a worker has no use for it.
+            # A worker has no use for advice on starting jobs from Claude Code's Bash tool.
             definition["description"] = _CLAUDE_CODE_ADVICE.sub("", definition["description"]).strip()
     return neutralize(result) if neutral else result
 
@@ -427,6 +432,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
             model=arguments.get("model"),
             effort=arguments.get("effort"),
             override=arguments.get("override"),
+            allow_same_account=arguments.get("allow_same_account"),
             access=str(arguments.get("access") or "edit"),
             max_turns=arguments.get("max_turns"),
             timeout_seconds=int(arguments.get("timeout_seconds") or 1800),

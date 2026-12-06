@@ -49,6 +49,11 @@ def _job_arguments(parser: argparse.ArgumentParser, *, optional_prompt: bool = F
     parser.add_argument("--model")
     parser.add_argument("--effort")
     parser.add_argument(
+        "--allow-same-account", metavar="USER_WORDS",
+        help="Permit a new job on the calling session's account, only when the user explicitly asks for it. "
+        "Pass the user's own words. Job and quota limits still apply.",
+    )
+    parser.add_argument(
         "--override", metavar="USER_WORDS",
         help="The user's own words authorizing more parallel jobs. Bypass csa's caps and queueing only; "
         "never set this on your own judgment. Use only when the user asked for more jobs in this conversation "
@@ -101,6 +106,7 @@ def _start(args: argparse.Namespace) -> dict[str, Any]:
         model=args.model,
         effort=args.effort,
         override=args.override,
+        allow_same_account=getattr(args, "allow_same_account", None),
         access=access,
         max_turns=args.max_turns,
         timeout_seconds=args.timeout,

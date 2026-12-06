@@ -17,11 +17,11 @@ from cli_subagents import __version__, tools
 
 SUPPORTED_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 INSTRUCTIONS = (
-    "Start subagents in Claude Code, Codex, Antigravity or installed OpenCode. Each job runs in the background on one "
-    "of your own accounts, with the same MCP servers, plugins, skills and instructions as your main "
-    "setup. In Claude Code, start them with the Agent tool and the cli-subagents-* agent types "
-    "instead of these tools, so the user sees them; the cli-subagents skill explains how. Elsewhere, "
-    "start jobs with subagent_start, then call subagent_wait: it returns when a job finishes "
+    "Start jobs on another account or in another CLI, with the same MCP servers, plugins, skills and instructions "
+    "as your main setup. For your session's own account, use the native Agent tool in Claude Code, "
+    "spawn_agent in Codex, or invoke_subagent in Antigravity. In Claude Code, see the cli-subagents skill "
+    "for starting and watching these jobs from Bash. Elsewhere, start jobs with subagent_start, then call "
+    "subagent_wait, which returns when a job finishes "
     "or a subagent sends a message or question. Answer or send follow-ups with subagent_message. "
     "subagent_accounts shows which accounts are ready."
 )

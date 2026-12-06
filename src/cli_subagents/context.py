@@ -27,7 +27,7 @@ from cli_subagents.config import Config, load_config
 from cli_subagents.fsutil import write_private
 
 # Raise when the block's wording or layout changes, so csa rewrites stale blocks.
-CONTEXT_VERSION = 1
+CONTEXT_VERSION = 2
 START = "<!-- cli-subagents:context:start -->"
 END = "<!-- cli-subagents:context:end -->"
 VERSION_LINE = ("<!-- cli-subagents:context:version {version}; Claude Code folder: {claude}; "

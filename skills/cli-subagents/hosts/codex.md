@@ -2,6 +2,8 @@
 
 ## Running jobs
 
+Use Codex's native `spawn_agent` for work on the account your session already uses.
+
 Run jobs with the MCP tools: `subagent_start` (complete task, absolute `cwd`,
 `access`, and `runtime`, `model`, `effort` as needed), then `subagent_wait`;
 `subagent_peek` looks at a job without disturbing it, `subagent_message`

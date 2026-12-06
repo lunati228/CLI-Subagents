@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 import time
@@ -29,7 +30,7 @@ def job_pool(runtime: RuntimeConfig, status: dict, spec: dict) -> str | None:
 
 
 def room_cap(runtime: RuntimeConfig, now: float, model: str | None = None,
-             pinned: str | None = None) -> tuple[int | None, float | None]:
+             pinned: str | None = None, *, exclude: Collection[str] = ()) -> tuple[int | None, float | None]:
     """Cap and best remaining percent on regular, eligible accounts; unknown uses the top step.
 
     Only the windows in usage_ceiling_windows count, when it is set (a plan with no 5-hour limit
@@ -47,7 +48,7 @@ def room_cap(runtime: RuntimeConfig, now: float, model: str | None = None,
     usage = accounts.load_usage(runtime.runtime)
     remaining = []
     for account in runtime.worker_accounts() if pinned is None else [runtime.find(pinned)]:
-        if account is None:
+        if account is None or account.name in exclude:
             continue
         if (pinned is None and account.fallback) or not model_allowed(runtime, account_limits(runtime, account), model):
             continue

@@ -35,6 +35,7 @@ class SharedContextTests(TempHome):
         self.assertIn(f"`{self.claude / 'rules'}`", block)
         self.assertIn(f"`{self.claude / 'skills'}`", block)
         self.assertIn(f"`{self.claude / 'projects'}{os.sep}<slug>", block)
+        self.assertIn("`spawn_agent` in Codex or `invoke_subagent` in Antigravity", block)
         self.assertIn(f"version {context.CONTEXT_VERSION};", block)
         self.assertTrue(block.startswith(context.START) and block.endswith(context.END))
 

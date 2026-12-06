@@ -24,7 +24,7 @@ import subprocess
 import time
 from typing import Any
 
-from cli_subagents import limits, plans, quota
+from cli_subagents import accounts, limits, plans, quota
 from cli_subagents.config import RUNTIMES, jobs_dir, load_config, state_dir
 from cli_subagents.fsutil import (
     file_lock,
@@ -43,7 +43,7 @@ from cli_subagents.fsutil import (
     write_text,
 )
 from cli_subagents import context as shared_context
-from cli_subagents.hosts import detect_host, host_context
+from cli_subagents.hosts import NATIVE_SUBAGENTS, detect_host, host_context
 from cli_subagents.runtimes import get_runtime
 from cli_subagents.runtimes.base import ACCESS_LEVELS, CANCELLED, ERROR, LOST, SUCCESS, JobSpec
 from cli_subagents.worktrees import repository_checkouts
@@ -87,6 +87,7 @@ def _create_job(
     model: str | None = None,
     effort: str | None = None,
     override: str | None = None,
+    allow_same_account: str | None = None,
     access: str = "edit",
     max_turns: int | None = None,
     timeout_seconds: int = 1800,
@@ -96,6 +97,8 @@ def _create_job(
     start: bool = True,
 ) -> dict[str, Any]:
     limits.validate_override(override)
+    if allow_same_account is not None and (not isinstance(allow_same_account, str) or not allow_same_account.strip()):
+        raise ValueError("allow_same_account must be a non-empty string containing the user's own words")
     config = load_config()
     runtime_config = config.runtime(runtime)
     if runtime == "opencode" and not get_runtime(runtime).find_binary(runtime_config):
@@ -214,10 +217,23 @@ def _create_job(
             if runtime_config.failover == "off" and not account:
                 account = resume_account
 
+    caller_host = host or detect_host()
+    excluded_accounts: set[str] = set()
+    native_tool = NATIVE_SUBAGENTS.get(caller_host) if caller_host == runtime else None
+    if start and depth == 0 and not resume_job and not allow_same_account and native_tool:
+        if account:
+            pinned = runtime_config.find(account)
+            candidates = [pinned] if pinned else []
+        else:
+            candidates = runtime_config.worker_accounts()
+        excluded_accounts = accounts.caller_accounts(runtime_config, candidates)
+        if excluded_accounts and len(excluded_accounts) == len(candidates):
+            raise ValueError(f"This job would run on the account this session already uses. Use {native_tool} instead.")
+
     model, effort = plans.normalize_model(runtime, model, effort)
     try:
         admission = limits.admit(config, runtime, account=account, model=model, effort=effort, override=override,
-                                 continuation=resume_job) if start else None
+                                 continuation=resume_job, exclude=excluded_accounts) if start else None
     except limits.LimitError as exc:
         if not resume_job:
             raise
@@ -249,7 +265,8 @@ def _create_job(
         resume_account=resume_account,
         resume_activity_at=resume_activity_at,
         resume_from_model=resume_from_model,
-        parent=host_context(host or detect_host(), str(path.resolve())),
+        parent=host_context(caller_host, str(resolved_cwd)),
+        excluded_accounts=sorted(excluded_accounts),
         depth=depth + 1,
         can_delegate=depth + 1 < config.max_depth,
         created=time.time(),

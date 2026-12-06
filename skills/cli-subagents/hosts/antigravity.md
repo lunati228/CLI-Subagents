@@ -2,6 +2,8 @@
 
 ## Running jobs
 
+Use Antigravity's native `invoke_subagent` for work on the account your session already uses.
+
 Run jobs with the MCP tools: `subagent_start` (complete task, absolute `cwd`,
 `access`, and `runtime`, `model`, `effort` as needed), then short
 `subagent_wait` calls; `subagent_peek` looks at a job without disturbing it,

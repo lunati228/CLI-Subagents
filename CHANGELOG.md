@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- New jobs from a main Claude Code, Codex or Antigravity session skip its own account. Naming that account, or having it as the sole option, points you to the host's native subagent tool. Use `--allow-same-account` or the MCP field `allow_same_account` with the user's own words if they explicitly want csa on that account.
+
 ## 0.2.61
 
 - `max_jobs_by_room` counts only the windows in `usage_ceiling_windows` when that is set. A plan with no 5-hour limit (ChatGPT Pro, for example) can now step its job cap on the weekly window alone, so a full 5-hour figure no longer cuts the cap while the week still has room.

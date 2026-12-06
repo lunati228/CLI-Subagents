@@ -9,6 +9,7 @@ Caps exist only where the user or a plan preset set them; see plans.py.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 import time
 from typing import Any
@@ -192,10 +193,10 @@ def _source(limits: Limits) -> str:
 
 
 def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | None, model: str | None,
-         now: float, override: str | None = None) -> Room:
+         now: float, override: str | None = None, exclude: set[str] | None = None) -> Room:
     runtime = config.runtime(runtime_name)
     usage = accounts.load_usage(runtime_name)
-    ranked, earliest = accounts.ranked_accounts(runtime, pinned=pinned, now=now)
+    ranked, earliest = accounts.ranked_accounts(runtime, pinned=pinned, now=now, exclude=exclude)
     pool = quota.pool_for(runtime, model)
     state = quota.pool_state(runtime, counts, now)
     result = Room(cooldown_end=earliest, pool=pool)
@@ -331,7 +332,8 @@ class Admission:
 
 
 def acquire_execution_slots(config: Config, runtime_name: str, model: str | None = None,
-                            *, override: str | None = None, pinned: str | None = None) -> list | None:
+                            *, override: str | None = None, pinned: str | None = None,
+                            exclude: Collection[str] = ()) -> list | None:
     """Lease the global and runtime caps at execution, including jobs admitted to queue.
 
     These slots join the account lease, so its owner tracking and cleanup cover
@@ -339,7 +341,7 @@ def acquire_execution_slots(config: Config, runtime_name: str, model: str | None
     """
 
     runtime = config.runtime(runtime_name)
-    room_cap, _ = quota.room_cap(runtime, time.time(), model, pinned=pinned)
+    room_cap, _ = quota.room_cap(runtime, time.time(), model, pinned=pinned, exclude=exclude)
     runtime_caps = [cap for cap in (runtime.max_jobs, room_cap) if cap is not None]
     caps = [("global", config.max_jobs), (runtime_name, min(runtime_caps) if runtime_caps else None)]
     slots = []
@@ -368,6 +370,7 @@ def admit(
     override: str | None = None,
     now: float | None = None,
     continuation: str | None = None,
+    exclude: set[str] | None = None,
 ) -> Admission:
     """Raise LimitError if the job can't start now; else say which account is expected to take it.
 
@@ -406,7 +409,7 @@ def admit(
                 f"{name} is at its limit: {running} of {runtime.max_jobs} subagents running "
                 f"(max_jobs under [{runtime_name}]). {_tail(found, WAIT)}"
             )
-    cap, left = quota.room_cap(runtime, now, model, pinned=account)
+    cap, left = quota.room_cap(runtime, now, model, pinned=account, exclude=exclude or ())
     running = counts.by_runtime.get(runtime_name, 0)
     if continuing and cap is not None and running >= cap:
         waits.append(f"max_jobs_by_room allows {cap} at a time, {running} running")
@@ -416,7 +419,8 @@ def admit(
         tail = (f"Run this on {' or '.join(NAMES[other] for other in found)}, or {WAIT}."
                 if found else "Wait for quota to reset or a running job to finish.")
         raise _refusal(config, f"{name} {detail}, so {cap} jobs at a time (max_jobs_by_room); {running} are running. {tail}")
-    current = room(config, runtime_name, counts, pinned=account, model=model, now=now, override=override)
+    current = room(config, runtime_name, counts, pinned=account, model=model, now=now, override=override,
+                   exclude=exclude)
     admission = Admission(effort=effort)
     admission.warnings += counts.notes()
     if current.accounts and not waits:

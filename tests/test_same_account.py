@@ -1,0 +1,195 @@
+"""Use fake homes to check account selection at the CLI, MCP server and runner."""
+
+import json
+import os
+from pathlib import Path
+import time
+from unittest.mock import patch
+
+from helpers import TempHome
+from cli_subagents import accounts, cli, jobs, mcp_server
+from cli_subagents.config import Account, load_config, save_config
+from cli_subagents.fsutil import write_json
+from cli_subagents.runtimes import get_runtime
+from cli_subagents.runner import Runner
+from cli_subagents.runtimes.base import AttemptResult, SUCCESS, USAGE_LIMIT
+
+
+NATIVE = {
+    "claude": "Agent tool",
+    "codex": "spawn_agent",
+    "antigravity": "invoke_subagent",
+}
+
+
+class SameAccountTests(TempHome):
+    def setUp(self):
+        super().setUp()
+        self.config = load_config()
+        self.config.max_depth = 2
+        self.caller = self.root / "claude-config"
+        self.caller.mkdir()
+        self.claude_home = self.root / "cli-seat"
+        self.claude_home.mkdir()
+        self.claude_metadata(self.caller, "fake-shared")
+        self.claude_metadata(self.claude_home, "fake-shared")
+        Path(os.environ["CODEX_HOME"]).mkdir()
+        (self.user_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+
+    @staticmethod
+    def claude_metadata(home, uuid):
+        write_json(home / ".claude.json", {"oauthAccount": {"accountUuid": uuid}})
+
+    def configure(self, runtime, *, other=True):
+        config = self.config.runtime(runtime)
+        config.failover = "on-limit"
+        config.include_primary = runtime != "claude"
+        config.accounts = [Account("cli-seat", self.claude_home)] if runtime == "claude" else []
+        if other:
+            config.accounts.append(Account("other", self.root / "other"))
+        save_config(self.config)
+        return "cli-seat" if runtime == "claude" else "primary"
+
+    def start(self, runtime, *, account=None, host=None, **options):
+        # Admission and the job spec are real. This fixture leaves execution to the runner test.
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()):
+            status = jobs.create_job(runtime=runtime, host=host or runtime, account=account,
+                                     cwd=str(self.project), prompt="fake task", **options)
+        jobs.update_status(status["job_id"], state="done")
+        return status
+
+    def test_auto_selection_skips_caller(self):
+        for runtime in NATIVE:
+            with self.subTest(runtime=runtime):
+                self.configure(runtime)
+                self.assertEqual(self.start(runtime)["assigned_account"], "other")
+
+    def test_explicit_caller_refused_before_runner_spawn(self):
+        for runtime, native in NATIVE.items():
+            with self.subTest(runtime=runtime):
+                own = self.configure(runtime)
+                with patch.object(jobs, "spawn_detached") as spawn:
+                    with self.assertRaisesRegex(ValueError, native):
+                        jobs.create_job(runtime=runtime, host=runtime, account=own, cwd=str(self.project), prompt="fake task")
+                    spawn.assert_not_called()
+
+    def test_only_caller_refused_even_when_full_policy_is_queue(self):
+        for runtime, native in NATIVE.items():
+            with self.subTest(runtime=runtime):
+                self.config.runtime(runtime).when_full = "queue"
+                self.configure(runtime, other=False)
+                with self.assertRaisesRegex(ValueError, native):
+                    self.start(runtime)
+
+    def test_explicit_other_and_different_runtime_are_allowed(self):
+        for runtime in NATIVE:
+            with self.subTest(runtime=runtime):
+                own = self.configure(runtime)
+                other_host = "codex" if runtime == "claude" else "claude"
+                self.assertEqual(self.start(runtime, account="other")["assigned_account"], "other")
+                self.assertEqual(self.start(runtime, account=own, host=other_host)["assigned_account"], own)
+
+    def test_api_key_accounts_are_allowed(self):
+        self.configure("claude")
+        config = self.config.runtime("claude")
+        config.accounts += [
+            Account("deepseek", self.claude_home), Account("api-key", self.claude_home, explicit_only=True),
+        ]
+        save_config(self.config)
+        for account in ("deepseek", "api-key"):
+            self.assertEqual(self.start("claude", account=account)["assigned_account"], account)
+
+    def test_opencode_profile_is_allowed(self):
+        with patch.object(get_runtime("opencode"), "find_binary", return_value=["fake-opencode"]):
+            self.assertEqual(self.start("opencode")["assigned_account"], "primary")
+
+    def test_claude_default_home_uses_current_login_metadata(self):
+        own = self.configure("claude")
+        # A session using the default location gets a different login after switching.
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""}):
+            self.claude_metadata(self.user_home, "fake-shared")
+            with self.assertRaisesRegex(ValueError, "Agent tool"):
+                self.start("claude", account=own)
+            self.claude_metadata(self.user_home, "fake-different")
+            self.assertEqual(self.start("claude", account=own)["assigned_account"], own)
+
+    def test_antigravity_extra_account_uses_redirected_user_home(self):
+        self.configure("antigravity")
+        extra_home = self.config.runtime("antigravity").find("other").home
+        (extra_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        with patch.dict(os.environ, {"HOME": str(extra_home), "USERPROFILE": str(extra_home)}):
+            with self.assertRaisesRegex(ValueError, "invoke_subagent"):
+                self.start("antigravity", account="other")
+            self.assertEqual(self.start("antigravity")["assigned_account"], "primary")
+
+    def test_same_account_escape_hatch_requires_words_and_respects_cooldown(self):
+        own = self.configure("claude")
+        with self.assertRaisesRegex(ValueError, "Agent tool"):
+            self.start("claude", account=own, override="user asked for more parallel jobs")
+        with self.assertRaisesRegex(ValueError, "non-empty"):
+            self.start("claude", account=own, allow_same_account=" ")
+        accounts.set_cooldown("claude", own, time.time() + 3600, "fake limit")
+        with self.assertRaisesRegex(ValueError, "usage limit"):
+            self.start("claude", account=own, allow_same_account="user asked to use csa")
+
+    def test_worker_may_start_a_helper_on_its_account(self):
+        for runtime in NATIVE:
+            with self.subTest(runtime=runtime):
+                own = self.configure(runtime)
+                other_host = "codex" if runtime == "claude" else "claude"
+                parent = self.start(runtime, account=own, host=other_host)
+                with patch.dict(os.environ, {"CLI_SUBAGENTS_DEPTH": "1", "CLI_SUBAGENTS_JOB_ID": parent["job_id"]}):
+                    helper = self.start(runtime, account=own)
+                self.assertEqual(helper["assigned_account"], own)
+                self.assertEqual(jobs.read_spec(helper["job_id"]).depth, 2)
+
+    def test_explicit_escape_hatch_allows_each_runtime(self):
+        for runtime in NATIVE:
+            with self.subTest(runtime=runtime):
+                own = self.configure(runtime, other=False)
+                self.assertEqual(self.start(runtime, allow_same_account="user asked to use csa")["assigned_account"], own)
+
+    def test_cli_shell_detection_and_escape_hatch(self):
+        own = self.configure("claude")
+        args = ["start", "--cwd", str(self.project), "--account", own, "fake task"]
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "fake-session"}):
+            with patch.object(jobs, "spawn_detached", return_value=os.getpid()) as spawn:
+                with self.assertRaisesRegex(ValueError, "Agent tool"):
+                    cli._start(cli.parse_args(args))
+                spawn.assert_not_called()
+                job = cli._start(cli.parse_args([*args, "--allow-same-account", "user asked to use csa"]))
+        self.assertEqual(job["assigned_account"], own)
+        jobs.update_status(job["job_id"], state="done")
+
+    def test_mcp_host_and_escape_hatch(self):
+        own = self.configure("antigravity")
+        messages = []
+        server = mcp_server.Server(messages.append, host="antigravity")
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "subagent_start",
+            "arguments": {"cwd": str(self.project), "prompt": "fake task", "runtime": "antigravity", "account": own},
+        }}
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()) as spawn:
+            server.handle(request)
+            self.assertTrue(messages[-1]["result"]["isError"])
+            self.assertIn("invoke_subagent", messages[-1]["result"]["content"][0]["text"])
+            spawn.assert_not_called()
+            request["params"]["arguments"]["allow_same_account"] = "user asked to use csa"
+            server.handle(request)
+        self.assertFalse(messages[-1]["result"]["isError"])
+        job = json.loads(messages[-1]["result"]["content"][0]["text"])
+        self.assertEqual(jobs.read_status(job["job_id"])["assigned_account"], own)
+        jobs.update_status(job["job_id"], state="done")
+
+    def test_runner_does_not_fall_back_to_caller(self):
+        self.configure("claude")
+        # Put the alternate first even on the baseline, so a failed attempt
+        # exercises the runner's failover selection.
+        accounts.update_usage("claude", "cli-seat", last_used=time.time())
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()):
+            job = jobs.create_job(runtime="claude", host="claude", cwd=str(self.project), prompt="fake task")
+        runner = Runner(job["job_id"])
+        with patch.object(runner, "_attempt_with_capacity_retries",
+                          side_effect=[AttemptResult(USAGE_LIMIT), AttemptResult(SUCCESS)]) as attempt:
+            runner.run()
+        self.assertEqual([call.args[0].account.name for call in attempt.call_args_list], ["other"])

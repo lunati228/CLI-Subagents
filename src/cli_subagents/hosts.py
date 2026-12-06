@@ -13,6 +13,11 @@ from pathlib import Path
 from typing import Any
 
 HOSTS = ("claude", "codex", "antigravity")
+NATIVE_SUBAGENTS = {
+    "claude": "Claude Code's Agent tool",
+    "codex": "Codex's spawn_agent tool",
+    "antigravity": "Antigravity's invoke_subagent tool",
+}
 
 
 def detect_host(client_name: str | None = None, env: dict[str, str] | None = None) -> str:
@@ -26,10 +31,12 @@ def detect_host(client_name: str | None = None, env: dict[str, str] | None = Non
     if "antigravity" in name or "agy" in name or "gemini" in name:
         return "antigravity"
     env = dict(os.environ if env is None else env)
-    if env.get("CLAUDECODE") or env.get("CLAUDE_CODE_ENTRYPOINT"):
+    if any(env.get(key) for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID")):
         return "claude"
     if any(key.startswith(("CODEX_THREAD", "CODEX_SANDBOX")) for key in env):
         return "codex"
+    if env.get("ANTIGRAVITY_AGENT"):
+        return "antigravity"
     return "unknown"
 
 

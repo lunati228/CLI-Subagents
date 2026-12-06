@@ -83,7 +83,7 @@ def weekly_usage(account: Account, now: float | None = None, *, cached_only: boo
     entry = cache.get(account.name) if isinstance(cache, dict) else None
     if isinstance(entry, dict):
         age = now - float(entry.get("at") or 0)
-        if 0 <= age < CACHE_SECONDS:
+        if not cached_only and 0 <= age < CACHE_SECONDS:
             return entry.get("usage_weekly")
         if cached_only:
             today = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)

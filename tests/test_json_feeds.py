@@ -8,9 +8,9 @@ from unittest.mock import patch
 from helpers import TempHome
 from test_watch_peek import JobFiles, claude_tool, folder_state
 
-from cli_subagents import accounts, cli, jobs, messages, openrouter, peek
+from cli_subagents import accounts, cli, jobs, messages, openrouter, peek, spend
 from cli_subagents.config import state_dir
-from cli_subagents.fsutil import write_json
+from cli_subagents.fsutil import file_lock, write_json
 
 
 def json_command(*args):
@@ -21,6 +21,14 @@ def json_command(*args):
 
 
 class UsageFeedTests(TempHome):
+    def test_usage_feed_reads_spend_while_a_writer_holds_the_ledger(self):
+        self.write_config(accounts=("api-key",))
+        with (self.home / "config.toml").open("a", encoding="utf-8") as config:
+            config.write('spend_cap_usd = 20\nspend_period = "week"\n')
+        with file_lock(spend._path("claude").with_suffix(".lock")):
+            data = json_command("usage")
+        self.assertEqual(data["spend"], [{"account": "api-key", "period": "week", "used_usd": 0.0, "cap_usd": 20.0}])
+
     def test_usage_feed_shape_and_cached_spend(self):
         self.write_config(accounts=("deepseek",))
         with (self.home / "config.toml").open("a", encoding="utf-8") as config:
@@ -28,6 +36,12 @@ class UsageFeedTests(TempHome):
         accounts.record_rate_limit_event("claude", "deepseek", {
             "rateLimitType": "five_hour", "utilization": 0.9,
         })
+        observed = int(time.time()) - 10
+        accounts.update_usage("antigravity", "primary", checked_at=time.time(), observed_at=observed, groups={
+            "Gemini Models": {"seven_day": {"utilization": 0.998, "resets_at": observed + 86400}},
+            "Claude and GPT models": {"five_hour": {"utilization": 0, "resets_at": None}},
+        })
+        accounts.set_cooldown("antigravity", "primary", observed + 86400, "quota")
         write_json(state_dir() / "openrouter-usage.json", {"deepseek": {"at": time.time(), "usage_weekly": 3.2}})
         with patch.object(openrouter, "_fetch", side_effect=AssertionError("network call")):
             data = json_command("usage")
@@ -39,6 +53,14 @@ class UsageFeedTests(TempHome):
         self.assertEqual(claude["windows"], [{"name": "5h", "group": None, "left_percent": 10.0, "resets_at": None}])
         self.assertEqual(claude["state"], "ok")
         self.assertIsNotNone(claude["updated_at"])
+        agy = rows["antigravity", "primary"]
+        self.assertEqual(agy["windows"], [
+            {"name": "week", "group": "Gemini Models", "left_percent": 0.2, "resets_at": observed + 86400},
+            {"name": "5h", "group": "Claude and GPT models", "left_percent": 100.0, "resets_at": None},
+        ])
+        self.assertEqual(agy["updated_at"], observed)
+        self.assertEqual(agy["source"], "agy usage")
+        self.assertEqual(agy["state"], "cooldown")
         self.assertEqual(rows["opencode", "primary"]["state"], "disabled")
         self.assertEqual(rows["opencode", "primary"]["windows"], [])
         self.assertEqual(data["spend"], [{"account": "deepseek", "period": "week", "used_usd": 3.2, "cap_usd": 20.0}])

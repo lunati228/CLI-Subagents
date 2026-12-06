@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `csa usage` reports account quota windows and configured spend caps. Use `--json` for the desktop panel.
+- Antigravity account selection uses each model group's remaining quota. After a usage-limit error, CSA holds the cooldown until Google's reset when it knows that time.
+- `csa jobs --json` lists active jobs with their latest neutral progress and the Claude Code session that started them, when available. `--all` includes recent finished jobs.
+
 ## 0.2.61
 
 - `max_jobs_by_room` counts only the windows in `usage_ceiling_windows` when that is set. A plan with no 5-hour limit (ChatGPT Pro, for example) can now step its job cap on the weekly window alone, so a full 5-hour figure no longer cuts the cap while the week still has room.

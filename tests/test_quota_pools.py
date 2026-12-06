@@ -397,7 +397,7 @@ class QuotaTests(TempHome):
         now = time.time()
         reset = now + 86400
         accounts.update_usage("antigravity", "a1", checked_at=now, groups={
-            "Gemini Models": {"seven_day": {"utilization": 1, "resets_at": reset}},
+            "Gemini Models": {"seven_day": {"utilization": 0.998, "resets_at": reset}},
             "Claude and GPT models": {"seven_day": {"utilization": 1, "resets_at": reset + 3600}},
         })
         runner = Runner(job["job_id"])

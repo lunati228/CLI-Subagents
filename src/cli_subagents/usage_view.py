@@ -169,7 +169,7 @@ def snapshot(config: Config) -> dict[str, Any]:
                 "windows": windows,
             })
             if spend.configured(account):
-                summary = spend.snapshot(runtime, account, now=now)
+                summary = spend.snapshot(runtime, account, now=now, wait_for_ledger=False)
                 caps.extend({
                     "account": account.name, "period": cap["spend_period"],
                     "used_usd": cap["spent_usd"], "cap_usd": cap["spend_cap_usd"],

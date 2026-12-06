@@ -450,9 +450,12 @@ class CrossAccountResumeTests(AgyHome):
         self.assertEqual([attempt["outcome"] for attempt in status["attempts"]], ["usage_limit", "usage_limit"])
         self.assertEqual(status["attempts"][1].get("continued_from"), "a1")
         self.assertEqual(jobs.resume_point(status["job_id"]), (SESSION, "a2"))
-        for record in accounts.load_usage("antigravity").values():
+        usage = accounts.load_usage("antigravity")
+        for account in ("a1", "a2"):
+            record = usage[account]
             self.assertIsNone(accounts.cooldown_until(record))
             self.assertAlmostEqual(accounts.pool_cooldown_until(record, "opus"), before + (147 * 60 + 42) * 60, delta=10)
+        self.assertIsNone(accounts.pool_cooldown_until(usage.get("primary"), "opus"))
         with self.assertRaisesRegex(limits.LimitError, "usage limit until"):
             limits.admit(config, "antigravity", model=OPUS)
         self.assertIsNotNone(limits.admit(config, "antigravity", model="gemini-test").account)

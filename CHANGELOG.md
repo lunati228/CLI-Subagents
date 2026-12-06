@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.61
+
+- `max_jobs_by_room` counts only the windows in `usage_ceiling_windows` when that is set. A plan with no 5-hour limit (ChatGPT Pro, for example) can now step its job cap on the weekly window alone, so a full 5-hour figure no longer cuts the cap while the week still has room.
+
 ## 0.2.60
 
 - Sessions you open yourself in Codex (app or CLI) or Antigravity (app or `agy`) start with your Claude Code context. `csa setup` adds a short managed block to `CODEX_HOME/AGENTS.md` and `~/.gemini/GEMINI.md` that points at your global `CLAUDE.md` and rules, the `CLAUDE.md` files of the working folder and its parents, your Claude skills and the folder's project notes (with Claude Code's folder-name rule), and maps Claude Code tool names to the app's own. Nothing is copied, and text outside the markers is never changed. `csa context` shows, installs, checks or removes it; `csa setup --no-context` skips it. Job starts and `csa update` rewrite a block of an older version and never add one.

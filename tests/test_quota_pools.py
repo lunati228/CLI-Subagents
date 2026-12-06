@@ -155,6 +155,14 @@ class QuotaTests(TempHome):
         item.accounts[0].enabled = False
         self.assertEqual(quota.room_cap(item, self.now), (1, 20))
 
+    def test_ceiling_windows_limit_which_windows_the_steps_count(self):
+        config = self.configure(steps=True)
+        item = config.runtime("codex")
+        self.usage(used=0.99, weekly=0.3)
+        self.assertEqual(quota.room_cap(item, self.now), (0, 1))
+        item.usage_ceiling_windows = ("seven_day",)
+        self.assertEqual(quota.room_cap(item, self.now), (3, 70))
+
     def test_a_job_pinned_to_a_fallback_account_uses_that_accounts_room(self):
         config = self.configure(steps=True)
         from cli_subagents.config import Account

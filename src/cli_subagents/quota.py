@@ -32,6 +32,9 @@ def room_cap(runtime: RuntimeConfig, now: float, model: str | None = None,
              pinned: str | None = None) -> tuple[int | None, float | None]:
     """Cap and best remaining percent on regular, eligible accounts; unknown uses the top step.
 
+    Only the windows in usage_ceiling_windows count, when it is set (a plan with no 5-hour limit
+    counts its weekly window alone).
+
     A job pinned to one account is judged by that account alone, fallback accounts included:
     a free fallback account with room must not inherit the main account's empty week.
     """
@@ -55,7 +58,7 @@ def room_cap(runtime: RuntimeConfig, now: float, model: str | None = None,
         if accounts.cooldown_probe_due(record, now) or (pool and
                 accounts.cooldown_probe_due(((record or {}).get("pools") or {}).get(pool.name), now)):
             return int(runtime.max_jobs_by_room[0][1]), None  # probe the old full usage figures
-        used = utilization(record, now)
+        used = utilization(record, now, windows=runtime.usage_ceiling_windows)
         if used is not None:
             remaining.append(round(max(0.0, min(100.0, (1 - used) * 100)), 10))
     left = max(remaining) if remaining else None

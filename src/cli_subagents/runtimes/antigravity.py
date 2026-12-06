@@ -368,6 +368,27 @@ def has_file_login(home: Path, *, include_legacy: bool = True) -> bool:
     return False
 
 
+def quota_windows(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Translate agy usage buckets to CSA's utilization and reset fields."""
+
+    groups = {}
+    for group in payload["command"]["data"]["groups"]:
+        windows = {}
+        for bucket in group["buckets"]:
+            name = {"weekly": "seven_day", "5h": "five_hour"}.get(bucket.get("window"))
+            if name is None:
+                continue
+            left = bucket.get("remaining_fraction")
+            reset = _reset_time(bucket, None, "")
+            windows[name] = {
+                "utilization": 1 - left if isinstance(left, (int, float)) and 0 <= left <= 1 else None,
+                "resets_at": reset if reset and reset > 0 else None,
+            }
+        if windows:
+            groups[group["name"]] = windows
+    return groups
+
+
 def _reset_time(result: dict[str, Any], error: Any, text: str) -> float | None:
     values = []
     for source in (result, error if isinstance(error, dict) else {}):
@@ -599,6 +620,23 @@ class AntigravityRuntime:
     def version(self, config: RuntimeConfig) -> str | None:
         code, output = self._run_quiet(config, ["--version"])
         return output.strip().splitlines()[0] if code == 0 and output.strip() else None
+
+    def usage_command(self, config: RuntimeConfig) -> list[str] | None:
+        # Older versions may interpret a bare positional argument as a prompt.
+        code, output = self._run_quiet(config, ["--version"], timeout=1)
+        version = re.match(r"^v?(\d+)\.(\d+)\.(\d+)\b", output.strip())
+        if code == 0 and version and tuple(map(int, version.groups())) >= (1, 5, 23):
+            command = self.find_binary(config)
+            if command:
+                return [*command, "usage", "--json"]
+        return None
+
+    def usage_windows(self, config: RuntimeConfig, account: Account, command: list[str]) -> dict:
+        completed = subprocess.run(
+            command, capture_output=True, timeout=2.5, env=self.account_env(config, account),
+            stdin=subprocess.DEVNULL, **no_window_kwargs(),
+        )
+        return quota_windows(json.loads(completed.stdout)) if completed.returncode == 0 else {}
 
     def auth_status(self, config: RuntimeConfig, account: Account) -> dict[str, Any]:
         """Primary: lists models, which needs a login but no model request. Extra accounts: the login file.

@@ -125,6 +125,9 @@ def call_mcp(home, args, state):
 
 def main():
     argv = sys.argv[1:]
+    if argv == ["--version"]:
+        print("1.5.22")  # tests that exercise the usage command inject their own responses
+        return 0
     record = os.environ.get("FAKE_CLAUDE_RECORD")
     prompt = next((item[len("--print="):] for item in argv if item.startswith("--print=")), "")
     reviewer = prompt.startswith(REVIEW_PROMPT)

@@ -309,15 +309,27 @@ class Runner:
                     self.spec.runtime not in OPT_IN_FAILOVER or self.runtime_config.failover == "on-limit")):
                 # Unpooled opt-in runtimes keep their old behaviour; pool cooldowns always apply.
                 minutes = (self.pool.cooldown_minutes if self.pool else None) or self.runtime_config.cooldown_minutes
+                now = time.time()
+                error = "\n".join(part for part in (last.message, last.error_text) if part)
+                reset = last.resets_at
+                is_agy = self.spec.runtime == "antigravity"
+                if is_agy and not (reset and reset > now):
+                    from cli_subagents.usage_view import refresh_antigravity
+
+                    checked_since = (self.attempts[-1].get("started_at") or 0) if self.attempts else 0
+                    refresh_antigravity(self.runtime_config, account=lease.account, checked_since=checked_since)
+                    reset = accounts.antigravity_reset(
+                        lease.account.name, self.spec.model or self.runtime_config.default_model, now,
+                    ) or accounts.stated_reset(error, now)
                 until = accounts.cooldown_end(
-                    "" if self.pool and last.resets_at else "\n".join(part for part in (last.message, last.error_text) if part),
-                    last.resets_at,
+                    "" if reset and (self.pool or is_agy) else error,
+                    reset,
                     minutes,
+                    now,
                 )
-                # A cooldown longer than the configured one is checked again after it, in case
-                # the vendor resets usage early; a start that is still limited sets a fresh one.
-                probe = time.time() + minutes * 60
-                probe_at = probe if until > probe else None
+                # Other runtimes may probe early. agy gives a reset for the depleted model group.
+                probe = now + minutes * 60
+                probe_at = probe if until > probe and not (is_agy and reset and reset > now) else None
                 if self.pool:
                     accounts.set_pool_cooldown(self.spec.runtime, lease.account.name, self.pool.name, until,
                                                last.message or USAGE_LIMIT, probe_at)

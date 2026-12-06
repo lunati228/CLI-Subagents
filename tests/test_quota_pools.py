@@ -389,6 +389,28 @@ class QuotaTests(TempHome):
             runner.run()
         self.assertEqual(accounts.pool_cooldown_until(accounts.load_usage("antigravity")["a1"], "argon"), reset)
 
+    def test_antigravity_observed_weekly_reset_disables_early_probe(self):
+        config = self.configure(pools=True)
+        config.runtime("antigravity").pools[0].cooldown_minutes = 60
+        save_config(config)
+        job = jobs.create_job(runtime="antigravity", prompt="x", cwd=str(self.project), model=ARGON, account="a1", start=False)
+        now = time.time()
+        reset = now + 86400
+        accounts.update_usage("antigravity", "a1", checked_at=now, groups={
+            "Gemini Models": {"seven_day": {"utilization": 1, "resets_at": reset}},
+            "Claude and GPT models": {"seven_day": {"utilization": 1, "resets_at": reset + 3600}},
+        })
+        runner = Runner(job["job_id"])
+        with patch.object(runner, "_attempt", return_value=AttemptResult(USAGE_LIMIT, message="quota")):
+            runner.run()
+        record = accounts.load_usage("antigravity")["a1"]
+        end = record["pools"]["argon"]["cooldown_until"]
+        after_hour = accounts.pool_cooldown_until(record, "argon", now + 3610)
+        print(f"Cooldown seconds: {round(end - now)}; still cooling after 3610 seconds: {after_hour is not None}")
+        self.assertEqual(end, reset)
+        self.assertEqual(after_hour, reset)
+        self.assertIsNone(accounts.pool_cooldown_until(record, "argon", reset + 1))
+
     def test_pool_cooldown_falls_back_to_runtime_setting(self):
         config = self.configure(pools=True)
         config.runtime("antigravity").pools[0].cooldown_minutes = None

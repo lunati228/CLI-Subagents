@@ -101,6 +101,7 @@ def _create_job(
     if runtime == "opencode" and not get_runtime(runtime).find_binary(runtime_config):
         raise ValueError("OpenCode is disabled or not installed; install OpenCode v2 (@opencode/cli) to use this worker")
     depth = int(os.environ.get("CLI_SUBAGENTS_DEPTH", "0") or 0)
+    parent_job = os.environ.get("CLI_SUBAGENTS_JOB_ID") if depth else None
     if depth >= config.max_depth:
         raise ValueError(
             "this session is itself a CLI Subagents worker; nested delegation is disabled "
@@ -129,7 +130,6 @@ def _create_job(
         directories.append(str(resolved_dir))
         resolved_dirs.append(resolved_dir)
     if depth:
-        parent_job = os.environ.get("CLI_SUBAGENTS_JOB_ID")
         if not parent_job:
             raise ValueError("nested helper cannot start without a parent job specification")
         parent_spec = read_json(job_dir(parent_job) / "spec.json")
@@ -250,6 +250,8 @@ def _create_job(
         resume_activity_at=resume_activity_at,
         resume_from_model=resume_from_model,
         parent=host_context(host or detect_host(), str(path.resolve())),
+        parent_job=parent_job,
+        host_session_id=os.environ.get("CLAUDE_CODE_SESSION_ID") or None,
         depth=depth + 1,
         can_delegate=depth + 1 < config.max_depth,
         created=time.time(),

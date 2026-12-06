@@ -14,10 +14,11 @@ run. A torn status.json is reported, not repaired.
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any
 
 from cli_subagents import jobs, messages
-from cli_subagents.config import load_config
+from cli_subagents.config import jobs_dir, load_config
 from cli_subagents.follow import (
     RUNTIME_LABELS, Activity, decode, describer_for, duration, first_line, model_name, plural, read_lines, said,
     short,
@@ -25,6 +26,7 @@ from cli_subagents.follow import (
 from cli_subagents.fsutil import read_json, recorded_process_alive
 from cli_subagents.identity import WorkerRecord, clean
 from cli_subagents.limits import STALE_RUNNER_SECONDS
+from cli_subagents.runtimes.base import CANCELLED, SUCCESS
 
 DEFAULT_TOOL_CALLS = 8
 MAX_TOOL_CALLS = 50
@@ -130,6 +132,107 @@ def verdict(job_id: str, live: dict[str, Any], status: dict[str, Any], chain: di
     return f"State {live['state']}."
 
 
+def _read_activity(path: Path, log: Activity, *, include_text: bool = True) -> tuple[WorkerRecord, str]:
+    describer = describer_for(log.runtime)
+    record = WorkerRecord(log.runtime)
+    last_text = ""
+    lines, _ = read_lines(path, 0, final=True)
+    for offset, raw in lines:
+        event = decode(raw)
+        if event is None:
+            continue
+        try:
+            record.observe(event)
+            output = describer.describe(event, offset)
+        except Exception:
+            continue
+        log.observe(event, output)
+        if include_text:
+            texts, _ = said(output)
+            if texts:
+                last_text = texts[-1]
+    if include_text:
+        texts, _ = said(describer.flush())
+        if texts:
+            last_text = texts[-1]
+    return record, last_text
+
+
+def job_feed(limit: int | None, *, include_finished: bool = False) -> dict[str, Any]:
+    """Read the job feed without recovering jobs or marking any messages seen."""
+
+    now = time.time()
+    root = jobs_dir()
+    rows = []
+    config = load_config()
+    for folder in sorted(root.iterdir(), reverse=True) if root.is_dir() else ():
+        if limit is not None and len(rows) >= limit:
+            break
+        if not folder.is_dir():
+            continue
+        try:
+            jobs.job_dir(folder.name)  # ignore folders that are not valid job IDs
+            status = jobs.load_status(folder, repair=False)
+            if not status:
+                continue
+            state = status.get("state")
+            if state in jobs.ACTIVE_STATES:
+                state = _liveness(folder.name, status)["state"]
+            if state not in jobs.ACTIVE_STATES and not include_finished:
+                continue
+            spec = read_json(folder / "spec.json", {})
+            spec = spec if isinstance(spec, dict) else {}
+            runtime = status.get("runtime") or spec.get("runtime")
+            model = spec.get("model")
+            if not model and runtime in config.runtimes:
+                model = config.runtime(runtime).default_model
+            rows.append(_job_row(folder, status, spec, state, runtime, model))
+        except (OSError, ValueError):
+            continue
+    return {"generated_at": int(now), "jobs": rows}
+
+
+def _job_row(folder: Path, status: dict, spec: dict, state: str,
+             runtime: str | None, model: str | None) -> dict[str, Any]:
+    job_id = folder.name
+    if state in jobs.ACTIVE_STATES:
+        if messages.open_questions(job_id):
+            state = "waiting"
+        elif state == "starting":
+            state = "running"
+    else:
+        outcome = status.get("outcome")
+        state = "cancelled" if outcome == CANCELLED else "done" if outcome == SUCCESS else "failed"
+
+    heartbeat = heartbeat_at = None
+    events = folder / "events.jsonl"
+    try:
+        mtime = events.stat().st_mtime
+    except OSError:
+        mtime = None
+    if mtime is not None:
+        activity = Activity(runtime or "", spec.get("cwd") or "")
+        worker, _ = _read_activity(events, activity, include_text=False)
+        if activity.total:
+            init = status.get("init")
+            init = init if isinstance(init, dict) else {}
+            heartbeat = activity.title(model_name(worker.model or clean(init.get("model")) or model, runtime or ""))
+            heartbeat_at = int(mtime)
+    started_at = status.get("started_at") or status.get("created_at") or spec.get("created")
+    updated_at = status.get("updated_at")
+    return {
+        "job_id": job_id, "runtime": runtime,
+        "account": status.get("account") or status.get("assigned_account") or spec.get("account"),
+        "model": model, "effort": spec.get("effort"), "access": spec.get("access"),
+        "state": state, "title": first_line(spec.get("prompt"), 100),
+        "cwd": spec.get("cwd") or status.get("cwd"),
+        "parent_job": spec.get("parent_job"), "session_id": spec.get("host_session_id"),
+        "started_at": int(started_at) if started_at is not None else None,
+        "updated_at": int(updated_at) if updated_at is not None else None,
+        "heartbeat": heartbeat, "heartbeat_at": heartbeat_at,
+    }
+
+
 def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = True) -> dict[str, Any]:
     """Everything peek shows, as data. Reads only; see the module docstring."""
 
@@ -152,26 +255,7 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
     chain = _chain(job_id)
 
     log = ToolLog(runtime, str(spec.get("cwd") or ""))
-    describer = describer_for(runtime)
-    record = WorkerRecord(runtime)
-    last_text = ""
-    lines_read, _ = read_lines(folder / "events.jsonl", 0, final=True)
-    for offset, raw in lines_read:
-        event = decode(raw)
-        if event is None:
-            continue
-        try:
-            record.observe(event)
-            output = describer.describe(event, offset)
-        except Exception:
-            continue
-        log.observe(event, output)
-        texts, _ = said(output)
-        if texts:
-            last_text = texts[-1]
-    texts, _ = said(describer.flush())
-    if texts:
-        last_text = texts[-1]
+    record, last_text = _read_activity(folder / "events.jsonl", log)
 
     init = status.get("init") if isinstance(status.get("init"), dict) else {}
     started = status.get("started_at") or status.get("created_at") or spec.get("created")

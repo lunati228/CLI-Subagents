@@ -13,26 +13,68 @@ run. A torn status.json is reported, not repaired.
 
 from __future__ import annotations
 
+import re
 import time
+from collections import defaultdict
+from ntpath import basename
 from pathlib import Path
 from typing import Any
 
 from cli_subagents import jobs, messages
-from cli_subagents.config import jobs_dir, load_config
+from cli_subagents.config import RuntimeConfig, jobs_dir, load_config
 from cli_subagents.follow import (
-    RUNTIME_LABELS, Activity, decode, describer_for, duration, first_line, model_name, plural, read_lines, said,
+    RUNTIME_LABELS, _SHELL_TOOLS, Activity, describer_for, duration, first_line, model_name, plural, said,
     short,
 )
 from cli_subagents.fsutil import read_json, recorded_process_alive
 from cli_subagents.identity import WorkerRecord, clean
+from cli_subagents.job_cost import JobCost, event_rows
 from cli_subagents.limits import STALE_RUNNER_SECONDS
-from cli_subagents.runtimes.base import CANCELLED, SUCCESS
+from cli_subagents.runtimes.base import CANCELLED, SUCCESS, USAGE_LIMIT
 
 DEFAULT_TOOL_CALLS = 8
 MAX_TOOL_CALLS = 50
 MESSAGE_CHARS = 1500
 RESULT_CHARS = 160
 MAX_FILES = 30
+_PROGRAM = re.compile(r"""^(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s+(.*))?$""", re.DOTALL)
+_SHELL_WRAPPERS = {
+    "powershell": (r"-(?:command|c)", "PowerShell"),
+    "pwsh": (r"-(?:command|c)", "PowerShell"),
+    "cmd": (r"/[ck]", "Command Prompt"),
+    "sh": (r"-[lc]*c", "shell"),
+    "bash": (r"-[lc]*c", "shell"),
+    "zsh": (r"-[lc]*c", "shell"),
+}
+_COMPLEX_COMMAND = re.compile(r"""[\r\n;&`|]|(?:^|\s)(?:\$|[a-zA-Z]:[\\/]|\\\\|/)""")
+
+
+def _shell_detail(command: str) -> str:
+    launch = _PROGRAM.fullmatch(command.strip())
+    if not launch:
+        return "a command"
+    executable = next(part for part in launch.groups()[:3] if part)
+    program = basename(executable)
+    wrapper = _SHELL_WRAPPERS.get(program.lower().removesuffix(".exe"))
+    shell_name = "shell"
+    if wrapper:
+        flag, shell_name = wrapper
+        match = re.search(rf"(?:^|\s){flag}\s+(.+)$", launch[4] or "", re.IGNORECASE | re.DOTALL)
+        command = match[1].strip() if match else ""
+        if len(command) >= 2 and command[0] in ("'", '"') and command[0] == command[-1]:
+            command = command[1:-1].strip()
+    elif program != executable:
+        command = f"{program} {launch[4] or ''}".rstrip()
+    if not command or _COMPLEX_COMMAND.search(command) or command[0] in ("'", '"'):
+        return f"a {shell_name} command"
+    return short(command, 68)
+
+
+class PanelActivity(Activity):
+    def add(self, name: str, detail: str = "", call_id: str = "") -> dict[str, Any] | None:
+        if name.strip().lower().rsplit("/", 1)[-1] in _SHELL_TOOLS:
+            detail = _shell_detail(detail)
+        return super().add(name, detail, call_id)
 
 
 class ToolLog(Activity):
@@ -132,21 +174,20 @@ def verdict(job_id: str, live: dict[str, Any], status: dict[str, Any], chain: di
     return f"State {live['state']}."
 
 
-def _read_activity(path: Path, log: Activity, *, include_text: bool = True) -> tuple[WorkerRecord, str]:
+def _read_activity(path: Path, log: Activity, *, include_text: bool = True,
+                   cost: JobCost | None = None) -> tuple[WorkerRecord, str]:
     describer = describer_for(log.runtime)
     record = WorkerRecord(log.runtime)
     last_text = ""
-    lines, _ = read_lines(path, 0, final=True)
-    for offset, raw in lines:
-        event = decode(raw)
-        if event is None:
-            continue
+    for offset, event in event_rows(path, log.runtime, activity=True):
+        if cost:
+            cost.observe(event)
         try:
             record.observe(event)
             output = describer.describe(event, offset)
+            log.observe(event, output)
         except Exception:
             continue
-        log.observe(event, output)
         if include_text:
             texts, _ = said(output)
             if texts:
@@ -158,17 +199,48 @@ def _read_activity(path: Path, log: Activity, *, include_text: bool = True) -> t
     return record, last_text
 
 
-def job_feed(limit: int | None, *, include_finished: bool = False) -> dict[str, Any]:
+def _feed_spec(folder: Path) -> dict:
+    spec = read_json(folder / "spec.json", {})
+    return spec if isinstance(spec, dict) else {}
+
+
+def _session_specs(folders: list[Path], session_id: str) -> dict[str, dict]:
+    specs = {}
+    children = defaultdict(list)
+    pending = []
+    for folder in folders:
+        try:
+            spec = _feed_spec(folder)
+        except OSError:
+            continue
+        specs[folder.name] = spec
+        parent = spec.get("parent_job")
+        if isinstance(parent, str):
+            children[parent].append(folder.name)
+        if spec.get("host_session_id") == session_id:
+            pending.append(folder.name)
+    matched = {}
+    while pending:
+        job_id = pending.pop()
+        if job_id not in matched:
+            matched[job_id] = specs[job_id]
+            pending.extend(children[job_id])
+    return matched
+
+
+def job_feed(limit: int | None, *, include_finished: bool = False, session_id: str | None = None) -> dict[str, Any]:
     """Read the job feed without recovering jobs or marking any messages seen."""
 
     now = time.time()
     root = jobs_dir()
     rows = []
     config = load_config()
-    for folder in sorted(root.iterdir(), reverse=True) if root.is_dir() else ():
+    folders = sorted((path for path in root.iterdir() if path.is_dir()), reverse=True) if root.is_dir() else []
+    selected = _session_specs(folders, session_id) if session_id is not None else None
+    for folder in folders:
         if limit is not None and len(rows) >= limit:
             break
-        if not folder.is_dir():
+        if selected is not None and folder.name not in selected:
             continue
         try:
             jobs.job_dir(folder.name)  # ignore folders that are not valid job IDs
@@ -180,22 +252,27 @@ def job_feed(limit: int | None, *, include_finished: bool = False) -> dict[str, 
                 state = _liveness(folder.name, status)["state"]
             if state not in jobs.ACTIVE_STATES and not include_finished:
                 continue
-            spec = read_json(folder / "spec.json", {})
-            spec = spec if isinstance(spec, dict) else {}
+            spec = _feed_spec(folder) if selected is None else selected[folder.name]
             runtime = status.get("runtime") or spec.get("runtime")
-            model = spec.get("model")
-            if not model and runtime in config.runtimes:
-                model = config.runtime(runtime).default_model
-            rows.append(_job_row(folder, status, spec, state, runtime, model))
+            runtime_config = config.runtime(runtime) if runtime in config.runtimes else None
+            rows.append(_job_row(folder, status, spec, state, runtime, runtime_config, now))
         except (OSError, ValueError):
             continue
     return {"generated_at": int(now), "jobs": rows}
 
 
-def _job_row(folder: Path, status: dict, spec: dict, state: str,
-             runtime: str | None, model: str | None) -> dict[str, Any]:
+def _job_title(prompt: Any) -> str:
+    text = str(prompt or "").lstrip()
+    first, _, rest = text.partition("\n")
+    return first_line(rest if first.lstrip().startswith("[depth ") else text, 80)
+
+
+def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | None,
+             config: RuntimeConfig | None, now: float) -> dict[str, Any]:
     job_id = folder.name
-    if state in jobs.ACTIVE_STATES:
+    active = state in jobs.ACTIVE_STATES
+    outcome = None
+    if active:
         if messages.open_questions(job_id):
             state = "waiting"
         elif state == "starting":
@@ -203,33 +280,43 @@ def _job_row(folder: Path, status: dict, spec: dict, state: str,
     else:
         outcome = status.get("outcome")
         state = "cancelled" if outcome == CANCELLED else "done" if outcome == SUCCESS else "failed"
+        if outcome not in (CANCELLED, SUCCESS, USAGE_LIMIT):
+            outcome = "failed"
 
     heartbeat = heartbeat_at = None
     events = folder / "events.jsonl"
-    try:
-        mtime = events.stat().st_mtime
-    except OSError:
-        mtime = None
-    if mtime is not None:
-        activity = Activity(runtime or "", spec.get("cwd") or "")
-        worker, _ = _read_activity(events, activity, include_text=False)
+    account = status.get("account") or status.get("assigned_account") or spec.get("account")
+    model = spec.get("model") or (config.default_model if config else None)
+    init = status.get("init") if isinstance(status.get("init"), dict) else {}
+    reported_model = clean(init.get("model")) or model
+    cost = JobCost(runtime or "", account, reported_model, status, spec, config)
+    if active:
+        activity = PanelActivity(runtime or "", spec.get("cwd") or "")
+        worker, _ = _read_activity(events, activity, include_text=False, cost=cost)
         if activity.total:
-            init = status.get("init")
-            init = init if isinstance(init, dict) else {}
-            heartbeat = activity.title(model_name(worker.model or clean(init.get("model")) or model, runtime or ""))
-            heartbeat_at = int(mtime)
+            heartbeat = activity.title(model_name(worker.model or reported_model, runtime or ""))
+            try:
+                heartbeat_at = int(events.stat().st_mtime)
+            except OSError:
+                pass
+    else:
+        for _, event in event_rows(events, runtime or ""):
+            cost.observe(event)
     started_at = status.get("started_at") or status.get("created_at") or spec.get("created")
     updated_at = status.get("updated_at")
+    ended_at = now if active else status.get("finished_at") or updated_at
+    elapsed = round(max(0, float(ended_at) - float(started_at)), 1) if started_at and ended_at else None
     return {
         "job_id": job_id, "runtime": runtime,
-        "account": status.get("account") or status.get("assigned_account") or spec.get("account"),
+        "account": account,
         "model": model, "effort": spec.get("effort"), "access": spec.get("access"),
-        "state": state, "title": first_line(spec.get("prompt"), 100),
+        "state": state, "title": _job_title(spec.get("prompt")),
         "cwd": spec.get("cwd") or status.get("cwd"),
         "parent_job": spec.get("parent_job"), "session_id": spec.get("host_session_id"),
         "started_at": int(started_at) if started_at is not None else None,
         "updated_at": int(updated_at) if updated_at is not None else None,
         "heartbeat": heartbeat, "heartbeat_at": heartbeat_at,
+        "outcome": outcome, "duration_seconds": elapsed, "cost": cost.finish(),
     }
 
 

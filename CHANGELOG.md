@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `csa usage --json` shows account labels, known plans, expired quota windows and spend cap status. `--cached` reads the last saved snapshot across sessions.
+- Antigravity quota refreshes keep the last successful observation when a probe fails and retry that account after one minute.
+- `csa jobs --json --session ID` filters to a host session and its helpers. The feed includes shorter heartbeats, job outcomes, durations and per-job cost where usage is available.
+
 ## 0.2.62
 
 - New jobs from a main Claude Code, Codex or Antigravity session skip its own account. Naming that account, or having it as the sole option, points you to the host's native subagent tool. Use `--allow-same-account` or the MCP field `allow_same_account` with the user's own words if they explicitly want csa on that account.

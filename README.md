@@ -72,6 +72,14 @@ flowchart LR
 
 That's it. Ask your main session to use a subagent, or use `/cli-subagents:delegate <task>` in Claude Code. Details per host are in [docs/hosts.md](docs/hosts.md).
 
+### Claude Desktop status band
+
+The Claude Code plugin includes **csa status** for the Desktop app's Code tab. The band shows context, Claude's plan limits, prompt-cache idle time and the active subagent count. Click the count to see native agents and csa jobs, including their latest heartbeats. Click a csa job to see its recent tool calls and output, then click **Refresh** to read the latest snapshot. **Show all jobs** adds jobs from other sessions and recent finished jobs. Jobs with no session ID are matched by working directory.
+
+Click **Usage** for account limits, reset countdowns, spend caps and session details. **Claude · this app** shows the app's own limits. The other accounts come from csa, and their figures are marked stale after 30 minutes. The Desktop Code engine needs `csa` on its PATH with `jobs --json`, `usage --json` and `peek <job> --json`. The app's own account limits remain visible if csa is unavailable.
+
+If you already use `desktop-statusline`, disable it in **Installed** under `/plugin`. With both enabled, the bands can duplicate, and `desktop-statusline` 0.2.0 can hide the csa controls depending on hook order. To switch back, turn off **csa status band** in the CLI Subagents plugin's configuration and re-enable `desktop-statusline`. Reload plugins or reopen the Desktop Code session after changing the setup.
+
 ## For AI agents
 
 To have your agent (Claude Code, Codex, Antigravity or another) install this for you, paste a prompt like this:
@@ -227,3 +235,5 @@ Set `PYTHONPATH` to `src` (or install with `pip install -e .`) first. New runtim
 ## License and credit
 
 Created by [lunati](https://github.com/lunati228). Licensed under [Apache-2.0](LICENSE). If you redistribute it or build on it, keep the [NOTICE](NOTICE) file. To cite the project, use [CITATION.cff](CITATION.cff).
+
+The csa status band is adapted from George Liu's MIT-licensed [desktop-statusline 0.2.1](https://github.com/centminmod/claude-plugins/tree/f7ae347f190d4064a92321f98d96ac01583ab9af/plugins/desktop-statusline). Its [license and copyright notice](hooks/csa-status/LICENSE) are included.

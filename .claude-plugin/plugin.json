@@ -7,6 +7,21 @@
   "repository": "https://github.com/lunati228/CLI-Subagents",
   "license": "Apache-2.0",
   "keywords": ["subagents", "multi-account", "mcp", "delegation", "claude-code", "codex"],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "desktop_status": {
+      "type": "boolean",
+      "title": "csa status band",
+      "description": "Show the csa status band in Claude Desktop's Code tab. Turn it off to use a separate statusline mod.",
+      "default": true
+    },
+    "cache_ttl": {
+      "type": "string",
+      "title": "Prompt-cache TTL",
+      "description": "After this much idle time the band marks the cache cold. Enter 1h for plan usage or 5m for API billing or usage credits.",
+      "default": "1h"
+    }
+  },
   "mcpServers": {
     "cli-subagents": {
       "command": "csa",

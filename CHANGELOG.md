@@ -6,6 +6,7 @@
 - `csa usage` reports account quota windows and configured spend caps. Use `--json` for the desktop panel.
 - Antigravity account selection uses each model group's remaining quota. After a usage-limit error, CSA holds the cooldown until Google's reset when it knows that time.
 - `csa jobs --json` lists active jobs with their latest neutral progress and the Claude Code session that started them, when available. `--all` includes recent finished jobs.
+- The Claude Code plugin adds a compact Desktop status band with an active subagent count, context and plan meters, and prompt-cache idle time. Open the agent list to view csa heartbeats, tool calls and recent output. The Usage pane shows the app's own limits alongside csa account limits and spend caps.
 
 ## 0.2.61
 

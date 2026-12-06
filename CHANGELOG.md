@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The Claude Code plugin adds a Desktop status band with an Agents pane for native agents and csa jobs, live job heartbeats, and a Quota pane for account limits, reset times and spend caps.
+
 ## 0.2.61
 
 - `max_jobs_by_room` counts only the windows in `usage_ceiling_windows` when that is set. A plan with no 5-hour limit (ChatGPT Pro, for example) can now step its job cap on the weekly window alone, so a full 5-hour figure no longer cuts the cap while the week still has room.

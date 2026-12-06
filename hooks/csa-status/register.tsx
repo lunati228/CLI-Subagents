@@ -1,9 +1,10 @@
 // Adapted from desktop-statusline 0.2.1, Copyright (c) 2026 George Liu.
 // The upstream MIT license is in this directory.
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, ModelUsage, ProcessRunResult, Register } from 'claude-code'
+import type { EngineInterface, ModelUsage, ProcessRunResult, Register, RenderInput } from 'claude-code'
 
-import type { Limit, Snapshot, WorkflowRun } from '../../types'
+import type { Job, Limit, Snapshot, WorkflowRun } from '../../types'
+import { activeJob, ago, bar, heartbeatLine, jobName, jobRow, nativeAgentRow, parseJobs, parseUsage, quotaRows, sessionJobs } from './data'
 
 const snapshot = atom({ plugin: 'cli-subagents', key: 'snap' } as const, null)
 const warned = atom({ plugin: 'cli-subagents', key: 'warned' } as const, [])
@@ -23,7 +24,7 @@ const EARLY_MAX = 50
 let serverTurnId: string | null = null
 let serverTools: Record<string, number> = {}
 
-const AGENT_ICON: Record<string, string> = { pending: '⋯', running: '⏳', waiting: '⏸', idle: '💤' }
+const AGENT_ICON: Record<string, string> = { pending: '⋯', queued: '⋯', running: '⏳', waiting: '⏸', idle: '💤' }
 const ACTIVE = ['pending', 'running', 'waiting']
 
 const REFRESH_MS = 60_000
@@ -49,17 +50,6 @@ const tone = (percent: number) => (percent >= 95 ? 'error' : percent >= 80 ? 'wa
 const tokens = (n: number) =>
   n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : `${n}`
 
-// Drawn as an image, so it cannot follow the theme: a translucent track reads on light and dark.
-const bar = (percent: number, width: number) => {
-  const fill = percent >= 95 ? '#e5484d' : percent >= 80 ? '#e0a030' : '#2f7de1'
-  const filled = Math.round((Math.min(percent, 100) / 100) * width)
-  return (
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="8" viewBox="0 0 ${width} 8">` +
-    `<rect width="${width}" height="8" rx="4" fill="#808080" fill-opacity="0.3"/>` +
-    `<rect width="${filled}" height="8" rx="4" fill="${fill}"/></svg>`
-  )
-}
-
 const until = (iso: string, now: number) => {
   const minutes = Math.max(0, Math.round((Date.parse(iso) - now) / 60_000))
   if (minutes < 60) return `${minutes}m`
@@ -72,14 +62,6 @@ const elapsed = (ms: number) => {
   if (s < 60) return `${s}s`
   if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`
-}
-
-const ago = (ms: number) => {
-  const minutes = Math.floor(ms / 60_000)
-  if (minutes < 1) return '<1m'
-  if (minutes < 60) return `${minutes}m`
-  if (minutes < 1440) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`
-  return `${Math.floor(minutes / 1440)}d ${Math.floor((minutes % 1440) / 60)}h`
 }
 
 const cacheHit = (u: ModelUsage) => {
@@ -183,6 +165,180 @@ const refresh = async ($: EngineInterface) => {
   await warn($, limits, now)
 }
 
+const AGENTS_PANE = 'csa-agents'
+const QUOTA_PANE = 'csa-quota'
+const BAND_MS = 60_000
+const JOBS_PANE_MS = 10_000
+const QUOTA_PANE_MS = 30_000
+const COMMAND_TIMEOUT_MS = 5_000
+const UNAVAILABLE = 'csa not available'
+
+const jobs = atom({ plugin: 'cli-subagents', key: 'jobs' } as const, null)
+const quota = atom({ plugin: 'cli-subagents', key: 'quota' } as const, null)
+const allJobs = atom({ plugin: 'cli-subagents', key: 'allJobs' } as const, false)
+
+const payload = async (command: () => Promise<ProcessRunResult>): Promise<unknown> => {
+  try {
+    const result = await command()
+    return result.exitCode === 0 && !result.isStdoutTruncated ? JSON.parse(result.stdout) : null
+  } catch {
+    return null
+  }
+}
+
+const thisSession = async ($: EngineInterface, entries: Job[]) => {
+  if (!entries.length) return entries
+  const [id, cwd] = await Promise.all([$.session.id(), $.session.cwd()])
+  return sessionJobs(entries, id, cwd)
+}
+
+const bandJobs = async ($: EngineInterface) => {
+  const current = await read($, jobs)
+  return {
+    entries: await thisSession($, (current?.data ?? []).filter(activeJob)),
+    unavailable: current?.data === null,
+  }
+}
+
+let panelsStarted = false
+let pollingJobs = false
+let pollingQuota = false
+
+const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean) => {
+  if (pollingJobs) return
+  pollingJobs = true
+  try {
+    const [previous, showAll] = await Promise.all([read($, jobs), read($, allJobs)])
+    const all = agentsShown && showAll
+    const interval = agentsShown ? JOBS_PANE_MS : BAND_MS
+    if (previous && now - previous.at < interval && (!all || previous.all)) return
+    const result = await payload(() => all
+      ? $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: COMMAND_TIMEOUT_MS })
+      : $.process.run(['csa', 'jobs', '--json'], { timeoutMs: COMMAND_TIMEOUT_MS }))
+    await update($, jobs, () => ({ at: now, data: parseJobs(result), all }))
+  } finally {
+    pollingJobs = false
+  }
+}
+
+const pollQuota = async ($: EngineInterface, now: number) => {
+  if (pollingQuota) return
+  pollingQuota = true
+  try {
+    const previous = await read($, quota)
+    if (previous && now - previous.at < QUOTA_PANE_MS) return
+    const result = await payload(() => $.process.run(['csa', 'usage', '--json'], { timeoutMs: COMMAND_TIMEOUT_MS }))
+    await update($, quota, () => ({ at: now, data: parseUsage(result) }))
+  } finally {
+    pollingQuota = false
+  }
+}
+
+const tick = async ($: EngineInterface) => {
+  if (!(await isOnDesktop($))) return
+  const [panes, now] = await Promise.all([$.ui.panes(), $.clock.now()])
+  const shown = panes.find(pane => pane.isShown)?.id
+  await Promise.all([
+    pollJobs($, now, shown === AGENTS_PANE),
+    shown === QUOTA_PANE ? pollQuota($, now) : undefined,
+  ])
+}
+
+const startPanelPolling = async ($: EngineInterface) => {
+  if (!(await isOnDesktop($))) return
+  if (!panelsStarted) {
+    panelsStarted = true
+    $.clock.every(JOBS_PANE_MS, () => tick($).catch(() => undefined))
+  }
+  await tick($)
+}
+
+const openPanel = async ($: EngineInterface, id: typeof AGENTS_PANE | typeof QUOTA_PANE) => {
+  const pane = await $.ui.open({ id, title: id === AGENTS_PANE ? 'Agents' : 'Quota', closeOnEscape: true })
+  if (pane.isPlaced) await startPanelPolling($)
+}
+
+const renderPane = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>) => {
+  const { Box, Button, Svg, Text } = $.ui.resolve(e)
+  const now = await $.clock.now()
+
+  if (e.requestId === AGENTS_PANE) {
+    const [native, current, showAll] = await Promise.all([$.agent.list().catch(() => []), read($, jobs), read($, allJobs)])
+    const entries = showAll
+      ? current?.all ? current.data ?? [] : []
+      : await thisSession($, (current?.data ?? []).filter(activeJob))
+    return (
+      <Box flexDirection="column" rowGap={1}>
+        <Box columnGap={2} alignItems="center">
+          <Text bold>{'Agents'}</Text>
+          <Button key="csa-all-jobs" label={showAll ? 'Show this session' : 'Show all jobs'} plain
+            onPress={async () => {
+              await update($, allJobs, value => !value)
+              await tick($)
+            }} />
+        </Box>
+        {native.map(agent => {
+          const row = nativeAgentRow(agent, now)
+          return (
+            <Box key={`native-${agent.id}`} flexDirection="column">
+              <Text>{row.name}</Text>
+              <Text dimColor>{row.detail}</Text>
+            </Box>
+          )
+        })}
+        {entries.map(job => {
+          const row = jobRow(job, now)
+          return (
+            <Box key={`csa-${job.job_id}`} flexDirection="column">
+              <Text>{row.name}</Text>
+              <Text dimColor>{`csa · ${job.runtime} · ${row.detail}`}</Text>
+              {row.heartbeat && <Text wrap="wrap">{row.heartbeat}</Text>}
+            </Box>
+          )
+        })}
+        {current?.data === null ? <Text dimColor>{UNAVAILABLE}</Text>
+          : current === null || (showAll && !current.all) ? <Text dimColor>{'Reading csa jobs…'}</Text>
+          : entries.length + native.length === 0 ? <Text dimColor>{'No agents or jobs'}</Text> : null}
+      </Box>
+    )
+  }
+
+  const current = await read($, quota)
+  const rows = current?.data ? quotaRows(current.data, now) : null
+  return (
+    <Box flexDirection="column" rowGap={1}>
+      <Text bold>{'Quota'}</Text>
+      {rows === null ? <Text dimColor>{current ? UNAVAILABLE : 'Reading csa usage…'}</Text> : (
+        <Box flexDirection="column" rowGap={1}>
+          {rows.accounts.length === 0 && <Text dimColor>{'No csa accounts'}</Text>}
+          {rows.accounts.map(account => (
+            <Box key={account.name} flexDirection="column">
+              <Text bold>{account.name}</Text>
+              <Text dimColor={!account.stale} color={account.stale ? 'warning' : undefined}>{account.detail}</Text>
+              {account.windows.length === 0 && <Text dimColor>{'No quota figures'}</Text>}
+              {account.windows.map((window, i) => (
+                <Box key={`${window.name}-${i}`} flexDirection="column">
+                  <Text>{window.name}</Text>
+                  <Box columnGap={1} alignItems="center">
+                      <Svg source={bar(window.left, 80, true)} alt={window.detail} width={80} height={8} />
+                    <Text dimColor>{window.detail}</Text>
+                  </Box>
+                </Box>
+              ))}
+            </Box>
+          ))}
+          {rows.spend.length > 0 && (
+            <Box flexDirection="column">
+              <Text bold>{'Spend caps'}</Text>
+              {rows.spend.map(line => <Text key={line}>{line}</Text>)}
+            </Box>
+          )}
+        </Box>
+      )}
+    </Box>
+  )
+}
+
 export const register: Register = (on, options) => {
   if (options.desktop_status === false) return
   // The main conversation's prompt-cache TTL (the `cache_ttl` option): 1 hour on a Claude
@@ -190,7 +346,7 @@ export const register: Register = (on, options) => {
   const cacheTtlMs = options.cache_ttl === '5m' ? 5 * 60_000 : 60 * 60_000
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    await refresh($)
+    await Promise.all([refresh($), startPanelPolling($)])
     $.clock.every(REFRESH_MS, () => void refresh($))
 
     return started
@@ -198,7 +354,7 @@ export const register: Register = (on, options) => {
 
   on('session.attach', { surface: 'desktop' }, async ($, e, next) => {
     const attached = await next(e)
-    await refresh($)
+    await Promise.all([refresh($), startPanelPolling($)])
 
     return attached
   })
@@ -304,13 +460,18 @@ export const register: Register = (on, options) => {
     return result
   })
 
+  on('ui.render', { component: 'Pane' }, ($, e, next) => {
+    if (e.surface !== 'desktop' || (e.requestId !== AGENTS_PANE && e.requestId !== QUOTA_PANE)) return next(e)
+    return renderPane($, e)
+  })
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.surface !== 'desktop' || e.props.hasSurvey) return next(e)
 
     const snap = await read($, snapshot)
     if (snap === null) return next(e)
 
-    const { Box, Svg, Text } = $.ui.resolve(e)
+    const { Box, Button, Svg, Text } = $.ui.resolve(e)
 
     const meter = (name: string, percent: number | null, detail: string, barPx: number) => (
       <Box flexDirection="row" alignItems="center">
@@ -388,8 +549,17 @@ export const register: Register = (on, options) => {
     }
     // Running agents get rows of their own (description truncated, type kept), so a
     // long description never runs off the "Last turn" line.
-    const agentRows = snap.agents.slice(0, AGENT_ROWS)
-    const moreAgents = snap.agents.length - agentRows.length
+    const csa = await bandJobs($)
+    const agents = [
+      ...snap.agents.map((a, i) => ({ key: `native-${i}`, ...a, heartbeat: null })),
+      ...csa.entries.map(job => ({
+        key: `job-${job.job_id}`, type: `csa · ${job.runtime}`, status: job.state,
+        description: jobName(job), heartbeat: heartbeatLine(job),
+      })),
+    ]
+    const agentRows = agents.slice(0, AGENT_ROWS)
+    const moreAgents = agents.length - agentRows.length
+    const openAgents = () => openPanel($, AGENTS_PANE)
     // The band is one site for every plugin: what the plugins beneath draw stays, under this one.
     const below = await next(e)
 
@@ -423,11 +593,17 @@ export const register: Register = (on, options) => {
             ))}
           </Box>
         )}
+        <Box flexDirection="row" columnGap={2} alignItems="center">
+          <Button key={AGENTS_PANE} label={`Agents (${agents.length})`} onPress={openAgents} plain />
+          <Button key={QUOTA_PANE} label="Quota" onPress={() => openPanel($, QUOTA_PANE)} plain />
+          {csa.unavailable && <Text dimColor>{'csa not available'}</Text>}
+        </Box>
         {agentRows.map(a => (
-          <Box flexDirection="row" justifyContent="space-between" width="100%">
-            <Text wrap="truncate-end" dimColor={a.status !== 'running'}>
-              {`${AGENT_ICON[a.status] ?? '⏳'} ${a.description || a.type}`}
-            </Text>
+          <Box key={a.key} flexDirection="row" justifyContent="space-between" width="100%">
+            <Button key={`open-${a.key}`} onPress={openAgents} plain dimColor={a.status !== 'running'}>
+              <Text wrap="truncate-end">{`${AGENT_ICON[a.status] ?? '⏳'} ${a.description || a.type}`}</Text>
+              {a.heartbeat && <Text dimColor wrap="truncate-end">{` · ${a.heartbeat}`}</Text>}
+            </Button>
             <Box marginLeft={2} flexShrink={0}>
               <Text dimColor>{a.type.split(':').pop()}</Text>
             </Box>
@@ -443,7 +619,11 @@ export const register: Register = (on, options) => {
             </Box>
           </Box>
         ))}
-        {moreAgents > 0 &&<Text dimColor>{`   +${moreAgents} more agent${moreAgents > 1 ? 's' : ''} running`}</Text>}
+        {moreAgents > 0 && (
+          <Button key="csa-more-agents" onPress={openAgents} plain dimColor>
+            <Text>{`   +${moreAgents} more agent${moreAgents > 1 ? 's' : ''} running`}</Text>
+          </Button>
+        )}
         {below}
       </Box>
     )

@@ -1,12 +1,13 @@
 import { test, expect, mock } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { AgentInfo, On } from 'claude-code'
+import { job, now, usage } from './csa-panel-fixtures'
 
 type World = { beneath?: string; agents: AgentInfo[]; weekly: number; isNotifySent: boolean; toasts: string[]; notes: string[] }
 
 // The engine beneath the plugin: a desktop session in a clean repo, its agents and limits from `w`.
-const world = (on: On, w: World) => {
-  const clock = mock.clock(on, { now: 1_000_000 })
+const world = (on: On, w: World, mockProcess = true, time = 1_000_000) => {
+  const clock = mock.clock(on, { now: time })
   on('session.surfaces', () => ({ value: ['desktop'] }) as never)
   on('session.cwd', () => ({ value: '/p/repo' }) as never)
   on('session.turns', () => ({ value: 3 }) as never)
@@ -21,7 +22,7 @@ const world = (on: On, w: World) => {
     }) as never,
   )
   on('agent.list', () => ({ value: w.agents }) as never)
-  on('process.run', () => ({ value: { exitCode: 0, stdout: '# branch.head main\n', stderr: '' } }) as never)
+  if (mockProcess) on('process.run', () => ({ value: { exitCode: 0, stdout: '# branch.head main\n', stderr: '' } }) as never)
   on('ui.notify', (_$, e) => {
     w.notes.push(e.text)
     return { value: w.isNotifySent ? { isSent: true, channel: 'terminal_bell' } : { isSent: false, reason: 'no-surface' } } as never
@@ -62,16 +63,27 @@ const agent = (id: string, status: AgentInfo['status'], extra: Partial<AgentInfo
   description: `task ${id}`,
   type: 'general-purpose',
   status,
+  kind: 'local_agent',
+  taskStatus: status === 'idle' || status === 'waiting' ? 'running' : status,
+  label: `task ${id}`,
+  startTime: 0,
+  cwd: '/p/repo',
+  tokenCount: 0,
+  tokenSamples: [],
+  hasRow: true,
   ...extra,
 })
 
-const bandText = async ($: Engine) => {
-  const band = await $.ui.mount({
+const mountBand = ($: Engine) =>
+  $.ui.mount({
     plugin: 'cli-subagents',
     surface: 'desktop',
     component: 'AbovePrompt',
     props: { hasSurvey: false, isWorking: false, bodyColumns: 140 } as never,
   })
+
+const bandText = async ($: Engine) => {
+  const band = await mountBand($)
   const text = (await band.findAll({ type: 'Text' })).map(t => (t as { text?: string }).text ?? '').join('\n')
   await band.unmount()
   return text
@@ -261,4 +273,121 @@ test('the band keeps what the plugins beneath draw', async ($, on) => {
   const text = await bandText($)
   expect(text).toContain('Context')
   expect(text).toContain('BENEATH-MARKER')
+})
+
+const panelWorld = (on: On, w: World, offline = false) => {
+  const clock = world(on, w, false, now * 1000)
+  const calls: string[] = []
+  let pane: string | null = null
+  on('session.id', () => ({ value: 'desktop-session' }) as never)
+  on('session.attach', (_$, e) => ({ clientId: e.clientId }) as never)
+  on('ui.open', (_$, e) => {
+    pane = e.id
+    return { value: { isPlaced: true } } as never
+  })
+  on('ui.panes', () => ({ value: pane ? [{ id: pane, isPlaced: true, isShown: true }] : [] }) as never)
+  on('process.run', (_$, { argv }) => {
+    if (argv[0] !== 'csa') return { value: { exitCode: 0, stdout: '# branch.head main\n' } } as never
+    calls.push(argv.slice(1).join(' '))
+    const jobs = [
+      { ...job, session_id: 'desktop-session' },
+      { ...job, job_id: 'other', title: 'Other session job', session_id: 'other-session' },
+    ]
+    if (argv.includes('--all')) jobs.push({ ...job, job_id: 'done', title: 'Finished job', state: 'done', session_id: 'desktop-session' })
+    const data = argv[1] === 'jobs' ? { generated_at: now, jobs } : usage
+    return { value: { exitCode: offline ? 1 : 0, stdout: JSON.stringify(data) } } as never
+  })
+  return { calls, clock, hidePane: () => { pane = null } }
+}
+
+const attachDesktop = ($: Engine) => $.session.attach({ surface: 'desktop', clientId: 'desktop-test' } as never)
+
+const mountPane = ($: Engine, requestId: string) => $.ui.mount({
+  plugin: 'cli-subagents', surface: 'desktop', component: 'Pane', requestId,
+  props: { bodyColumns: 44, title: requestId, isFocused: true, placement: 'dock' } as never,
+})
+
+const paneText = async (pane: Awaited<ReturnType<typeof mountPane>>) =>
+  (await pane.findAll({ type: 'Text' })).map(t => (t as { text?: string }).text ?? '').join('\n')
+
+test('the band counts csa jobs and opens the complete agents pane', async ($, on) => {
+  const agents = [agent('live', 'running', { model: 'native-model', startTime: now * 1000 - 1_000_000 }), agent('finished', 'completed')]
+  const { calls, clock } = panelWorld(on, { agents, weekly: 10, isNotifySent: false, toasts: [], notes: [] })
+  await attachDesktop($)
+  const band = await mountBand($)
+  expect(await band.find({ text: 'Agents (2)' })).toBeDefined()
+  expect(await band.find({ text: ` · ${job.heartbeat}` })).toBeDefined()
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  const text = await paneText(pane)
+  expect(text).toContain('native-model · running · 16m')
+  expect(text).toContain('task finished')
+  expect(text).toContain(job.model)
+  expect(text).toContain(job.heartbeat)
+  expect(text).not.toContain('Other session job')
+  await pane.press({ key: 'csa-all-jobs' })
+  expect(calls).toContain('jobs --json --all')
+  expect(await paneText(pane)).toContain('Other session job')
+  expect(await paneText(pane)).toContain('Finished job')
+  await clock.advance(10_000)
+  expect(calls).toEqual(['jobs --json', 'jobs --json --all', 'jobs --json --all'])
+  await pane.press({ key: 'csa-all-jobs' })
+  expect(await paneText(pane)).not.toContain('Other session job')
+  expect(await paneText(pane)).not.toContain('Finished job')
+})
+
+test('the overflow button opens the full list when csa adds a fourth active row', async ($, on) => {
+  const agents = ['one', 'two', 'three'].map(id => agent(id, 'running'))
+  panelWorld(on, { agents, weekly: 10, isNotifySent: false, toasts: [], notes: [] })
+  await attachDesktop($)
+  const band = await mountBand($)
+  expect(await band.find({ text: 'Agents (4)' })).toBeDefined()
+  expect(await band.find({ text: ` · ${job.heartbeat}` })).toBeUndefined()
+  await band.press({ key: 'csa-more-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  const text = await paneText(pane)
+  expect(text).toContain('task three')
+  expect(text).toContain(job.heartbeat)
+})
+
+test('quota refreshes only while visible, and closed band reads only jobs once a minute', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
+  const { calls, clock, hidePane } = panelWorld(on, w)
+  await attachDesktop($)
+  const band = await mountBand($)
+  expect(calls).toEqual(['jobs --json'])
+  await completeTurn($, 't1')
+  await completeTurn($, 't2')
+  await clock.advance(10_000)
+  expect(calls).toEqual(['jobs --json'])
+  await band.press({ key: 'csa-quota' })
+  const quota = await mountPane($, 'csa-quota')
+  const text = await paneText(quota)
+  expect(text).toContain('codex / primary')
+  expect(text).toContain('10% left')
+  expect(text).toContain('stale')
+  expect(text).toContain('Gemini Models')
+  expect(text).toContain('$3.20 / $20.00')
+  expect(calls).toEqual(['jobs --json', 'usage --json'])
+  await clock.advance(30_000)
+  expect(calls).toEqual(['jobs --json', 'usage --json', 'usage --json'])
+  hidePane()
+  await clock.advance(30_000)
+  expect(calls).toEqual(['jobs --json', 'usage --json', 'usage --json', 'jobs --json'])
+})
+
+test('csa failures leave the native band and agents pane usable', async ($, on) => {
+  const agents = [agent('live', 'running')]
+  panelWorld(on, { agents, weekly: 10, isNotifySent: false, toasts: [], notes: [] }, true)
+  await attachDesktop($)
+  const band = await mountBand($)
+  expect(await band.find({ text: 'csa not available' })).toBeDefined()
+  expect(await band.find({ text: '⏳ task live' })).toBeDefined()
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  expect(await paneText(pane)).toContain('task live')
+  expect(await paneText(pane)).toContain('csa not available')
+  await band.press({ key: 'csa-quota' })
+  const quota = await mountPane($, 'csa-quota')
+  expect(await paneText(quota)).toContain('csa not available')
 })

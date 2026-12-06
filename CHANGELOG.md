@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The Desktop band fits on one line: context, the last turn's cache hit and duration with idle time against the cache TTL, this app's 5-hour meter, `N subagents running`, a `Usage` button, and session age, prompts and cost on the right. The cost opens a card with one line per model for this chat, its subagents and this session's csa jobs, each marked billed, estimated or no data.
+- The Usage pane groups accounts by provider with one row per account (5-hour and weekly side by side, percent left, reset) and puts the window with least left at the top. Spend over its cap shows in red. The pane opens on `csa usage --json --cached` and refreshes in the background every 5 minutes; Refresh shows `Updating…` while it runs.
+- The Agents pane shows this session by default, running agents first and finished ones below. Titles drop the `[depth …]` header and heartbeats read as plain text. A press on a native agent opens its transcript. A csa job and its viewer relay show as one row with the job's model, and a press opens the relay's transcript.
+- Proof: `docs/research/2026-12-07-panel-v2/README.md` (prior art, where each upstream item went, screenshots from fixture data, tests).
+
 ## 0.2.62
 
 - New jobs from a main Claude Code, Codex or Antigravity session skip its own account. Naming that account, or having it as the sole option, points you to the host's native subagent tool. Use `--allow-same-account` or the MCP field `allow_same_account` with the user's own words if they explicitly want csa on that account.

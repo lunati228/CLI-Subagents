@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.63
 
 - `csa usage --json` shows account labels, known plans, expired quota windows and spend cap status. `--cached` reads the last saved snapshot across sessions.
 - Antigravity quota refreshes keep the last successful observation when a probe fails and retry that account after one minute.

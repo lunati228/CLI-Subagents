@@ -223,7 +223,7 @@ class Runner:
         # The task as a fresh start must see it: the prompt plus every follow-up already
         # taken from the inbox, so a restart on another account doesn't drop them.
         task = self.spec.prompt
-        excluded: set[str] = set()
+        excluded = set(self.spec.excluded_accounts)
         last: AttemptResult | None = None
         failover = self.runtime_config.failover == "on-limit" and not self.spec.account
         # The conversation to continue and the account folder that holds it.
@@ -436,7 +436,8 @@ class Runner:
         selection = dict(model=self.spec.model, job_id=self.job_id, override=self.spec.override)
         while True:
             slots = limits.acquire_execution_slots(self.config, self.spec.runtime, self.spec.model,
-                                                   override=self.spec.override, pinned=self.spec.account)
+                                                   override=self.spec.override, pinned=self.spec.account,
+                                                   exclude=self.spec.excluded_accounts)
             wait = None
             move_reason = "owner is unavailable"
             try:

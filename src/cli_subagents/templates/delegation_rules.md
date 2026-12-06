@@ -31,7 +31,8 @@ If a later step waits on a cross-CLI result, still start it there.
 Tell the user what waits and suggest the home model as the faster option.
 Switch for speed when the user asks. A subagent reports "a later step waits" to its parent.
 
-Start the chosen model as the `cli-subagents` skill describes, at every depth: write the task to a file and run
+In a main session, use the native subagent tool for work on your current account. For another account or CLI,
+start the chosen model as the `cli-subagents` skill describes. Write the task to a file and run
 `csa run --watch --runtime <runtime> --model <model> --effort <effort> --access <read|edit> --cwd <project> --prompt-file <file>`
 as a background command, so you are told when it ends or asks something. Check on it with `csa peek <job>`,
 talk to it with `csa message <job> --watch`, and peek before you continue a stopped job.

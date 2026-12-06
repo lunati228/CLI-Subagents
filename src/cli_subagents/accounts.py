@@ -10,9 +10,9 @@ import re
 import time
 from typing import Any, BinaryIO
 
-from cli_subagents.config import Account, QuotaPool, RuntimeConfig, state_dir
-from cli_subagents.plans import account_cap, account_limits, model_allowed
-from cli_subagents.fsutil import file_lock, read_json, same_process, try_lock, unlock, write_json
+from cli_subagents.config import Account, QuotaPool, RuntimeConfig, default_primary, state_dir
+from cli_subagents.plans import account_cap, account_limits, claude_account_id, model_allowed
+from cli_subagents.fsutil import file_lock, read_json, same_path, same_process, try_lock, unlock, write_json
 
 # Default for `usage_ceiling`: above this utilization (0..1) an account gets no new jobs
 # (admission) and sorts after every other account (ranking).
@@ -26,6 +26,49 @@ TRY_AGAIN_RE = re.compile(
     r"try again (?:at|after) (?:(?P<month>[A-Za-z]{3,9})\.? (?P<day>\d{1,2})(?:st|nd|rd|th)?,? (?P<year>\d{4}),? (?:at )?)?"
     r"(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*(?P<half>[AaPp])?\.?[Mm]?\.?", re.IGNORECASE
 )
+
+
+def _same_login_home(left: Path, right: Path) -> bool:
+    if same_path(left, right):
+        return True
+    try:
+        return same_path(left.resolve(), right.resolve())
+    except (OSError, RuntimeError):
+        return False
+
+
+def caller_accounts(runtime: RuntimeConfig, candidates: list[Account]) -> set[str]:
+    """Find candidate accounts that match a caller of this runtime."""
+
+    if not candidates:
+        return set()
+    name = runtime.runtime
+    caller_home = default_primary(name)
+    caller_id = None
+    if name == "claude":
+        caller_id = claude_account_id(caller_home, default_location=not os.environ.get("CLAUDE_CONFIG_DIR"))
+    matches: set[str] = set()
+    for candidate in candidates:
+        home = candidate.home.expanduser()
+        if name == "claude":
+            if candidate.name in ("deepseek", "api-key"):
+                continue
+            if caller_id:
+                # The adapter uses the global .claude.json only for the default primary.
+                is_default = candidate.is_primary and same_path(home, Path.home() / ".claude")
+                candidate_id = claude_account_id(home, default_location=is_default)
+                if candidate_id:
+                    if caller_id == candidate_id:
+                        matches.add(candidate.name)
+                    continue
+        elif name == "antigravity":
+            if not candidate.is_primary:
+                home = home / ".gemini" / "antigravity-cli"
+            elif home.name != "antigravity-cli":
+                home = home / "antigravity-cli"
+        if _same_login_home(caller_home, home):
+            matches.add(candidate.name)
+    return matches
 
 
 def _usage_path(runtime: str):

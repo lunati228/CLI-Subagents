@@ -11,11 +11,11 @@ our estimate and not a published figure, docs/research/limits.md says so.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
 from pathlib import Path
 import re
 
 from cli_subagents.config import Account, RuntimeConfig
+from cli_subagents.fsutil import read_json
 
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
@@ -93,6 +93,28 @@ class Limits:
 CLAUDE_TIERS = (("max_20x", "max-20x"), ("max_5x", "max-5x"), ("enterprise", "enterprise"), ("team", "team"), ("pro", "pro"))
 
 
+def _claude_oauth_account(path: Path) -> dict[str, object]:
+    try:
+        state = read_json(path)
+    except OSError:
+        return {}
+    account = state.get("oauthAccount") if isinstance(state, dict) else None
+    return account if isinstance(account, dict) else {}
+
+
+def claude_account_id(home: Path, *, default_location: bool) -> str | None:
+    """Local sign-in metadata for one Claude home. The UUID is for comparison only."""
+
+    paths = [home / ".claude.json"]
+    if default_location:
+        paths.insert(0, Path.home() / ".claude.json")
+    for path in paths:
+        value = _claude_oauth_account(path).get("accountUuid")
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower()
+    return None
+
+
 def detect_claude_plan(home: Path) -> str | None:
     """A Claude account's plan from its login info, read from two fields only.
 
@@ -106,12 +128,7 @@ def detect_claude_plan(home: Path) -> str | None:
     if home == Path.home() / ".claude":
         candidates.append(Path.home() / ".claude.json")
     for path in candidates:
-        try:
-            account = json.loads(path.read_text(encoding="utf-8")).get("oauthAccount")
-        except (OSError, ValueError, AttributeError):
-            continue
-        if not isinstance(account, dict):
-            continue
+        account = _claude_oauth_account(path)
         for key in ("userRateLimitTier", "organizationRateLimitTier"):
             tier = account.get(key)
             if isinstance(tier, str):

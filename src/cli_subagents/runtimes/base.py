@@ -30,6 +30,7 @@ class AccountSetupBusy(TimeoutError):
 # A worker must never inherit them, or it may run as the host's account.
 HOST_ENV_PREFIXES = ("CLAUDE", "ANTHROPIC_", "OPENCODE_", "CODEX_COMPANION_", "CODEX_THREAD", "CLI_SUBAGENTS_", "AGY_REVIEW_")
 HOST_ENV_EXACT = {
+    "ANTIGRAVITY_AGENT",
     "CODEX_HOME",
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
@@ -167,6 +168,7 @@ class JobSpec:
     sandbox_backend: dict[str, Any] | None = None
     resume_activity_at: float | None = None  # last recorded turn in the conversation being resumed
     resume_from_model: str | None = None  # explicit Antigravity model switch; empty if the old model is unknown
+    excluded_accounts: list[str] = field(default_factory=list)  # caller's own account names for this start
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

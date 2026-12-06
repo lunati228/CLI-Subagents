@@ -3,7 +3,8 @@ description: Hand a task to a subagent and bring back the result
 argument-hint: <task description>
 ---
 
-Delegate this task through CLI Subagents:
+For work on the account this session already uses, delegate through Claude Code's native Agent tool.
+For another account or CLI, use CLI Subagents as described below.
 
 $ARGUMENTS
 

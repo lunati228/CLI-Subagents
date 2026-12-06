@@ -12,6 +12,10 @@ class HostTests(unittest.TestCase):
         self.assertEqual(detect_host("codex-mcp-client", {}), "codex")
         self.assertEqual(detect_host("Antigravity", {}), "antigravity")
         self.assertEqual(detect_host(None, {"CLAUDECODE": "1"}), "claude")
+        self.assertEqual(detect_host(None, {"CLAUDE_CODE_SESSION_ID": "fake-session"}), "claude")
+        self.assertEqual(detect_host(None, {"CODEX_THREAD_ID": "fake-thread"}), "codex")
+        self.assertEqual(detect_host(None, {"ANTIGRAVITY_AGENT": "1"}), "antigravity")
+        self.assertEqual(detect_host("codex", {"CLAUDECODE": "1"}), "codex")
         self.assertEqual(detect_host(None, {}), "unknown")
 
     def test_context_lists_only_existing_paths_and_note_skips_same_cli(self):

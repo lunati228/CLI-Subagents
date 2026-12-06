@@ -71,8 +71,13 @@ class TempHome(unittest.TestCase):
             },
         )
         self._env.start()
-        for key in ("CLI_SUBAGENTS_DEPTH", "FAKE_CLAUDE_LIMITED", "FAKE_CLAUDE_SCENARIO"):
+        for key in ("CLI_SUBAGENTS_DEPTH", "CLI_SUBAGENTS_JOB_ID", "FAKE_CLAUDE_LIMITED", "FAKE_CLAUDE_SCENARIO"):
             os.environ.pop(key, None)
+        # A developer running tests from a real agent shell is not the test's caller.
+        for key in list(os.environ):
+            if (key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_AGENT")
+                    or key.startswith(("CODEX_THREAD", "CODEX_SANDBOX"))):
+                os.environ.pop(key)
 
     def tearDown(self):
         stop_job_runners(self.home)

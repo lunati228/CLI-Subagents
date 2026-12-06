@@ -1,11 +1,13 @@
 ---
 name: cli-subagents
-description: How to run subagents through CLI Subagents (in Claude Code: `csa run --watch` in the background, `csa peek`, `csa message`, plus optional viewer agents; subagent_start, subagent_wait, subagent_peek, subagent_message elsewhere). Use it like your built-in subagent tool whenever work can be delegated, run in parallel, reviewed independently, or moved to another of the user's accounts or another agent CLI (Claude Code, Codex, Antigravity, OpenCode). Skip it for trivial answers and tiny edits.
+description: Run work on another account or agent CLI with CLI Subagents. In Claude Code use csa run --watch, csa peek and csa message. Elsewhere use subagent_start, subagent_wait, subagent_peek and subagent_message. For work on the account your session already uses, use your host's native subagent tool.
 ---
 
 # CLI Subagents
 
-These tools are your subagent tool. Use them the way you would use a built-in "spawn a subagent" tool: hand over a self-contained task, keep working, collect the result, check it. Each subagent runs in Claude Code, Codex, Antigravity or OpenCode with the parent's MCP servers and instructions. Same-CLI accounts also share its plugins, skills and settings. Choosing a pooled account and switching at a quota limit happen on their own. OpenCode uses the user's one profile and does not rotate accounts after a free-model limit.
+From a main session, use the native **Agent** tool in Claude Code, **`spawn_agent`** in Codex, or **`invoke_subagent`** in Antigravity for work on your current account. Use csa to run on another account or CLI. Automatic selection and failover skip your own account for a new job. If it is the only one, or you name it, csa directs you to the native tool. Workers that start helpers through csa follow the usual depth and job limits.
+
+Each csa job runs with the parent's MCP servers and instructions. Accounts on the same CLI also share its plugins, skills and settings. OpenCode uses the user's one profile and keeps the job on it after a free-model limit.
 
 ## One way to run a job
 
@@ -25,6 +27,8 @@ In Claude Code, or any host whose shell runs commands in the background:
 4. Check the work before relying on it: read the diff, run the tests, confirm the files exist.
 
 Options: `--runtime` (`claude` by default, `codex`, `antigravity`, `opencode`), `--model`, `--effort`, `--access read|edit` (`full` only when the user asked), `--account NAME` only when needed, `--timeout SECONDS` (default 1800), `--override "<user's words>"` under the Limits rule below. In a `-p` run, background commands stop after 30 minutes: add `--max-wait 1700` and run `csa watch <JOB>` again after its STILL RUNNING line. Don't run `csa follow` yourself; it is for viewers.
+
+If the user explicitly asks for a csa job on the current account, pass their own words with `--allow-same-account "<user's words>"` on `csa run` or `csa start`, or in the `allow_same_account` field on `subagent_start`. Job and quota limits still apply.
 
 ## Viewer relays, for the user only
 

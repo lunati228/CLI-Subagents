@@ -1,11 +1,17 @@
 import type { AgentInfo } from 'claude-code'
 
-import type { Account, Job, Limit, Peek, QuotaWindow, Spend, Usage } from '../../types'
+import type {
+  Account, CostKind, Job, JobCost, Limit, Peek, QuotaWindow, Spend, Usage, WorkflowRun,
+} from '../../types'
 
 const STALE_AFTER_SECONDS = 1800 // Matches usage_view.py.
 const WINDOW_LABELS: Record<string, string> = { '5h': '5-hour', five_hour: '5-hour', week: 'Weekly', seven_day: 'Weekly' }
 
 export const windowLabel = (name: string) => WINDOW_LABELS[name] ?? name.replace(/_/g, ' ')
+
+// ---------------------------------------------------------------------------------------------
+// Reading the csa JSON feeds. Fields newer csa releases add are optional, so an older feed still
+// parses; a field that is present must have the right shape.
 
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -13,26 +19,36 @@ const text = (value: unknown): value is string => typeof value === 'string'
 const number = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
 const nullableText = (value: unknown): value is string | null => value === null || text(value)
 const nullableNumber = (value: unknown): value is number | null => value === null || number(value)
+const optional = (value: unknown, check: (v: unknown) => boolean) => value === undefined || check(value)
 const arrayOf = <T>(value: unknown, check: (row: unknown) => row is T): value is T[] =>
   Array.isArray(value) && value.every(check)
+
+const COST_KINDS = ['billed', 'api_estimate', 'none']
+const isCost = (value: unknown): value is JobCost =>
+  record(value) && nullableNumber(value.usd) && text(value.kind) && COST_KINDS.includes(value.kind)
 
 const isJob = (row: unknown): row is Job =>
   record(row) && text(row.job_id) && /^[a-z0-9][a-z0-9-]{0,63}$/.test(row.job_id) &&
   text(row.runtime) && nullableText(row.model) &&
   text(row.state) && text(row.title) && text(row.cwd) && nullableText(row.session_id) &&
-  nullableNumber(row.started_at) && nullableText(row.heartbeat)
+  nullableNumber(row.started_at) && nullableText(row.heartbeat) &&
+  optional(row.account, nullableText) && optional(row.effort, nullableText) &&
+  optional(row.parent_job, nullableText) && optional(row.outcome, nullableText) &&
+  optional(row.duration_seconds, nullableNumber) && optional(row.cost, v => v === null || isCost(v))
 
 const isWindow = (row: unknown): row is QuotaWindow =>
   record(row) && text(row.name) && nullableText(row.group) &&
-  nullableNumber(row.left_percent) && nullableNumber(row.resets_at)
+  nullableNumber(row.left_percent) && nullableNumber(row.resets_at) &&
+  optional(row.reset_passed, v => typeof v === 'boolean')
 
 const isAccount = (row: unknown): row is Account =>
   record(row) && text(row.runtime) && text(row.account) && nullableText(row.plan) &&
   text(row.state) && nullableNumber(row.cooldown_until) && nullableNumber(row.updated_at) &&
-  arrayOf(row.windows, isWindow)
+  arrayOf(row.windows, isWindow) && optional(row.label, nullableText) && optional(row.provider, nullableText)
 
 const isSpend = (row: unknown): row is Spend =>
-  record(row) && text(row.account) && text(row.period) && nullableNumber(row.used_usd) && nullableNumber(row.cap_usd)
+  record(row) && text(row.account) && text(row.period) && nullableNumber(row.used_usd) && nullableNumber(row.cap_usd) &&
+  optional(row.label, nullableText) && optional(row.over_cap, v => typeof v === 'boolean')
 
 export const parseJobs = (payload: unknown): Job[] | null =>
   record(payload) && arrayOf(payload.jobs, isJob) ? payload.jobs : null
@@ -49,109 +65,433 @@ export const parsePeek = (payload: unknown, id: string): Peek | null => {
   return {
     state: payload.state,
     model: present(payload.worker_model) ?? present(payload.model),
-    now: present(payload.now),
+    now: present(payload.now) && tidyLine(payload.now as string),
     message: present(payload.message),
     tools: payload.tool_calls.filter(record).map(call => {
       const status = present(call.status)
-      return [
+      return tidyLine([
         present(call.tool) ?? 'Tool', present(call.summary), status && `(${status})`,
         present(call.error) ?? present(call.result),
-      ].filter(Boolean).join(' · ')
+      ].filter(Boolean).join(' · '))
     }),
     lastNote: present(payload.last_note),
     lastMessage: present(payload.last_message),
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Text a person reads: titles, heartbeats, model names, durations.
+
+const capital = (word: string) => word.charAt(0).toUpperCase() + word.slice(1)
+
+// A brief's routing header (`[depth 1 of 2: ...]`) says nothing about the task. csa strips it
+// from `title`; an older feed still carries it, cut at 100 characters.
+export const cleanTitle = (title: string | null | undefined) => {
+  const trimmed = (title ?? '').replace(/\s+/g, ' ').trim()
+  if (!/^\[depth\b/i.test(trimmed)) return capital(trimmed) || null
+  const close = trimmed.indexOf(']')
+  return close === -1 ? null : capital(trimmed.slice(close + 1).trim()) || null
+}
+
+// One readable line: a shell command reads as what it runs, never as an escaped path.
+export const tidyLine = (line: string) => line
+  .replace(/\s+/g, ' ')
+  .replace(/"?[A-Za-z]:(?:\\{1,2}[^\\"'\s]+)*\\{1,2}powershell(?:\.exe)?"?\s+-Command\b.*$/i, 'a PowerShell command')
+  .replace(/"?[A-Za-z]:(?:\\{1,2}[^\\"'\s]+)*\\{1,2}([^\\"'\s]+)"?/g, '$1')
+  .trim()
+
+export const heartbeatLine = (job: Job) => (job.heartbeat ? tidyLine(job.heartbeat) : '') || null
+
+// Model ids as the owner says them: `gpt-6.2-sol` is Sol 6.2, `claude-opus-5-5` Opus 5.5.
+export const modelName = (id: string | null | undefined) => {
+  if (!id) return null
+  const model = id.replace(/^[a-z]+\//, '')
+  let m = /^claude-([a-z]+)-(\d+)-(\d+)/.exec(model)
+  if (m) return `${capital(m[1]!)} ${m[2]}.${m[3]}`
+  m = /^gpt-(\d+(?:\.\d+)?)-([a-z]+)$/.exec(model)
+  if (m) return `${capital(m[2]!)} ${m[1]}`
+  m = /^gemini-(\d+(?:\.\d+)?)-([a-z]+?)(?:-(?:low|medium|high|xhigh|max))?$/.exec(model)
+  if (m) return `Gemini ${m[1]} ${capital(m[2]!)}`
+  m = /^deepseek-v([\d.]+)-([a-z]+)(?:-(free|\d+))?$/.exec(model)
+  if (m) return `DeepSeek V${m[1]} ${capital(m[2]!)}${m[3] === 'free' ? ' (free)' : ''}`
+  return model
+}
+
+const RUNTIMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', opencode: 'OpenCode' }
+export const runtimeName = (runtime: string) => RUNTIMES[runtime] ?? capital(runtime)
+
+// Two units at most, a zero second unit left out: "3h", "4h 50m", "2d", "3d 14h".
+export const ago = (ms: number) => {
+  const minutes = Math.floor(ms / 60_000)
+  if (minutes < 1) return '<1m'
+  if (minutes < 60) return `${minutes}m`
+  const [big, small, units] = minutes < 1440
+    ? [Math.floor(minutes / 60), minutes % 60, ['h', 'm']]
+    : [Math.floor(minutes / 1440), Math.floor((minutes % 1440) / 60), ['d', 'h']]
+  return small ? `${big}${units[0]} ${small}${units[1]}` : `${big}${units[0]}`
+}
+
+export const usd = (value: number) => `$${value.toFixed(2)}`
+
+// ---------------------------------------------------------------------------------------------
+// Which jobs belong to this session.
+
 const isWindowsPath = (path: string) => /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/])/i.test(path)
 const comparablePath = (path: string) => isWindowsPath(path)
   ? path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
   : path.replace(/\/+$/, '') || '/'
 
+// The fallback for a csa without `--session`: the session's own jobs, jobs without a session in
+// its folder, and the helpers those jobs started.
 export const sessionJobs = (jobs: Job[], sessionId: string, cwd: string) => {
   const dir = comparablePath(cwd)
-  return jobs.filter(job => job.session_id === null ? comparablePath(job.cwd) === dir : job.session_id === sessionId)
+  const mine = new Set(jobs
+    .filter(job => job.session_id === null ? comparablePath(job.cwd) === dir : job.session_id === sessionId)
+    .map(job => job.job_id))
+  for (let grew = true; grew;) {
+    grew = false
+    for (const job of jobs) {
+      if (!mine.has(job.job_id) && job.parent_job && mine.has(job.parent_job)) {
+        mine.add(job.job_id)
+        grew = true
+      }
+    }
+  }
+  return jobs.filter(job => mine.has(job.job_id))
 }
 
 export const activeJob = (job: Job) => job.state === 'queued' || job.state === 'running' || job.state === 'waiting'
 
-export const heartbeatLine = (job: Job) => job.heartbeat?.replace(/\s+/g, ' ').trim() || null
-export const jobName = (job: Job) => job.title || job.model || job.runtime
+// ---------------------------------------------------------------------------------------------
+// The Agents pane: one row per piece of work, a csa job and its viewer relay folded together.
 
-export const ago = (ms: number) => {
-  const minutes = Math.floor(ms / 60_000)
-  if (minutes < 1) return '<1m'
-  if (minutes < 60) return `${minutes}m`
-  if (minutes < 1440) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`
-  return `${Math.floor(minutes / 1440)}d ${Math.floor((minutes % 1440) / 60)}h`
+export type RowOpen = { kind: 'view'; agentId: string } | { kind: 'peek'; jobId: string } | null
+export type RowTone = 'warning' | 'error' | 'success' | undefined
+export type AgentRow = {
+  key: string
+  title: string
+  // Model and where it runs, e.g. "Sol 6.2 high · Codex".
+  meta: string
+  // Right of the title: age while running, outcome once finished.
+  status: string
+  tone: RowTone
+  // What it is doing now; finished rows have none.
+  line: string | null
+  open: RowOpen
+  sortAt: number
 }
 
-const age = (startedAt: number | undefined | null, now: number) =>
-  startedAt == null ? 'age unavailable' : ago(now - startedAt)
+const RELAY_TYPE = /(?:^|:)cli-subagents-(claude|codex|antigravity|opencode)$/
+const ACTIVE_NATIVE = ['pending', 'running', 'waiting', 'idle']
+const MATCH_WINDOW_MS = 10 * 60_000
 
-export const nativeAgentRow = (agent: AgentInfo, now: number) => ({
-  name: agent.description || agent.type,
-  detail: `${agent.model || 'model unavailable'} · ${agent.status} · ${age(agent.startTime, now)}`,
-})
+export const relayRuntime = (agent: Pick<AgentInfo, 'type'>) => RELAY_TYPE.exec(agent.type)?.[1] ?? null
+export const relayJobId = (prompt: string) => /^view=([a-z0-9][a-z0-9-]{0,63})\s*$/m.exec(prompt.split('\n')[0] ?? '')?.[1] ?? null
 
-export const jobRow = (job: Job, now: number) => ({
-  name: jobName(job),
-  detail: `${job.model || 'model unavailable'} · ${job.state} · ${age(job.started_at === null ? null : job.started_at * 1000, now)}`,
-  heartbeat: heartbeatLine(job),
-})
+// A viewer relay's job: the one its spawn named (`view=<job>`), else the closest start of a job
+// in the same runtime, for relays spawned before this mod was loaded.
+export const matchRelays = (native: AgentInfo[], jobs: Job[], spawned: Record<string, string>) => {
+  const byJob = new Map<string, AgentInfo>()
+  const ids = new Set(jobs.map(job => job.job_id))
+  const relays = native.filter(agent => relayRuntime(agent))
+  for (const agent of relays) {
+    const id = spawned[agent.id]
+    if (id && ids.has(id) && !byJob.has(id)) byJob.set(id, agent)
+  }
+  for (const agent of relays) {
+    if ([...byJob.values()].includes(agent) || spawned[agent.id]) continue
+    const runtime = relayRuntime(agent)
+    let best: { job: Job; gap: number } | null = null
+    for (const job of jobs) {
+      if (job.runtime !== runtime || byJob.has(job.job_id) || job.started_at === null) continue
+      const gap = Math.abs(agent.startTime - job.started_at * 1000)
+      if (gap <= MATCH_WINDOW_MS && (!best || gap < best.gap)) best = { job, gap }
+    }
+    if (best) byJob.set(best.job.job_id, agent)
+  }
+  return byJob
+}
 
-const countdown = (at: number, now: number) => ago((at - now) * 1000)
-const usd = (value: number | null) => value === null ? 'unknown' : `$${value.toFixed(2)}`
+const effortText = (effort: string | null | undefined) => effort && effort !== 'default' ? ` ${effort}` : ''
 
-const quotaWindowRow = (window: QuotaWindow, now: number) => {
-  const label = windowLabel(window.name)
-  const expired = window.resets_at !== null && window.resets_at <= now
-  const reset = window.resets_at === null ? 'reset time unknown'
-    : expired ? 'reset passed · stale' : `resets in ${countdown(window.resets_at, now)}`
-  const left = window.left_percent === null ? null : Math.max(0, Math.min(100, window.left_percent))
+const jobOutcome = (job: Job): { status: string; tone: RowTone } => {
+  const outcome = job.outcome ?? (job.state === 'done' ? 'success' : job.state)
+  if (outcome === 'success' || outcome === 'done') return { status: 'done', tone: 'success' }
+  if (outcome === 'cancelled') return { status: 'cancelled', tone: undefined }
+  if (outcome === 'usage_limit') return { status: 'hit a usage limit', tone: 'warning' }
+  return { status: 'failed', tone: 'error' }
+}
+
+// The task part of a relay's description, "<model> · <access> · <task>".
+const relayTask = (agent: AgentInfo | undefined) => capital(agent?.description.split(' · ').slice(2).join(' · ').trim() ?? '') || null
+
+export const jobRow = (job: Job, now: number, relay?: AgentInfo): AgentRow => {
+  const active = activeJob(job)
+  const startedMs = job.started_at === null ? null : job.started_at * 1000
+  const model = `${modelName(job.model) ?? runtimeName(job.runtime)}${effortText(job.effort)}`
+  const where = job.account && job.account !== 'primary' ? `${runtimeName(job.runtime)} (${job.account})` : runtimeName(job.runtime)
+  const title = cleanTitle(job.title) ?? relayTask(relay) ?? `${runtimeName(job.runtime)} job`
+  const open: RowOpen = relay ? { kind: 'view', agentId: relay.id } : { kind: 'peek', jobId: job.job_id }
+  if (active) {
+    const waiting = job.state === 'waiting'
+    return {
+      key: `job-${job.job_id}`, title, meta: `${model} · ${where}`,
+      status: waiting ? 'needs an answer' : startedMs === null ? 'running' : ago(now - startedMs),
+      tone: waiting ? 'warning' : undefined,
+      line: heartbeatLine(job), open, sortAt: startedMs ?? now,
+    }
+  }
+  const { status, tone } = jobOutcome(job)
+  const took = job.duration_seconds != null ? ` · ${ago(job.duration_seconds * 1000)}` : ''
+  const ended = startedMs !== null && job.duration_seconds != null ? startedMs + job.duration_seconds * 1000 : startedMs ?? 0
+  return { key: `job-${job.job_id}`, title, meta: `${model} · ${where}${took}`, status, tone, line: null, open, sortAt: ended }
+}
+
+const firstLine = (value: string) => value.split('\n').map(line => line.trim()).find(Boolean) ?? ''
+
+// A description in the routing form "<model> <effort> · <access> · <task>" leads with the task;
+// the model and effort it names go to the meta line.
+const ROUTED = /^(.+?) · (?:read|edit|write|full|plan|review) · (.+)$/
+
+export const nativeRow = (agent: AgentInfo, now: number): AgentRow => {
+  const active = ACTIVE_NATIVE.includes(agent.status)
+  const label = tidyLine(firstLine(agent.label ?? ''))
+  const routed = ROUTED.exec(agent.description ?? '')
+  const effort = routed ? / (low|medium|high|xhigh|max)$/.exec(routed[1]!)?.[1] : undefined
+  const model = `${modelName(agent.model) ?? 'model unavailable'}${effort ? ` ${effort}` : ''}`
+  const status = !active ? (agent.status === 'completed' ? 'done' : agent.status)
+    : agent.status === 'running' ? ago(now - agent.startTime) : agent.status
   return {
-    name: window.group ? `${label} · ${window.group}` : label,
-    left,
-    detail: `${left === null ? 'quota unknown' : `${Number(left.toFixed(1))}% left`} · ${reset}`,
+    key: `native-${agent.id}`,
+    title: capital(routed?.[2] ?? (agent.description || agent.type)),
+    meta: `${model} · ${agent.type === 'general-purpose' ? 'subagent' : agent.type}`,
+    status,
+    tone: agent.status === 'failed' || agent.status === 'killed' ? 'error' : agent.status === 'waiting' ? 'warning'
+      : agent.status === 'completed' ? 'success' : undefined,
+    line: active && label && label !== agent.description ? label : null,
+    open: { kind: 'view', agentId: agent.id },
+    sortAt: agent.startTime,
   }
 }
 
-export const appQuotaWindows = (limits: Limit[], nowMs: number) =>
-  limits.map(limit => {
-    const resetMs = limit.resetsAt === null ? NaN : Date.parse(limit.resetsAt)
-    return quotaWindowRow({
-      name: limit.kind, group: null, left_percent: 100 - limit.percent,
-      resets_at: Number.isFinite(resetMs) ? resetMs / 1000 : null,
-    }, nowMs / 1000)
-  })
-
-export const quotaRows = (usage: Usage, nowMs: number) => {
-  const now = nowMs / 1000
-  const accounts = usage.accounts.map(account => {
-    const cooled = account.state === 'cooldown' && account.cooldown_until !== null && account.cooldown_until > now
-      ? ` · ${countdown(account.cooldown_until, now)} left`
-      : ''
-    const stale = account.updated_at !== null && now - account.updated_at > STALE_AFTER_SECONDS
-    return {
-      name: `${account.runtime} / ${account.account}`,
-      detail: `${account.plan || 'plan unknown'} · ${account.state}${cooled}${stale ? ' · stale' : ''}`,
-      stale,
-      windows: account.windows.map(window => quotaWindowRow(window, now)),
-    }
-  })
-  const spend = usage.spend.map(item => `${item.account} · ${item.period} · ${usd(item.used_usd)} / ${usd(item.cap_usd)}`)
-  return { accounts, spend }
+export const agentRows = (native: AgentInfo[], jobs: Job[], spawned: Record<string, string>, now: number) => {
+  const relays = matchRelays(native, jobs, spawned)
+  const folded = new Set([...relays.values()].map(agent => agent.id))
+  const running: AgentRow[] = []
+  const finished: AgentRow[] = []
+  for (const agent of native) {
+    if (folded.has(agent.id)) continue
+    const row = nativeRow(agent, now);
+    (ACTIVE_NATIVE.includes(agent.status) ? running : finished).push(row)
+  }
+  for (const job of jobs) (activeJob(job) ? running : finished).push(jobRow(job, now, relays.get(job.job_id)))
+  running.sort((a, b) => b.sortAt - a.sortAt)
+  finished.sort((a, b) => b.sortAt - a.sortAt)
+  return { running, finished }
 }
 
-// SVG bars are shared by the band and the quota pane. Color follows usage in both.
-export const bar = (percent: number | null, width: number, remaining = false) => {
-  const measured = percent ?? 0
-  const used = remaining ? 100 - measured : measured
-  const fill = used >= 95 ? '#e5484d' : used >= 80 ? '#e0a030' : '#2f7de1'
-  const filled = Math.round((Math.min(measured, 100) / 100) * width)
+export const workflowActive = (runs: WorkflowRun[]) => runs.reduce((total, run) => total + Object.keys(run.active).length, 0)
+
+// ---------------------------------------------------------------------------------------------
+// The Usage pane: per provider, one compact row per account (or per model group) with the 5-hour
+// and weekly windows side by side as % left.
+
+export type Gauge = { left: number | null; reset: string | null }
+export type QuotaRow = {
+  kind: 'row'; key: string; name: string; plan: string | null
+  note: string | null; noteTone: 'warning' | undefined
+  five: Gauge | null; week: Gauge | null; nested: boolean
+}
+export type QuotaHeading = { kind: 'heading'; key: string; name: string; plan: string | null; note: string | null }
+export type QuotaSection = { key: string; title: string; items: (QuotaRow | QuotaHeading)[] }
+export type SpendRow = { key: string; label: string; used: number | null; cap: number | null; isOver: boolean; detail: string }
+export type Tightest = { name: string; window: string; left: number; reset: string | null }
+
+const PROVIDERS: [string, string][] = [['claude', 'Claude'], ['codex', 'Codex'], ['antigravity', 'Antigravity']]
+const GROUPS: Record<string, string> = { 'gemini models': 'Gemini models', 'claude and gpt models': 'Claude & GPT models' }
+const PLAN_WORDS: Record<string, string> = { pro: 'Pro', plus: 'Plus', free: 'Free', max: 'Max', team: 'Team', ultra: 'Ultra' }
+
+const planBadge = (plan: string | null | undefined) => {
+  if (!plan || /unknown/i.test(plan)) return null
+  return plan.split(/[\s_-]+/).map(word => PLAN_WORDS[word.toLowerCase()] ?? word).join(' ')
+}
+
+const accountName = (account: Account) => present(account.label) ?? (account.account === 'primary'
+  ? account.runtime === 'claude' ? 'CLI seat' : account.runtime === 'codex' ? 'Main' : 'primary'
+  : account.account)
+
+const countdown = (atSeconds: number, nowSeconds: number) => ago((atSeconds - nowSeconds) * 1000)
+
+// A window whose reset has passed holds an old figure: it reads as refreshing, never as "75% left".
+const gauge = (window: QuotaWindow | undefined, now: number): Gauge | null => {
+  if (!window) return null
+  if (window.reset_passed || (window.resets_at !== null && window.resets_at <= now)) return { left: null, reset: 'refreshing' }
+  const left = window.left_percent === null ? null : Math.round(Math.max(0, Math.min(100, window.left_percent)))
+  return { left, reset: window.resets_at === null ? null : countdown(window.resets_at, now) }
+}
+
+const pick = (windows: QuotaWindow[], label: string) => windows.find(w => windowLabel(w.name) === label)
+
+const accountNote = (account: Account, now: number): { note: string | null; tone: 'warning' | undefined } => {
+  if (account.state === 'cooldown' && account.cooldown_until !== null && account.cooldown_until > now) {
+    return { note: `limit hit · back in ${countdown(account.cooldown_until, now)}`, tone: 'warning' }
+  }
+  if (account.state === 'disabled') return { note: 'turned off', tone: undefined }
+  if (account.windows.length === 0) return { note: 'no figures yet', tone: undefined }
+  if (account.updated_at !== null && now - account.updated_at > STALE_AFTER_SECONDS) {
+    return { note: `updated ${ago((now - account.updated_at) * 1000)} ago`, tone: undefined }
+  }
+  return { note: null, tone: undefined }
+}
+
+const spendLabel = (item: Spend) => {
+  if (present(item.label)) return item.label!
+  const name = item.account === 'deepseek' ? 'DeepSeek' : item.account
+  const days = /^(\d+)d$/.exec(item.period)?.[1]
+  const period = item.period === 'week' ? 'this week' : days ? Number(days) >= 3650 ? 'all time' : `${days} days` : item.period
+  return `${name} · ${period}`
+}
+
+export const appRow = (limits: Limit[], nowMs: number): QuotaRow => {
+  const now = nowMs / 1000
+  const windows: QuotaWindow[] = limits.map(limit => {
+    const reset = limit.resetsAt === null ? NaN : Date.parse(limit.resetsAt) / 1000
+    return { name: limit.kind, group: null, left_percent: 100 - limit.percent, resets_at: Number.isFinite(reset) ? reset : null }
+  })
+  return {
+    kind: 'row', key: 'app', name: 'This app', plan: null,
+    note: limits.length ? null : 'waiting for the first reply', noteTone: undefined,
+    five: gauge(pick(windows, '5-hour'), now), week: gauge(pick(windows, 'Weekly'), now), nested: false,
+  }
+}
+
+export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) => {
+  const now = nowMs / 1000
+  const spendAccounts = new Set(usage?.spend.map(item => item.account) ?? [])
+  const sections: QuotaSection[] = PROVIDERS.map(([provider, title]) => ({ key: provider, title, items: [] }))
+  sections[0]!.items.push(appRow(limits, nowMs))
+  for (const account of usage?.accounts ?? []) {
+    const provider = account.provider ?? account.runtime
+    const section = sections.find(s => s.key === provider)
+    // Keys csa has no quota figures for by design live under Keys & spend only.
+    if (!section || (account.windows.length === 0 && spendAccounts.has(account.account))) continue
+    const name = accountName(account)
+    const plan = planBadge(account.plan)
+    const { note, tone } = accountNote(account, now)
+    const groups = [...new Set(account.windows.map(w => w.group))]
+    const row = (key: string, label: string, windows: QuotaWindow[], nested: boolean, rowNote: string | null): QuotaRow => ({
+      kind: 'row', key, name: label, plan: nested ? null : plan, note: rowNote, noteTone: tone,
+      five: gauge(pick(windows, '5-hour'), now), week: gauge(pick(windows, 'Weekly'), now), nested,
+    })
+    const key = `${account.runtime}-${account.account}`
+    if (groups.length === 1 && groups[0] === null || groups.length === 0) {
+      section.items.push(row(key, name, account.windows, false, note))
+      continue
+    }
+    section.items.push({ kind: 'heading', key, name, plan, note })
+    for (const group of groups) {
+      const label = group === null ? 'All models' : GROUPS[group.toLowerCase()] ?? group
+      section.items.push(row(`${key}-${label}`, label, account.windows.filter(w => w.group === group), true, null))
+    }
+  }
+
+  const spend: SpendRow[] = (usage?.spend ?? []).map(item => {
+    const isOver = item.over_cap ?? (item.used_usd !== null && item.cap_usd !== null && item.used_usd > item.cap_usd)
+    const used = item.used_usd === null ? 'unknown' : usd(item.used_usd)
+    const detail = item.cap_usd === null ? used
+      : isOver && item.used_usd !== null ? `${used} of ${usd(item.cap_usd)} · ${usd(item.used_usd - item.cap_usd)} over`
+      : `${used} of ${usd(item.cap_usd)}`
+    return { key: `${item.account}-${item.period}`, label: spendLabel(item), used: item.used_usd, cap: item.cap_usd, isOver, detail }
+  })
+
+  let tightest: Tightest | null = null
+  let owner = ''
+  for (const section of sections) {
+    for (const item of section.items) {
+      if (item.kind === 'heading') {
+        owner = item.name
+        continue
+      }
+      for (const [window, value] of [['5-hour', item.five], ['weekly', item.week]] as const) {
+        if (value?.left == null || (tightest && tightest.left <= value.left)) continue
+        tightest = { name: item.nested ? `${owner} · ${item.name}` : item.name, window, left: value.left, reset: value.reset }
+      }
+    }
+  }
+  return { sections: sections.filter(section => section.items.length > 0), spend, tightest }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the chat cost: this session's own figure and every csa job it started, by model.
+
+export type CostLine = { key: string; model: string; where: string; usd: number | null; kind: CostKind | 'app' }
+export type CostSummary = { total: number | null; lines: CostLine[]; billed: number; estimated: number }
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+export const costSummary = (sessionUsd: number | null, mainModel: string | null, native: AgentInfo[], jobs: Job[]): CostSummary => {
+  const lines: CostLine[] = []
+  const agents = new Map<string, { usd: number; n: number }>()
+  for (const agent of native) {
+    if (agent.cost?.usd === undefined) continue
+    const model = modelName(agent.model) ?? 'Subagents'
+    const entry = agents.get(model) ?? { usd: 0, n: 0 }
+    agents.set(model, { usd: entry.usd + agent.cost.usd, n: entry.n + 1 })
+  }
+  if (sessionUsd !== null) {
+    // The session total already holds its subagents' part; the rest is the main conversation's.
+    const agentsUsd = [...agents.values()].reduce((sum, entry) => sum + entry.usd, 0)
+    lines.push({ key: 'main', model: modelName(mainModel) ?? 'Claude', where: 'this chat', usd: Math.max(0, sessionUsd - agentsUsd), kind: 'app' })
+    for (const [model, entry] of agents) {
+      lines.push({ key: `agents-${model}`, model, where: plural(entry.n, 'subagent'), usd: entry.usd, kind: 'app' })
+    }
+  }
+  // csa jobs by model. A model's line is billed only when every figure in it is; a job without
+  // figures yet (still running, or a runtime that reports none) adds to the count, not the sum.
+  const groups = new Map<string, { model: string; n: number; usd: number | null; kinds: Set<CostKind> }>()
+  for (const job of jobs) {
+    const model = modelName(job.model) ?? runtimeName(job.runtime)
+    const entry = groups.get(model) ?? { model, n: 0, usd: null, kinds: new Set<CostKind>() }
+    const value = job.cost && job.cost.kind !== 'none' ? job.cost.usd : null
+    if (value !== null) entry.kinds.add(job.cost!.kind)
+    groups.set(model, { ...entry, n: entry.n + 1, usd: value === null ? entry.usd : (entry.usd ?? 0) + value })
+  }
+  const jobLines = [...groups.values()].map(({ model, n, usd: sum, kinds }): CostLine => ({
+    key: `jobs-${model}`, model, where: plural(n, 'csa job'), usd: sum,
+    kind: sum === null ? 'none' : kinds.has('api_estimate') ? 'api_estimate' : 'billed',
+  }))
+  jobLines.sort((a, b) => (b.usd ?? -1) - (a.usd ?? -1))
+  lines.push(...jobLines)
+  const known = lines.filter(line => line.usd !== null && line.kind !== 'none')
+  const billed = known.filter(line => line.kind === 'billed').reduce((sum, line) => sum + line.usd!, 0)
+  const estimated = known.filter(line => line.kind !== 'billed').reduce((sum, line) => sum + line.usd!, 0)
+  return { total: known.length ? billed + estimated : null, lines, billed, estimated }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bars: SVG in px, shared by the band and the panes. A quota bar fills with what is left, a fuel
+// gauge; its colour turns only when little is left. The context bar fills with what is used.
+
+const CALM = '#5b8fd9'
+const LOW = '#d99a2b'
+const OUT = '#d9534f'
+const TRACK = '<rect width="W" height="6" rx="3" fill="#808080" fill-opacity="0.28"/>'
+
+export const leftTone = (left: number | null) => left === null ? undefined : left <= 10 ? 'error' : left <= 25 ? 'warning' : undefined
+
+export const bar = (fill: number | null, width: number, color: 'left' | 'used' = 'used') => {
+  const value = Math.max(0, Math.min(100, fill ?? 0))
+  const tone = color === 'left' ? (value <= 10 ? OUT : value <= 25 ? LOW : CALM) : (value >= 95 ? OUT : value >= 80 ? LOW : CALM)
+  const filled = fill === null ? 0 : Math.max(value > 0 ? 3 : 0, Math.round((value / 100) * width))
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="8" viewBox="0 0 ${width} 8">` +
-    `<rect width="${width}" height="8" rx="4" fill="#808080" fill-opacity="0.3"/>` +
-    `<rect width="${filled}" height="8" rx="4" fill="${fill}"/></svg>`
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="6" viewBox="0 0 ${width} 6">` +
+    TRACK.replace('W', `${width}`) +
+    (filled ? `<rect width="${filled}" height="6" rx="3" fill="${tone}"/>` : '') + '</svg>'
   )
+}
+
+// Spend against a cap: full and red once over it.
+export const spendBar = (used: number | null, cap: number | null, width: number) => {
+  if (used === null || cap === null || cap <= 0) return bar(null, width)
+  return bar(Math.min(100, (used / cap) * 100), width, 'used')
 }

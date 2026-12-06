@@ -66,6 +66,7 @@ class TempHome(unittest.TestCase):
                 "CODEX_HOME": str(self.root / "codex-config"),
                 "CLI_SUBAGENTS_CLAUDE_COMMAND": json.dumps([sys.executable, str(FAKE_CLAUDE)]),
                 "CLI_SUBAGENTS_CODEX_COMMAND": json.dumps([sys.executable, str(FAKE_CODEX)]),
+                "CLI_SUBAGENTS_AGY_COMMAND": json.dumps([sys.executable, str(Path(__file__).with_name("fake_agy.py"))]),
                 "FAKE_CLAUDE_RECORD": str(self.record),
                 "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
             },

@@ -282,7 +282,7 @@ class UsageViewTests(TempHome):
         )
         accounts.record_rate_limit_event("claude", "a2", {"rateLimitType": "five_hour", "utilization": 0.4, "resetsAt": time.time() + 600})
         data = accounts.load_usage("claude")
-        data["a2"]["updated"] = time.time() - 7200
+        data["a2"]["observed_at"] = time.time() - 7200
         (self.home / "state" / "claude-usage.json").write_text(json.dumps(data), encoding="utf-8")
         line = usage_view.room_line(load_config(), ["claude"])
         self.assertIn("a2 60% left", line)

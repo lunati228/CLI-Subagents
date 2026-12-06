@@ -317,16 +317,25 @@ def _refresh(runtime: RuntimeConfig | str, ledger: dict[str, Any], now: float) -
         write_json(_path(runtime), ledger)
 
 
-def snapshot(runtime: RuntimeConfig | str, account: Account, now: float | None = None) -> dict[str, Any]:
+def snapshot(runtime: RuntimeConfig | str, account: Account, now: float | None = None,
+             *, wait_for_ledger: bool = True) -> dict[str, Any]:
     import time
 
     path = _path(runtime)
-    with file_lock(path.with_suffix(".lock"), timeout=30):
-        explicit_time = now is not None
+    explicit_time = now is not None
+    try:
+        with file_lock(path.with_suffix(".lock"), timeout=30 if wait_for_ledger else 0):
+            now = time.time() if now is None else now
+            ledger = _load(runtime)
+            _refresh(runtime, ledger, now)
+            now = now if explicit_time else time.time()
+            return _snapshot(ledger, account, now)
+    except TimeoutError:
+        if wait_for_ledger:
+            raise
+        # A concurrent writer replaces the ledger atomically. The last saved view can be read immediately.
         now = time.time() if now is None else now
         ledger = _load(runtime)
-        _refresh(runtime, ledger, now)
-        now = now if explicit_time else time.time()
         return _snapshot(ledger, account, now)
 
 

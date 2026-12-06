@@ -3,6 +3,9 @@
 ## Unreleased
 
 - New jobs from a main Claude Code, Codex or Antigravity session skip its own account. Naming that account, or having it as the sole option, points you to the host's native subagent tool. Use `--allow-same-account` or the MCP field `allow_same_account` with the user's own words if they explicitly want csa on that account.
+- `csa usage` reports account quota windows and configured spend caps. Use `--json` for the desktop panel.
+- Antigravity account selection uses each model group's remaining quota. After a usage-limit error, CSA holds the cooldown until Google's reset when it knows that time.
+- `csa jobs --json` lists active jobs with their latest neutral progress and the Claude Code session that started them, when available. `--all` includes recent finished jobs.
 
 ## 0.2.61
 

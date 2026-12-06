@@ -603,6 +603,8 @@ def account_report(runtime_name: str) -> dict[str, Any]:
     }
     if runtime_name == "codex":
         usage_view.refresh_codex(load_config())
+    elif runtime_name == "antigravity":
+        usage_view.refresh_antigravity(config)
     report["limits"] = runtime_limits(config)
     counts = limits.count_active()
     usage = accounts.load_usage(runtime_name)
@@ -625,7 +627,10 @@ def account_report(runtime_name: str) -> dict[str, Any]:
         until = accounts.cooldown_until(record, now)
         if until:
             entry["cooldown_until"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(until))
-        windows = record.get("windows") or {}
+        windows = {
+            f"{group} / {name}" if group else name: window
+            for group, name, window in usage_view.recorded_windows(record)
+        }
         if windows:
             entry["usage"] = {
                 name: round(float(window["utilization"]) * 100)

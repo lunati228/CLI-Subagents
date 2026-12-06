@@ -196,7 +196,8 @@ def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | Non
          now: float, override: str | None = None, exclude: set[str] | None = None) -> Room:
     runtime = config.runtime(runtime_name)
     usage = accounts.load_usage(runtime_name)
-    ranked, earliest = accounts.ranked_accounts(runtime, pinned=pinned, now=now, exclude=exclude)
+    ranked, earliest = accounts.ranked_accounts(runtime, pinned=pinned, model=model, now=now, check_model=False,
+                                                exclude=exclude)
     pool = quota.pool_for(runtime, model)
     state = quota.pool_state(runtime, counts, now)
     result = Room(cooldown_end=earliest, pool=pool)
@@ -386,6 +387,8 @@ def admit(
     runtime = config.runtime(runtime_name)
     if runtime_name == "codex":
         usage_view.refresh_codex(config)  # reads local files only
+    elif runtime_name == "antigravity":
+        usage_view.refresh_antigravity(runtime)
     counts = count_active(now)
     queue = runtime.when_full == "queue" and not override
     continuing = bool(continuation) and not override

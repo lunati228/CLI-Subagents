@@ -1,23 +1,28 @@
-"""Usage that is already known, shown as one line, plus a free refresh for Codex.
+"""Account usage from existing jobs, local Codex rollouts and agy's usage command.
 
-Nothing here calls a model or starts a job. Codex usage is read from the newest rollout
-file in each Codex account's home (only its last `rate_limits` object). Claude usage
-comes from the rate-limit events of jobs that already ran. Antigravity exposes none.
+Nothing here calls a model or starts a job.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import math
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
-from cli_subagents import accounts, openrouter, quota, spend
-from cli_subagents.config import Config, RuntimeConfig
-from cli_subagents.limits import NAMES, utilization
+from cli_subagents import accounts, openrouter, plans, quota, spend
+from cli_subagents.config import Account, Config, RuntimeConfig, state_dir
+from cli_subagents.fsutil import file_lock
+from cli_subagents.limits import NAMES
+from cli_subagents.runtimes.antigravity import AntigravityRuntime
 
 STALE_AFTER_SECONDS = 1800
 MAX_ROLLOUTS_TRIED = 5
 WINDOW_LABELS = {"five_hour": "5h", "seven_day": "week", "primary": "5h", "secondary": "week"}
+SOURCES = {"claude": "claude rate-limit event", "codex": "codex rollout", "antigravity": "agy usage"}
+AGY_CACHE_SECONDS = 180
 
 
 def newest_rollouts(home: Path, limit: int = MAX_ROLLOUTS_TRIED) -> list[Path]:
@@ -59,11 +64,148 @@ def refresh_codex(config: Config) -> None:
                 break
         except Exception:
             continue  # a convenience: never fail a start over an unreadable file
-    # TODO: Antigravity (agy) exposes no usage; see plans.md 3f.
+
+
+def refresh_antigravity(config: RuntimeConfig, *, account: Account | None = None,
+                        checked_since: float = 0) -> None:
+    """Refresh expired account observations, with a cross-process lock and a short timeout."""
+
+    runtime = AntigravityRuntime()
+    try:
+        with file_lock(state_dir() / "agy-usage-refresh.lock", timeout=0):
+            now = time.time()
+            usage = accounts.load_usage("antigravity")
+            pending = [
+                item for item in ([account] if account else config.listed_accounts())
+                if (usage.get(item.name) or {}).get("checked_at", 0) < max(now - AGY_CACHE_SECONDS, checked_since)
+            ]
+            if not pending:
+                return
+            command = runtime.usage_command(config)
+
+            def refresh(item: Account) -> None:
+                try:
+                    groups = runtime.usage_windows(config, item, command) if command else {}
+                except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+                    groups = {}
+                accounts.update_usage("antigravity", item.name, groups=groups,
+                                      checked_at=now, observed_at=time.time() if groups else 0)
+
+            # Per-account calls have independent environments and share one timeout budget.
+            with ThreadPoolExecutor(max_workers=len(pending)) as pool:
+                list(pool.map(refresh, pending))
+    except Exception:
+        pass  # a refresh must never prevent admission
 
 
 def _age(record: dict[str, Any], now: float) -> float:
     return now - float(record.get("observed_at") or record.get("updated") or now)
+
+
+def recorded_windows(record: dict[str, Any]):
+    for name, window in (record.get("windows") or {}).items():
+        yield None, name, window
+    for group, windows in (record.get("groups") or {}).items():
+        for name, window in windows.items():
+            yield group, name, window
+
+
+def _number(value: Any) -> float | None:
+    return value if isinstance(value, (int, float)) and math.isfinite(value) else None
+
+
+def _epoch(value: Any) -> int | None:
+    value = _number(value)
+    return int(value) if value is not None else None
+
+
+def snapshot(config: Config) -> dict[str, Any]:
+    """Local usage feed, with a bounded refresh of the account observations."""
+
+    from cli_subagents.limits import count_active
+
+    refresh_codex(config)
+    refresh_antigravity(config.runtime("antigravity"))
+    now = time.time()
+    counts = count_active(now)
+    rows = []
+    caps = []
+    for name in NAMES:
+        runtime = config.runtime(name)
+        usage = accounts.load_usage(name)
+        for account in runtime.listed_accounts():
+            running = counts.on_account(name, account.name)
+            maximum = plans.account_cap(runtime, account)
+            plan, _ = plans.effective_plan(runtime, account)
+            record = usage.get(account.name) or {}
+            ends = [accounts.cooldown_until(record, now)]
+            ends.extend(accounts.cooldown_until(pool, now) for pool in (record.get("pools") or {}).values())
+            until = max((value for value in ends if value is not None), default=None)
+            state = "ok"
+            if not (runtime.enabled and account.enabled):
+                state = "disabled"
+            elif until:
+                state = "cooldown"
+            elif running >= maximum:
+                state = "full"
+
+            windows = []
+            if name != "opencode":
+                for group, key, window in recorded_windows(record):
+                    label = WINDOW_LABELS.get(key)
+                    if label is None or not isinstance(window, dict):
+                        continue
+                    used = _number(window.get("utilization"))
+                    windows.append({
+                        "name": label, "group": group,
+                        "left_percent": round(max(0, min(100, (1 - used) * 100)), 10) if used is not None else None,
+                        "resets_at": _epoch(window.get("resets_at")),
+                    })
+            rows.append({
+                "runtime": name, "account": account.name, "plan": plan, "state": state,
+                "cooldown_until": _epoch(until), "running_jobs": running, "max_jobs": maximum,
+                "source": SOURCES.get(name) if windows else None,
+                "updated_at": _epoch(record.get("observed_at") or record.get("updated")) if windows else None,
+                "windows": windows,
+            })
+            if spend.configured(account):
+                summary = spend.snapshot(runtime, account, now=now, wait_for_ledger=False)
+                caps.extend({
+                    "account": account.name, "period": cap["spend_period"],
+                    "used_usd": cap["spent_usd"], "cap_usd": cap["spend_cap_usd"],
+                } for cap in summary["spend_caps"])
+            if account.openrouter_weekly_cap_usd is not None:
+                caps.append({
+                    "account": account.name, "period": "week",
+                    "used_usd": openrouter.weekly_usage(account, now, cached_only=True),
+                    "cap_usd": account.openrouter_weekly_cap_usd,
+                })
+    return {"generated_at": int(now), "accounts": rows, "spend": caps}
+
+
+def render(snapshot: dict[str, Any]) -> str:
+    now = snapshot["generated_at"]
+    lines = []
+    for row in snapshot["accounts"]:
+        line = f"{NAMES[row['runtime']]} {row['account']}"
+        if row["plan"]:
+            line += f" ({row['plan']})"
+        line += f"  {row['state']}  {row['running_jobs']}/{row['max_jobs']} jobs"
+        if row["cooldown_until"]:
+            line += f"  cooldown until {reset_text(row['cooldown_until'], now)}"
+        lines.append(line)
+        for window in row["windows"]:
+            label = " ".join(filter(None, (window["group"], window["name"])))
+            left = window["left_percent"]
+            detail = f"{left:g}% left" if left is not None else "usage unknown"
+            if window["resets_at"]:
+                detail += f", resets {reset_text(window['resets_at'], now)}"
+            lines.append(f"  {label}  {detail}")
+    for cap in snapshot["spend"]:
+        used = cap["used_usd"]
+        detail = f"${used:.2f} used" if used is not None else "spend unknown"
+        lines.append(f"{cap['account']}  {cap['period']}  {detail} / ${cap['cap_usd']:.2f} cap")
+    return "\n".join(lines)
 
 
 def _hours(seconds: float) -> str:
@@ -96,17 +238,17 @@ def _account_text(runtime: RuntimeConfig, account: Any, record: dict[str, Any], 
     if cooling:
         return f"{account.name}{tag} at its limit until {time.strftime('%H:%M', time.localtime(cooling))}"
     open_windows = {
-        name: window
-        for name, window in (record.get("windows") or {}).items()
+        (group, name): window
+        for group, name, window in recorded_windows(record)
         if isinstance(window, dict)
         and isinstance(window.get("utilization"), (int, float))
         and not (isinstance(window.get("resets_at"), (int, float)) and window["resets_at"] <= now)
     }
-    if not open_windows or utilization(record, now) is None:
+    if not open_windows or accounts.cooldown_probe_due(record, now):
         return f"{account.name}{tag}" if tags else None
-    name, window = max(open_windows.items(), key=lambda item: item[1]["utilization"])
+    (group, name), window = max(open_windows.items(), key=lambda item: item[1]["utilization"])
     left = max(0, round((1 - float(window["utilization"])) * 100))
-    detail = [WINDOW_LABELS.get(name, name)]
+    detail = [" ".join(filter(None, (group, WINDOW_LABELS.get(name, name))))]
     resets = window.get("resets_at")
     if isinstance(resets, (int, float)):
         detail.append(f"resets {time.strftime('%H:%M', time.localtime(resets))}")

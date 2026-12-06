@@ -13,7 +13,7 @@ import sys
 import time
 from typing import Any
 
-from cli_subagents import __version__, accounts, context, jobs, rules, setup, spend, sync, tools
+from cli_subagents import __version__, accounts, context, jobs, rules, setup, spend, sync, tools, usage_view
 from cli_subagents.config import NAME_RE, Account, config_lock, homes_dir, load_config, save_config
 from cli_subagents.fsutil import make_private_dir
 from cli_subagents.runtimes import AVAILABLE as RUNTIMES, get_runtime
@@ -639,8 +639,20 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_usage(args: argparse.Namespace) -> int:
+    data = usage_view.snapshot(load_config())
+    _print(data if args.json else usage_view.render(data))
+    return 0
+
+
 def cmd_jobs(args: argparse.Namespace) -> int:
-    listed = jobs.list_jobs(args.limit, resumable_only=getattr(args, "resumable", False))
+    if getattr(args, "json", False):
+        from cli_subagents.peek import job_feed
+
+        limit = 20 if args.all and args.limit is None else args.limit
+        _print(job_feed(limit, include_finished=args.all))
+        return 0
+    listed = jobs.list_jobs(20 if args.limit is None else args.limit, resumable_only=getattr(args, "resumable", False))
     for job in listed:
         created = time.strftime("%m-%d %H:%M", time.localtime(job.get("created_at") or 0))
         override = f"  override={json.dumps(job['override'], ensure_ascii=False)}" if job.get("override") else ""
@@ -871,9 +883,14 @@ def build_parser() -> argparse.ArgumentParser:
             "--result-chars", type=int, default=1500,
             help="Watching: how much of the result to print at the end (default 1500).")
     jobs_parser = sub.add_parser("jobs", help="List recent jobs.")
-    jobs_parser.add_argument("--limit", type=int, default=20)
-    jobs_parser.add_argument("--resumable", action="store_true",
+    jobs_parser.add_argument("--limit", type=int)
+    jobs_parser.add_argument("--all", action="store_true", help="With --json, include recent finished jobs.")
+    jobs_format = jobs_parser.add_mutually_exclusive_group()
+    jobs_format.add_argument("--json", action="store_true", help="Print active jobs as JSON.")
+    jobs_format.add_argument("--resumable", action="store_true",
                              help="Only stopped jobs that can be continued and that no later job continued.")
+    usage_parser = sub.add_parser("usage", help="Show account usage and spend caps.")
+    usage_parser.add_argument("--json", action="store_true", help="Print usage as JSON.")
 
     launcher = sub.add_parser("launch", help="Open an interactive session on the best account with the shared setup.")
     launcher.add_argument("--runtime", default="claude", choices=RUNTIMES)
@@ -949,6 +966,7 @@ def main(argv: list[str] | None = None) -> int:
             "result": cmd_result,
             "cancel": cmd_cancel,
             "jobs": cmd_jobs,
+            "usage": cmd_usage,
             "wait": lambda a: _print(tools.call("subagent_wait", {"job_ids": a.job_ids, "timeout_seconds": a.timeout})) or 0,
             "message": cmd_message,
             "follow": cmd_follow,

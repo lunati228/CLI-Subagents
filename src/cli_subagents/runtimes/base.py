@@ -169,6 +169,8 @@ class JobSpec:
     resume_activity_at: float | None = None  # last recorded turn in the conversation being resumed
     resume_from_model: str | None = None  # explicit Antigravity model switch; empty if the old model is unknown
     excluded_accounts: list[str] = field(default_factory=list)  # caller's own account names for this start
+    parent_job: str | None = None
+    host_session_id: str | None = None  # Claude Code session that started this job
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

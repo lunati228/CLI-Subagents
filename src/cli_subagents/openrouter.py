@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -73,16 +74,24 @@ def _fetch(key: str) -> dict[str, Any]:
         return json.load(response)["data"]
 
 
-def weekly_usage(account: Account, now: float | None = None) -> float | None:
+def weekly_usage(account: Account, now: float | None = None, *, cached_only: bool = False) -> float | None:
     """USD the account's OpenRouter key spent this UTC week, or None when unknown. Cached briefly."""
 
     now = time.time() if now is None else now
     path = state_dir() / "openrouter-usage.json"
-    with file_lock(path.with_suffix(".lock"), timeout=30):
-        cache = read_json(path, {}) or {}
-        entry = cache.get(account.name) if isinstance(cache, dict) else None
-        if isinstance(entry, dict) and 0 <= now - float(entry.get("at") or 0) < CACHE_SECONDS:
+    cache = read_json(path, {}) or {}
+    entry = cache.get(account.name) if isinstance(cache, dict) else None
+    if isinstance(entry, dict):
+        age = now - float(entry.get("at") or 0)
+        if not cached_only and 0 <= age < CACHE_SECONDS:
             return entry.get("usage_weekly")
+        if cached_only:
+            today = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+            monday = today - timedelta(days=today.weekday())
+            if monday.timestamp() <= float(entry.get("at") or 0) <= now:
+                return entry.get("usage_weekly")
+    if cached_only:
+        return None
     key = api_key(account)
     if not key:
         return None

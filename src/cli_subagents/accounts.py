@@ -120,7 +120,8 @@ def record_rate_limit_event(runtime: str, account: str, info: dict[str, Any]) ->
         }
     # Only usage figures are stored here. A cooldown comes from the runner, and only
     # when an attempt actually ended with a usage limit.
-    update_usage(runtime, account, status=info.get("status"), windows=windows or None)
+    update_usage(runtime, account, status=info.get("status"), windows=windows or None,
+                 observed_at=time.time() if windows else None)
 
 
 def retry_after_seconds(text: str) -> float | None:
@@ -249,6 +250,29 @@ def max_utilization(record: dict[str, Any] | None, windows: tuple[str, ...] | No
         and isinstance(window, dict) and isinstance(window.get("utilization"), (int, float))
     ]
     return max(values) if values else None
+
+
+def antigravity_group_windows(record: dict[str, Any], model: str | None) -> dict[str, Any]:
+    model = (model or "").lower()
+    if model.startswith(("claude-", "gpt-")):
+        group = "Claude and GPT models"
+    elif model.startswith("gemini-"):
+        group = "Gemini Models"
+    else:
+        return {}
+    return (record.get("groups") or {}).get(group) or {}
+
+
+def antigravity_reset(account: str, model: str | None, now: float) -> float | None:
+    record = load_usage("antigravity").get(account) or {}
+    # A model request can hit a window with a fraction of a percent left.
+    constrained = []
+    for window in antigravity_group_windows(record, model).values():
+        used, reset = window.get("utilization"), window.get("resets_at")
+        if isinstance(used, (int, float)) and used >= NEARLY_FULL:
+            if reset is None or reset > now:
+                constrained.append((used, reset or 0))
+    return max(constrained, default=(0, 0))[1] or None
 
 
 def cooldown_probe_due(record: dict[str, Any] | None, now: float) -> bool:
@@ -435,6 +459,7 @@ def ranked_accounts(
     model: str | None = None,
     pool: QuotaPool | None = None,
     now: float | None = None,
+    check_model: bool = True,
 ) -> tuple[list[Account], float | None]:
     """Usable accounts best-first, plus the earliest cooldown end if none are usable."""
 
@@ -454,7 +479,7 @@ def ranked_accounts(
             continue
         if not account.enabled:
             continue
-        if model and not model_allowed(runtime, account_limits(runtime, account), model):
+        if check_model and model and not model_allowed(runtime, account_limits(runtime, account), model):
             continue  # the account's model list does not include it
         record = usage.get(account.name)
         ends = [cooldown_until(record, now), pool_cooldown_until(record, pool.name, now) if pool else None]
@@ -466,13 +491,21 @@ def ranked_accounts(
 
     def key(account: Account) -> tuple[bool, bool, bool, float, float]:
         record = usage.get(account.name) or {}
-        utilization = max_utilization(record, windows=runtime.usage_ceiling_windows)
+        unknown = 0.0
+        if runtime.runtime == "antigravity":
+            from cli_subagents.limits import utilization as open_utilization
+
+            windows = antigravity_group_windows(record, model or runtime.default_model)
+            utilization = open_utilization({"windows": windows}, now, runtime.usage_ceiling_windows)
+            unknown = runtime.usage_ceiling
+        else:
+            utilization = max_utilization(record, windows=runtime.usage_ceiling_windows)
         nearly_full = utilization is not None and utilization >= runtime.usage_ceiling
         return (
             account.fallback,  # fallback accounts only after every regular one
             nearly_full,
             account.name != prefer,
-            utilization if utilization is not None else 0.0,
+            utilization if utilization is not None else unknown,
             float(record.get("last_used") or 0.0),
         )
 

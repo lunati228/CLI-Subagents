@@ -1,0 +1,6 @@
+{
+  "extends": "../../2026-12-07-panel-v2/preview/tsconfig.json",
+  "compilerOptions": {
+    "outDir": "../../../../work/band-v3/js"
+  }
+}

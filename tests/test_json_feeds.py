@@ -189,6 +189,16 @@ class JobsFeedTests(JobFiles):
         self.assertAlmostEqual(rows[parent]["duration_seconds"], 75, delta=2)
         self.assertEqual(rows[nested]["title"], "Build panel")
 
+    def test_scoped_history_includes_more_than_the_unscoped_default(self):
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "host-a"}):
+            ids = {self.make_job() for _ in range(22)}
+        for job in ids:
+            self.finish(job)
+
+        self.assertEqual(len(json_command("jobs", "--all")["jobs"]), 20)
+        self.assertEqual({row["job_id"] for row in json_command("jobs", "--all", "--session", "host-a")["jobs"]}, ids)
+        self.assertEqual(len(json_command("jobs", "--all", "--session", "host-a", "--limit", "3")["jobs"]), 3)
+
     def test_shell_heartbeat_unwraps_commands(self):
         def codex_shell(command, item_id):
             return {"type": "item.started", "item": {"id": item_id, "type": "command_execution", "command": command}}

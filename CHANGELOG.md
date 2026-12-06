@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The Desktop status band spreads its meters, controls and session totals across the prompt width. The 5-hour and weekly bars fill as usage rises, and the Usage pane shows the same percent-used figures.
+- Click the session total to open Spend beside the chat. It lists amounts by model and cost type, including completed csa jobs and their helpers.
+
 ## 0.2.63
 
 - `csa usage --json` shows account labels, known plans, expired quota windows and spend cap status. `--cached` reads the last saved snapshot across sessions.

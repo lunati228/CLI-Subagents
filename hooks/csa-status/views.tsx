@@ -3,15 +3,13 @@
 import type { Elements } from 'claude-code'
 
 import type { AgentRow, CostSummary, Gauge, QuotaRow, QuotaSection, SpendRow, Tightest } from './data'
-import { bar, leftTone, spendBar, usd } from './data'
+import { bar, percentUsed, spendBar, usd, usedTone } from './data'
 
 type Ui = Elements['desktop']
 type Press = () => void | Promise<unknown>
 
 // One spacing scale for every view: `xs` inside a cluster, `sm` between lines of one row, `md`
-// between rows, `lg` between sections. Bars are fixed widths so columns line up.
-const BAND_CONTEXT_PX = 64
-const BAND_LIMIT_PX = 48
+// between rows, `lg` between sections. The Usage pane keeps its bars aligned by column.
 const PANE_GAUGE_PX = 56
 const ROW_LIMIT = 3
 
@@ -20,98 +18,125 @@ const ROW_LIMIT = 3
 
 export type BandModel = {
   context: { percent: number | null; tokens: string | null }
-  cache: { hit: number | null; turn: string | null; idle: string | null; isCold: boolean } | null
-  five: { left: number | null; reset: string | null } | null
-  weekLeft: number | null
+  cache: { hit: number | null; turn: string; idle: string | null; isCold: boolean } | null
+  five: Gauge | null
+  week: Gauge | null
   agents: number
-  session: { age: string; prompts: number | null }
-  cost: { total: number | null; isOpen: boolean }
+  session: { age: string; prompts: number }
+  cost: number | null
   csaMissing: boolean
 }
 
-export const band = (ui: Ui, m: BandModel, press: { agents: Press; usage: Press; cost: Press }) => {
+// bodyColumns counts the space available to the band. Cutoffs are in those cells so resizing
+// and opening a docked pane use the same layout. See the band-v3 preview for the calibration.
+const BAND_COLUMNS = { resets: 149, oneRow: 108, sessionFirst: 79, prompts: 63, turn: 51, idle: 45, cache: 35, fullAgents: 48, age: 31 }
+const BAND_TRACKS = [
+  [132, 96], [120, 76], [BAND_COLUMNS.oneRow, 66], [BAND_COLUMNS.sessionFirst, 88],
+  [54, 64], [50, 50], [43, 40], [36, 24],
+] as const
+
+export const band = (ui: Ui, columns: number, m: BandModel, press: { agents: Press; usage: Press; cost: Press }) => {
   const { Box, Button, Svg, Text } = ui
-  const used = m.context.percent
-  const agents = m.agents === 0 ? 'No subagents running' : `${m.agents} subagent${m.agents === 1 ? '' : 's'} running`
+  const oneRow = columns >= BAND_COLUMNS.oneRow
+  const sessionInMetrics = !oneRow && columns >= BAND_COLUMNS.sessionFirst
+  const barPx = BAND_TRACKS.find(([minimum]) => columns >= minimum)?.[1] ?? 12
+  const agents = columns < BAND_COLUMNS.fullAgents ? `Agents (${m.agents})`
+    : m.agents === 0 ? 'No subagents running' : `${m.agents} subagent${m.agents === 1 ? '' : 's'} running`
+  const meter = (label: string, used: number | null, detail: string | null, quota = false) => (
+    <Box key={`csa-band-${label}`} flexDirection="row" alignItems="center" columnGap="xs" flexShrink={0}>
+      <Text size="footnote" dimColor>{label}</Text>
+      <Svg source={bar(used, barPx)} alt={used === null ? `${label} unavailable` : `${label} ${used}% used`} width={barPx} height={6} />
+      <Text size={(quota && oneRow) || columns < 36 ? 'footnote' : undefined} tabular color={usedTone(used)}>
+        {used === null ? '—' : `${used}%${quota && columns >= 46 ? ' used' : ''}`}
+      </Text>
+      {detail && <Text size="footnote" dimColor tabular>{detail}</Text>}
+    </Box>
+  )
+  const quotaMeter = (label: string, gauge: Gauge | null) => gauge && meter(label, percentUsed(gauge.left),
+    columns >= BAND_COLUMNS.resets && gauge.reset ? (gauge.reset === 'refreshing' ? gauge.reset : `in ${gauge.reset}`) : null, true)
+  const meters = [
+    meter(columns < 36 ? 'Ctx' : 'Context', m.context.percent,
+      columns < 36 ? m.context.tokens?.replace(' / ', '/') ?? null : m.context.tokens),
+    quotaMeter('5h', m.five),
+    quotaMeter('Week', m.week),
+  ]
+  const cacheDetails = m.cache && [
+    columns >= BAND_COLUMNS.turn ? `turn ${m.cache.turn}` : null,
+    m.cache.idle && columns >= BAND_COLUMNS.idle ? `idle ${m.cache.idle}` : null,
+  ].filter(Boolean).join(' · ')
+  const cache = m.cache && columns >= BAND_COLUMNS.cache && (m.cache.hit !== null || cacheDetails || m.cache.isCold) && (
+    <Box key="csa-band-cache" flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
+      <Text size="footnote" dimColor>{'Cache'}</Text>
+      {m.cache.hit !== null && <Text size="footnote" tabular color={m.cache.hit < 50 ? 'warning' : undefined}>{`${m.cache.hit}% hit`}</Text>}
+      {m.cache.isCold && <Text size="footnote" color="warning">{'cold'}</Text>}
+      {cacheDetails && <Text size="footnote" dimColor tabular wrap="truncate-end">{m.cache.hit === null && !m.cache.isCold ? cacheDetails : `· ${cacheDetails}`}</Text>}
+    </Box>
+  )
+  const actions = (
+    <Box key="csa-band-actions" flexDirection="row" alignItems="center" columnGap="xs" flexShrink={0}>
+      <Button key="csa-agents" dimColor={m.agents === 0} label={agents} onPress={press.agents} />
+      <Button key="csa-quota" label="Usage" onPress={press.usage} />
+      {m.csaMissing && columns >= BAND_COLUMNS.resets && <Text size="footnote" dimColor>{'csa not available'}</Text>}
+    </Box>
+  )
+  const session = (
+    <Box key="csa-band-session" flexDirection="row" alignItems="center" columnGap="xs" flexShrink={sessionInMetrics ? 1 : 0} minWidth={0}>
+      {columns >= BAND_COLUMNS.age && <Text size="footnote" dimColor tabular wrap="truncate-end">
+        {columns >= BAND_COLUMNS.prompts ? `${m.session.age} · ${m.session.prompts} prompt${m.session.prompts === 1 ? '' : 's'}` : m.session.age}
+      </Text>}
+      <Button key="csa-cost" label={m.cost === null ? 'Spend' : usd(m.cost)} onPress={press.cost} />
+    </Box>
+  )
   return (
-    <Box key="csa-band-row" flexDirection="row" justifyContent="space-between" alignItems="flex-start" columnGap="lg">
-      <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap="lg" rowGap="xs" flexGrow={1} flexShrink={1}>
-        <Box flexDirection="row" alignItems="center" columnGap="xs">
-          <Text dimColor>{'Context'}</Text>
-          {used === null ? <Text dimColor>{'waiting for first response'}</Text> : (
-            <Box flexDirection="row" alignItems="center" columnGap="xs">
-              <Svg source={bar(used, BAND_CONTEXT_PX)} alt={`Context ${used}% used`} width={BAND_CONTEXT_PX} height={6} />
-              <Text tabular color={used >= 95 ? 'error' : used >= 80 ? 'warning' : undefined}>{`${used}%`}</Text>
-            </Box>
-          )}
-          {m.context.tokens && <Text dimColor tabular>{m.context.tokens}</Text>}
+    <Box key="csa-band" flexDirection="column" width="100%" rowGap="xs">
+      {!oneRow && (
+        <Box key="csa-band-metrics" flexDirection="row" width="100%" alignItems="center" justifyContent="space-between" columnGap="xs">
+          {meters}
+          {sessionInMetrics && session}
         </Box>
-        {m.cache && (
-          <Box flexDirection="row" alignItems="center" columnGap="xs">
-            <Text dimColor>{'Cache'}</Text>
-            {m.cache.hit !== null && <Text tabular color={m.cache.hit < 50 ? 'warning' : undefined}>{`${m.cache.hit}% hit`}</Text>}
-            {m.cache.turn && <Text dimColor tabular>{`· turn ${m.cache.turn}`}</Text>}
-            {m.cache.idle && (
-              <Text tabular dimColor={!m.cache.isCold} color={m.cache.isCold ? 'warning' : undefined}>
-                {m.cache.isCold ? `· cold, idle ${m.cache.idle}` : `· idle ${m.cache.idle}`}
-              </Text>
-            )}
-          </Box>
-        )}
-        {m.five && (
-          <Box flexDirection="row" alignItems="center" columnGap="xs">
-            <Text dimColor>{'5h'}</Text>
-            <Svg source={bar(m.five.left, BAND_LIMIT_PX, 'left')} alt={`5-hour limit ${m.five.left ?? 'unknown'}% left`} width={BAND_LIMIT_PX} height={6} />
-            <Text tabular color={leftTone(m.five.left)}>{m.five.left === null ? '—' : `${m.five.left}% left`}</Text>
-            {m.five.reset && <Text dimColor tabular>{`· resets ${m.five.reset}`}</Text>}
-            {m.weekLeft !== null && <Text dimColor tabular color={leftTone(m.weekLeft)}>{`· week ${m.weekLeft}%`}</Text>}
-          </Box>
-        )}
-        <Box flexDirection="row" alignItems="center" columnGap="sm">
-          <Button key="csa-agents" label={agents} onPress={press.agents} />
-          <Button key="csa-quota" label="Usage" onPress={press.usage} />
-          {m.csaMissing && <Text dimColor>{'csa not available'}</Text>}
-        </Box>
-      </Box>
-      <Box flexDirection="row" alignItems="center" columnGap="xs" flexShrink={0}>
-        <Text dimColor tabular>{[m.session.age, m.session.prompts === null ? null : `${m.session.prompts} prompt${m.session.prompts === 1 ? '' : 's'}`].filter(Boolean).join(' · ')}</Text>
-        {m.cost.total !== null && <Text dimColor>{'·'}</Text>}
-        {m.cost.total !== null && (
-          <Button key="csa-cost" plain label={`${usd(m.cost.total)} ${m.cost.isOpen ? '▴' : '▾'}`} onPress={press.cost} />
-        )}
+      )}
+      <Box key="csa-band-row" flexDirection="row" width="100%" alignItems="center" justifyContent="space-between" columnGap="xs">
+        {oneRow && meters}
+        {cache}
+        {actions}
+        {!sessionInMetrics && session}
       </Box>
     </Box>
   )
 }
 
-const KIND_TEXT = { app: 'estimate', api_estimate: 'API estimate', billed: 'billed', none: 'no data' } as const
+const KIND_TEXT = { api_estimate: 'API estimate', billed: 'Billed', none: 'No data' } as const
 
-export const costCard = (ui: Ui, cost: CostSummary, close: Press) => {
-  const { Box, Button, Text } = ui
+export const spendPane = (ui: Ui, cost: CostSummary, jobs: 'reading' | 'missing' | 'ready') => {
+  const { Box, Text } = ui
   return (
-    <Box key="csa-cost-card" flexDirection="column" rowGap="xs" borderStyle="round" borderDimColor paddingX="md" paddingY="sm" alignSelf="flex-end" minWidth={28}>
-      <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap="md">
-        <Text weight="semibold">{'This chat, all models'}</Text>
-        <Box flexDirection="row" alignItems="center" columnGap="sm">
-          <Text weight="semibold" tabular>{cost.total === null ? 'no data' : usd(cost.total)}</Text>
-          <Button key="csa-cost-close" role="dismiss" label="Close cost breakdown" onPress={close} />
-        </Box>
+    <Box key="csa-spend-body" flexDirection="column" rowGap="lg">
+      <Box flexDirection="column" rowGap="xs">
+        <Text size="footnote" dimColor>{'This chat, all models'}</Text>
+        <Text size="heading" weight="semibold" tabular>{cost.total === null ? 'No spend data' : usd(cost.total)}</Text>
+        {jobs !== 'ready' && <Text size="footnote" dimColor>{jobs === 'reading' ? 'Reading csa jobs…' : 'csa job costs unavailable'}</Text>}
       </Box>
-      {cost.lines.map(line => (
-        <Box key={`cost-${line.key}`} flexDirection="row" justifyContent="space-between" columnGap="md">
-          <Box flexDirection="row" columnGap="xs" flexShrink={1}>
-            <Text wrap="truncate-end">{line.model}</Text>
-            <Text dimColor wrap="truncate-end">{line.where}</Text>
-          </Box>
-          <Box flexDirection="row" columnGap="xs" flexShrink={0}>
-            <Text tabular dimColor={line.usd === null}>{line.usd === null ? '—' : usd(line.usd)}</Text>
-            <Text size="footnote" dimColor={line.kind !== 'billed'}>{KIND_TEXT[line.kind]}</Text>
-          </Box>
+      {cost.models.length > 0 && (
+        <Box flexDirection="column" rowGap="sm">
+          <Text size="footnote" dimColor>{'By model'}</Text>
+          {cost.models.map(entry => (
+            <Box key={`cost-${entry.model}`} flexDirection="row" alignItems="flex-start" justifyContent="space-between" columnGap="md">
+              <Text wrap="truncate-end">{entry.model}</Text>
+              <Box flexDirection="column" rowGap="xs" flexShrink={0}>
+                {entry.amounts.map(amount => (
+                  <Box key={amount.kind} flexDirection="row" alignItems="center" justifyContent="flex-end" columnGap="sm">
+                    <Text tabular dimColor={amount.usd === null}>{amount.usd === null ? '—' : usd(amount.usd)}</Text>
+                    <Box width={7} justifyContent="flex-end">
+                      <Text size="footnote" dimColor>{KIND_TEXT[amount.kind]}</Text>
+                    </Box>
+                  </Box>
+                ))}
+              </Box>
+            </Box>
+          ))}
         </Box>
-      ))}
-      <Text size="footnote" dimColor wrap="wrap">
-        {`${usd(cost.billed)} billed · ${usd(cost.estimated)} estimated at API list prices. Subscription and app figures are estimates, not charges.`}
-      </Text>
+      )}
+      <Text size="footnote" dimColor wrap="wrap">{'Subscription use is included. API estimates are for reference.'}</Text>
     </Box>
   )
 }
@@ -127,12 +152,13 @@ export type SessionFacts = {
 const gaugeCell = (ui: Ui, key: string, label: string, g: Gauge | null) => {
   const { Box, Svg, Text } = ui
   if (g === null) return <Box key={key} width="30%" flexShrink={0}><Text dimColor>{'—'}</Text></Box>
-  const tone = leftTone(g.left)
+  const used = percentUsed(g.left)
+  const tone = usedTone(used)
   return (
     <Box key={key} width="30%" flexShrink={0} flexDirection="column">
       <Box flexDirection="row" alignItems="center" columnGap="xs">
-        <Svg source={bar(g.left, PANE_GAUGE_PX, 'left')} alt={`${label} ${g.left === null ? 'unknown' : `${g.left}% left`}`} width={PANE_GAUGE_PX} height={6} />
-        <Text tabular color={tone} weight={tone ? 'semibold' : undefined} dimColor={g.left === null}>{g.left === null ? '—' : `${g.left}%`}</Text>
+        <Svg source={bar(used, PANE_GAUGE_PX)} alt={`${label} ${used === null ? 'unknown' : `${used}% used`}`} width={PANE_GAUGE_PX} height={6} />
+        <Text tabular color={tone} weight={tone ? 'semibold' : undefined} dimColor={used === null}>{used === null ? '—' : `${used}%`}</Text>
       </Box>
       <Text size="footnote" dimColor tabular>{g.reset === null ? ' ' : g.reset === 'refreshing' ? 'refreshing' : `resets ${g.reset}`}</Text>
     </Box>
@@ -181,7 +207,7 @@ export const usagePane = (ui: Ui, m: {
     <Box flexDirection="column" rowGap="lg">
       <Box flexDirection="column" rowGap="xs">
         <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap="sm">
-          <Text size="footnote" dimColor>{'Least left'}</Text>
+          <Text size="footnote" dimColor>{'Closest to limit'}</Text>
           <Box flexDirection="row" alignItems="center" columnGap="sm">
             {m.updated && <Text size="footnote" dimColor tabular>{m.updated}</Text>}
             <Button key="csa-refresh-usage" dimColor label={m.isRefreshing ? 'Updating…' : 'Refresh'} onPress={refresh} />
@@ -190,18 +216,18 @@ export const usagePane = (ui: Ui, m: {
         {m.tightest ? (
           <Box flexDirection="column">
             <Box flexDirection="row" columnGap="sm" alignItems="flex-end" flexWrap="wrap">
-              <Text size="heading" weight="semibold" tabular color={leftTone(m.tightest.left)}>{`${m.tightest.left}% left`}</Text>
+              <Text size="heading" weight="semibold" tabular color={usedTone(percentUsed(m.tightest.left))}>{`${100 - m.tightest.left}% used`}</Text>
               <Text>{`${m.tightest.name} · ${m.tightest.window}`}</Text>
               {m.tightest.reset && m.tightest.reset !== 'refreshing' && <Text dimColor>{`resets ${m.tightest.reset}`}</Text>}
             </Box>
           </Box>
         ) : <Text dimColor>{'No quota figures yet'}</Text>}
         {over.map(row => <Text key={`over-${row.key}`} color="error">{`${row.label} is over its cap: ${row.detail}`}</Text>)}
-        {m.csaState !== 'ready' && <Text dimColor>{m.csaState === 'reading' ? 'Reading csa usage…' : 'csa not available'}</Text>}
+        {m.csaState === 'missing' && <Text dimColor>{'csa not available'}</Text>}
       </Box>
       {(m.sections ?? []).map(section => (
         <Box key={`section-${section.key}`} flexDirection="column" rowGap="sm">
-          {sectionHeader(ui, section.title, ['5-hour', 'Weekly'])}
+          {sectionHeader(ui, section.title, ['5-hour used', 'Weekly used'])}
           {section.items.map(item => item.kind === 'row' ? quotaRow(ui, item) : (
             <Box key={`heading-${item.key}`} flexDirection="row" columnGap="xs" alignItems="center">
               <Text>{item.name}</Text>
@@ -287,7 +313,7 @@ export const agentsPane = (ui: Ui, m: {
         {m.workflows.map(run => (
           <Box key={`workflow-${run.runId}`} flexDirection="column" rowGap="sm">
             <Box flexDirection="row" columnGap="sm">
-              <Text weight="medium">{`Workflow ${run.runId} · ${run.active.length} active`}</Text>
+              <Text weight="medium">{`Workflow · ${run.active.length} active`}</Text>
               <Text size="footnote" dimColor>{run.summary}</Text>
             </Box>
             {run.active.map(agent => (

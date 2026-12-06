@@ -101,6 +101,8 @@ export type TurnStat = {
   at: number
   durationMs: number
   model: string | null
+  // The only observed main model, null after a model switch.
+  costModel?: string | null
   cacheHit: number | null
   serverTools: Record<string, number>
 }
@@ -124,7 +126,6 @@ declare module 'claude-code' {
       // csa jobs shown by a viewer relay agent: the relay's agent id to its job id (`view=<job>`).
       relays: Record<string, string>
       showFinished: boolean
-      costOpen: boolean
       // Why the last press on a row could not show its agent's transcript.
       viewDenied: { id: string; reason: string } | null
       git: GitState | null

@@ -651,7 +651,7 @@ def cmd_jobs(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         from cli_subagents.peek import job_feed
 
-        limit = 20 if args.all and args.limit is None else args.limit
+        limit = 20 if args.all and args.session is None and args.limit is None else args.limit
         _print(job_feed(limit, include_finished=args.all, session_id=args.session))
         return 0
     listed = jobs.list_jobs(20 if args.limit is None else args.limit, resumable_only=getattr(args, "resumable", False))

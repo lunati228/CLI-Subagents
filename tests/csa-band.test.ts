@@ -1,11 +1,13 @@
 import { test, expect, mock } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { AgentInfo, On, SessionRateLimit } from 'claude-code'
+import type { Job } from '../types'
 import { fullUsage, job, now, peek } from './csa-panel-fixtures'
 
 type World = {
   beneath?: string; agents: AgentInfo[]; weekly: number; appLimits?: SessionRateLimit[]
   isNotifySent: boolean; toasts: string[]; notes: string[]
+  helpers?: Job[]
 }
 
 // The engine beneath the plugin: a desktop session in a clean repo, its agents and limits from `w`.
@@ -99,8 +101,11 @@ const drainStep = async ($: Engine, turnId: string, agentId?: string) => {
   }
 }
 
-const completeTurn = ($: Engine, turnId: string) =>
-  $.turn.complete({ answer: 'ok', durationMs: 4000, isAborted: false, turnId, reason: 'answer' } as never)
+const completeTurn = ($: Engine, turnId: string, model?: string) =>
+  $.turn.complete({
+    answer: 'ok', durationMs: 4000, isAborted: false, turnId, reason: 'answer',
+    usage: model && { model, input_tokens: 100, output_tokens: 30, cache_read_input_tokens: 9900, cache_creation_input_tokens: 0 },
+  } as never)
 
 const wf = (runId: string, agentIndex: number, description = 'd') =>
   ({ prompt: 'p', description, subagentType: 'general-purpose', workflow: { runId, agentIndex } }) as never
@@ -120,19 +125,20 @@ test('a workflow run shows each active agent in the pane and counts spawns and a
   await completeTurn($, 't0')
   expect(await bandText($)).toContain('3 subagents running')
   const rows = await viewText($, 'csa-agents')
-  expect(rows).toContain('Workflow wf_abc123 · 3 active')
+  expect(rows).toContain('Workflow · 3 active')
+  expect(rows).not.toContain('wf_abc123')
   expect(rows.match(/Sonnet 5\.5 · running/g)).toHaveLength(3)
 
   await agentAnswer($, 'w2')
   await agentAnswer($, 'w3', { isAborted: true, reason: 'aborted' })
   expect(await bandText($)).toContain('1 subagent running')
   const text = await viewText($, 'csa-agents')
-  expect(text).toContain('Workflow wf_abc123 · 1 active')
+  expect(text).toContain('Workflow · 1 active')
   expect(text).toContain('1/3 done · 1 failed')
 
   // The last agent answers: the run row goes.
   await agentAnswer($, 'w1')
-  expect(await viewText($, 'csa-agents')).not.toContain('wf_abc123')
+  expect(await viewText($, 'csa-agents')).not.toContain('Workflow ·')
 
   // A later phase of the same run brings it back with the earlier counts kept.
   await $.agent.spawn(wf('wf_abc123', 4)) // w4
@@ -149,7 +155,7 @@ test('an ordinary subagent is never folded into a run, and its answer touches no
   await agentAnswer($, 'w2')
   const text = await viewText($, 'csa-agents')
   expect(text).toContain('Task w2')
-  expect(text).toContain('Workflow wf_one · 1 active')
+  expect(text).toContain('Workflow · 1 active')
   expect(text).toContain('0/1 done')
 })
 
@@ -169,7 +175,7 @@ test('an answer that lands before its spawn is recorded still counts', async ($,
   await $.agent.spawn(wf('wf_fast', 2)) // w2
   await completeTurn($, 't0')
   const text = await viewText($, 'csa-agents')
-  expect(text).toContain('Workflow wf_fast · 1 active')
+  expect(text).toContain('Workflow · 1 active')
   expect(text).toContain('1/2 done')
 })
 
@@ -177,31 +183,31 @@ test('an agent out an hour with no answer stops counting, and a later spawn does
   const clock = world(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
   await $.agent.spawn(wf('wf_stuck', 1)) // w1, never answers
   await completeTurn($, 't0')
-  expect(await viewText($, 'csa-agents')).toContain('wf_stuck · 1 active')
+  expect(await viewText($, 'csa-agents')).toContain('Workflow · 1 active')
   await clock.advance(61 * 60_000)
   await completeTurn($, 't1')
-  expect(await viewText($, 'csa-agents')).not.toContain('wf_stuck')
+  expect(await viewText($, 'csa-agents')).not.toContain('Workflow ·')
   // A later phase of the same run: only the new agent is active.
   await $.agent.spawn(wf('wf_stuck', 2)) // w2
   await completeTurn($, 't2')
-  expect(await viewText($, 'csa-agents')).toContain('wf_stuck · 1 active')
+  expect(await viewText($, 'csa-agents')).toContain('Workflow · 1 active')
 })
 
 test('a workflow spawn with no local agentId (remote) adds no run', async ($, on) => {
   world(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
   await $.agent.spawn(wf('wf_remote', 1, 'remote'))
   await completeTurn($, 't0')
-  expect(await viewText($, 'csa-agents')).not.toContain('wf_remote')
+  expect(await viewText($, 'csa-agents')).not.toContain('Workflow ·')
 })
 
 test('only the newest 20 runs are kept', async ($, on) => {
   world(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
-  for (let i = 1; i <= 21; i++) await $.agent.spawn(wf(`wf_${i}`, 1))
+  for (let i = 1; i <= 21; i++) await $.agent.spawn(wf(`wf_${i}`, 1, `Job ${i} in a workflow`))
   await completeTurn($, 't0')
   const text = await viewText($, 'csa-agents')
-  expect(text).not.toContain('wf_1 ')
-  expect(text).toContain('wf_2 ')
-  expect(text).toContain('wf_21 ')
+  expect(text).not.toContain('Job 1 in a workflow')
+  expect(text).toContain('Job 2 in a workflow')
+  expect(text).toContain('Job 21 in a workflow')
 })
 
 test('the band summarizes active agents and the pane shows every agent and state', async ($, on) => {
@@ -288,6 +294,24 @@ test('the band keeps what the plugins beneath draw', async ($, on) => {
   expect(text).toContain('BENEATH-MARKER')
 })
 
+test('the combined band hides a duplicate upstream row when its own row is present', async ($, on) => {
+  let visible: string[] = []
+  on('ui.render', { component: 'AbovePromptList' }, (_$, e, next) => {
+    visible = e.props.rows.map(row => row.plugin)
+    return next(e)
+  })
+  const tree = { type: 'Text', props: {}, children: ['placeholder'] }
+  const rows = ['desktop-statusline', 'notes', 'cli-subagents'].map(plugin => ({ plugin, tree }))
+  const band = await $.ui.mount({
+    surface: 'desktop', component: 'AbovePromptList', plugin: 'cli-subagents',
+    props: { rows } as never,
+  })
+  expect(visible).toEqual(['notes', 'cli-subagents'])
+  await band.redraw({ rows: rows.slice(0, 2) } as never)
+  expect(visible).toEqual(['desktop-statusline', 'notes'])
+  await band.unmount()
+})
+
 test('a narrow band keeps the context and 5-hour meters and cache status while secondary figures stay in Usage', async ($, on) => {
   const reset = new Date(7 * 86400_000).toISOString()
   const w: World = {
@@ -298,13 +322,12 @@ test('a narrow band keeps the context and 5-hour meters and cache status while s
   await completeTurn($, 't0')
   await clock.advance(61 * 60_000)
   await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed: ['context'] })
-  const band = await mountBand($, 26)
+  const band = await mountBand($, 45)
   const found = [...await band.findAll({ type: 'Text' }), ...await band.findAll({ type: 'Button' })].map(item => item.text ?? '')
-  expect(found).toEqual(expect.arrayContaining(['Context', 'Cache', '5h', '80% left', 'Usage', '· cold, idle 1h 1m']))
-  expect(await band.findAll({ type: 'Svg' })).toHaveLength(2)
-  expect(await band.find({ text: '50k / 1M' })).toBeUndefined()
+  expect(found).toEqual(expect.arrayContaining(['Context', 'Cache', '5h', '20%', 'Week', '10%', 'Usage', 'cold', '· idle 1h 1m']))
+  expect(await band.findAll({ type: 'Svg' })).toHaveLength(3)
+  expect(await band.find({ text: '50k / 1M' })).toBeDefined()
   expect(found.join(' ')).not.toContain('3 prompts')
-  expect(found.join(' ')).not.toContain('week')
   const usage = await viewText($, 'csa-quota')
   expect(usage).toContain('Context 50k / 1M tokens')
   expect(usage).toContain('Last turn 4s')
@@ -317,21 +340,45 @@ test('a wide band shows every figure on one row: context, cache, 5-hour and week
     appLimits: [{ kind: 'five_hour', percentUsed: 20, resetsAt: reset }, { kind: 'seven_day', percentUsed: 10, resetsAt: reset }],
   }
   const clock = world(on, w)
-  await completeTurn($, 't0')
+  await completeTurn($, 't0', 'claude-opus-5-5')
   await clock.advance(4 * 60_000)
   await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed: ['context'] })
   const band = await mountBand($, 120)
   const found = [...await band.findAll({ type: 'Text' }), ...await band.findAll({ type: 'Button' })].map(item => item.text ?? '')
   expect(found).toEqual(expect.arrayContaining([
-    'Context', '5%', '50k / 1M', 'Cache', '· turn 4s', '· idle 4m', '5h', '80% left', '· week 90%',
-    'No subagents running', 'Usage', '20m · 3 prompts', '$1.50 ▾',
+    'Context', '5%', '50k / 1M', 'Cache', '99% hit', '· turn 4s · idle 4m', '5h', '20% used', 'Week', '10% used',
+    'No subagents running', 'Usage', '20m · 3 prompts', '$1.50',
   ]))
+  expect(await band.find({ key: 'csa-band-metrics' })).toBeUndefined()
+  expect(await band.findAll({ type: 'Svg' })).toHaveLength(3)
   // Nothing twice.
   expect(new Set(found.filter(Boolean)).size).toBe(found.filter(Boolean).length)
-  await band.press({ key: 'csa-cost' })
-  const open = await mountBand($, 120)
-  expect(await open.find({ text: 'This chat, all models' })).toBeDefined()
-  expect(await open.find({ text: 'this chat' })).toBeDefined()
+})
+
+test('the band gives up resets, prompts and cache detail while all three bars and token counts stay', async ($, on) => {
+  const clock = world(on, {
+    agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [],
+    appLimits: [{ kind: 'five_hour', percentUsed: 84, resetsAt: new Date(4 * 3_600_000).toISOString() },
+      { kind: 'seven_day', percentUsed: 33 }],
+  })
+  await completeTurn($, 't0', 'claude-opus-5-5')
+  await clock.advance(2 * 60_000)
+  await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed: ['context'] })
+  const optional = ['in 3h 41m', '3 prompts', 'turn 4s', 'idle 2m', '99% hit']
+  for (const [columns, dropped] of [[160, 0], [120, 1], [80, 1], [55, 2], [47, 3], [37, 4], [26, 5]] as const) {
+    const band = await mountBand($, columns)
+    const text = await paneText(band)
+    expect(optional.filter(item => text.includes(item))).toEqual(optional.slice(dropped))
+    expect(!!(await band.find({ key: 'csa-band-metrics' }))).toBe(columns < 108)
+    expect(await band.findAll({ type: 'Svg' })).toHaveLength(3)
+    expect(text).toContain(columns < 36 ? '50k/1M' : '50k / 1M')
+    expect(text).toContain(columns >= 46 ? '84% used' : '84%')
+    expect(text).toContain(columns >= 46 ? '33% used' : '33%')
+    expect(await band.find({ key: 'csa-agents' })).toBeDefined()
+    expect(await band.find({ key: 'csa-quota' })).toBeDefined()
+    expect(await band.find({ key: 'csa-cost', text: '$1.50' })).toBeDefined()
+    await band.unmount()
+  }
 })
 
 const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now) => {
@@ -348,22 +395,23 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now) =
   on('ui.view', (_$, e) => ({ value: e.agentId === 'gone' ? { deny: 'no agent holds the id' } : {} }) as never)
   on('process.run', (_$, { argv }) => {
     calls.push(argv.join(' '))
-    let jobs = [
+    let jobs: Job[] = [
       { ...job, session_id: 'desktop-session' },
       { ...job, job_id: 'other', title: 'Other session job', session_id: 'other-session' },
     ]
-    if (argv.includes('--all')) jobs.push({ ...job, job_id: 'done', title: 'Finished job', state: 'done', session_id: 'desktop-session' })
     const session = argv.indexOf('--session')
-    if (session !== -1) {
-      jobs = [...jobs, { ...job, job_id: 'mine-done', title: 'My finished job', state: 'done', outcome: 'success', duration_seconds: 600,
-        session_id: 'desktop-session', cost: { usd: 2.25, kind: 'api_estimate' } }]
-        .filter(row => row.session_id === argv[session + 1])
+    if (argv.includes('--all')) {
+      jobs.push({ ...job, job_id: 'done', title: 'Finished job', state: 'done', session_id: 'other-session' })
+      if (session !== -1) jobs.push({ ...job, job_id: 'mine-done', title: 'My finished job', state: 'done', outcome: 'success', duration_seconds: 600,
+        session_id: 'desktop-session', cost: { usd: 2.25, kind: 'api_estimate' } }, ...(w.helpers ?? []))
     }
+    if (session !== -1) jobs = jobs.filter(row => row.session_id === argv[session + 1] ||
+      row.parent_job && jobs.some(parent => parent.job_id === row.parent_job && parent.session_id === argv[session + 1]))
     const data = argv[1] === 'jobs' ? { generated_at: now, jobs } : argv[1] === 'peek' ? peek : { ...fullUsage, generated_at: usageAt }
     const failed = failure === 'all' || (failure === 'peek' && argv[1] === 'peek')
     return { value: { exitCode: failed ? 1 : 0, stdout: JSON.stringify(data) } } as never
   })
-  return { calls, clock, hidePane: () => { pane = null } }
+  return { calls, clock, opened: () => pane, hidePane: () => { pane = null } }
 }
 
 const attachDesktop = ($: Engine) => $.session.attach({ surface: 'desktop', clientId: 'desktop-test' } as never)
@@ -373,7 +421,7 @@ const mountPane = ($: Engine, requestId: string) => $.ui.mount({
   props: { bodyColumns: 44, title: requestId, isFocused: true, placement: 'dock' } as never,
 })
 
-const paneText = async (pane: Awaited<ReturnType<typeof mountPane>>) =>
+const paneText = async (pane: Pick<Awaited<ReturnType<typeof mountPane>>, 'findAll'>) =>
   [...await pane.findAll({ type: 'Text' }), ...await pane.findAll({ type: 'Button' })].map(t => t.text ?? '').join('\n')
 
 const viewText = async ($: Engine, id: string) => {
@@ -385,6 +433,32 @@ const viewText = async ($: Engine, id: string) => {
 
 const jobCalls = (calls: string[]) => calls.filter(call => call.startsWith('csa jobs') || call.startsWith('csa peek'))
 
+test('pressing the total opens Spend with this session’s jobs and helper costs', async ($, on) => {
+  const { opened } = panelWorld(on, {
+    agents: [agent('native', 'completed', { model: 'claude-haiku-5-5', cost: { usd: 0.25 } })],
+    weekly: 10, isNotifySent: false, toasts: [], notes: [],
+    helpers: [{ ...job, job_id: 'helper', parent_job: 'mine-done', model: 'gpt-6.2-sol', state: 'done',
+      session_id: null, cost: { usd: 0.75, kind: 'billed' } }],
+  })
+  await attachDesktop($)
+  await completeTurn($, 't0', 'claude-opus-5-5')
+  const band = await mountBand($)
+  expect(await band.find({ key: 'csa-cost', text: '$4.50' })).toBeDefined()
+  await band.press({ key: 'csa-cost' })
+  expect(opened()).toBe('csa-spend')
+  expect(await band.find({ text: 'This chat, all models' })).toBeUndefined()
+  const text = await viewText($, 'csa-spend')
+  expect(text).toContain('$4.50')
+  expect(text).toContain('Opus 5.5\n$1.25\nAPI estimate')
+  expect(text).toContain('Haiku 5.5\n$0.25\nAPI estimate')
+  expect(text).toContain('Sol 6.2\n$0.75\nBilled')
+  expect(text).toContain('No data')
+  expect(text).toContain('Subscription use is included.')
+  await completeTurn($, 't1', 'claude-sonnet-5-5')
+  await completeTurn($, 't2')
+  expect(await viewText($, 'csa-spend')).toContain('Main conversation\n$1.25\nAPI estimate')
+})
+
 test('the band counts csa jobs of this session and opens the agents pane with running and finished sections', async ($, on) => {
   const agents = [agent('live', 'running', { model: 'native-model', startTime: now * 1000 - 1_000_000 }), agent('finished', 'completed')]
   const { calls, clock } = panelWorld(on, { agents, weekly: 10, isNotifySent: false, toasts: [], notes: [] })
@@ -392,7 +466,7 @@ test('the band counts csa jobs of this session and opens the agents pane with ru
   const band = await mountBand($)
   expect(await band.find({ key: 'csa-agents', text: '2 subagents running' })).toBeDefined()
   // The session's cost plus its jobs' figures.
-  expect(await band.find({ key: 'csa-cost', text: '$3.75 ▾' })).toBeDefined()
+  expect(await band.find({ key: 'csa-cost', text: '$3.75' })).toBeDefined()
   expect(await band.find({ text: job.heartbeat })).toBeUndefined()
   await band.press({ key: 'csa-agents' })
   const pane = await mountPane($, 'csa-agents')
@@ -407,7 +481,7 @@ test('the band counts csa jobs of this session and opens the agents pane with ru
   expect(text).toContain(job.heartbeat)
   expect(text).not.toContain('Other session job')
   const allReads = () => calls.filter(call => call === 'csa jobs --json --all').length
-  const sessionReads = () => calls.filter(call => call === 'csa jobs --json --session desktop-session').length
+  const sessionReads = () => calls.filter(call => call === 'csa jobs --json --all --session desktop-session').length
   // The all-sessions feed is read only while that scope is shown.
   expect(allReads()).toBe(0)
   expect(sessionReads()).toBeGreaterThan(0)
@@ -511,7 +585,7 @@ test('Usage opens on the shared snapshot at once and refreshes in the background
   for (const seat of ['Claude', 'This app', 'cli-seat', 'Codex', 'Main', 'codex-2', 'Antigravity', 'secondary', 'agy-2']) {
     expect(text).toContain(seat)
   }
-  expect(text).toContain('60%')
+  expect(text).toContain('40%')
   expect(text).toContain('resets 1h 59m')
   expect(text).toContain('Gemini models')
   expect(text).toContain('Keys & spend')
@@ -536,7 +610,7 @@ test('csa failures leave the native band and agents pane usable', async ($, on) 
   const { clock } = panelWorld(on, { agents, weekly: 10, isNotifySent: false, toasts: [], notes: [] }, 'all')
   await attachDesktop($)
   await clock.advance(1)
-  const band = await mountBand($)
+  const band = await mountBand($, 160)
   expect(await band.find({ text: 'csa not available' })).toBeDefined()
   expect(await band.find({ text: '1 subagent running' })).toBeDefined()
   await band.press({ key: 'csa-agents' })
@@ -547,5 +621,5 @@ test('csa failures leave the native band and agents pane usable', async ($, on) 
   const quota = await mountPane($, 'csa-quota')
   expect(await paneText(quota)).toContain('csa not available')
   expect(await paneText(quota)).toContain('This app')
-  expect(await paneText(quota)).toContain('90%')
+  expect(await paneText(quota)).toContain('10% used')
 })

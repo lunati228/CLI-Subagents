@@ -641,9 +641,9 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 
 def cmd_usage(args: argparse.Namespace) -> int:
     if args.json:
-        _print(usage_view.json_snapshot(load_config, cached=args.cached))
+        _print(usage_view.json_snapshot(load_config, cached=args.cached, force=args.refresh))
     else:
-        _print(usage_view.render(usage_view.snapshot(load_config())))
+        _print(usage_view.render(usage_view.snapshot(load_config(), force=args.refresh)))
     return 0
 
 
@@ -894,7 +894,9 @@ def build_parser() -> argparse.ArgumentParser:
                              help="Only stopped jobs that can be continued and that no later job continued.")
     usage_parser = sub.add_parser("usage", help="Show account usage and spend caps.")
     usage_parser.add_argument("--json", action="store_true", help="Print usage as JSON.")
-    usage_parser.add_argument("--cached", action="store_true", help="With --json, use the last saved usage snapshot.")
+    usage_mode = usage_parser.add_mutually_exclusive_group()
+    usage_mode.add_argument("--cached", action="store_true", help="With --json, use the last saved usage snapshot.")
+    usage_mode.add_argument("--refresh", action="store_true", help="Refresh provider usage even when cached figures are recent.")
 
     launcher = sub.add_parser("launch", help="Open an interactive session on the best account with the shared setup.")
     launcher.add_argument("--runtime", default="claude", choices=RUNTIMES)

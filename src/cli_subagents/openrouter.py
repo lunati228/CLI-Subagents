@@ -12,6 +12,8 @@ Claude Code's own cost estimate is not used: it prices unknown models far too hi
 from __future__ import annotations
 
 import json
+import math
+from pathlib import Path
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -74,37 +76,88 @@ def _fetch(key: str) -> dict[str, Any]:
         return json.load(response)["data"]
 
 
+def _number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def _entry(path: Path, account: Account) -> dict[str, Any]:
+    cache = read_json(path, {}) or {}
+    entry = cache.get(account.name) if isinstance(cache, dict) else None
+    return entry if isinstance(entry, dict) else {}
+
+
+def _refresh(path: Path, account: Account, now: float) -> dict[str, Any]:
+    try:
+        key = api_key(account)
+        if not key:
+            return {}
+        data = _fetch(key)
+        entry = {
+            "at": now, "usage_weekly": _number(data.get("usage_weekly")),
+            "usage_monthly": _number(data.get("usage_monthly")),
+            "monthly_limit": _number(data.get("limit")) if data.get("limit_reset") == "monthly" else None,
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+    try:
+        with file_lock(path.with_suffix(".lock"), timeout=1):
+            cache = read_json(path, {}) or {}
+            cache = cache if isinstance(cache, dict) else {}
+            previous = cache.get(account.name)
+            if isinstance(previous, dict) and (_number(previous.get("at")) or 0) > now:
+                return previous
+            cache[account.name] = entry
+            write_json(path, cache)
+    except OSError:
+        pass  # The live response is usable without a cache.
+    return entry
+
+
+def _period_start(now: float, period: str) -> float:
+    today = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    start = today - timedelta(days=today.weekday()) if period == "weekly" else today.replace(day=1)
+    return start.timestamp()
+
+
+def _in_period(entry: dict[str, Any], now: float, period: str) -> float | None:
+    at = _number(entry.get("at")) or 0
+    return _number(entry.get(f"usage_{period}")) if _period_start(now, period) <= at <= now else None
+
+
+def key_usage(account: Account, *, refresh: bool, force: bool = False) -> dict[str, float | None]:
+    """The pane's two spend periods from one read, with a same-period cache fallback."""
+
+    now = time.time()
+    path = state_dir() / "openrouter-usage.json"
+    try:
+        entry = _entry(path, account)
+    except OSError:
+        entry = {}
+    at = _number(entry.get("at")) or 0
+    expires = max(_period_start(now, "weekly"), _period_start(now, "monthly"))
+    if refresh and (force or "usage_monthly" not in entry or at < expires or not 0 <= now - at < CACHE_SECONDS):
+        entry = _refresh(path, account, now) or entry
+    return {"weekly": _in_period(entry, now, "weekly"), "monthly": _in_period(entry, now, "monthly"),
+            "monthly_limit": _number(entry.get("monthly_limit"))}
+
+
 def weekly_usage(account: Account, now: float | None = None, *, cached_only: bool = False) -> float | None:
-    """USD the account's OpenRouter key spent this UTC week, or None when unknown. Cached briefly."""
+    """USD the account's OpenRouter key spent this UTC week, or None when unknown."""
 
     now = time.time() if now is None else now
     path = state_dir() / "openrouter-usage.json"
-    cache = read_json(path, {}) or {}
-    entry = cache.get(account.name) if isinstance(cache, dict) else None
-    if isinstance(entry, dict):
-        age = now - float(entry.get("at") or 0)
-        if not cached_only and 0 <= age < CACHE_SECONDS:
-            return entry.get("usage_weekly")
-        if cached_only:
-            today = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-            monday = today - timedelta(days=today.weekday())
-            if monday.timestamp() <= float(entry.get("at") or 0) <= now:
-                return entry.get("usage_weekly")
-    if cached_only:
-        return None
-    key = api_key(account)
-    if not key:
-        return None
     try:
-        usage = float(_fetch(key)["usage_weekly"])
-    except Exception:
-        return None
-    with file_lock(path.with_suffix(".lock"), timeout=30):
-        cache = read_json(path, {}) or {}
-        cache = cache if isinstance(cache, dict) else {}
-        cache[account.name] = {"at": now, "usage_weekly": usage}
-        write_json(path, cache)
-    return usage
+        entry = _entry(path, account)
+    except OSError:
+        entry = {}
+    used = _in_period(entry, now, "weekly")
+    if cached_only or (used is not None and 0 <= now - (_number(entry.get("at")) or 0) < CACHE_SECONDS):
+        return used
+    return _in_period(_refresh(path, account, now), now, "weekly")
 
 
 def describe(account: Account, used: float | None) -> str:

@@ -39,6 +39,9 @@ export type Account = {
   state: string
   cooldown_until: number | null
   updated_at: number | null
+  checked_at?: number | null
+  check_failed?: boolean
+  max_jobs?: number | null
   windows: QuotaWindow[]
   label?: string | null
   provider?: string | null
@@ -51,11 +54,12 @@ export type Spend = {
   cap_usd: number | null
   label?: string | null
   over_cap?: boolean
+  source?: string
 }
 export type Usage = { accounts: Account[]; spend: Spend[] }
 export type Reading<T> = { at: number; data: T | null }
 // `at`: the last read or refresh attempt; `generatedAt`: when csa made the figures (epoch seconds).
-export type QuotaReading = Reading<Usage> & { generatedAt: number | null; refreshing: boolean }
+export type QuotaReading = Reading<Usage> & { generatedAt: number | null; refreshing: boolean; refreshFailed?: boolean }
 
 export type Peek = {
   state: string

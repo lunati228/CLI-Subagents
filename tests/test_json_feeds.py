@@ -34,6 +34,7 @@ class UsageFeedTests(TempHome):
 
     def test_usage_cached_builds_missing_or_damaged_snapshot_then_plain_replaces_it(self):
         first = json_command("usage", "--cached")
+        self.assertTrue(first["refresh_pending"])
         path = state_dir() / "usage-snapshot.json"
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), first)
         path.write_text("{", encoding="utf-8")
@@ -41,8 +42,21 @@ class UsageFeedTests(TempHome):
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), rebuilt)
         write_json(path, {**rebuilt, "generated_at": 1})
         refreshed = json_command("usage")
+        self.assertNotIn("refresh_pending", refreshed)
         self.assertGreater(refreshed["generated_at"], 1)
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), refreshed)
+
+    def test_usage_cached_hides_legacy_primary_job_figures(self):
+        write_json(state_dir() / "usage-snapshot.json", {
+            "generated_at": 123, "spend": [], "accounts": [
+                {"runtime": "claude", "account": "primary", "source": "claude rate-limit event",
+                 "updated_at": 100, "windows": [{"name": "week", "left_percent": 10}]},
+            ],
+        })
+        data = json_command("usage", "--cached")
+        self.assertTrue(data["refresh_pending"])
+        self.assertEqual(data["accounts"][0]["windows"], [])
+        self.assertIsNone(data["accounts"][0]["checked_at"])
 
     def test_usage_feed_reads_spend_while_a_writer_holds_the_ledger(self):
         self.write_config(accounts=("api-key",))
@@ -67,7 +81,7 @@ class UsageFeedTests(TempHome):
         })
         accounts.set_cooldown("antigravity", "primary", observed + 86400, "quota")
         write_json(state_dir() / "openrouter-usage.json", {"deepseek": {"at": time.time(), "usage_weekly": 3.2}})
-        with patch.object(openrouter, "_fetch", side_effect=AssertionError("network call")):
+        with patch.object(openrouter, "api_key", return_value=None):
             data = json_command("usage")
         self.assertEqual(set(data), {"generated_at", "accounts", "spend"})
         rows = {(row["runtime"], row["account"]): row for row in data["accounts"]}
@@ -89,8 +103,12 @@ class UsageFeedTests(TempHome):
         self.assertEqual(rows["opencode", "primary"]["state"], "disabled")
         self.assertEqual(rows["opencode", "primary"]["windows"], [])
         self.assertEqual(rows["opencode", "primary"]["label"], "OpenCode free")
-        self.assertEqual(data["spend"], [{"account": "deepseek", "period": "week", "used_usd": 3.2,
-                                          "cap_usd": 20.0, "label": "DeepSeek · this week", "over_cap": False}])
+        self.assertEqual(data["spend"], [
+            {"account": "deepseek", "period": "month", "used_usd": None, "cap_usd": None,
+             "label": "DeepSeek (OpenRouter) · this month", "over_cap": False, "source": "openrouter"},
+            {"account": "deepseek", "period": "week", "used_usd": 3.2, "cap_usd": 20.0,
+             "label": "DeepSeek (OpenRouter) · this week", "over_cap": False, "source": "openrouter"},
+        ])
 
     def test_usage_feed_resets_labels_and_plans(self):
         self.write_config(accounts=("api-key",), extra='include_primary = true\nplan = "auto"')

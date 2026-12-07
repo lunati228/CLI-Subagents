@@ -1,4 +1,4 @@
-"""Account usage from existing jobs, local Codex rollouts and agy's usage command.
+"""Account usage from local records and read-only provider usage commands.
 
 Nothing here calls a model or starts a job.
 """
@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from cli_subagents import accounts, openrouter, plans, quota, spend
+from cli_subagents import accounts, claude_usage, openrouter, plans, quota, spend
 from cli_subagents.config import Account, Config, RuntimeConfig, state_dir
 from cli_subagents.fsutil import file_lock, read_json, try_lock, unlock, write_json
 from cli_subagents.limits import NAMES
@@ -91,7 +91,7 @@ def _agy_refresh_due(record: dict[str, Any], now: float, checked_since: float) -
 
 
 def refresh_antigravity(config: RuntimeConfig, *, account: Account | None = None,
-                        checked_since: float = 0) -> None:
+                        checked_since: float = 0, force: bool = False) -> None:
     """Refresh expired account observations, with a cross-process lock and a short timeout."""
 
     runtime = AntigravityRuntime()
@@ -101,7 +101,7 @@ def refresh_antigravity(config: RuntimeConfig, *, account: Account | None = None
             usage = accounts.load_usage("antigravity")
             pending = [
                 item for item in ([account] if account else config.listed_accounts())
-                if _agy_refresh_due(usage.get(item.name) or {}, now, checked_since)
+                if force or _agy_refresh_due(usage.get(item.name) or {}, now, checked_since)
             ]
             if not pending:
                 return
@@ -147,24 +147,36 @@ def _epoch(value: Any) -> int | None:
     return int(value) if value is not None else None
 
 
-def _spend_row(account: Account, period: str, used: float | None, cap: float) -> dict[str, Any]:
+def _spend_row(account: Account, period: str, used: float | None, cap: float | None,
+               *, source: str | None = None) -> dict[str, Any]:
     label = SPEND_PERIOD_LABELS.get(period)
     if label is None:
         amount = period[:-1]
         unit = "day" if period.endswith("d") else "hour"
         label = f"{amount} {unit}{'' if amount == '1' else 's'}"
-    name = "DeepSeek" if account.name == "deepseek" else account.name
-    return {"account": account.name, "period": period, "label": f"{name} · {label}",
-            "used_usd": used, "cap_usd": cap, "over_cap": used is not None and used >= cap}
+    name = "DeepSeek (OpenRouter)" if account.name == "deepseek" and source == "openrouter" else account.name
+    row = {"account": account.name, "period": period, "label": f"{name} · {label}",
+           "used_usd": used, "cap_usd": cap, "over_cap": used is not None and cap is not None and used >= cap}
+    if source:
+        row["source"] = source
+    return row
 
 
-def snapshot(config: Config) -> dict[str, Any]:
+def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> dict[str, Any]:
     """Local usage feed, with a bounded refresh of the account observations."""
 
     from cli_subagents.limits import count_active
 
-    refresh_codex(config)
-    refresh_antigravity(config.runtime("antigravity"))
+    claude = config.runtime("claude")
+    keys = [account for account in claude.listed_accounts() if account.openrouter_weekly_cap_usd is not None]
+    with ThreadPoolExecutor(max_workers=2 + len(keys)) as pool:
+        cli_read = pool.submit(claude_usage.observation, claude, refresh=refresh, force=force)
+        key_reads = {account.name: pool.submit(openrouter.key_usage, account,
+                     refresh=refresh and claude.enabled and account.enabled, force=force) for account in keys}
+        if refresh:
+            refresh_codex(config)
+            refresh_antigravity(config.runtime("antigravity"), force=force)
+    cli_plan = cli_read.result()
     now = time.time()
     counts = count_active(now)
     rows = []
@@ -192,14 +204,18 @@ def snapshot(config: Config) -> dict[str, Any]:
                 state = "full"
 
             windows = []
+            cli_seat = name == "claude" and account.is_primary
+            reading = cli_plan if cli_seat else record
+            checked_at = _epoch(reading.get("checked_at"))
+            observed_at = _epoch(reading.get("observed_at") or reading.get("updated"))
             if name != "opencode":
-                for group, key, window in recorded_windows(record):
+                for group, key, window in recorded_windows(reading):
                     label = WINDOW_LABELS.get(key)
                     if label is None or not isinstance(window, dict):
                         continue
                     reset = _number(window.get("resets_at"))
                     reset_passed = reset is not None and reset <= now
-                    used = _number(window.get("utilization"))
+                    used = _number(window.get("utilization")) if observed_at else None
                     left = round(max(0, min(100, (1 - used) * 100)), 10) if used is not None and not reset_passed else None
                     row = {
                         "name": label, "group": group,
@@ -211,21 +227,25 @@ def snapshot(config: Config) -> dict[str, Any]:
             label = "OpenCode free" if name == "opencode" else account.name
             if account.is_primary:
                 label = PRIMARY_LABELS.get(name, label)
-            rows.append({
+            row = {
                 "runtime": name, "account": account.name, "plan": plan, "state": state,
                 "provider": name, "label": label,
                 "cooldown_until": _epoch(until), "running_jobs": running, "max_jobs": maximum,
-                "source": SOURCES.get(name) if windows else None,
-                "updated_at": _epoch(record.get("observed_at") or record.get("updated")) if windows else None,
+                "source": ("claude /usage" if cli_seat else SOURCES.get(name)) if windows else None,
+                "updated_at": observed_at if windows else None,
                 "windows": windows,
-            })
+            }
+            if cli_seat:
+                row.update(checked_at=checked_at, check_failed=bool(reading.get("check_failed")))
+            rows.append(row)
             if spend.configured(account):
                 summary = spend.snapshot(runtime, account, now=now, wait_for_ledger=False)
                 caps.extend(_spend_row(account, cap["spend_period"], cap["spent_usd"], cap["spend_cap_usd"])
                             for cap in summary["spend_caps"])
-            if account.openrouter_weekly_cap_usd is not None:
-                used = openrouter.weekly_usage(account, now, cached_only=True)
-                caps.append(_spend_row(account, "week", used, account.openrouter_weekly_cap_usd))
+            if name == "claude" and account.name in key_reads:
+                key = key_reads[account.name].result()
+                caps.append(_spend_row(account, "month", key["monthly"], key["monthly_limit"], source="openrouter"))
+                caps.append(_spend_row(account, "week", key["weekly"], account.openrouter_weekly_cap_usd, source="openrouter"))
     return {"generated_at": int(now), "accounts": rows, "spend": caps}
 
 
@@ -236,28 +256,38 @@ def _read_snapshot(path: Path) -> dict[str, Any] | None:
         return None
     if (isinstance(data, dict) and isinstance(data.get("generated_at"), int)
             and isinstance(data.get("accounts"), list) and isinstance(data.get("spend"), list)):
+        # Older snapshots showed the primary seat's last job event as if it were
+        # the plan reading. Keep the warm snapshot usable while prompting a refresh.
+        for row in data["accounts"]:
+            if (isinstance(row, dict) and row.get("runtime") == "claude" and row.get("account") == "primary"
+                    and "checked_at" not in row):
+                row.update(checked_at=None, updated_at=None, source=None, windows=[])
+                data["refresh_pending"] = True
         return data
     return None
 
 
-def json_snapshot(load_config: Callable[[], Config], *, cached: bool) -> dict[str, Any]:
+def json_snapshot(load_config: Callable[[], Config], *, cached: bool, force: bool = False) -> dict[str, Any]:
     """Share one atomic snapshot across sessions. A warm read skips the writer lock."""
 
     path = state_dir() / "usage-snapshot.json"
     if cached and (saved := _read_snapshot(path)) is not None:
         return saved
     try:
-        lock = try_lock(path.with_suffix(".lock"), timeout=10)
+        lock = try_lock(path.with_suffix(".lock"), timeout=0 if cached else 10)
     except OSError:
         lock = None
     if lock is None:
         if cached and (saved := _read_snapshot(path)) is not None:
             return saved
-        return snapshot(load_config())
+        data = snapshot(load_config(), refresh=not cached, force=force)
+        return {**data, "refresh_pending": True} if cached else data
     try:
         if cached and (saved := _read_snapshot(path)) is not None:
             return saved
-        data = snapshot(load_config())
+        data = snapshot(load_config(), refresh=not cached, force=force)
+        if cached:
+            data["refresh_pending"] = True
         try:
             write_json(path, data)
         except OSError:
@@ -277,6 +307,10 @@ def render(snapshot: dict[str, Any]) -> str:
         line += f"  {row['state']}  {row['running_jobs']}/{row['max_jobs']} jobs"
         if row["cooldown_until"]:
             line += f"  cooldown until {reset_text(row['cooldown_until'], now)}"
+        if row.get("check_failed"):
+            line += "  usage refresh failed"
+        if row.get("updated_at") and row["source"] == "claude /usage":
+            line += f"  observed {datetime.fromtimestamp(row['updated_at'], timezone.utc).isoformat()}"
         lines.append(line)
         for window in row["windows"]:
             label = " ".join(filter(None, (window["group"], window["name"])))
@@ -288,7 +322,8 @@ def render(snapshot: dict[str, Any]) -> str:
     for cap in snapshot["spend"]:
         used = cap["used_usd"]
         detail = f"${used:.2f} used" if used is not None else "spend unknown"
-        lines.append(f"{cap['account']}  {cap['period']}  {detail} / ${cap['cap_usd']:.2f} cap")
+        limit = "" if cap["cap_usd"] is None else f" / ${cap['cap_usd']:.2f} cap"
+        lines.append(f"{cap['account']}  {cap['period']}  {detail}{limit}")
     return "\n".join(lines)
 
 

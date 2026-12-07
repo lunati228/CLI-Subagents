@@ -391,7 +391,8 @@ test('the band removes optional detail before shortening its three equal tracks'
   }
 })
 
-const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now) => {
+const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,
+  manualUsage?: () => Promise<{ exitCode: number; stdout: string }>) => {
   const clock = world(on, w, now * 1000)
   const calls: string[] = []
   const viewed: string[] = []
@@ -407,8 +408,9 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now) =
     if (e.agentId) viewed.push(e.agentId)
     return { value: e.agentId === 'gone' ? { deny: 'no agent holds the id' } : {} } as never
   })
-  on('process.run', (_$, { argv }) => {
+  on('process.run', async (_$, { argv }) => {
     calls.push(argv.join(' '))
+    if (argv[1] === 'usage' && argv.includes('--refresh') && manualUsage) return { value: await manualUsage() } as never
     let jobs: Job[] = [
       { ...(w.activeJob ?? job), session_id: 'desktop-session' },
       { ...job, job_id: 'other', title: 'Other session job', session_id: 'other-session' },
@@ -629,13 +631,13 @@ test('Usage opens on the shared snapshot at once and refreshes in the background
   await band.press({ key: 'csa-quota' })
   const quota = await mountPane($, 'csa-quota')
   const text = await paneText(quota)
-  for (const seat of ['Claude', 'This app', 'cli-seat', 'Codex', 'Main', 'codex-2', 'Antigravity', 'secondary', 'agy-2']) {
+  for (const seat of ['Claude', 'This app', 'CLI seat', 'Codex', 'Main', 'codex-2 · Luna', 'Antigravity · Neon', 'secondary', 'agy-2']) {
     expect(text).toContain(seat)
   }
   expect(text).toContain('40%')
   expect(text).toContain('resets 1h 59m')
-  expect(text).toContain('Gemini models')
-  expect(text).toContain('Keys & spend')
+  expect(text).toContain('Fable')
+  expect(text).toContain('DeepSeek (OpenRouter)')
   expect(text).toContain('$3.20 of $20.00')
   expect(text).toContain('api-key · 7 days')
   expect(text).not.toContain('stale')
@@ -649,7 +651,47 @@ test('Usage opens on the shared snapshot at once and refreshes in the background
   expect(usageCalls()).toEqual(['csa usage --json --cached', 'csa usage --json', 'csa usage --json'])
   await quota.press({ key: 'csa-refresh-usage' })
   expect(usageCalls()).toHaveLength(4)
+  expect(usageCalls().at(-1)).toBe('csa usage --json --refresh')
   expect(await paneText(quota)).toContain('updated')
+})
+
+test('manual Usage refresh shows progress, replaces the figures and preserves them on failure', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
+  let release!: (result: { exitCode: number; stdout: string }) => void
+  let started!: () => void
+  const requestStarted = new Promise<void>(resolve => { started = resolve })
+  const result = new Promise<{ exitCode: number; stdout: string }>(resolve => { release = resolve })
+  let requests = 0
+  const { calls, clock } = panelWorld(on, w, undefined, now - 180, async () => {
+    if (++requests > 1) return { exitCode: 1, stdout: '' }
+    started()
+    return result
+  })
+  await attachDesktop($)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-quota' })
+  const pane = await mountPane($, 'csa-quota')
+  await clock.advance(2000)
+  expect(await paneText(pane)).toContain('updated 3m ago')
+  const pressed = pane.press({ key: 'csa-refresh-usage' })
+  await requestStarted
+  expect(calls.at(-1)).toBe('csa usage --json --refresh')
+  expect(await paneText(pane)).toContain('Refreshing…')
+  expect(await paneText(pane)).toContain('Codex Main · weekly')
+  expect(await pane.find({ key: 'csa-refresh-usage' })).toBeUndefined()
+  const seat = fullUsage.accounts[0]!
+  const newSeat = { ...seat, checked_at: now + 2, updated_at: now + 2,
+    windows: [{ name: 'week', group: null, left_percent: 0, resets_at: now + 86400 }] }
+  release({ exitCode: 0, stdout: JSON.stringify({ ...fullUsage, generated_at: now + 2,
+    accounts: [newSeat, ...fullUsage.accounts.slice(1)] }) })
+  await pressed
+  const refreshed = await paneText(pane)
+  expect(refreshed).toContain('100% used')
+  expect(refreshed).toContain('CLI seat · weekly')
+  expect(refreshed).toContain('updated <1m ago')
+  await pane.press({ key: 'csa-refresh-usage' })
+  expect(await paneText(pane)).toContain('Usage refresh failed')
+  expect(await paneText(pane)).toContain('CLI seat · weekly')
 })
 
 test('csa failures leave the native band and agents pane usable', async ($, on) => {

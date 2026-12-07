@@ -140,7 +140,7 @@ const JOBS_PANE_MS = 10_000
 const USAGE_FRESH_MS = 5 * 60_000
 const GIT_MS = 30_000
 const COMMAND_TIMEOUT_MS = 5_000
-const USAGE_TIMEOUT_MS = 15_000 // A refresh can read Antigravity's own usage command first.
+const USAGE_TIMEOUT_MS = 22_000 // Allow for another writer and bounded provider reads.
 
 const jobs = atom({ plugin: 'cli-subagents', key: 'jobs' } as const, null)
 const ownJobs = atom({ plugin: 'cli-subagents', key: 'sessionJobs' } as const, null)
@@ -248,7 +248,8 @@ const readGit = async ($: EngineInterface, now: number) => {
 }
 
 const generatedAt = (result: unknown) =>
-  typeof result === 'object' && result !== null && typeof (result as { generated_at?: unknown }).generated_at === 'number'
+  typeof result === 'object' && result !== null && !(result as { refresh_pending?: boolean }).refresh_pending
+    && typeof (result as { generated_at?: unknown }).generated_at === 'number'
     ? (result as { generated_at: number }).generated_at : null
 
 // The snapshot every session shares (`--cached`): figures at once, never a blank pane.
@@ -262,16 +263,18 @@ const readCachedQuota = async ($: EngineInterface) => {
 }
 
 // A fresh read, which also rewrites the shared snapshot. A failed one keeps the figures shown.
-const refreshQuota = async ($: EngineInterface) => {
+const refreshQuota = async ($: EngineInterface, manual = false) => {
   if (refreshingQuota) return
   refreshingQuota = true
   try {
     const now = await $.clock.now()
     await update($, quota, prev => ({ at: now, data: prev?.data ?? null, generatedAt: prev?.generatedAt ?? null, refreshing: true }))
-    const result = await payload(() => $.process.run(['csa', 'usage', '--json'], { timeoutMs: USAGE_TIMEOUT_MS }))
+    const argv = ['csa', 'usage', '--json']
+    if (manual) argv.push('--refresh')
+    const result = await payload(() => $.process.run(argv, { timeoutMs: USAGE_TIMEOUT_MS }))
     const data = parseUsage(result)
     await update($, quota, prev => data === null
-      ? { at: now, data: prev?.data ?? null, generatedAt: prev?.generatedAt ?? null, refreshing: false }
+      ? { at: now, data: prev?.data ?? null, generatedAt: prev?.generatedAt ?? null, refreshing: false, refreshFailed: true }
       : { at: now, data, generatedAt: generatedAt(result) ?? Math.floor(now / 1000), refreshing: false })
   } finally {
     refreshingQuota = false
@@ -394,13 +397,13 @@ const renderUsage = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>
     `${repo.changed ? ` · ${repo.changed} changed` : ''}` : null
   return usagePane(ui, {
     sections: view.sections,
-    spend: view.spend,
     tightest: view.tightest,
     csaState: current?.data ? 'ready' : current === null || current.refreshing ? 'reading' : 'missing',
     updated: current?.generatedAt == null ? null : `updated ${ago(now - current.generatedAt * 1000)} ago`,
     isRefreshing: current?.refreshing ?? false,
+    refreshFailed: current?.refreshFailed ?? false,
     session: snap ? { git: gitLine, lines: await sessionLines($, snap) } : null,
-  }, () => refreshQuota($))
+  }, () => { void refreshQuota($, true) })
 }
 
 const renderPane = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>) => {

@@ -1,0 +1,7 @@
+{
+  "extends": "../../2026-12-07-panel-v2/preview/tsconfig.json",
+  "compilerOptions": {
+    "outDir": "../../../../work/usage-order/js"
+  },
+  "files": ["../../../../hooks/csa-status/views.tsx"]
+}

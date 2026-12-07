@@ -158,60 +158,74 @@ export type SessionFacts = {
   git: string | null
 }
 
-const gaugeCell = (ui: Ui, key: string, label: string, g: Gauge | null) => {
+const gaugeCell = (ui: Ui, key: string, label: string, g: Gauge | null, muted: boolean) => {
   const { Box, Svg, Text } = ui
   if (g === null) return <Box key={key} width="30%" flexShrink={0}><Text dimColor>{'—'}</Text></Box>
   const used = percentUsed(g.left)
-  const tone = usedTone(used)
+  const tone = muted ? undefined : usedTone(used)
   return (
     <Box key={key} width="30%" flexShrink={0} flexDirection="column">
       <Box flexDirection="row" alignItems="center" columnGap="xs">
-        <Svg source={bar(used, PANE_GAUGE_PX)} alt={`${label} ${used === null ? 'unknown' : `${used}% used`}`} width={PANE_GAUGE_PX} height={6} />
-        <Text tabular color={tone} weight={tone ? 'semibold' : undefined} dimColor={used === null}>{used === null ? '—' : `${used}%`}</Text>
+        <Svg source={bar(used, PANE_GAUGE_PX, muted)} alt={`${label} ${used === null ? 'unknown' : `${used}% used`}`} width={PANE_GAUGE_PX} height={6} />
+        <Text tabular color={tone} weight={tone ? 'semibold' : undefined} dimColor={used === null || (muted && !tone)}>{used === null ? '—' : `${used}%`}</Text>
       </Box>
       <Text size="footnote" dimColor tabular>{g.reset === null ? ' ' : g.reset === 'refreshing' ? 'refreshing' : `resets ${g.reset}`}</Text>
     </Box>
   )
 }
 
-const quotaRow = (ui: Ui, row: QuotaRow) => {
+const quotaRow = (ui: Ui, row: QuotaRow, muted: boolean) => {
   const { Box, Text } = ui
   return (
     <Box key={`quota-${row.key}`} flexDirection="row" alignItems="flex-start">
       <Box width="40%" flexShrink={0} flexDirection="column" paddingLeft={row.nested ? 'md' : undefined}>
         <Box flexDirection="row" columnGap="xs">
-          <Text dimColor={row.nested} wrap="truncate-end">{row.name}</Text>
+          <Text dimColor={muted || row.nested} wrap="truncate-end">{row.name}</Text>
           {row.plan && <Text size="footnote" dimColor>{row.plan}</Text>}
         </Box>
         {row.note && <Text size="footnote" dimColor={!row.noteTone} color={row.noteTone}>{row.note}</Text>}
       </Box>
-      {gaugeCell(ui, `${row.key}-5h`, '5-hour', row.five)}
-      {gaugeCell(ui, `${row.key}-wk`, 'Weekly', row.week)}
+      {gaugeCell(ui, `${row.key}-5h`, '5-hour', row.five, muted)}
+      {gaugeCell(ui, `${row.key}-wk`, 'Weekly', row.week, muted)}
     </Box>
   )
 }
 
-const sectionHeader = (ui: Ui, title: string, columns: string[]) => {
+const sectionHeader = (ui: Ui, title: string, muted: boolean) => {
   const { Box, Text } = ui
   return (
     <Box flexDirection="row" alignItems="flex-end">
-      <Box width="40%" flexShrink={0}><Text weight="semibold">{title}</Text></Box>
-      {columns.map(column => <Box key={column} width="30%" flexShrink={0}><Text size="footnote" dimColor>{column}</Text></Box>)}
+      <Box width="40%" flexShrink={0}><Text size={muted ? 'footnote' : undefined} weight="semibold" dimColor={muted}>{title}</Text></Box>
+      {['5-hour used', 'Weekly used'].map(column => <Box key={column} width="30%" flexShrink={0}><Text size="footnote" dimColor>{column}</Text></Box>)}
+    </Box>
+  )
+}
+
+const usageSpendRow = (ui: Ui, row: SpendRow, muted: boolean) => {
+  const { Box, Svg, Text } = ui
+  const dim = muted || row.secondary
+  return (
+    <Box key={`spend-${row.key}`} flexDirection="row" alignItems="center">
+      <Box width="40%" flexShrink={0}><Text dimColor={dim} wrap="truncate-end">{row.label}</Text></Box>
+      <Box flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1}>
+        <Svg source={spendBar(row.used, row.cap, PANE_GAUGE_PX)} alt={`${row.label} ${row.detail}`} width={PANE_GAUGE_PX} height={6} />
+        <Text tabular dimColor={dim && !row.isOver} color={row.isOver ? 'error' : undefined}
+          weight={row.isOver ? 'semibold' : undefined}>{row.detail}</Text>
+      </Box>
     </Box>
   )
 }
 
 export const usagePane = (ui: Ui, m: {
-  sections: QuotaSection[] | null
-  spend: SpendRow[]
+  sections: QuotaSection[]
   tightest: Tightest | null
   csaState: 'ready' | 'reading' | 'missing'
   updated: string | null
   isRefreshing: boolean
+  refreshFailed: boolean
   session: SessionFacts | null
 }, refresh: Press) => {
-  const { Box, Button, Svg, Text } = ui
-  const over = m.spend.filter(row => row.isOver)
+  const { Box, Button, Text } = ui
   return (
     <Box flexDirection="column" rowGap="lg">
       <Box flexDirection="column" rowGap="xs">
@@ -219,7 +233,9 @@ export const usagePane = (ui: Ui, m: {
           <Text size="footnote" dimColor>{'Closest to limit'}</Text>
           <Box flexDirection="row" alignItems="center" columnGap="sm">
             {m.updated && <Text size="footnote" dimColor tabular>{m.updated}</Text>}
-            <Button key="csa-refresh-usage" dimColor label={m.isRefreshing ? 'Updating…' : 'Refresh'} onPress={refresh} />
+            {m.isRefreshing
+              ? <Text size="footnote" dimColor>{'Refreshing…'}</Text>
+              : <Button key="csa-refresh-usage" label="Refresh" onPress={refresh} />}
           </Box>
         </Box>
         {m.tightest ? (
@@ -231,35 +247,17 @@ export const usagePane = (ui: Ui, m: {
             </Box>
           </Box>
         ) : <Text dimColor>{'No quota figures yet'}</Text>}
-        {over.map(row => <Text key={`over-${row.key}`} color="error">{`${row.label} is over its cap: ${row.detail}`}</Text>)}
         {m.csaState === 'missing' && <Text dimColor>{'csa not available'}</Text>}
+        {m.refreshFailed && m.csaState !== 'missing' && <Text color="warning">{'Usage refresh failed'}</Text>}
       </Box>
-      {(m.sections ?? []).map(section => (
+      {m.sections.map(section => (
         <Box key={`section-${section.key}`} flexDirection="column" rowGap="sm">
-          {sectionHeader(ui, section.title, ['5-hour used', 'Weekly used'])}
-          {section.items.map(item => item.kind === 'row' ? quotaRow(ui, item) : (
-            <Box key={`heading-${item.key}`} flexDirection="row" columnGap="xs" alignItems="center">
-              <Text>{item.name}</Text>
-              {item.plan && <Text size="footnote" dimColor>{item.plan}</Text>}
-              {item.note && <Text size="footnote" dimColor>{`· ${item.note}`}</Text>}
-            </Box>
-          ))}
+          {section.items.some(item => item.kind === 'row')
+            ? sectionHeader(ui, section.title, section.muted)
+            : <Text weight="semibold" dimColor={section.muted}>{section.title}</Text>}
+          {section.items.map(item => item.kind === 'row' ? quotaRow(ui, item, section.muted) : usageSpendRow(ui, item, section.muted))}
         </Box>
       ))}
-      {m.spend.length > 0 && (
-        <Box flexDirection="column" rowGap="sm">
-          <Text weight="semibold">{'Keys & spend'}</Text>
-          {m.spend.map(row => (
-            <Box key={`spend-${row.key}`} flexDirection="row" alignItems="center">
-              <Box width="40%" flexShrink={0}><Text wrap="truncate-end">{row.label}</Text></Box>
-              <Box flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1}>
-                <Svg source={spendBar(row.used, row.cap, PANE_GAUGE_PX)} alt={`${row.label} ${row.detail}`} width={PANE_GAUGE_PX} height={6} />
-                <Text tabular color={row.isOver ? 'error' : undefined} weight={row.isOver ? 'semibold' : undefined}>{row.detail}</Text>
-              </Box>
-            </Box>
-          ))}
-        </Box>
-      )}
       {m.session && (
         <Box flexDirection="column" rowGap="xs">
           <Text weight="semibold">{'This session'}</Text>

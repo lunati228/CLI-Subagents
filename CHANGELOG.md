@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The Usage pane checks the Claude CLI seat directly and shows when it was checked, with a separate Fable weekly figure when available.
+- Usage puts Claude, Codex Main, Gemini Neon and DeepSeek first. It shows the OpenRouter key’s monthly spend above its weekly soft cap and moves the remaining pools into muted sections.
+- Refresh requests fresh usage, shows progress while it runs, and reports a failed read without clearing the previous figures.
+
 ## 0.2.64
 
 - The Desktop status band groups context and session totals, plan usage, and activity on three rows across the prompt width. The three meters use equal tracks. The 5-hour and weekly bars fill as usage rises, and the Usage pane shows the same percent-used figures.

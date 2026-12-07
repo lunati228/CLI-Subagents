@@ -44,10 +44,13 @@ const isWindow = (row: unknown): row is QuotaWindow =>
 const isAccount = (row: unknown): row is Account =>
   record(row) && text(row.runtime) && text(row.account) && nullableText(row.plan) &&
   text(row.state) && nullableNumber(row.cooldown_until) && nullableNumber(row.updated_at) &&
+  optional(row.checked_at, nullableNumber) && optional(row.check_failed, v => typeof v === 'boolean') &&
+  optional(row.max_jobs, nullableNumber) &&
   arrayOf(row.windows, isWindow) && optional(row.label, nullableText) && optional(row.provider, nullableText)
 
 const isSpend = (row: unknown): row is Spend =>
   record(row) && text(row.account) && text(row.period) && nullableNumber(row.used_usd) && nullableNumber(row.cap_usd) &&
+  optional(row.source, text) &&
   optional(row.label, nullableText) && optional(row.over_cap, v => typeof v === 'boolean')
 
 export const parseJobs = (payload: unknown): Job[] | null =>
@@ -293,22 +296,30 @@ export const agentRows = (native: AgentInfo[], jobs: Job[], spawned: Record<stri
 export const workflowActive = (runs: WorkflowRun[]) => runs.reduce((total, run) => total + Object.keys(run.active).length, 0)
 
 // ---------------------------------------------------------------------------------------------
-// The Usage pane: per provider, one compact row per account (or per model group) with the 5-hour
+// The Usage pane: one compact row per account (or per model group) with the 5-hour
 // and weekly windows side by side. Keep the feed's percent left for comparisons.
 
 export type Gauge = { left: number | null; reset: string | null }
 export type QuotaRow = {
   kind: 'row'; key: string; name: string; plan: string | null
   note: string | null; noteTone: 'warning' | undefined
-  five: Gauge | null; week: Gauge | null; nested: boolean
+  five: Gauge | null; week: Gauge | null; nested: boolean; summaryName?: string
 }
-export type QuotaHeading = { kind: 'heading'; key: string; name: string; plan: string | null; note: string | null }
-export type QuotaSection = { key: string; title: string; items: (QuotaRow | QuotaHeading)[] }
-export type SpendRow = { key: string; label: string; used: number | null; cap: number | null; isOver: boolean; detail: string }
+export type QuotaSection = { key: string; title: string; muted: boolean; items: (QuotaRow | SpendRow)[] }
+export type SpendRow = {
+  kind: 'spend'; key: string; label: string; used: number | null; cap: number | null
+  isOver: boolean; detail: string; secondary: boolean
+}
 export type Tightest = { name: string; window: string; left: number; reset: string | null }
 
-const PROVIDERS: [string, string][] = [['claude', 'Claude'], ['codex', 'Codex'], ['antigravity', 'Antigravity']]
-const GROUPS: Record<string, string> = { 'gemini models': 'Gemini models', 'claude and gpt models': 'Claude & GPT models' }
+const USAGE_PRIORITY = [
+  { key: 'claude', title: 'Claude', muted: false },
+  { key: 'codex', title: 'Codex', muted: false },
+  { key: 'neon', title: 'Antigravity · Neon', muted: false },
+  { key: 'deepseek', title: 'DeepSeek (OpenRouter)', muted: false },
+  { key: 'agy-claude', title: 'Claude & GPT models', muted: true },
+  { key: 'other', title: 'Other accounts', muted: true },
+] as const
 const PLAN_WORDS: Record<string, string> = { pro: 'Pro', plus: 'Plus', free: 'Free', max: 'Max', team: 'Team', ultra: 'Ultra' }
 
 const planBadge = (plan: string | null | undefined) => {
@@ -368,57 +379,82 @@ export const appRow = (limits: Limit[], nowMs: number): QuotaRow => {
 export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) => {
   const now = nowMs / 1000
   const spendAccounts = new Set(usage?.spend.map(item => item.account) ?? [])
-  const sections: QuotaSection[] = PROVIDERS.map(([provider, title]) => ({ key: provider, title, items: [] }))
-  sections[0]!.items.push(appRow(limits, nowMs))
+  const sections = USAGE_PRIORITY.map(section => ({ ...section, items: [] as QuotaSection['items'] }))
+  const add = (key: typeof USAGE_PRIORITY[number]['key'], item: QuotaRow | SpendRow) =>
+    sections.find(section => section.key === key)!.items.push(item)
+  add('claude', appRow(limits, nowMs))
   for (const account of usage?.accounts ?? []) {
     const provider = account.provider ?? account.runtime
-    const section = sections.find(s => s.key === provider)
-    // Keys csa has no quota figures for by design live under Keys & spend only.
-    if (!section || (account.windows.length === 0 && spendAccounts.has(account.account))) continue
+    const cliSeat = provider === 'claude' && account.account === 'primary'
+    const spendOnly = ['deepseek', 'api-key'].includes(account.account) || account.windows.length === 0
+    if (!cliSeat && provider === 'claude' && spendOnly && spendAccounts.has(account.account)) continue
+    if (provider === 'opencode') continue
     const name = accountName(account)
     const plan = planBadge(account.plan)
-    const { note, tone } = accountNote(account, now)
-    const groups = [...new Set(account.windows.map(w => w.group))]
-    const row = (key: string, label: string, windows: QuotaWindow[], nested: boolean, rowNote: string | null): QuotaRow => ({
-      kind: 'row', key, name: label, plan: nested ? null : plan, note: rowNote, noteTone: tone,
-      five: gauge(pick(windows, '5-hour'), now), week: gauge(pick(windows, 'Weekly'), now), nested,
+    const status = accountNote(account, now)
+    const row = (label: string, windows: QuotaWindow[], options: Partial<QuotaRow> = {}): QuotaRow => ({
+      kind: 'row', key: `${account.runtime}-${account.account}-${label}`, name: label, plan,
+      note: status.note, noteTone: status.tone, nested: false,
+      five: gauge(pick(windows, '5-hour'), now), week: gauge(pick(windows, 'Weekly'), now), ...options,
     })
-    const key = `${account.runtime}-${account.account}`
-    if (groups.length === 1 && groups[0] === null || groups.length === 0) {
-      section.items.push(row(key, name, account.windows, false, note))
-      continue
-    }
-    section.items.push({ kind: 'heading', key, name, plan, note })
-    for (const group of groups) {
-      const label = group === null ? 'All models' : GROUPS[group.toLowerCase()] ?? group
-      section.items.push(row(`${key}-${label}`, label, account.windows.filter(w => w.group === group), true, null))
+    if (cliSeat) {
+      const observed = account.checked_at != null && account.updated_at !== null
+      const fresh = observed && now - account.updated_at! <= STALE_AFTER_SECONDS
+      const checked = account.checked_at == null ? null : `checked ${ago((now - account.checked_at) * 1000)} ago`
+      const lastReading = fresh && account.check_failed ? `figures from ${ago((now - account.updated_at!) * 1000)} ago` : null
+      const note = [checked, account.check_failed ? 'refresh failed' : observed && !fresh ? 'figures expired' : status.note, lastReading]
+        .filter(Boolean).join(' · ') || null
+      add('claude', row(name, fresh ? account.windows.filter(w => w.group === null) : [], { note }))
+      const fable = fresh ? account.windows.filter(w => w.group === 'Fable') : []
+      if (fable.length) add('claude', row('Fable', fable, { plan: null, nested: true, note: null, noteTone: undefined }))
+    } else if (provider === 'codex' && account.account === 'primary' && plan !== 'Free') {
+      const capacity = account.max_jobs == null ? null : `up to ${account.max_jobs} jobs`
+      add('codex', row(name, account.windows, {
+        note: [capacity, status.note].filter(Boolean).join(' · ') || null, summaryName: `Codex ${name}`,
+      }))
+    } else if (provider === 'antigravity') {
+      const groups = [...new Set(account.windows.map(w => w.group))]
+      for (const group of groups.length ? groups : [null]) {
+        const windows = account.windows.filter(w => w.group === group)
+        const label = group?.toLowerCase()
+        const section = label == null || label === 'gemini models' ? 'neon' : label === 'claude and gpt models' ? 'agy-claude' : 'other'
+        add(section, row(section === 'other' ? `${name} · ${group}` : name, windows, {
+          key: `${provider}-${account.account}-${group}`, summaryName: `Neon · ${name}`,
+        }))
+      }
+    } else {
+      add('other', row(account.account === 'codex-2' ? `${name} · Luna` : name, account.windows))
     }
   }
 
-  const spend: SpendRow[] = (usage?.spend ?? []).map(item => {
+  const spend = usage?.spend ?? []
+  for (const item of spend) {
+    const deepseek = item.account === 'deepseek' && (item.source === 'openrouter' || item.source === undefined)
     const isOver = item.over_cap ?? (item.used_usd !== null && item.cap_usd !== null && item.used_usd > item.cap_usd)
     const used = item.used_usd === null ? 'unknown' : usd(item.used_usd)
     const detail = item.cap_usd === null ? used
-      : isOver && item.used_usd !== null ? `${used} of ${usd(item.cap_usd)} · ${usd(item.used_usd - item.cap_usd)} over`
+      : isOver && item.used_usd !== null ? `${used} of ${usd(item.cap_usd)} · ${item.used_usd === item.cap_usd ? 'at cap' : `${usd(item.used_usd - item.cap_usd)} over`}`
       : `${used} of ${usd(item.cap_usd)}`
-    return { key: `${item.account}-${item.period}`, label: spendLabel(item), used: item.used_usd, cap: item.cap_usd, isOver, detail }
-  })
+    const label = deepseek ? item.period === 'month' ? 'This month' : 'This week · soft cap' : spendLabel(item)
+    add(deepseek ? 'deepseek' : 'other', { kind: 'spend', key: `${item.account}-${item.source ?? 'local'}-${item.period}`,
+      label, used: item.used_usd, cap: item.cap_usd, isOver, detail, secondary: deepseek && item.period !== 'month' })
+  }
+  sections.find(section => section.key === 'deepseek')!.items.sort(
+    (a, b) => Number(a.kind === 'spend' && a.secondary) - Number(b.kind === 'spend' && b.secondary),
+  )
 
   let tightest: Tightest | null = null
-  let owner = ''
   for (const section of sections) {
+    if (section.muted) continue
     for (const item of section.items) {
-      if (item.kind === 'heading') {
-        owner = item.name
-        continue
-      }
+      if (item.kind !== 'row' || item.nested) continue
       for (const [window, value] of [['5-hour', item.five], ['weekly', item.week]] as const) {
         if (value?.left == null || (tightest && tightest.left <= value.left)) continue
-        tightest = { name: item.nested ? `${owner} · ${item.name}` : item.name, window, left: value.left, reset: value.reset }
+        tightest = { name: item.summaryName ?? item.name, window, left: value.left, reset: value.reset }
       }
     }
   }
-  return { sections: sections.filter(section => section.items.length > 0), spend, tightest }
+  return { sections: sections.filter(section => section.items.length > 0), tightest }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -493,10 +529,10 @@ const TRACK = '<rect width="W" height="6" rx="3" fill="#808080" fill-opacity="0.
 export const percentUsed = (left: number | null) => left === null ? null : 100 - left
 export const usedTone = (used: number | null) => used === null ? undefined : used >= 95 ? 'error' : used >= 80 ? 'warning' : undefined
 
-export const bar = (fill: number | null, width: number) => {
+export const bar = (fill: number | null, width: number, muted = false) => {
   const value = Math.max(0, Math.min(100, fill ?? 0))
   const warning = usedTone(value)
-  const tone = warning ? { error: OUT, warning: LOW }[warning] : CALM
+  const tone = muted ? '#929292' : warning ? { error: OUT, warning: LOW }[warning] : CALM
   const filled = fill === null ? 0 : Math.max(value > 0 ? 3 : 0, Math.round((value / 100) * width))
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="6" viewBox="0 0 ${width} 6">` +

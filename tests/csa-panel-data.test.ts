@@ -5,7 +5,7 @@ import {
   activeJob, agentRows, ago, appRow, cleanTitle, costSummary, modelName, parseJobs, parsePeek, parseUsage,
   relayJobId, sessionJobs, tidyLine, usageView,
 } from '../hooks/csa-status/data'
-import { job, now, peek, usage } from './csa-panel-fixtures'
+import { fullUsage, job, now, peek, usage } from './csa-panel-fixtures'
 
 const native = (id: string, extra: Partial<AgentInfo> = {}): AgentInfo => ({
   id, description: `task ${id}`, type: 'general-purpose', status: 'running', kind: 'local_agent', taskStatus: 'running',
@@ -68,33 +68,50 @@ test('finished rows carry outcome and duration, never a heartbeat', () => {
   expect(finished.find(r => r.key === 'native-n1')!.open).toEqual({ kind: 'view', agentId: 'n1' })
 })
 
-test('usage groups by provider, hides key-only accounts and treats a passed reset as refreshing', () => {
+test('usage hides key-only accounts and treats a passed timestamped reset as refreshing', () => {
   const feed = {
     accounts: [
       ...usage.accounts,
       { ...usage.accounts[0]!, runtime: 'claude', account: 'api-key', label: 'api-key', windows: [] },
       { ...usage.accounts[0]!, runtime: 'claude', account: 'primary', label: null, plan: 'plan unknown',
+        checked_at: now - 61, updated_at: now - 61,
         windows: [{ name: '5h', group: null, left_percent: 75, resets_at: now - 60 }] },
     ],
     spend: [...usage.spend, { account: 'api-key', period: '36500d', used_usd: 12.00, cap_usd: 300 }],
   }
   const view = usageView(parseUsage(feed), [{ kind: 'five_hour', percent: 6, resetsAt: new Date((now + 3600) * 1000).toISOString() }], now * 1000)
-  expect(view.sections.map(s => s.title)).toEqual(['Claude', 'Codex', 'Antigravity'])
-  const claude = view.sections[0]!.items
+  expect(view.sections.map(s => s.key)).toEqual(['claude', 'codex', 'neon', 'deepseek', 'other'])
+  const claude = view.sections[0]!.items.filter(item => item.kind === 'row')
   expect(claude.map(item => item.name)).toEqual(['This app', 'CLI seat'])
   const seat = claude[1]!
   expect(seat.kind === 'row' && seat.five).toEqual({ left: null, reset: 'refreshing' })
   expect(seat.plan).toBe(null)
   const codex = view.sections[1]!.items[0]!
-  expect(codex.kind === 'row' && [codex.name, codex.plan, codex.note]).toEqual(['Main', 'Pro', 'updated 2h 46m ago'])
-  expect(view.sections[2]!.items.map(item => item.kind)).toEqual(['heading', 'row'])
-  expect(view.spend.map(row => [row.label, row.isOver])).toEqual([['DeepSeek · this week', false], ['api-key · all time', false]])
-  expect(view.tightest).toEqual({ name: 'Main', window: 'weekly', left: 10, reset: '3d 11h' })
+  expect(codex.kind === 'row' && [codex.name, codex.plan, codex.note]).toEqual(['Main', 'Pro', 'up to 8 jobs · updated 2h 46m ago'])
+  expect(view.sections[2]!.items.map(item => item.kind)).toEqual(['row'])
+  expect(view.tightest).toEqual({ name: 'Codex Main', window: 'weekly', left: 10, reset: '3d 11h' })
+})
+
+test('usage puts important pools first and leaves muted pools out of the closest-limit summary', () => {
+  const view = usageView({ ...fullUsage, accounts: [...fullUsage.accounts].reverse() }, [], now * 1000)
+  expect(view.sections.map(section => [section.key, section.muted])).toEqual([
+    ['claude', false], ['codex', false], ['neon', false], ['deepseek', false], ['agy-claude', true], ['other', true],
+  ])
+  expect(view.sections.map(section => section.items.map(item => item.kind === 'row' ? item.name : item.label))).toEqual([
+    ['This app', 'CLI seat', 'Fable'], ['Main'], ['agy-2', 'secondary'],
+    ['This month', 'This week · soft cap'], ['agy-2', 'secondary'],
+    ['codex-2 · Luna', 'api-key · 7 days', 'api-key · all time'],
+  ])
+  expect(view.tightest?.name).toBe('Codex Main')
+  const seat = fullUsage.accounts[0]!
+  const untimestamped = usageView({ accounts: [{ ...seat, checked_at: null }], spend: [] }, [], now * 1000)
+  expect(untimestamped.sections[0]!.items[1]).toMatchObject({ week: null })
+  expect(untimestamped.tightest).toBe(null)
 })
 
 test('spend over its cap stands out, and app windows convert percent used', () => {
   const view = usageView({ accounts: [], spend: [{ account: 'deepseek', period: 'week', used_usd: 24.50, cap_usd: 20, label: 'DeepSeek · this week', over_cap: true }] }, [], now * 1000)
-  expect(view.spend[0]).toMatchObject({ isOver: true, detail: '$24.50 of $20.00 · $4.50 over' })
+  expect(view.sections[1]!.items[0]).toMatchObject({ isOver: true, detail: '$24.50 of $20.00 · $4.50 over' })
   expect(appRow([
     { kind: 'five_hour', percent: 40, resetsAt: new Date((now + 7200) * 1000).toISOString() },
     { kind: 'seven_day', percent: 100, resetsAt: null },

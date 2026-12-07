@@ -37,14 +37,23 @@ export const usage = {
 export const fullUsage = {
   ...usage,
   accounts: [
-    { ...usage.accounts[0]!, runtime: 'claude', account: 'cli-seat', plan: 'max' },
-    ...usage.accounts,
-    { ...usage.accounts[0]!, account: 'codex-2' },
-    { ...usage.accounts[1]!, account: 'agy-2' },
+    { ...usage.accounts[0]!, runtime: 'claude', account: 'primary', plan: 'max', updated_at: now, checked_at: now,
+      windows: [{ name: 'week', group: null, left_percent: 36, resets_at: now + 300000 },
+        { name: 'week', group: 'Fable', left_percent: 66, resets_at: now + 300000 }] },
+    usage.accounts[0]!,
+    ...['secondary', 'agy-2'].map(account => ({
+      ...usage.accounts[1]!, account, windows: [...usage.accounts[1]!.windows,
+        { name: 'week', group: 'Claude and GPT models', left_percent: 0, resets_at: now + 1000 }],
+    })),
+    { ...usage.accounts[0]!, account: 'codex-2', plan: 'free', windows: [
+      { name: 'week', group: null, left_percent: 0, resets_at: now + 300000 },
+    ] },
   ],
   spend: [
     ...usage.spend,
+    { account: 'deepseek', period: 'month', used_usd: 12, cap_usd: 100, source: 'openrouter' },
     { account: 'api-key', period: '7d', used_usd: 2, cap_usd: 25 },
+    { account: 'api-key', period: '36500d', used_usd: 72, cap_usd: 300 },
   ],
 }
 

@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "../../../../work/band-v3/upstream",
+    "outDir": "../../../../work/band-v3/js/upstream"
+  },
+  "files": ["../../../../work/band-v3/upstream/register.tsx"]
+}

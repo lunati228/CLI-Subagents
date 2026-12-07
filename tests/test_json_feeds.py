@@ -8,7 +8,7 @@ from unittest.mock import patch
 from helpers import TempHome
 from test_watch_peek import JobFiles, claude_tool, folder_state
 
-from cli_subagents import accounts, cli, jobs, messages, openrouter, peek, spend
+from cli_subagents import accounts, cli, jobs, messages, openrouter, peek, spend, tools
 from cli_subagents.config import state_dir
 from cli_subagents.fsutil import file_lock, write_json
 
@@ -176,6 +176,7 @@ class JobsFeedTests(JobFiles):
         for job, parent_job in ((helper, parent), (nested, helper)):
             path = jobs.job_dir(job) / "spec.json"
             spec = json.loads(path.read_text(encoding="utf-8"))
+            spec.pop("title")
             write_json(path, {**spec, "parent_job": parent_job, "prompt": "\n[depth 2 of 2]\n\n  Build panel\nDetails"})
         self.finish(parent)
         self.finish(helper, outcome="usage_limit")
@@ -189,6 +190,42 @@ class JobsFeedTests(JobFiles):
         self.assertAlmostEqual(rows[parent]["duration_seconds"], 75, delta=2)
         self.assertEqual(rows[nested]["title"], "Build panel")
 
+    def test_scoped_history_includes_more_than_the_unscoped_default(self):
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "host-a"}):
+            ids = {self.make_job() for _ in range(22)}
+        for job in ids:
+            self.finish(job)
+
+        self.assertEqual(len(json_command("jobs", "--all")["jobs"]), 20)
+        self.assertEqual({row["job_id"] for row in json_command("jobs", "--all", "--session", "host-a")["jobs"]}, ids)
+        self.assertEqual(len(json_command("jobs", "--all", "--session", "host-a", "--limit", "3")["jobs"]), 3)
+
+    def test_continuations_keep_the_original_task_title_in_new_and_legacy_specs(self):
+        task = "Make the csa status band use the full width, and move the cost breakdown into a side pane"
+        origin = jobs.create_job(
+            runtime="claude", cwd=str(self.project), start=False,
+            prompt=f"[depth 1 of 2: one helper]\n\nRouting context.\n\n# **Task:** {task}\n\nMore detail.",
+        )["job_id"]
+        self.finish(origin, session_id="worker-session", account="a1")
+        # Exercise the real continuation path without launching a worker process.
+        create = jobs.create_job
+        with patch.object(jobs, "create_job", side_effect=lambda **kwargs: create(**kwargs, start=False)):
+            continued = tools.continue_job(origin, "The first follow-up.")["new_job"]["job_id"]
+            self.assertEqual(jobs.read_spec(continued).title, task)
+            self.assertEqual(jobs.read_spec(continued).prompt, "The first follow-up.")
+
+            for job in (origin, continued):
+                path = jobs.job_dir(job) / "spec.json"
+                spec = json.loads(path.read_text(encoding="utf-8"))
+                spec.pop("title")
+                write_json(path, spec)
+            self.assertEqual(json_command("jobs")["jobs"][0]["title"], task)
+
+            self.finish(continued, session_id="worker-session", account="a1")
+            latest = tools.continue_job(continued, "The second follow-up.")["new_job"]["job_id"]
+            self.assertEqual(jobs.read_spec(latest).title, task)
+            self.assertEqual(json_command("jobs")["jobs"][0]["title"], task)
+
     def test_shell_heartbeat_unwraps_commands(self):
         def codex_shell(command, item_id):
             return {"type": "item.started", "item": {"id": item_id, "type": "command_execution", "command": command}}
@@ -198,6 +235,22 @@ class JobsFeedTests(JobFiles):
         self.assertEqual(json_command("jobs")["jobs"][0]["heartbeat"], "Codex: running git status")
         self.append(job, [codex_shell(shell + "'$root = Get-Location\nGet-Item $root'", "item_1")])
         self.assertEqual(json_command("jobs")["jobs"][0]["heartbeat"], "Codex: running a PowerShell command")
+
+    def test_csa_tool_heartbeats_describe_the_action(self):
+        job = self.make_job("codex", model="codex")
+        for server, tool, phrase in (
+            ("csa_parent", "message_parent", "messaging the manager"),
+            ("cli-subagents", "subagent_wait", "waiting for a helper"),
+            ("cli-subagents", "subagent_start", "starting a helper"),
+        ):
+            with self.subTest(tool=tool):
+                self.append(job, [{"type": "item.started", "item": {
+                    "type": "mcp_tool_call", "server": server, "tool": tool,
+                }}])
+                self.assertEqual(json_command("jobs")["jobs"][0]["heartbeat"], f"Codex: {phrase}")
+        claude = self.make_job(events=[claude_tool("t1", "mcp__plugin_cli-subagents_cli-subagents__subagent_start", {})])
+        rows = {row["job_id"]: row for row in json_command("jobs")["jobs"]}
+        self.assertIn("starting a helper", rows[claude]["heartbeat"])
 
     def test_job_cost_for_subscriptions_deepseek_and_missing_usage(self):
         claude_usage = {"input_tokens": 1000, "output_tokens": 200, "cache_read_input_tokens": 4000,

@@ -5,11 +5,11 @@ import type { AgentInfo, EngineInterface, ModelUsage, ProcessRunResult, Register
 
 import type { Job, Limit, QuotaReading, Reading, Snapshot, WorkflowRun } from '../../types'
 import {
-  activeJob, agentRows, ago, appRow, costSummary, modelName, parseJobs, parsePeek, parseUsage,
+  activeJob, agentRows, ago, appRow, combinedCost, costSummary, modelName, parseJobs, parsePeek, parseUsage,
   relayJobId, relayRuntime, sessionJobs, usageView, windowLabel, workflowActive,
 } from './data'
 import type { AgentRow } from './data'
-import { agentsPane, band, costCard, detailPane, usagePane } from './views'
+import { agentsPane, band, detailPane, spendPane, usagePane } from './views'
 
 const snapshot = atom({ plugin: 'cli-subagents', key: 'snap' } as const, null)
 const warned = atom({ plugin: 'cli-subagents', key: 'warned' } as const, [])
@@ -34,14 +34,6 @@ const ACTIVE = ['pending', 'running', 'waiting']
 
 const REFRESH_MS = 60_000
 const WARN_AT = [95, 80]
-// Desktop metrics in CSS px, measured from screenshots of the band: one column of `bodyColumns`.
-// Below these widths the band leaves out its secondary figures (they stay in Usage).
-const COL_PX = 12.5
-const TOKENS_FROM_PX = 1250
-const RESET_FROM_PX = 1100
-const WEEK_FROM_PX = 900
-const DETAIL_FROM_PX = 640
-
 const tokens = (n: number) =>
   n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : `${n}`
 
@@ -139,6 +131,8 @@ const refresh = async ($: EngineInterface) => {
 
 const AGENTS_PANE = 'csa-agents'
 const QUOTA_PANE = 'csa-quota'
+const SPEND_PANE = 'csa-spend'
+const PANEL_TITLES = { [AGENTS_PANE]: 'Agents', [QUOTA_PANE]: 'Usage', [SPEND_PANE]: 'Spend' } as const
 const BAND_MS = 60_000
 const JOBS_PANE_MS = 10_000
 // Usage opens on csa's saved snapshot at once; a refresh runs in the background when the
@@ -155,7 +149,6 @@ const allJobs = atom({ plugin: 'cli-subagents', key: 'allJobs' } as const, false
 const jobDetail = atom({ plugin: 'cli-subagents', key: 'jobDetail' } as const, null)
 const relays = atom({ plugin: 'cli-subagents', key: 'relays' } as const, {})
 const showFinished = atom({ plugin: 'cli-subagents', key: 'showFinished' } as const, false)
-const costOpen = atom({ plugin: 'cli-subagents', key: 'costOpen' } as const, false)
 const viewDenied = atom({ plugin: 'cli-subagents', key: 'viewDenied' } as const, null)
 const git = atom({ plugin: 'cli-subagents', key: 'git' } as const, null)
 
@@ -187,7 +180,7 @@ let hasSessionFilter = true
 const readSessionJobs = async ($: EngineInterface): Promise<Job[] | null> => {
   const [id, cwd] = await Promise.all([$.session.id(), $.session.cwd()])
   if (hasSessionFilter) {
-    const filtered = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--session', id], { timeoutMs: COMMAND_TIMEOUT_MS })))
+    const filtered = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all', '--session', id], { timeoutMs: COMMAND_TIMEOUT_MS })))
     if (filtered !== null) return filtered
   }
   const plain = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json'], { timeoutMs: COMMAND_TIMEOUT_MS })))
@@ -214,13 +207,13 @@ const clearJob = async ($: EngineInterface) => {
 
 const stale = (reading: Reading<unknown> | null, now: number, interval: number) => !reading || now - reading.at >= interval
 
-const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean) => {
+const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, spendShown: boolean) => {
   if (pollingJobs) return
   pollingJobs = true
   try {
     const [own, all, showAll] = await Promise.all([read($, ownJobs), read($, jobs), read($, allJobs)])
     const reads: Promise<unknown>[] = []
-    if (stale(own, now, agentsShown ? JOBS_PANE_MS : BAND_MS)) {
+    if (stale(own, now, agentsShown || spendShown ? JOBS_PANE_MS : BAND_MS)) {
       reads.push(readSessionJobs($).then(data => update($, ownJobs, () => ({ at: now, data }))))
     }
     if (agentsShown && showAll && stale(all, now, JOBS_PANE_MS)) {
@@ -301,7 +294,7 @@ const tick = async ($: EngineInterface) => {
   const agentsShown = shown === AGENTS_PANE && await read($, jobDetail) === null
   const repo = await read($, git)
   await Promise.all([
-    pollJobs($, now, agentsShown),
+    pollJobs($, now, agentsShown, shown === SPEND_PANE),
     keepQuota($, now),
     shown === QUOTA_PANE && (!repo || now - repo.at >= GIT_MS) ? readGit($, now) : undefined,
   ])
@@ -316,9 +309,9 @@ const startPanelPolling = async ($: EngineInterface) => {
   await tick($)
 }
 
-const openPanel = async ($: EngineInterface, id: typeof AGENTS_PANE | typeof QUOTA_PANE) => {
+const openPanel = async ($: EngineInterface, id: keyof typeof PANEL_TITLES) => {
   if (id === AGENTS_PANE) await clearJob($)
-  const pane = await $.ui.open({ id, title: id === AGENTS_PANE ? 'Agents' : 'Usage', closeOnEscape: true })
+  const pane = await $.ui.open({ id, title: PANEL_TITLES[id], closeOnEscape: true })
   if (pane.isPlaced) await startPanelPolling($)
 }
 
@@ -411,6 +404,16 @@ const renderUsage = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>
 }
 
 const renderPane = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>) => {
+  if (e.requestId === SPEND_PANE) {
+    const [snap, turn, own, agents] = await Promise.all([
+      read($, snapshot), read($, lastTurn), read($, ownJobs), $.agent.list().catch((): AgentInfo[] => []),
+    ])
+    const model = snap && turn && turn.at >= snap.startedAt
+      ? turn.costModel === undefined ? turn.model : turn.costModel
+      : null
+    const cost = costSummary(snap?.costUsd ?? null, model, agents, own?.data ?? [])
+    return spendPane($.ui.resolve(e), cost, own === null ? 'reading' : own.data === null ? 'missing' : 'ready')
+  }
   const now = await $.clock.now()
   return e.requestId === AGENTS_PANE ? renderAgents($, e, now) : renderUsage($, e, now)
 }
@@ -446,13 +449,21 @@ export const register: Register = (on, options) => {
     const completed = await next(e)
     if (!e.agentId) {
       const at = await $.clock.now()
-      await update($, lastTurn, () => ({
-        at,
-        durationMs: e.durationMs,
-        model: e.usage?.model ?? null,
-        cacheHit: e.usage ? cacheHit(e.usage) : null,
-        serverTools: serverTurnId === e.turnId ? serverTools : {},
-      }))
+      const snap = await read($, snapshot)
+      const model = e.usage?.model ?? null
+      await update($, lastTurn, prev => {
+        const previous = snap && prev && prev.at >= snap.startedAt
+          ? prev.costModel === undefined ? prev.model ?? undefined : prev.costModel
+          : undefined
+        // The API gives a single dollar total for the conversation. Once we've seen two
+        // main models, keep the amount together instead of attributing it to the last one.
+        const costModel = previous === null || (previous && model && previous !== model) ? null : model ?? previous
+        return {
+          at, durationMs: e.durationMs, model, costModel,
+          cacheHit: e.usage ? cacheHit(e.usage) : null,
+          serverTools: serverTurnId === e.turnId ? serverTools : {},
+        }
+      })
     } else {
       // A workflow agent's answer: mark it in its run, if it is one this mod tracks.
       const agentId = e.agentId
@@ -545,8 +556,16 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'Pane' }, ($, e, next) => {
-    if (e.surface !== 'desktop' || (e.requestId !== AGENTS_PANE && e.requestId !== QUOTA_PANE)) return next(e)
+    if (e.surface !== 'desktop' || !Object.hasOwn(PANEL_TITLES, e.requestId)) return next(e)
     return renderPane($, e)
+  })
+
+  on('ui.render', { component: 'AbovePromptList' }, (_$, e, next) => {
+    const { rows } = e.props
+    if (e.surface !== 'desktop' || !rows.some(row => row.plugin.split('@', 1)[0] === 'cli-subagents')) return next(e)
+    // The standalone upstream mod shows these same meters. Leave other plugin rows in place.
+    const visible = rows.filter(row => row.plugin.split('@', 1)[0] !== 'desktop-statusline')
+    return visible.length === rows.length ? next(e) : next({ ...e, props: { ...e.props, rows: visible } })
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
@@ -557,10 +576,7 @@ export const register: Register = (on, options) => {
 
     const ui = $.ui.resolve(e)
     const { Box } = ui
-    // Secondary figures leave the band as it narrows, least needed first; Usage keeps them all.
-    const widthPx = e.props.bodyColumns * COL_PX
-
-    const [turn, own, isCostOpen] = await Promise.all([read($, lastTurn), read($, ownJobs), read($, costOpen)])
+    const [turn, own] = await Promise.all([read($, lastTurn), read($, ownJobs)])
     const turnShown = turn !== null && turn.at >= snap.startedAt
     const idleMs = turnShown && !e.props.isWorking ? Math.max(0, snap.at - turn.at) : null
     const app = appRow(snap.limits, snap.at)
@@ -568,39 +584,34 @@ export const register: Register = (on, options) => {
     const active = csaJobs === null
       ? snap.nativeActive + (snap.relayActive ?? 0)
       : snap.nativeActive + csaJobs.filter(activeJob).length
-    const sessionCost = costSummary(snap.costUsd, null, [], csaJobs ?? [])
-    const toggleCost = () => update($, costOpen, value => !value)
+    const sessionCost = combinedCost(snap.costUsd, csaJobs ?? [])
     // The band is one site for every plugin: what the plugins beneath draw stays, under this one.
     const below = await next(e)
-    const breakdown = isCostOpen
-      ? costSummary(snap.costUsd, turn?.model ?? null, await $.agent.list().catch((): AgentInfo[] => []), csaJobs ?? [])
-      : null
 
     return (
       <Box flexDirection="column" rowGap="sm">
-        {band(ui, {
+        {band(ui, e.props.bodyColumns, {
           context: {
             percent: snap.contextPercent,
-            tokens: widthPx < TOKENS_FROM_PX || snap.contextTokens === null ? null : `${tokens(snap.contextTokens)} / ${tokens(snap.contextWindow)}`,
+            tokens: snap.contextTokens === null ? null : `${tokens(snap.contextTokens)} / ${tokens(snap.contextWindow)}`,
           },
           cache: turnShown ? {
             hit: turn.cacheHit,
-            turn: widthPx < DETAIL_FROM_PX ? null : elapsed(turn.durationMs),
+            turn: elapsed(turn.durationMs),
             idle: idleMs === null ? null : ago(idleMs),
             isCold: idleMs !== null && idleMs >= cacheTtlMs,
           } : null,
-          five: app.five && { left: app.five.left, reset: widthPx < RESET_FROM_PX ? null : app.five.reset },
-          weekLeft: widthPx < WEEK_FROM_PX ? null : app.week?.left ?? null,
+          five: app.five,
+          week: app.week,
           agents: active + workflowActive(snap.runs ?? []),
-          session: { age: ago(snap.at - snap.startedAt), prompts: widthPx < DETAIL_FROM_PX ? null : snap.prompts },
-          cost: { total: sessionCost.total, isOpen: isCostOpen },
+          session: { age: ago(snap.at - snap.startedAt), prompts: snap.prompts },
+          cost: sessionCost,
           csaMissing: own !== null && own.data === null,
         }, {
           agents: () => openPanel($, AGENTS_PANE),
           usage: () => openPanel($, QUOTA_PANE),
-          cost: toggleCost,
+          cost: () => openPanel($, SPEND_PANE),
         })}
-        {breakdown && costCard(ui, breakdown, toggleCost)}
         {below}
       </Box>
     )

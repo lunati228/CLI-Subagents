@@ -1,0 +1,6 @@
+{
+  "browser": {
+    "browserName": "chromium",
+    "contextOptions": { "deviceScaleFactor": 1.25, "viewport": { "width": 1200, "height": 650 } }
+  }
+}

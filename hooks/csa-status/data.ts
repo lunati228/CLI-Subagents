@@ -294,7 +294,7 @@ export const workflowActive = (runs: WorkflowRun[]) => runs.reduce((total, run) 
 
 // ---------------------------------------------------------------------------------------------
 // The Usage pane: per provider, one compact row per account (or per model group) with the 5-hour
-// and weekly windows side by side as % left.
+// and weekly windows side by side. Keep the feed's percent left for comparisons.
 
 export type Gauge = { left: number | null; reset: string | null }
 export type QuotaRow = {
@@ -322,7 +322,7 @@ const accountName = (account: Account) => present(account.label) ?? (account.acc
 
 const countdown = (atSeconds: number, nowSeconds: number) => ago((atSeconds - nowSeconds) * 1000)
 
-// A window whose reset has passed holds an old figure: it reads as refreshing, never as "75% left".
+// A window whose reset has passed reads as refreshing until the feed supplies a new figure.
 const gauge = (window: QuotaWindow | undefined, now: number): Gauge | null => {
   if (!window) return null
   if (window.reset_passed || (window.resets_at !== null && window.resets_at <= now)) return { left: null, reset: 'refreshing' }
@@ -424,64 +424,79 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
 // ---------------------------------------------------------------------------------------------
 // What the chat cost: this session's own figure and every csa job it started, by model.
 
-export type CostLine = { key: string; model: string; where: string; usd: number | null; kind: CostKind | 'app' }
-export type CostSummary = { total: number | null; lines: CostLine[]; billed: number; estimated: number }
+type PricedKind = Exclude<CostKind, 'none'>
+type CostAmount = { usd: number; kind: PricedKind }
+type ModelCost = { model: string; amounts: CostAmount[]; missingJobs: number; missingAgents: number }
+export type CostSummary = { total: number | null; models: ModelCost[] }
 
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+const jobCost = (job: Job): CostAmount | null => {
+  const cost = job.cost
+  return cost && cost.usd !== null && cost.kind !== 'none' ? { usd: cost.usd, kind: cost.kind } : null
+}
+
+export const combinedCost = (sessionUsd: number | null, jobs: Job[]) => jobs.reduce((total, job) => {
+  const usd = jobCost(job)?.usd
+  return usd == null ? total : (total ?? 0) + usd
+}, sessionUsd)
 
 export const costSummary = (sessionUsd: number | null, mainModel: string | null, native: AgentInfo[], jobs: Job[]): CostSummary => {
-  const lines: CostLine[] = []
-  const agents = new Map<string, { usd: number; n: number }>()
-  for (const agent of native) {
-    if (agent.cost?.usd === undefined) continue
-    const model = modelName(agent.model) ?? 'Subagents'
-    const entry = agents.get(model) ?? { usd: 0, n: 0 }
-    agents.set(model, { usd: entry.usd + agent.cost.usd, n: entry.n + 1 })
+  const groups = new Map<string, { amounts: Map<PricedKind, number>; missingJobs: number; missingAgents: number }>()
+  const groupFor = (model: string) => {
+    const previous = groups.get(model)
+    if (previous) return previous
+    const group = { amounts: new Map<PricedKind, number>(), missingJobs: 0, missingAgents: 0 }
+    groups.set(model, group)
+    return group
   }
-  if (sessionUsd !== null) {
-    // The session total already holds its subagents' part; the rest is the main conversation's.
-    const agentsUsd = [...agents.values()].reduce((sum, entry) => sum + entry.usd, 0)
-    lines.push({ key: 'main', model: modelName(mainModel) ?? 'Claude', where: 'this chat', usd: Math.max(0, sessionUsd - agentsUsd), kind: 'app' })
-    for (const [model, entry] of agents) {
-      lines.push({ key: `agents-${model}`, model, where: plural(entry.n, 'subagent'), usd: entry.usd, kind: 'app' })
+  const addAmount = (model: string, cost: CostAmount) => {
+    const { amounts } = groupFor(model)
+    amounts.set(cost.kind, (amounts.get(cost.kind) ?? 0) + cost.usd)
+  }
+  // The host's total already includes its native agents. If their live costs are newer than
+  // the band snapshot, leave that snapshot together until the next refresh reconciles them.
+  const agentsUsd = native.reduce((sum, agent) => sum + (agent.cost?.usd ?? 0), 0)
+  const canSplit = sessionUsd !== null && agentsUsd <= sessionUsd
+  if (canSplit) {
+    addAmount(modelName(mainModel) ?? 'Main conversation', { usd: sessionUsd - agentsUsd, kind: 'api_estimate' })
+    for (const agent of native) {
+      const model = modelName(agent.model) ?? 'Subagents'
+      const value = agent.cost?.usd
+      if (value === undefined) groupFor(model).missingAgents++
+      else addAmount(model, { usd: value, kind: 'api_estimate' })
     }
+  } else if (sessionUsd !== null) {
+    addAmount('Claude session', { usd: sessionUsd, kind: 'api_estimate' })
   }
-  // csa jobs by model. A model's line is billed only when every figure in it is; a job without
-  // figures yet (still running, or a runtime that reports none) adds to the count, not the sum.
-  const groups = new Map<string, { model: string; n: number; usd: number | null; kinds: Set<CostKind> }>()
+  // One model can have billed calls, estimates and jobs with no figures yet.
   for (const job of jobs) {
     const model = modelName(job.model) ?? runtimeName(job.runtime)
-    const entry = groups.get(model) ?? { model, n: 0, usd: null, kinds: new Set<CostKind>() }
-    const value = job.cost && job.cost.kind !== 'none' ? job.cost.usd : null
-    if (value !== null) entry.kinds.add(job.cost!.kind)
-    groups.set(model, { ...entry, n: entry.n + 1, usd: value === null ? entry.usd : (entry.usd ?? 0) + value })
+    const cost = jobCost(job)
+    if (cost) addAmount(model, cost)
+    else groupFor(model).missingJobs++
   }
-  const jobLines = [...groups.values()].map(({ model, n, usd: sum, kinds }): CostLine => ({
-    key: `jobs-${model}`, model, where: plural(n, 'csa job'), usd: sum,
-    kind: sum === null ? 'none' : kinds.has('api_estimate') ? 'api_estimate' : 'billed',
-  }))
-  jobLines.sort((a, b) => (b.usd ?? -1) - (a.usd ?? -1))
-  lines.push(...jobLines)
-  const known = lines.filter(line => line.usd !== null && line.kind !== 'none')
-  const billed = known.filter(line => line.kind === 'billed').reduce((sum, line) => sum + line.usd!, 0)
-  const estimated = known.filter(line => line.kind !== 'billed').reduce((sum, line) => sum + line.usd!, 0)
-  return { total: known.length ? billed + estimated : null, lines, billed, estimated }
+  const ordered = [...groups].map(([model, { amounts, missingJobs, missingAgents }]) => ({
+    model, missingJobs, missingAgents,
+    amounts: [...amounts].map(([kind, usd]) => ({ kind, usd })).sort((a, b) => b.usd - a.usd),
+    subtotal: amounts.size ? [...amounts.values()].reduce((sum, usd) => sum + usd, 0) : -1,
+  })).sort((a, b) => b.subtotal - a.subtotal)
+  return { total: combinedCost(sessionUsd, jobs), models: ordered.map(({ subtotal, ...cost }) => cost) }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Bars: SVG in px, shared by the band and the panes. A quota bar fills with what is left, a fuel
-// gauge; its colour turns only when little is left. The context bar fills with what is used.
+// Bars: SVG in px, shared by the band and panes. Fill grows with usage.
 
 const CALM = '#5b8fd9'
 const LOW = '#d99a2b'
 const OUT = '#d9534f'
 const TRACK = '<rect width="W" height="6" rx="3" fill="#808080" fill-opacity="0.28"/>'
 
-export const leftTone = (left: number | null) => left === null ? undefined : left <= 10 ? 'error' : left <= 25 ? 'warning' : undefined
+export const percentUsed = (left: number | null) => left === null ? null : 100 - left
+export const usedTone = (used: number | null) => used === null ? undefined : used >= 95 ? 'error' : used >= 80 ? 'warning' : undefined
 
-export const bar = (fill: number | null, width: number, color: 'left' | 'used' = 'used') => {
+export const bar = (fill: number | null, width: number) => {
   const value = Math.max(0, Math.min(100, fill ?? 0))
-  const tone = color === 'left' ? (value <= 10 ? OUT : value <= 25 ? LOW : CALM) : (value >= 95 ? OUT : value >= 80 ? LOW : CALM)
+  const warning = usedTone(value)
+  const tone = warning ? { error: OUT, warning: LOW }[warning] : CALM
   const filled = fill === null ? 0 : Math.max(value > 0 ? 3 : 0, Math.round((value / 100) * width))
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="6" viewBox="0 0 ${width} 6">` +
@@ -493,5 +508,5 @@ export const bar = (fill: number | null, width: number, color: 'left' | 'used' =
 // Spend against a cap: full and red once over it.
 export const spendBar = (used: number | null, cap: number | null, width: number) => {
   if (used === null || cap === null || cap <= 0) return bar(null, width)
-  return bar(Math.min(100, (used / cap) * 100), width, 'used')
+  return bar(Math.min(100, (used / cap) * 100), width)
 }

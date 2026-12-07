@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -53,6 +54,8 @@ JOB_ID_CHARS = set("0123456789abcdefghijklmnopqrstuvwxyz-")
 NOTIFY_PENDING = "notify.pending"
 NOTIFY_CLAIMED = "notify.claimed"
 NOTIFY_LOCK = "notify.lock"
+_TASK_HEADING = re.compile(r"^task\s*:\s*(.*)$", re.IGNORECASE)
+_TITLE_LIMIT = 240
 
 
 def job_dir(job_id: str) -> Path:
@@ -63,6 +66,55 @@ def job_dir(job_id: str) -> Path:
 
 def new_job_id() -> str:
     return time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
+
+
+def _prompt_title(prompt: Any) -> str:
+    """Prefer an explicit task heading over the routing instructions around it."""
+
+    title = ""
+    next_line_is_task = False
+    for raw in str(prompt or "").splitlines():
+        line = " ".join(raw.strip().lstrip("#").replace("**", "").split())
+        if not line or line.lower().startswith("[depth "):
+            continue
+        heading = _TASK_HEADING.fullmatch(line)
+        if heading or (raw.lstrip().startswith("#") and line.lower() == "task"):
+            if heading and heading[1]:
+                title = heading[1]
+                break
+            next_line_is_task = True
+        elif next_line_is_task:
+            title = line
+            break
+        elif not title:
+            title = line
+    if len(title) > _TITLE_LIMIT:
+        prefix = title[:_TITLE_LIMIT - 1]
+        title = (prefix.rsplit(" ", 1)[0] if " " in prefix else prefix) + "…"
+    return title
+
+
+def job_title(spec: dict[str, Any], status: dict[str, Any]) -> str:
+    """Get the original task for both current and pre-title continuation specs."""
+
+    seen: set[str] = set()
+    while not isinstance(spec.get("title"), str):
+        previous = status.get("continues")
+        if not isinstance(previous, str) or previous in seen:
+            break
+        seen.add(previous)
+        try:
+            folder = job_dir(previous)
+        except ValueError:
+            break
+        ancestor = read_json(folder / "spec.json")
+        if not isinstance(ancestor, dict):
+            break
+        spec = ancestor
+        parent_status = read_json(folder / "status.json")
+        status = parent_status if isinstance(parent_status, dict) else {}
+    title = spec.get("title")
+    return title if isinstance(title, str) else _prompt_title(spec.get("prompt"))
 
 
 def create_job(**kwargs: Any) -> dict[str, Any]:
@@ -164,6 +216,7 @@ def _create_job(
     resume_account = None
     resume_activity_at = None
     resume_from_model = None
+    title = _prompt_title(prompt)
     if resume_job:
         resume_job = latest_continuation(resume_job)
         previous = read_status(resume_job)
@@ -190,6 +243,7 @@ def _create_job(
             )
         resume_session, resume_account = point
         previous_spec = read_json(job_dir(resume_job) / "spec.json", {}) or {}
+        title = job_title(previous_spec, previous)
         if override is None:
             # The user authorized this work when it started; continuing it is the same work.
             override = previous_spec.get("override") or None
@@ -252,6 +306,7 @@ def _create_job(
         job_id=new_job_id(),
         runtime=runtime,
         prompt=prompt,
+        title=title,
         cwd=str(path.resolve()),
         account=account or None,
         model=model or None,

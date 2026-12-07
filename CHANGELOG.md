@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The Desktop status band groups context and session totals, plan usage, and activity on three rows across the prompt width. The three meters use equal tracks. The 5-hour and weekly bars fill as usage rises, and the Usage pane shows the same percent-used figures.
+- Click the session total to open Spend beside the chat. It lists amounts by model and cost type, including completed csa jobs and their helpers.
+- Agents keeps a continued job's original task title. Click the title to open its details or the viewer transcript. Heartbeats describe csa actions in plain language.
+
 ## 0.2.63
 
 - `csa usage --json` shows account labels, known plans, expired quota windows and spend cap status. `--cached` reads the last saved snapshot across sessions.

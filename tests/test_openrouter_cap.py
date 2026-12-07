@@ -2,6 +2,7 @@
 
 import json
 import os
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from test_spend import SpendHome
@@ -95,6 +96,38 @@ class OpenRouterCapTests(SpendHome):
             self.assertEqual(len(self.calls), 1)
             openrouter.weekly_usage(self.account, now=1000 + openrouter.CACHE_SECONDS)
             self.assertEqual(len(self.calls), 2)
+
+    def test_month_and_week_share_one_read_and_keep_their_own_periods(self):
+        sunday = datetime(2026, 12, 6, 23, 59, 50, tzinfo=timezone.utc).timestamp()
+        with (patch.object(openrouter.time, "time", return_value=sunday) as clock,
+              patch.object(openrouter, "_fetch", return_value={
+                  "usage_weekly": 23, "usage_monthly": 51, "limit": 100, "limit_reset": "monthly",
+              }) as fetch):
+            self.assertEqual(openrouter.key_usage(self.account, refresh=True),
+                             {"weekly": 23, "monthly": 51, "monthly_limit": 100})
+            self.assertEqual(openrouter.weekly_usage(self.account, now=sunday), 23)
+            self.assertEqual(fetch.call_count, 1)
+            clock.return_value += 20
+            self.assertEqual(openrouter.key_usage(self.account, refresh=False),
+                             {"weekly": None, "monthly": 51, "monthly_limit": 100})
+            openrouter.key_usage(self.account, refresh=True)
+            self.assertEqual(fetch.call_count, 2)
+            clock.return_value = datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()
+            self.assertEqual(openrouter.key_usage(self.account, refresh=False),
+                             {"weekly": None, "monthly": None, "monthly_limit": 100})
+
+    def test_manual_refresh_and_nonmonthly_limit(self):
+        with patch.object(openrouter, "_fetch", side_effect=[
+            {"usage_weekly": 20, "usage_monthly": 80, "limit": 25, "limit_reset": "weekly"},
+            {"usage_weekly": 22, "usage_monthly": 82, "limit": 100, "limit_reset": "monthly"},
+        ]) as fetch:
+            first = usage_view.snapshot(self.config)["spend"]
+            second = usage_view.snapshot(self.config, force=True)["spend"]
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual([(row["used_usd"], row["cap_usd"], row["over_cap"]) for row in first],
+                         [(80, None, False), (20, 20, True)])
+        self.assertEqual([(row["used_usd"], row["cap_usd"], row["over_cap"]) for row in second],
+                         [(82, 100, False), (22, 20, True)])
 
     def test_a_finished_job_reports_openrouters_figure_not_claude_codes_estimate(self):
         from cli_subagents import jobs, tools

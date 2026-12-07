@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.65
 
 - The Usage pane checks the Claude CLI seat directly and shows when it was checked, with a separate Fable weekly figure when available.
 - Usage puts Claude, Codex Main, Gemini Neon and DeepSeek first. It shows the OpenRouter key’s monthly spend above its weekly soft cap and moves the remaining pools into muted sections.

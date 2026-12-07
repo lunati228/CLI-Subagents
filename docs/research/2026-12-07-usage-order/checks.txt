@@ -1,0 +1,90 @@
+python -m unittest discover -s tests -t tests -p test_claude_usage.py
+....
+----------------------------------------------------------------------
+Ran 4 tests in 0.182s
+
+OK
+
+python -m unittest discover -s tests -t tests -p test_openrouter_cap.py
+...............
+----------------------------------------------------------------------
+Ran 15 tests in 3.786s
+
+OK
+
+python -m unittest discover -s tests -t tests -p test_json_feeds.py
+...............
+----------------------------------------------------------------------
+Ran 15 tests in 18.617s
+
+OK
+
+python -m unittest discover -s tests -t tests -p test_antigravity_usage.py
+....
+----------------------------------------------------------------------
+Ran 4 tests in 0.112s
+
+OK
+Before observations: Neon ['a', 'b'], Opus ['a', 'b']
+With observations: Neon ['b', 'a'], Opus ['a', 'b']
+
+python -m unittest discover -s tests -t tests -p test_codex_usage.py
+....
+----------------------------------------------------------------------
+Ran 4 tests in 0.059s
+
+OK
+
+python -m unittest discover -s tests -t tests -p test_limits.py
+.......................
+----------------------------------------------------------------------
+Ran 23 tests in 28.600s
+
+OK
+
+claude.cmd plugin test .
+(pass) Usage opens on the shared snapshot at once and refreshes in the background every 5 minutes [206.12ms]
+(pass) manual Usage refresh shows progress, replaces the figures and preserves them on failure [88.07ms]
+(pass) usage puts important pools first and leaves muted pools out of the closest-limit summary [0.78ms]
+(pass) spend over its cap stands out, and app windows convert percent used [0.36ms]
+ 37 pass
+ 0 fail
+Ran 37 tests across 2 files. [2.87s]
+
+claude.cmd plugin validate .
+  > .claude-plugin/plugin.json icon: No icon (ICON_MISSING). No icon found in the plugin. The validator looked for `icon` in plugin.json and for a file at .claude-plugin/icon.png or .svg, assets/icon.png or .svg, or a similar path.
+√ Validation passed
+
+tsc --project work/usage-order/tsconfig.json --noEmit --pretty false: exit 0
+
+playwright-cli --raw run-code --filename=preview/capture.js
+[
+  {
+    "name": "usage-480",
+    "width": 480,
+    "overflow": [],
+    "sections": [
+      "section-claude",
+      "section-codex",
+      "section-neon",
+      "section-deepseek",
+      "section-agy-claude",
+      "section-other"
+    ],
+    "busy": false
+  },
+  {
+    "name": "usage-refreshing-480",
+    "width": 480,
+    "overflow": [],
+    "sections": [
+      "section-claude",
+      "section-codex",
+      "section-neon",
+      "section-deepseek",
+      "section-agy-claude",
+      "section-other"
+    ],
+    "busy": true
+  }
+]

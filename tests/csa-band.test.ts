@@ -322,7 +322,7 @@ test('a narrow band keeps the context and 5-hour meters and cache status while s
   await completeTurn($, 't0')
   await clock.advance(61 * 60_000)
   await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed: ['context'] })
-  const band = await mountBand($, 45)
+  const band = await mountBand($, 41)
   const found = [...await band.findAll({ type: 'Text' }), ...await band.findAll({ type: 'Button' })].map(item => item.text ?? '')
   expect(found).toEqual(expect.arrayContaining(['Context', 'Cache', '5h', '20%', 'Week', '10%', 'Usage', 'cold', '· idle 1h 1m']))
   expect(await band.findAll({ type: 'Svg' })).toHaveLength(3)
@@ -333,29 +333,32 @@ test('a narrow band keeps the context and 5-hour meters and cache status while s
   expect(usage).toContain('Last turn 4s')
 })
 
-test('a wide band shows every figure on one row: context, cache, 5-hour and weekly, agents, session and cost', async ($, on) => {
+test('a wide band groups context and session, quota windows, and cache and actions on three rows', async ($, on) => {
   const reset = new Date(2 * 3600_000).toISOString()
   const w: World = {
     agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [],
-    appLimits: [{ kind: 'five_hour', percentUsed: 20, resetsAt: reset }, { kind: 'seven_day', percentUsed: 10, resetsAt: reset }],
+    appLimits: [{ kind: 'five_hour', percentUsed: 20, resetsAt: reset },
+      { kind: 'seven_day', percentUsed: 10, resetsAt: new Date(7 * 86400_000).toISOString() }],
   }
   const clock = world(on, w)
   await completeTurn($, 't0', 'claude-opus-5-5')
   await clock.advance(4 * 60_000)
   await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed: ['context'] })
-  const band = await mountBand($, 120)
+  const band = await mountBand($, 130)
   const found = [...await band.findAll({ type: 'Text' }), ...await band.findAll({ type: 'Button' })].map(item => item.text ?? '')
   expect(found).toEqual(expect.arrayContaining([
     'Context', '5%', '50k / 1M', 'Cache', '99% hit', '· turn 4s · idle 4m', '5h', '20% used', 'Week', '10% used',
     'No subagents running', 'Usage', '20m · 3 prompts', '$1.50',
   ]))
-  expect(await band.find({ key: 'csa-band-metrics' })).toBeUndefined()
+  expect((await band.find({ key: 'csa-band-context-row' }))?.text).toContain('20m · 3 prompts')
+  expect((await band.find({ key: 'csa-band-quota-row' }))?.text).toContain('Week')
+  expect((await band.find({ key: 'csa-band-activity-row' }))?.text).toContain('No subagents running')
   expect(await band.findAll({ type: 'Svg' })).toHaveLength(3)
   // Nothing twice.
   expect(new Set(found.filter(Boolean)).size).toBe(found.filter(Boolean).length)
 })
 
-test('the band gives up resets, prompts and cache detail while all three bars and token counts stay', async ($, on) => {
+test('the band removes optional detail before shortening its three equal tracks', async ($, on) => {
   const clock = world(on, {
     agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [],
     appLimits: [{ kind: 'five_hour', percentUsed: 84, resetsAt: new Date(4 * 3_600_000).toISOString() },
@@ -365,15 +368,21 @@ test('the band gives up resets, prompts and cache detail while all three bars an
   await clock.advance(2 * 60_000)
   await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed: ['context'] })
   const optional = ['in 3h 41m', '3 prompts', 'turn 4s', 'idle 2m', '99% hit']
-  for (const [columns, dropped] of [[160, 0], [120, 1], [80, 1], [55, 2], [47, 3], [37, 4], [26, 5]] as const) {
+  for (const [columns, width, details] of [
+    [160, 96, optional], [80, 96, optional], [55, 96, optional.slice(1)], [45, 96, optional.slice(2)],
+    [41, 96, optional.slice(3)], [38, 96, ['99% hit']], [37, 80, ['99% hit']],
+    [31, 64, ['99% hit']], [26, 48, ['99% hit']], [24, 32, []],
+  ] as const) {
     const band = await mountBand($, columns)
     const text = await paneText(band)
-    expect(optional.filter(item => text.includes(item))).toEqual(optional.slice(dropped))
-    expect(!!(await band.find({ key: 'csa-band-metrics' }))).toBe(columns < 108)
-    expect(await band.findAll({ type: 'Svg' })).toHaveLength(3)
-    expect(text).toContain(columns < 36 ? '50k/1M' : '50k / 1M')
-    expect(text).toContain(columns >= 46 ? '84% used' : '84%')
-    expect(text).toContain(columns >= 46 ? '33% used' : '33%')
+    expect(optional.filter(item => text.includes(item))).toEqual(details)
+    for (const key of ['csa-band-context-row', 'csa-band-quota-row', 'csa-band-activity-row']) {
+      expect(await band.find({ key })).toBeDefined()
+    }
+    expect((await band.findAll({ type: 'Svg' })).map(track => track.props.width)).toEqual([width, width, width])
+    expect(text).toContain(columns < 35 ? '50k/1M' : '50k / 1M')
+    expect(text).toContain(columns >= 42 ? '84% used' : '84%')
+    expect(text).toContain(columns >= 42 ? '33% used' : '33%')
     expect(await band.find({ key: 'csa-agents' })).toBeDefined()
     expect(await band.find({ key: 'csa-quota' })).toBeDefined()
     expect(await band.find({ key: 'csa-cost', text: '$1.50' })).toBeDefined()
@@ -437,26 +446,36 @@ test('pressing the total opens Spend with this session’s jobs and helper costs
   const { opened } = panelWorld(on, {
     agents: [agent('native', 'completed', { model: 'claude-haiku-5-5', cost: { usd: 0.25 } })],
     weekly: 10, isNotifySent: false, toasts: [], notes: [],
-    helpers: [{ ...job, job_id: 'helper', parent_job: 'mine-done', model: 'gpt-6.2-sol', state: 'done',
-      session_id: null, cost: { usd: 0.75, kind: 'billed' } }],
+    helpers: [
+      { ...job, job_id: 'helper', parent_job: 'mine-done', model: 'gpt-6.2-sol', state: 'done',
+        session_id: null, cost: { usd: 0.75, kind: 'billed' } },
+      { ...job, job_id: 'paid-helper', parent_job: 'mine-done', model: 'claude-haiku-5-5', state: 'done',
+        session_id: null, cost: { usd: 0.41, kind: 'billed' } },
+      ...['missing-a', 'missing-b'].map(id => ({
+        ...job, job_id: id, parent_job: 'mine-done', model: 'gpt-6.2-sol', state: 'done', session_id: null, cost: null,
+      })),
+    ],
   })
   await attachDesktop($)
   await completeTurn($, 't0', 'claude-opus-5-5')
   const band = await mountBand($)
-  expect(await band.find({ key: 'csa-cost', text: '$4.50' })).toBeDefined()
+  expect(await band.find({ key: 'csa-cost', text: '$4.91' })).toBeDefined()
   await band.press({ key: 'csa-cost' })
   expect(opened()).toBe('csa-spend')
   expect(await band.find({ text: 'This chat, all models' })).toBeUndefined()
-  const text = await viewText($, 'csa-spend')
-  expect(text).toContain('$4.50')
-  expect(text).toContain('Opus 5.5\n$1.25\nAPI estimate')
-  expect(text).toContain('Haiku 5.5\n$0.25\nAPI estimate')
-  expect(text).toContain('Sol 6.2\n$0.75\nBilled')
-  expect(text).toContain('No data')
+  const pane = await mountPane($, 'csa-spend')
+  const text = await paneText(pane)
+  expect(text).toContain('$4.91')
+  expect(text).toContain('Opus 5.5\n$1.25 API estimate')
+  expect(text).toContain('Haiku 5.5\n$0.41 billed + $0.25 API estimate')
+  expect((await pane.find({ key: 'cost-Sol 6.2' }))?.text).toContain('2 csa jobs without cost data')
+  expect(text).toContain('Sol 6.2\n$0.75 billed\n2 csa jobs without cost data')
+  expect(text).not.toContain('—')
   expect(text).toContain('Subscription use is included.')
+  await pane.unmount()
   await completeTurn($, 't1', 'claude-sonnet-5-5')
   await completeTurn($, 't2')
-  expect(await viewText($, 'csa-spend')).toContain('Main conversation\n$1.25\nAPI estimate')
+  expect(await viewText($, 'csa-spend')).toContain('Main conversation\n$1.25 API estimate')
 })
 
 test('the band counts csa jobs of this session and opens the agents pane with running and finished sections', async ($, on) => {

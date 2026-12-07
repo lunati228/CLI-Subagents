@@ -424,10 +424,15 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
 // ---------------------------------------------------------------------------------------------
 // What the chat cost: this session's own figure and every csa job it started, by model.
 
-type CostAmount = { usd: number | null; kind: CostKind }
-export type CostSummary = { total: number | null; models: { model: string; amounts: CostAmount[] }[] }
+type PricedKind = Exclude<CostKind, 'none'>
+type CostAmount = { usd: number; kind: PricedKind }
+type ModelCost = { model: string; amounts: CostAmount[]; missingJobs: number; missingAgents: number }
+export type CostSummary = { total: number | null; models: ModelCost[] }
 
-const jobCost = (job: Job) => job.cost?.kind === 'none' ? null : job.cost ?? null
+const jobCost = (job: Job): CostAmount | null => {
+  const cost = job.cost
+  return cost && cost.usd !== null && cost.kind !== 'none' ? { usd: cost.usd, kind: cost.kind } : null
+}
 
 export const combinedCost = (sessionUsd: number | null, jobs: Job[]) => jobs.reduce((total, job) => {
   const usd = jobCost(job)?.usd
@@ -435,38 +440,46 @@ export const combinedCost = (sessionUsd: number | null, jobs: Job[]) => jobs.red
 }, sessionUsd)
 
 export const costSummary = (sessionUsd: number | null, mainModel: string | null, native: AgentInfo[], jobs: Job[]): CostSummary => {
-  const groups = new Map<string, Map<CostKind, number | null>>()
-  const add = (model: string, value: number | null, kind: CostKind) => {
-    const amounts = groups.get(model) ?? new Map<CostKind, number | null>()
-    amounts.set(kind, value === null ? null : value + (amounts.get(kind) ?? 0))
-    groups.set(model, amounts)
+  const groups = new Map<string, { amounts: Map<PricedKind, number>; missingJobs: number; missingAgents: number }>()
+  const groupFor = (model: string) => {
+    const previous = groups.get(model)
+    if (previous) return previous
+    const group = { amounts: new Map<PricedKind, number>(), missingJobs: 0, missingAgents: 0 }
+    groups.set(model, group)
+    return group
+  }
+  const addAmount = (model: string, cost: CostAmount) => {
+    const { amounts } = groupFor(model)
+    amounts.set(cost.kind, (amounts.get(cost.kind) ?? 0) + cost.usd)
   }
   // The host's total already includes its native agents. If their live costs are newer than
   // the band snapshot, leave that snapshot together until the next refresh reconciles them.
   const agentsUsd = native.reduce((sum, agent) => sum + (agent.cost?.usd ?? 0), 0)
   const canSplit = sessionUsd !== null && agentsUsd <= sessionUsd
   if (canSplit) {
-    add(modelName(mainModel) ?? 'Main conversation', sessionUsd - agentsUsd, 'api_estimate')
+    addAmount(modelName(mainModel) ?? 'Main conversation', { usd: sessionUsd - agentsUsd, kind: 'api_estimate' })
     for (const agent of native) {
-      const value = agent.cost?.usd ?? null
-      add(modelName(agent.model) ?? 'Subagents', value, value === null ? 'none' : 'api_estimate')
+      const model = modelName(agent.model) ?? 'Subagents'
+      const value = agent.cost?.usd
+      if (value === undefined) groupFor(model).missingAgents++
+      else addAmount(model, { usd: value, kind: 'api_estimate' })
     }
   } else if (sessionUsd !== null) {
-    add('Claude session', sessionUsd, 'api_estimate')
+    addAmount('Claude session', { usd: sessionUsd, kind: 'api_estimate' })
   }
   // One model can have billed calls, estimates and jobs with no figures yet.
   for (const job of jobs) {
-    const cost = jobCost(job)
     const model = modelName(job.model) ?? runtimeName(job.runtime)
-    if (cost && cost.usd !== null) add(model, cost.usd, cost.kind)
-    else add(model, null, 'none')
+    const cost = jobCost(job)
+    if (cost) addAmount(model, cost)
+    else groupFor(model).missingJobs++
   }
-  const ordered = [...groups].map(([model, amounts]) => {
-    const values = [...amounts].map(([kind, usd]) => ({ kind, usd })).sort((a, b) => (b.usd ?? -1) - (a.usd ?? -1))
-    const known = values.flatMap(amount => amount.usd === null ? [] : [amount.usd])
-    return { model, amounts: values, subtotal: known.length ? known.reduce((sum, value) => sum + value, 0) : null }
-  }).sort((a, b) => (b.subtotal ?? -1) - (a.subtotal ?? -1))
-  return { total: combinedCost(sessionUsd, jobs), models: ordered.map(({ model, amounts }) => ({ model, amounts })) }
+  const ordered = [...groups].map(([model, { amounts, missingJobs, missingAgents }]) => ({
+    model, missingJobs, missingAgents,
+    amounts: [...amounts].map(([kind, usd]) => ({ kind, usd })).sort((a, b) => b.usd - a.usd),
+    subtotal: amounts.size ? [...amounts.values()].reduce((sum, usd) => sum + usd, 0) : -1,
+  })).sort((a, b) => b.subtotal - a.subtotal)
+  return { total: combinedCost(sessionUsd, jobs), models: ordered.map(({ subtotal, ...cost }) => cost) }
 }
 
 // ---------------------------------------------------------------------------------------------

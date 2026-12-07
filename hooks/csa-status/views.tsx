@@ -14,7 +14,7 @@ const PANE_GAUGE_PX = 56
 const ROW_LIMIT = 3
 
 // ---------------------------------------------------------------------------------------------
-// The band: one row above the prompt.
+// The band: context and session, quota windows, then activity and actions.
 
 export type BandModel = {
   context: { percent: number | null; tokens: string | null }
@@ -29,37 +29,35 @@ export type BandModel = {
 
 // bodyColumns counts the space available to the band. Cutoffs are in those cells so resizing
 // and opening a docked pane use the same layout. See the band-v3 preview for the calibration.
-const BAND_COLUMNS = { resets: 149, oneRow: 108, sessionFirst: 79, prompts: 63, turn: 51, idle: 45, cache: 35, fullAgents: 48, age: 31 }
-const BAND_TRACKS = [
-  [132, 96], [120, 76], [BAND_COLUMNS.oneRow, 66], [BAND_COLUMNS.sessionFirst, 88],
-  [54, 64], [50, 50], [43, 40], [36, 24],
-] as const
+const BAND_COLUMNS = { resets: 58, prompts: 46, turn: 42, idle: 39, fullTracks: 38, compact: 35, age: 30, cache: 25 }
+const BAND_TRACKS = [[BAND_COLUMNS.fullTracks, 96], [34, 80], [30, 64], [26, 48], [22, 32]] as const
 
 export const band = (ui: Ui, columns: number, m: BandModel, press: { agents: Press; usage: Press; cost: Press }) => {
   const { Box, Button, Svg, Text } = ui
-  const oneRow = columns >= BAND_COLUMNS.oneRow
-  const sessionInMetrics = !oneRow && columns >= BAND_COLUMNS.sessionFirst
-  const barPx = BAND_TRACKS.find(([minimum]) => columns >= minimum)?.[1] ?? 12
-  const agents = columns < BAND_COLUMNS.fullAgents ? `Agents (${m.agents})`
+  const barPx = BAND_TRACKS.find(([minimum]) => columns >= minimum)?.[1] ?? 20
+  const compact = columns < BAND_COLUMNS.compact
+  const agents = columns < BAND_COLUMNS.turn ? `Agents (${m.agents})`
     : m.agents === 0 ? 'No subagents running' : `${m.agents} subagent${m.agents === 1 ? '' : 's'} running`
   const meter = (label: string, used: number | null, detail: string | null, quota = false) => (
     <Box key={`csa-band-${label}`} flexDirection="row" alignItems="center" columnGap="xs" flexShrink={0}>
-      <Text size="footnote" dimColor>{label}</Text>
+      <Box width={compact ? 3 : quota && columns < BAND_COLUMNS.turn ? 4 : 5} flexShrink={0}>
+        <Text size="footnote" dimColor wrap="truncate-end">{label}</Text>
+      </Box>
       <Svg source={bar(used, barPx)} alt={used === null ? `${label} unavailable` : `${label} ${used}% used`} width={barPx} height={6} />
-      <Text size={(quota && oneRow) || columns < 36 ? 'footnote' : undefined} tabular color={usedTone(used)}>
-        {used === null ? '—' : `${used}%${quota && columns >= 46 ? ' used' : ''}`}
+      <Text size={compact ? 'footnote' : undefined} tabular color={usedTone(used)}>
+        {used === null ? '—' : `${used}%${quota && columns >= BAND_COLUMNS.turn ? ' used' : ''}`}
       </Text>
       {detail && <Text size="footnote" dimColor tabular>{detail}</Text>}
     </Box>
   )
-  const quotaMeter = (label: string, gauge: Gauge | null) => gauge && meter(label, percentUsed(gauge.left),
-    columns >= BAND_COLUMNS.resets && gauge.reset ? (gauge.reset === 'refreshing' ? gauge.reset : `in ${gauge.reset}`) : null, true)
-  const meters = [
-    meter(columns < 36 ? 'Ctx' : 'Context', m.context.percent,
-      columns < 36 ? m.context.tokens?.replace(' / ', '/') ?? null : m.context.tokens),
-    quotaMeter('5h', m.five),
-    quotaMeter('Week', m.week),
-  ]
+  const quotaMeter = (label: string, gauge: Gauge | null) => gauge && (
+    <Box width={m.five && m.week ? '50%' : '100%'} flexShrink={0}>
+      {meter(label, percentUsed(gauge.left),
+        columns >= BAND_COLUMNS.resets && gauge.reset
+          ? gauge.reset === 'refreshing' ? gauge.reset : `${columns >= 72 ? 'resets in' : 'in'} ${gauge.reset}`
+          : null, true)}
+    </Box>
+  )
   const cacheDetails = m.cache && [
     columns >= BAND_COLUMNS.turn ? `turn ${m.cache.turn}` : null,
     m.cache.idle && columns >= BAND_COLUMNS.idle ? `idle ${m.cache.idle}` : null,
@@ -80,7 +78,7 @@ export const band = (ui: Ui, columns: number, m: BandModel, press: { agents: Pre
     </Box>
   )
   const session = (
-    <Box key="csa-band-session" flexDirection="row" alignItems="center" columnGap="xs" flexShrink={sessionInMetrics ? 1 : 0} minWidth={0}>
+    <Box key="csa-band-session" flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
       {columns >= BAND_COLUMNS.age && <Text size="footnote" dimColor tabular wrap="truncate-end">
         {columns >= BAND_COLUMNS.prompts ? `${m.session.age} · ${m.session.prompts} prompt${m.session.prompts === 1 ? '' : 's'}` : m.session.age}
       </Text>}
@@ -89,23 +87,26 @@ export const band = (ui: Ui, columns: number, m: BandModel, press: { agents: Pre
   )
   return (
     <Box key="csa-band" flexDirection="column" width="100%" rowGap="xs">
-      {!oneRow && (
-        <Box key="csa-band-metrics" flexDirection="row" width="100%" alignItems="center" justifyContent="space-between" columnGap="xs">
-          {meters}
-          {sessionInMetrics && session}
+      <Box key="csa-band-context-row" flexDirection="row" width="100%" alignItems="center" justifyContent="space-between" columnGap="xs">
+        {meter(compact ? 'Ctx' : 'Context', m.context.percent,
+          compact ? m.context.tokens?.replace(' / ', '/') ?? null : m.context.tokens)}
+        {session}
+      </Box>
+      {(m.five || m.week) && (
+        <Box key="csa-band-quota-row" flexDirection="row" width="100%" alignItems="center">
+          {quotaMeter('5h', m.five)}
+          {quotaMeter('Week', m.week)}
         </Box>
       )}
-      <Box key="csa-band-row" flexDirection="row" width="100%" alignItems="center" justifyContent="space-between" columnGap="xs">
-        {oneRow && meters}
+      <Box key="csa-band-activity-row" flexDirection="row" width="100%" alignItems="center" justifyContent={cache ? 'space-between' : 'flex-end'} columnGap="xs">
         {cache}
         {actions}
-        {!sessionInMetrics && session}
       </Box>
     </Box>
   )
 }
 
-const KIND_TEXT = { api_estimate: 'API estimate', billed: 'Billed', none: 'No data' } as const
+const KIND_TEXT = { api_estimate: 'API estimate', billed: 'billed' } as const
 
 export const spendPane = (ui: Ui, cost: CostSummary, jobs: 'reading' | 'missing' | 'ready') => {
   const { Box, Text } = ui
@@ -119,21 +120,29 @@ export const spendPane = (ui: Ui, cost: CostSummary, jobs: 'reading' | 'missing'
       {cost.models.length > 0 && (
         <Box flexDirection="column" rowGap="sm">
           <Text size="footnote" dimColor>{'By model'}</Text>
-          {cost.models.map(entry => (
-            <Box key={`cost-${entry.model}`} flexDirection="row" alignItems="flex-start" justifyContent="space-between" columnGap="md">
-              <Text wrap="truncate-end">{entry.model}</Text>
-              <Box flexDirection="column" rowGap="xs" flexShrink={0}>
-                {entry.amounts.map(amount => (
-                  <Box key={amount.kind} flexDirection="row" alignItems="center" justifyContent="flex-end" columnGap="sm">
-                    <Text tabular dimColor={amount.usd === null}>{amount.usd === null ? '—' : usd(amount.usd)}</Text>
-                    <Box width={7} justifyContent="flex-end">
-                      <Text size="footnote" dimColor>{KIND_TEXT[amount.kind]}</Text>
-                    </Box>
+          {cost.models.map(entry => {
+            const amounts = entry.amounts.map(amount => `${usd(amount.usd)} ${KIND_TEXT[amount.kind]}`).join(' + ')
+            const sources = [
+              entry.missingJobs && `${entry.missingJobs} csa job${entry.missingJobs === 1 ? '' : 's'}`,
+              entry.missingAgents && `${entry.missingAgents} native agent${entry.missingAgents === 1 ? '' : 's'}`,
+            ].filter(Boolean).join(' and ')
+            const missing = sources && `${sources} without cost data`
+            return (
+              <Box key={`cost-${entry.model}`} flexDirection="column">
+                <Box flexDirection="row" alignItems="center" justifyContent="space-between" columnGap="sm">
+                  <Text wrap="truncate-end">{entry.model}</Text>
+                  <Box flexShrink={0}>
+                    <Text size="footnote" tabular dimColor={!amounts}>{amounts || missing}</Text>
                   </Box>
-                ))}
+                </Box>
+                {amounts && missing && (
+                  <Box paddingLeft="sm">
+                    <Text size="footnote" dimColor>{missing}</Text>
+                  </Box>
+                )}
               </Box>
-            </Box>
-          ))}
+            )
+          })}
         </Box>
       )}
       <Text size="footnote" dimColor wrap="wrap">{'Subscription use is included. API estimates are for reference.'}</Text>

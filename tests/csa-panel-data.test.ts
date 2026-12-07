@@ -111,16 +111,18 @@ test('the cost adds the session to its jobs by model and labels billed, estimate
     { ...job, job_id: 'f', model: 'gpt-6.2-sol', cost: { usd: 0.25, kind: 'billed' as const } },
   ]
   const agent = native('n1', { model: 'claude-haiku-5-5', cost: { usd: 0.5 } })
-  const cost = costSummary(10, 'claude-opus-5-5', [agent], jobs)
+  const missing = native('n2', { model: 'gemini-4-neon-high' })
+  const cost = costSummary(10, 'claude-opus-5-5', [agent, missing], jobs)
   expect(cost.total?.toFixed(2)).toBe('17.57')
   expect(cost.models.flatMap(entry => entry.amounts.map(amount => [entry.model, amount.usd, amount.kind]))).toEqual([
     ['Opus 5.5', 9.5, 'api_estimate'],
     ['Sol 6.2', 6.2, 'api_estimate'],
     ['Sol 6.2', 0.25, 'billed'],
-    ['Sol 6.2', null, 'none'],
     ['DeepSeek V4.1 Flash', 1.12, 'billed'],
     ['Haiku 5.5', 0.5, 'api_estimate'],
-    ['Gemini 4 Neon', null, 'none'],
+  ])
+  expect(cost.models.map(entry => [entry.model, entry.missingJobs, entry.missingAgents])).toEqual([
+    ['Opus 5.5', 0, 0], ['Sol 6.2', 1, 0], ['DeepSeek V4.1 Flash', 0, 0], ['Haiku 5.5', 0, 0], ['Gemini 4 Neon', 2, 1],
   ])
   expect(costSummary(0.25, 'claude-opus-5-5', [agent], []).total).toBe(0.25)
   expect(costSummary(null, null, [], []).total).toBe(null)

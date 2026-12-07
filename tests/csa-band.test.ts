@@ -8,6 +8,7 @@ type World = {
   beneath?: string; agents: AgentInfo[]; weekly: number; appLimits?: SessionRateLimit[]
   isNotifySent: boolean; toasts: string[]; notes: string[]
   helpers?: Job[]
+  activeJob?: Job
 }
 
 // The engine beneath the plugin: a desktop session in a clean repo, its agents and limits from `w`.
@@ -393,6 +394,7 @@ test('the band removes optional detail before shortening its three equal tracks'
 const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now) => {
   const clock = world(on, w, now * 1000)
   const calls: string[] = []
+  const viewed: string[] = []
   let pane: string | null = null
   on('session.id', () => ({ value: 'desktop-session' }) as never)
   on('session.attach', (_$, e) => ({ clientId: e.clientId }) as never)
@@ -401,11 +403,14 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now) =
     return { value: { isPlaced: true } } as never
   })
   on('ui.panes', () => ({ value: pane ? [{ id: pane, isPlaced: true, isShown: true }] : [] }) as never)
-  on('ui.view', (_$, e) => ({ value: e.agentId === 'gone' ? { deny: 'no agent holds the id' } : {} }) as never)
+  on('ui.view', (_$, e) => {
+    if (e.agentId) viewed.push(e.agentId)
+    return { value: e.agentId === 'gone' ? { deny: 'no agent holds the id' } : {} } as never
+  })
   on('process.run', (_$, { argv }) => {
     calls.push(argv.join(' '))
     let jobs: Job[] = [
-      { ...job, session_id: 'desktop-session' },
+      { ...(w.activeJob ?? job), session_id: 'desktop-session' },
       { ...job, job_id: 'other', title: 'Other session job', session_id: 'other-session' },
     ]
     const session = argv.indexOf('--session')
@@ -420,7 +425,7 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now) =
     const failed = failure === 'all' || (failure === 'peek' && argv[1] === 'peek')
     return { value: { exitCode: failed ? 1 : 0, stdout: JSON.stringify(data) } } as never
   })
-  return { calls, clock, opened: () => pane, hidePane: () => { pane = null } }
+  return { calls, clock, viewed, opened: () => pane, hidePane: () => { pane = null } }
 }
 
 const attachDesktop = ($: Engine) => $.session.attach({ surface: 'desktop', clientId: 'desktop-test' } as never)
@@ -522,7 +527,7 @@ test('the band counts csa jobs of this session and opens the agents pane with ru
 test('a viewer relay folds into its csa job: one row, the job model, and a press opens the transcript', async ($, on) => {
   // The world's spawn answers agent id w1: the relay's id, recorded from its view=<job> prompt.
   const relay = agent('w1', 'running', { type: 'cli-subagents:cli-subagents-opencode', model: 'claude-haiku-5-5', description: 'DeepSeek max · edit · fix the parser' })
-  panelWorld(on, { agents: [relay], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
+  const { calls, viewed } = panelWorld(on, { agents: [relay], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
   await $.agent.spawn({ prompt: `view=${job.job_id}`, description: relay.description, subagentType: 'cli-subagents:cli-subagents-opencode' } as never)
   await attachDesktop($)
   const band = await mountBand($)
@@ -533,7 +538,10 @@ test('a viewer relay folds into its csa job: one row, the job model, and a press
   expect(text).toContain('Running · 1')
   expect(text).not.toContain('Haiku')
   expect(text).toContain('Fix the date parser')
+  expect(await pane.find({ type: 'Button', key: `csa-open-job-${job.job_id}`, text: 'Fix the date parser' })).toBeDefined()
   await pane.press({ key: `csa-open-job-${job.job_id}` })
+  expect(viewed).toEqual(['w1'])
+  expect(calls.some(call => call.startsWith('csa peek'))).toBe(false)
   expect(await paneText(pane)).not.toContain('Couldn')
 })
 
@@ -582,6 +590,26 @@ test('a failed peek stays in the pane with a route back to the jobs', async ($, 
   expect(await paneText(pane)).toContain('Job details unavailable')
   await pane.press({ key: 'csa-back' })
   expect(await paneText(pane)).toContain(job.heartbeat)
+})
+
+test('a continued job uses its wrapping title as the action that opens details', async ($, on) => {
+  const title = 'Make the csa status band use the full width, and move the cost breakdown into a side pane'
+  const heartbeat = 'Codex: messaging the manager'
+  panelWorld(on, {
+    agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [],
+    activeJob: { ...job, title, heartbeat, runtime: 'codex', model: 'gpt-6.2-sol' },
+  })
+  await attachDesktop($)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  const key = `csa-open-job-${job.job_id}`
+  expect(await pane.find({ type: 'Button', key, text: title })).toBeDefined()
+  expect((await pane.find({ type: 'Text', text: title }))?.props.maxLines).toBe(2)
+  expect((await pane.find({ type: 'Text', text: heartbeat }))?.props.maxLines).toBe(2)
+  await pane.press({ key })
+  expect(await paneText(pane)).toContain(peek.now)
+  expect(await pane.find({ key: 'csa-back' })).toBeDefined()
 })
 
 test('Usage opens on the shared snapshot at once and refreshes in the background every 5 minutes', async ($, on) => {

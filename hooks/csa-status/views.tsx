@@ -278,19 +278,21 @@ export type WorkflowGroup = { runId: string; active: { id: string; name: string;
 
 const agentRow = (ui: Ui, row: AgentRow, open: (row: AgentRow) => Press) => {
   const { Box, Button, Text } = ui
+  const title = <Text weight="medium" wrap="wrap" maxLines={2}>{row.title}</Text>
   return (
-    <Box key={row.key} flexDirection="column" hover={{ backgroundColor: 'subtle' }}>
-      <Box flexDirection="row" alignItems="center" columnGap="sm">
-        <Box flexGrow={1} flexShrink={1}>
-          <Text weight="medium" wrap="truncate-end">{row.title}</Text>
+    <Box key={row.key} flexDirection="column" width="100%" hover={{ backgroundColor: 'subtle' }}>
+      <Box flexDirection="row" justifyContent="space-between" alignItems="flex-start" columnGap="sm">
+        <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+          {row.open ? (
+            <Button key={`csa-open-${row.key}`} plain onPress={open(row)}>{title}</Button>
+          ) : title}
         </Box>
-        <Text size="footnote" tabular color={row.tone} dimColor={!row.tone}>{row.status}</Text>
-        {row.open && (
-          <Button key={`csa-open-${row.key}`} dimColor label={row.open.kind === 'view' ? 'View' : 'Details'} onPress={open(row)} />
-        )}
+        <Box flexShrink={0}>
+          <Text size="footnote" tabular color={row.tone} dimColor={!row.tone}>{row.status}</Text>
+        </Box>
       </Box>
       <Text size="footnote" dimColor wrap="truncate-end">{row.meta}</Text>
-      {row.line && <Text size="footnote" wrap="truncate-end">{row.line}</Text>}
+      {row.line && <Text size="footnote" wrap="wrap" maxLines={2}>{row.line}</Text>}
     </Box>
   )
 }
@@ -327,7 +329,7 @@ export const agentsPane = (ui: Ui, m: {
             </Box>
             {run.active.map(agent => (
               <Box key={`workflow-agent-${agent.id}`} flexDirection="column" paddingLeft="md">
-                <Text wrap="truncate-end">{agent.name}</Text>
+                <Text wrap="wrap" maxLines={2}>{agent.name}</Text>
                 <Text size="footnote" dimColor>{agent.meta}</Text>
               </Box>
             ))}
@@ -376,7 +378,7 @@ export const detailPane = (ui: Ui, m: DetailModel, press: { back: Press; refresh
         {m.loading ? <Text dimColor>{'Reading job details…'}</Text> : <Button key="csa-refresh-job" dimColor label="Refresh" onPress={press.refresh} />}
       </Box>
       <Box flexDirection="column" rowGap="xs">
-        <Text size="heading" weight="semibold" wrap="wrap">{m.title}</Text>
+        <Text size="heading" weight="semibold" wrap="wrap" maxLines={2}>{m.title}</Text>
         {m.data && <Text size="footnote" dimColor>{m.data.meta}</Text>}
       </Box>
       {!m.loading && m.data === null && <Text dimColor>{'Job details unavailable'}</Text>}

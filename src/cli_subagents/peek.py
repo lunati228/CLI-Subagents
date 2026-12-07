@@ -47,6 +47,20 @@ _SHELL_WRAPPERS = {
     "zsh": (r"-[lc]*c", "shell"),
 }
 _COMPLEX_COMMAND = re.compile(r"""[\r\n;&`|]|(?:^|\s)(?:\$|[a-zA-Z]:[\\/]|\\\\|/)""")
+_CSA_TOOL_PREFIX = re.compile(r"^(?:mcp__)?(?:csa[-_]parent|cli[-_]subagents|plugin_cli-subagents_cli-subagents)(?:/|__)")
+_CSA_ACTIVITY = {
+    "message_parent": "messaging the manager",
+    "ask_parent": "asking the manager",
+    "check_parent_messages": "checking for messages from the manager",
+    "subagent_start": "starting a helper",
+    "subagent_wait": "waiting for a helper",
+    "subagent_message": "messaging a helper",
+    "subagent_peek": "checking a helper's progress",
+    "subagent_result": "reading a helper's result",
+    "subagent_status": "checking a helper's status",
+    "subagent_list": "listing helpers",
+    "subagent_cancel": "stopping a helper",
+}
 
 
 def _shell_detail(command: str) -> str:
@@ -74,7 +88,15 @@ class PanelActivity(Activity):
     def add(self, name: str, detail: str = "", call_id: str = "") -> dict[str, Any] | None:
         if name.strip().lower().rsplit("/", 1)[-1] in _SHELL_TOOLS:
             detail = _shell_detail(detail)
-        return super().add(name, detail, call_id)
+        step = super().add(name, detail, call_id)
+        action = _CSA_ACTIVITY.get(_CSA_TOOL_PREFIX.sub("", name.strip().lower()))
+        if step is not None and action:
+            step["action"] = action
+        return step
+
+    def title(self, name: str) -> str:
+        action = (self.latest or {}).get("action")
+        return f"{name}: {action}" if action else super().title(name)
 
 
 class ToolLog(Activity):
@@ -261,12 +283,6 @@ def job_feed(limit: int | None, *, include_finished: bool = False, session_id: s
     return {"generated_at": int(now), "jobs": rows}
 
 
-def _job_title(prompt: Any) -> str:
-    text = str(prompt or "").lstrip()
-    first, _, rest = text.partition("\n")
-    return first_line(rest if first.lstrip().startswith("[depth ") else text, 80)
-
-
 def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | None,
              config: RuntimeConfig | None, now: float) -> dict[str, Any]:
     job_id = folder.name
@@ -310,7 +326,7 @@ def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | 
         "job_id": job_id, "runtime": runtime,
         "account": account,
         "model": model, "effort": spec.get("effort"), "access": spec.get("access"),
-        "state": state, "title": _job_title(spec.get("prompt")),
+        "state": state, "title": jobs.job_title(spec, status),
         "cwd": spec.get("cwd") or status.get("cwd"),
         "parent_job": spec.get("parent_job"), "session_id": spec.get("host_session_id"),
         "started_at": int(started_at) if started_at is not None else None,

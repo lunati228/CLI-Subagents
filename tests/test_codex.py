@@ -252,9 +252,11 @@ class CodexJobTests(TempHome):
         first = jobs.wait_for(jobs.create_job(runtime="codex", prompt="a", cwd=str(self.project), account="c2")["job_id"], 60)
         jobs.wait_for(jobs.create_job(runtime="codex", prompt="b", cwd=str(self.project), resume_job=first["job_id"])["job_id"], 60)
         argv = self.records()[-1]["argv"]
-        self.assertEqual(argv[:3], ["exec", "resume", "thread-c2"])
+        # `-C` is an option of `exec` itself (refused after `resume`); without it a resumed
+        # thread keeps its saved folder (codex-cli 0.172.0).
+        self.assertEqual(argv[:5], ["exec", "-C", str(self.project.resolve()), "resume", "thread-c2"])
         self.assertIn("approvals_reviewer=auto_review", argv)
-        self.assertNotIn("-C", argv)
+        self.assertEqual(argv.count("-C"), 1)
 
 
 if __name__ == "__main__":

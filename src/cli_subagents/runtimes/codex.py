@@ -870,12 +870,20 @@ class CodexRuntime:
         resume = bool(spec.resume_session)
         argv = [*command, "exec"]
         if resume:
-            argv += ["resume", str(spec.resume_session)]
+            # `codex exec resume` keeps the thread's saved folder unless `-C` names one, and takes
+            # `-C` only as an option of `exec` itself, before `resume` (codex-cli 0.172.0,
+            # codex-rs/exec/src/lib.rs thread_resume_params_from_config). A continuation can
+            # have moved to another folder, so always name the job's folder.
+            argv += ["-C", spec.cwd, "resume", str(spec.resume_session)]
         argv += ["--json", "--skip-git-repo-check", *self._auth_args(account), *self._access_args(spec.access, resume)]
         if not resume:
             argv += ["-C", spec.cwd]
             for directory in spec.add_dirs:
                 argv += ["--add-dir", directory]
+        elif spec.access == "edit":
+            # Without explicit roots a resumed thread restores its saved writable folders, so extra
+            # folders a continuation dropped would stay writable. Naming them replaces that list.
+            argv += ["-c", f"sandbox_workspace_write.writable_roots={json.dumps(list(spec.add_dirs))}"]
         model = spec.model or config.default_model
         if model:
             argv += ["-m", model]

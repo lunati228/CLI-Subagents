@@ -11,6 +11,8 @@ type World = {
   activeJob?: Job
   // How the next `csa jobs --session` read ends: past its timeout, or refused by a csa without the flag.
   sessionRead?: 'timeout' | 'unrecognized'
+  // csa never answers: every read runs past its timeout.
+  csaHangs?: boolean
 }
 
 // The engine beneath the plugin: a desktop session in a clean repo, its agents and limits from `w`.
@@ -466,6 +468,7 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,
   })
   on('process.run', async (_$, { argv }) => {
     calls.push(argv.join(' '))
+    if (w.csaHangs && argv[0] === 'csa') return new Promise(() => undefined) as never
     if (argv.includes('--session') && w.sessionRead === 'timeout') throw new Error('csa jobs ran past its timeout')
     if (argv.includes('--session') && w.sessionRead === 'unrecognized') {
       return { value: { exitCode: 2, stdout: '', stderr: 'csa: error: unrecognized arguments: --session desktop-session\n' } } as never
@@ -490,7 +493,11 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,
   return { calls, clock, viewed, opened: () => pane, hidePane: () => { pane = null } }
 }
 
-const attachDesktop = ($: Engine) => $.session.attach({ surface: 'desktop', clientId: 'desktop-test' } as never)
+// The attach starts the csa reads on the clock's next tick: given the clock, they have run.
+const attachDesktop = async ($: Engine, clock?: { advance: (ms: number) => Promise<unknown> }) => {
+  await $.session.attach({ surface: 'desktop', clientId: 'desktop-test' } as never)
+  await clock?.advance(1)
+}
 
 const mountPane = ($: Engine, requestId: string) => $.ui.mount({
   plugin: 'cli-subagents', surface: 'desktop', component: 'Pane', requestId,
@@ -510,7 +517,7 @@ const viewText = async ($: Engine, id: string) => {
 const jobCalls = (calls: string[]) => calls.filter(call => call.startsWith('csa jobs') || call.startsWith('csa peek'))
 
 test('pressing the total opens Spend with this session’s jobs and helper costs', async ($, on) => {
-  const { opened } = panelWorld(on, {
+  const { opened, clock } = panelWorld(on, {
     agents: [agent('native', 'completed', { model: 'claude-haiku-5-5', cost: { usd: 0.25 } })],
     weekly: 10, isNotifySent: false, toasts: [], notes: [],
     helpers: [
@@ -525,7 +532,7 @@ test('pressing the total opens Spend with this session’s jobs and helper costs
       })),
     ],
   })
-  await attachDesktop($)
+  await attachDesktop($, clock)
   await completeTurn($, 't0', 'claude-opus-5-5')
   const band = await mountBand($)
   expect(await band.find({ key: 'csa-cost', text: '$4.91' })).toBeDefined()
@@ -550,7 +557,7 @@ test('pressing the total opens Spend with this session’s jobs and helper costs
 test('the band counts csa jobs of this session and opens the agents pane with running and finished sections', async ($, on) => {
   const agents = [agent('live', 'running', { model: 'native-model', startTime: now * 1000 - 1_000_000 }), agent('finished', 'completed')]
   const { calls, clock } = panelWorld(on, { agents, weekly: 10, isNotifySent: false, toasts: [], notes: [] })
-  await attachDesktop($)
+  await attachDesktop($, clock)
   const band = await mountBand($)
   expect(await band.find({ key: 'csa-agents', text: '2 subagents running' })).toBeDefined()
   // The session's cost plus its jobs' figures.
@@ -597,9 +604,9 @@ test('the band counts csa jobs of this session and opens the agents pane with ru
 test('a viewer relay folds into its csa job: one row, the job model, and a press opens the transcript', async ($, on) => {
   // The world's spawn answers agent id w1: the relay's id, recorded from its view=<job> prompt.
   const relay = agent('w1', 'running', { type: 'cli-subagents:cli-subagents-opencode', model: 'claude-haiku-5-5', description: 'DeepSeek max · edit · fix the parser' })
-  const { calls, viewed } = panelWorld(on, { agents: [relay], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
+  const { calls, viewed, clock } = panelWorld(on, { agents: [relay], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
   await $.agent.spawn({ prompt: `view=${job.job_id}`, description: relay.description, subagentType: 'cli-subagents:cli-subagents-opencode' } as never)
-  await attachDesktop($)
+  await attachDesktop($, clock)
   const band = await mountBand($)
   expect(await band.find({ key: 'csa-agents', text: '1 subagent running' })).toBeDefined()
   await band.press({ key: 'csa-agents' })
@@ -616,8 +623,8 @@ test('a viewer relay folds into its csa job: one row, the job model, and a press
 })
 
 test('a press on an agent the app cannot show leaves a short note in the pane', async ($, on) => {
-  panelWorld(on, { agents: [agent('gone', 'running')], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
-  await attachDesktop($)
+  const { clock } = panelWorld(on, { agents: [agent('gone', 'running')], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
+  await attachDesktop($, clock)
   const band = await mountBand($)
   await band.press({ key: 'csa-agents' })
   const pane = await mountPane($, 'csa-agents')
@@ -627,7 +634,7 @@ test('a press on an agent the app cannot show leaves a short note in the pane', 
 
 test('clicking a csa job without a viewer reads one peek and allows refresh and return', async ($, on) => {
   const { calls, clock } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
-  await attachDesktop($)
+  await attachDesktop($, clock)
   const band = await mountBand($)
   await band.press({ key: 'csa-agents' })
   const pane = await mountPane($, 'csa-agents')
@@ -663,7 +670,7 @@ test('clicking a csa job without a viewer reads one peek and allows refresh and 
 
 test('a failed peek stays in the pane with a route back to the jobs', async ($, on) => {
   const { clock } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] }, 'peek')
-  await attachDesktop($)
+  await attachDesktop($, clock)
   const band = await mountBand($)
   await band.press({ key: 'csa-agents' })
   const pane = await mountPane($, 'csa-agents')
@@ -684,7 +691,7 @@ test('a continued job uses its wrapping title as the action that opens details',
     helpers: [{ ...job, job_id: 'origin', title, state: 'done', outcome: 'success',
       session_id: 'other-session', chain_context: true, duration_seconds: 180, cost: { usd: 1.5, kind: 'billed' } }],
   })
-  await attachDesktop($)
+  await attachDesktop($, clock)
   const band = await mountBand($)
   await band.press({ key: 'csa-agents' })
   const pane = await mountPane($, 'csa-agents')
@@ -707,7 +714,7 @@ test('a continued job uses its wrapping title as the action that opens details',
 
 test('each card leads with the model and effort in the accent, and every line of it opens the job', async ($, on) => {
   const { calls, clock } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
-  await attachDesktop($)
+  await attachDesktop($, clock)
   const band = await mountBand($)
   await band.press({ key: 'csa-agents' })
   const pane = await mountPane($, 'csa-agents')
@@ -734,7 +741,7 @@ test('Finished folds into one line that names failures, opens on a press and pag
     outcome: i === 0 ? 'failed' : 'success', session_id: 'desktop-session', started_at: job.started_at! - 100 * (i + 1), duration_seconds: 60,
   }))
   const { clock } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], helpers: finished })
-  await attachDesktop($)
+  await attachDesktop($, clock)
   await clock.advance(1)
   const band = await mountBand($)
   await band.press({ key: 'csa-agents' })
@@ -757,7 +764,7 @@ test('Finished folds into one line that names failures, opens on a press and pag
 
 test('a list kept from an earlier look shows at once with a quiet note until its fresh read lands', async ($, on) => {
   const { calls, clock, hidePane } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
-  await attachDesktop($)
+  await attachDesktop($, clock)
   const band = await mountBand($)
   await band.press({ key: 'csa-agents' })
   const pane = await mountPane($, 'csa-agents')
@@ -787,7 +794,7 @@ test('Usage opens on the shared snapshot at once and refreshes in the background
   // The saved snapshot is ten minutes old.
   const { calls, clock } = panelWorld(on, w, undefined, now - 600)
   const usageCalls = () => calls.filter(call => call.startsWith('csa usage'))
-  await attachDesktop($)
+  await attachDesktop($, clock)
   // The attach reads the saved snapshot; the slow refresh runs on a timer after it.
   expect(usageCalls()).toEqual(['csa usage --json --cached'])
   await clock.advance(1)
@@ -832,7 +839,7 @@ test('manual Usage refresh shows progress, replaces the figures and preserves th
     started()
     return result
   })
-  await attachDesktop($)
+  await attachDesktop($, clock)
   const band = await mountBand($)
   await band.press({ key: 'csa-quota' })
   const pane = await mountPane($, 'csa-quota')
@@ -862,7 +869,7 @@ test('manual Usage refresh shows progress, replaces the figures and preserves th
 test('csa failures leave the native band and agents pane usable', async ($, on) => {
   const agents = [agent('live', 'running')]
   const { clock } = panelWorld(on, { agents, weekly: 10, isNotifySent: false, toasts: [], notes: [] }, 'all')
-  await attachDesktop($)
+  await attachDesktop($, clock)
   await clock.advance(1)
   const band = await mountBand($, 160)
   expect(await band.find({ text: 'csa not available' })).toBeDefined()
@@ -883,7 +890,7 @@ test('csa failures leave the native band and agents pane usable', async ($, on) 
 test('a session read that times out keeps the finished jobs and the session filter', async ($, on) => {
   const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
   const { calls, clock } = panelWorld(on, w)
-  await attachDesktop($)
+  await attachDesktop($, clock)
   await clock.advance(1)
   const band = await mountBand($)
   await band.press({ key: 'csa-agents' })
@@ -909,7 +916,7 @@ test('a session read that times out keeps the finished jobs and the session filt
 test('a csa without `jobs --session` is read once through its whole feed, filtered here', async ($, on) => {
   const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], sessionRead: 'unrecognized' }
   const { calls, clock } = panelWorld(on, w)
-  await attachDesktop($)
+  await attachDesktop($, clock)
   await clock.advance(1)
   const band = await mountBand($)
   await band.press({ key: 'csa-agents' })
@@ -927,7 +934,7 @@ test('finished statuses read at a glance: done green, failures and usage limits 
   })
   const helpers = ['usage_limit', 'cancelled', 'timeout', 'error'].map(ended)
   const { clock } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], helpers })
-  await attachDesktop($)
+  await attachDesktop($, clock)
   await clock.advance(1)
   const band = await mountBand($)
   await band.press({ key: 'csa-agents' })
@@ -949,4 +956,27 @@ test('finished statuses read at a glance: done green, failures and usage limits 
   // A running row's age stays the default, dimmed meta.
   const age = (await texts()).find(item => item.text === '16m')
   expect(age?.props.color).toBeUndefined()
+})
+
+// The band must draw on a chat's open without waiting on a csa process: one that is slow under load
+// held the attach, and the band with it, for seconds.
+test('attaching waits on no csa process, and the band draws its rows before any csa figure', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], csaHangs: true }
+  const { calls, clock } = panelWorld(on, w)
+  const attached = await Promise.race([
+    attachDesktop($).then(() => 'attached'),
+    // A real timer: the mock clock stands still while the attach is held.
+    new Promise(resolve => (globalThis as unknown as { setTimeout: (f: () => void, ms: number) => void })
+      .setTimeout(() => resolve('held'), 2000)),
+  ])
+  expect(attached).toBe('attached')
+  expect(calls).toEqual([])
+  const band = await mountBand($)
+  expect(await band.find({ key: 'csa-band-context-row' })).toBeDefined()
+  expect(await band.find({ key: 'csa-band-quota-row' })).toBeDefined()
+  expect(await band.find({ key: 'csa-band-activity-row' })).toBeDefined()
+  await band.unmount()
+  // The reads start on the next tick of the clock.
+  await clock.advance(1)
+  expect(calls.some(call => call.startsWith('csa jobs'))).toBe(true)
 })

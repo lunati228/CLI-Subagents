@@ -472,6 +472,12 @@ const renderPane = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>)
   return e.requestId === AGENTS_PANE ? renderAgents($, e, now) : renderUsage($, e, now)
 }
 
+// The desktop app attaches on its first ask to draw, so a session hook waits on nothing: the band
+// draws at once from what is known, and the figures fill in as their reads land.
+const begin = ($: EngineInterface) => {
+  $.clock.after(1, () => void Promise.all([refresh($), startPanelPolling($)]).catch(() => undefined))
+}
+
 export const register: Register = (on, options) => {
   if (options.desktop_status === false) return
   // The main conversation's prompt-cache TTL (the `cache_ttl` option): 1 hour on a Claude
@@ -479,7 +485,7 @@ export const register: Register = (on, options) => {
   const cacheTtlMs = options.cache_ttl === '5m' ? 5 * 60_000 : 60 * 60_000
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    await Promise.all([refresh($), startPanelPolling($)])
+    begin($)
     $.clock.every(REFRESH_MS, () => void refresh($))
 
     return started
@@ -487,7 +493,7 @@ export const register: Register = (on, options) => {
 
   on('session.attach', { surface: 'desktop' }, async ($, e, next) => {
     const attached = await next(e)
-    await Promise.all([refresh($), startPanelPolling($)])
+    begin($)
 
     return attached
   })
@@ -627,7 +633,8 @@ export const register: Register = (on, options) => {
 
     const ui = $.ui.resolve(e)
     const { Box } = ui
-    const [snap, turn, own] = await Promise.all([read($, snapshot), read($, lastTurn), read($, ownJobs)])
+    // The band is one site for every plugin: what the plugins beneath draw stays, under this one.
+    const [snap, turn, own, below] = await Promise.all([read($, snapshot), read($, lastTurn), read($, ownJobs), next(e)])
     const turnShown = snap !== null && turn !== null && turn.at >= snap.startedAt
     const idleMs = turnShown && !e.props.isWorking ? Math.max(0, snap.at - turn.at) : null
     const app = snap && appRow(snap.limits, snap.at)
@@ -635,8 +642,6 @@ export const register: Register = (on, options) => {
     const agents = snap
       ? snap.nativeActive + (csaJobs?.filter(activeJob).length ?? snap.relayActive ?? 0) + workflowActive(snap.runs ?? [])
       : null
-    // The band is one site for every plugin: what the plugins beneath draw stays, under this one.
-    const below = await next(e)
 
     return (
       <Box flexDirection="column" rowGap="sm">

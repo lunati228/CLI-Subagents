@@ -9,6 +9,11 @@
 - Retry short-lived Windows file locks when quarantining newly created protected paths.
 - Stabilize Windows live-event, shell relay, and sandbox rename tests. Test fixtures also keep Claude transcript paths short and reap detached runners before cleanup.
 - The Desktop status band reads calmer: percentages are smaller and lead by weight, labels and details drop to plain dimmed text, and every row shares one column grid, so token counts, reset times and the Week meter line up. Tracks are a little thicker and the band sits centred in its card. Proof: `docs/research/2026-12-08-band-final/README.md`.
+- The Agents pane shows each job as a card, like the app's own task list. A card opens with the model and effort in the band's amber, then the title, where the job runs, and a live line with a status dot. Ages and outcomes share one right column. Finished folds into one line that counts failures and opens ten rows at a time.
+- A press anywhere on a card's text opens it, and the pane shows the job at once while its details load. The press no longer waits for `csa peek`, and pressing again no longer restarts the wait.
+- Switching to All shows the list at once. The pane reads every session's jobs in the background when it opens, and a read of the session's own jobs no longer holds the All read back until the next poll.
+- The job detail puts the model and state under the title and shows each tool call's name ahead of its command, cut at the line's end.
+- Proof: `docs/research/2026-12-08-agents-pane/README.md`.
 
 ## 0.2.66
 

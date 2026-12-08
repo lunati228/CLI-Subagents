@@ -9,7 +9,7 @@ import {
   relayJobId, relayRuntime, sessionJobs, usageView, windowLabel, workflowActive,
 } from './data'
 import type { AgentRow } from './data'
-import { agentsPane, band, detailPane, spendPane, usagePane } from './views'
+import { agentsPane, band, detailPane, splitMeta, spendPane, usagePane } from './views'
 
 const snapshot = atom({ plugin: 'cli-subagents', key: 'snap' } as const, null)
 const warned = atom({ plugin: 'cli-subagents', key: 'warned' } as const, [])
@@ -148,7 +148,7 @@ const quota = atom({ plugin: 'cli-subagents', key: 'quota' } as const, null)
 const allJobs = atom({ plugin: 'cli-subagents', key: 'allJobs' } as const, false)
 const jobDetail = atom({ plugin: 'cli-subagents', key: 'jobDetail' } as const, null)
 const relays = atom({ plugin: 'cli-subagents', key: 'relays' } as const, {})
-const showFinished = atom({ plugin: 'cli-subagents', key: 'showFinished' } as const, false)
+const finishedShown = atom({ plugin: 'cli-subagents', key: 'finishedShown' } as const, 0)
 const viewDenied = atom({ plugin: 'cli-subagents', key: 'viewDenied' } as const, null)
 const git = atom({ plugin: 'cli-subagents', key: 'git' } as const, null)
 
@@ -172,6 +172,7 @@ const output = async (run: Promise<ProcessRunResult>) => {
 
 let panelsStarted = false
 let pollingJobs = false
+let readingAll = false
 let refreshingQuota = false
 let peekRequest = 0
 // csa before `jobs --session` answers it with an error: then the plain feed, filtered here.
@@ -189,11 +190,18 @@ const readSessionJobs = async ($: EngineInterface): Promise<Job[] | null> => {
   return sessionJobs(plain, id, cwd)
 }
 
-const loadJob = async ($: EngineInterface, id: string, title: string) => {
+// The pane switches to the job at once, with what its row already knew; the peek runs after the
+// press has returned, so a slow read never holds the press, and a later press supersedes it.
+const loadJob = async ($: EngineInterface, id: string, title: string, model: string | null = null) => {
   const request = ++peekRequest
   await update($, jobDetail, before => request !== peekRequest ? before : ({
-    request, id, title, loading: true, data: before?.id === id ? before.data : null,
+    request, id, title, model: model ?? (before?.id === id ? before.model ?? null : null),
+    loading: true, data: before?.id === id ? before.data : null,
   }))
+  $.clock.after(1, () => void readPeek($, id, request).catch(() => undefined))
+}
+
+const readPeek = async ($: EngineInterface, id: string, request: number) => {
   if (request !== peekRequest) return
   const result = await payload(() => $.process.run(['csa', 'peek', id, '--json'], { timeoutMs: COMMAND_TIMEOUT_MS }))
   const data = parsePeek(result, id)
@@ -207,6 +215,24 @@ const clearJob = async ($: EngineInterface) => {
 
 const stale = (reading: Reading<unknown> | null, now: number, interval: number) => !reading || now - reading.at >= interval
 
+// Every session's newest jobs. Its own guard: a session read in flight never makes a switch to
+// All wait for the next poll.
+const readAllJobs = async ($: EngineInterface, now: number) => {
+  if (readingAll) return
+  readingAll = true
+  try {
+    const result = await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: COMMAND_TIMEOUT_MS }))
+    await update($, jobs, () => ({ at: now, data: parseJobs(result) }))
+  } finally {
+    readingAll = false
+  }
+}
+
+// Stamped with the time the pane opened, as a poll is with its tick's: the two keep one cadence.
+const prefetchAllJobs = async ($: EngineInterface, opened: number) => {
+  if (stale(await read($, jobs), opened, JOBS_PANE_MS)) await readAllJobs($, opened)
+}
+
 const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, spendShown: boolean) => {
   if (pollingJobs) return
   pollingJobs = true
@@ -216,10 +242,7 @@ const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, s
     if (stale(own, now, agentsShown || spendShown ? JOBS_PANE_MS : BAND_MS)) {
       reads.push(readSessionJobs($).then(data => update($, ownJobs, () => ({ at: now, data }))))
     }
-    if (agentsShown && showAll && stale(all, now, JOBS_PANE_MS)) {
-      reads.push(payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: COMMAND_TIMEOUT_MS }))
-        .then(result => update($, jobs, () => ({ at: now, data: parseJobs(result) }))))
-    }
+    if (agentsShown && showAll && stale(all, now, JOBS_PANE_MS)) reads.push(readAllJobs($, now))
     await Promise.all(reads)
   } finally {
     pollingJobs = false
@@ -315,7 +338,13 @@ const startPanelPolling = async ($: EngineInterface) => {
 const openPanel = async ($: EngineInterface, id: keyof typeof PANEL_TITLES) => {
   if (id === AGENTS_PANE) await clearJob($)
   const pane = await $.ui.open({ id, title: PANEL_TITLES[id], closeOnEscape: true })
-  if (pane.isPlaced) await startPanelPolling($)
+  if (!pane.isPlaced) return
+  // Read every session's jobs once in the background, so a switch to All shows them at once.
+  if (id === AGENTS_PANE) {
+    const opened = await $.clock.now()
+    $.clock.after(1, () => void prefetchAllJobs($, opened).catch(() => undefined))
+  }
+  await startPanelPolling($)
 }
 
 // A row's press: the agent's transcript in the main view (native agents and viewer relays), else
@@ -326,7 +355,7 @@ const openRow = ($: EngineInterface, row: AgentRow) => async () => {
     await update($, viewDenied, () => shown.deny ? { id: row.key, reason: shown.deny } : null)
   } else if (row.open?.kind === 'peek') {
     await update($, viewDenied, () => null)
-    await loadJob($, row.open.jobId, row.title)
+    await loadJob($, row.open.jobId, row.title, splitMeta(row.meta).model)
   }
 }
 
@@ -352,15 +381,16 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
   const detail = await read($, jobDetail)
   if (detail !== null) {
     const { id, title, loading, data } = detail
+    const model = detail.model ?? null
     return detailPane(ui, {
-      title, loading,
-      data: data && { ...data, meta: [modelName(data.model), data.state].filter(Boolean).join(' · ') },
-    }, { back: () => clearJob($), refresh: () => loadJob($, id, title) })
+      title, model, loading,
+      data: data && { ...data, model: modelName(data.model) },
+    }, { back: () => clearJob($), refresh: () => loadJob($, id, title, model) })
   }
 
   const [native, own, all, showAll, snap, spawned, more, denied] = await Promise.all([
     $.agent.list().catch((): AgentInfo[] => []), read($, ownJobs), read($, jobs), read($, allJobs),
-    read($, snapshot), read($, relays), read($, showFinished), read($, viewDenied),
+    read($, snapshot), read($, relays), read($, finishedShown), read($, viewDenied),
   ])
   const reading = showAll ? all : own
   const { running, finished } = agentRows(native, reading?.data ?? [], spawned, now)
@@ -372,19 +402,22 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
       runId: run.runId,
       summary: `${run.done}/${run.total} done${run.failed > 0 ? ` · ${run.failed} failed` : ''}`,
       active: Object.entries(run.active).map(([id, agent]) => ({
-        id, name: agent.name, meta: `${modelName(agent.model) ?? agent.model} · running · ${ago(now - agent.at)}`,
+        id, name: agent.name, model: modelName(agent.model) ?? agent.model, age: ago(now - agent.at),
       })),
     })),
-    showFinished: more,
+    finishedShown: more,
     notice: denied ? `Couldn't show that agent: ${denied.reason}` : null,
     csaState: reading === null ? 'reading' : reading.data === null ? 'missing' : 'ready',
+    // A list kept from an earlier look, while its fresh read runs; a regular poll never shows it.
+    isUpdating: reading !== null && now - reading.at >= 2 * JOBS_PANE_MS,
   }, {
+    // The switch draws from the kept list at once; the fresh read runs after the press returns.
     scope: value => async () => {
       await update($, allJobs, () => value)
-      await tick($)
+      $.clock.after(1, () => void tick($).catch(() => undefined))
     },
     open: row => openRow($, row),
-    finished: () => update($, showFinished, value => !value),
+    finished: shown => () => update($, finishedShown, () => shown),
   })
 }
 

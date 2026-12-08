@@ -75,8 +75,9 @@ export type Peek = {
   lastMessage: string | null
 }
 
-// `model`: the row's model and effort, shown before the peek arrives.
-export type JobDetail = { request: number; id: string; title: string; model?: string | null; loading: boolean; data: Peek | null }
+// `model`: the row's model and effort, shown before the peek arrives. `failed`: the last read
+// failed and `data`, if any, is from before it.
+export type JobDetail = { request: number; id: string; title: string; model?: string | null; loading: boolean; data: Peek | null; failed?: true }
 
 export type Limit = { kind: string; percent: number; resetsAt: string | null }
 

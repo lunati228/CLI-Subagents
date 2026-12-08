@@ -3,7 +3,7 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, ModelUsage, ProcessRunResult, Register, RenderInput } from 'claude-code'
 
-import type { Job, Limit, QuotaReading, Reading, Snapshot, WorkflowRun } from '../../types'
+import type { Job, Limit, Peek, QuotaReading, Reading, Snapshot, WorkflowRun } from '../../types'
 import {
   activeJob, agentRows, ago, appRow, combinedCost, costSummary, modelName, parseJobs, parsePeek, parseUsage,
   relayJobId, relayRuntime, sessionJobs, usageView, windowLabel, workflowActive,
@@ -187,6 +187,13 @@ let pollingJobs = false
 let readingAll = false
 let refreshingQuota = false
 let peekRequest = 0
+let prefetching = false
+// Peeks read this session, newest last. A finished job's never changes, so its own is the answer.
+const peeks = new Map<string, Peek>()
+const PEEKS_KEPT = 100
+const PREFETCH_ROWS = 3
+const LIVE_STATES = ['queued', 'running', 'waiting']
+const isFinal = (peek: Peek | undefined): peek is Peek => peek !== undefined && !LIVE_STATES.includes(peek.state)
 // csa before `jobs --session` refuses the argument as argparse does (exit 2, "unrecognized
 // arguments"): then its whole recent feed, filtered here. Only that refusal turns the filter off;
 // a slow or failed read is a failed read.
@@ -205,22 +212,50 @@ const readSessionJobs = async ($: EngineInterface): Promise<Job[] | null> => {
   return all && sessionJobs(all, id, cwd)
 }
 
-// The pane switches to the job at once, with what its row already knew; the peek runs after the
-// press has returned, so a slow read never holds the press, and a later press supersedes it.
-const loadJob = async ($: EngineInterface, id: string, title: string, model: string | null = null) => {
+// The pane switches to the job at once, with what its row already knew or a peek read before; the
+// peek runs after the press has returned, so a slow read never holds the press, and a later press
+// supersedes it. A finished job's kept peek is final: no read, unless Refresh asks for one.
+const loadJob = async ($: EngineInterface, id: string, title: string, model: string | null = null, force = false) => {
   const request = ++peekRequest
+  const known = peeks.get(id)
+  const settled = !force && isFinal(known)
   await update($, jobDetail, before => request !== peekRequest ? before : ({
     request, id, title, model: model ?? (before?.id === id ? before.model ?? null : null),
-    loading: true, data: before?.id === id ? before.data : null,
+    loading: !settled, data: known ?? (before?.id === id ? before.data : null),
   }))
-  $.clock.after(1, () => void readPeek($, id, request).catch(() => undefined))
+  if (!settled) $.clock.after(1, () => void readPeek($, id, request).catch(() => undefined))
 }
 
+const fetchPeek = async ($: EngineInterface, id: string) => {
+  const data = parsePeek(await payload(() => $.process.run(['csa', 'peek', id, '--json'], { timeoutMs: COMMAND_TIMEOUT_MS })), id)
+  if (data === null) return null
+  peeks.delete(id)
+  peeks.set(id, data)
+  if (peeks.size > PEEKS_KEPT) peeks.delete(peeks.keys().next().value!)
+  return data
+}
+
+// A failed read keeps the details shown, marked; it never blanks them.
 const readPeek = async ($: EngineInterface, id: string, request: number) => {
   if (request !== peekRequest) return
-  const result = await payload(() => $.process.run(['csa', 'peek', id, '--json'], { timeoutMs: COMMAND_TIMEOUT_MS }))
-  const data = parsePeek(result, id)
-  await update($, jobDetail, current => current?.request === request ? { ...current, loading: false, data } : current)
+  const data = await fetchPeek($, id)
+  await update($, jobDetail, current => {
+    if (current?.request !== request) return current
+    const { failed: _, ...shown } = current
+    return data === null ? { ...shown, loading: false, failed: true as const } : { ...shown, loading: false, data }
+  })
+}
+
+// The first finished rows a press shows, read one at a time in the background, so their details
+// open at once. Finished jobs only: their peeks never change.
+const prefetchPeeks = async ($: EngineInterface, ids: string[]) => {
+  if (prefetching) return
+  prefetching = true
+  try {
+    for (const id of ids) if (!isFinal(peeks.get(id))) await fetchPeek($, id)
+  } finally {
+    prefetching = false
+  }
 }
 
 const clearJob = async ($: EngineInterface) => {
@@ -254,7 +289,8 @@ const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, s
   try {
     const [own, all, showAll] = await Promise.all([read($, ownJobs), read($, jobs), read($, allJobs)])
     const reads: Promise<unknown>[] = []
-    if (stale(own, now, agentsShown || spendShown ? JOBS_PANE_MS : BAND_MS)) {
+    // The session's list at the pane's pace only while a pane shows it; else at the band's.
+    if (stale(own, now, (agentsShown && !showAll) || spendShown ? JOBS_PANE_MS : BAND_MS)) {
       reads.push(readSessionJobs($).then(data => update($, ownJobs, prev => kept(prev, data, now))))
     }
     if (agentsShown && showAll && stale(all, now, JOBS_PANE_MS)) reads.push(readAllJobs($, now))
@@ -400,15 +436,16 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
     const { id, title, loading, data } = detail
     const model = detail.model ?? null
     return detailPane(ui, {
-      title, model, loading,
+      title, model, loading, failed: detail.failed === true,
       data: data && { ...data, model: modelName(data.model) },
-    }, { back: () => clearJob($), refresh: () => loadJob($, id, title, model) })
+    }, { back: () => clearJob($), refresh: () => loadJob($, id, title, model, true) })
   }
 
   const [native, own, all, showAll, snap, spawned, more, denied] = await Promise.all([
     $.agent.list().catch((): AgentInfo[] => []), read($, ownJobs), read($, jobs), read($, allJobs),
     read($, snapshot), read($, relays), read($, finishedShown), read($, viewDenied),
   ])
+
   const reading = showAll ? all : own
   const { running, finished } = agentRows(native, reading?.data ?? [], spawned, now)
   return agentsPane(ui, {
@@ -435,7 +472,12 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
       $.clock.after(1, () => void tick($).catch(() => undefined))
     },
     open: row => openRow($, row),
-    finished: shown => () => update($, finishedShown, () => shown),
+    finished: shown => async () => {
+      await update($, finishedShown, () => shown)
+      const ids = finished.slice(0, shown).flatMap(row => row.open?.kind === 'peek' ? [row.open.jobId] : [])
+        .filter(id => !isFinal(peeks.get(id))).slice(0, PREFETCH_ROWS)
+      if (ids.length) $.clock.after(1, () => void prefetchPeeks($, ids).catch(() => undefined))
+    },
   })
 }
 

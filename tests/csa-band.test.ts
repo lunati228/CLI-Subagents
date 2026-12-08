@@ -13,6 +13,8 @@ type World = {
   sessionRead?: 'timeout' | 'unrecognized'
   // csa never answers: every read runs past its timeout.
   csaHangs?: boolean
+  // `csa peek` fails from now on.
+  peekFails?: boolean
 }
 
 // The engine beneath the plugin: a desktop session in a clean repo, its agents and limits from `w`.
@@ -486,8 +488,12 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,
     }
     if (session !== -1) jobs = jobs.filter(row => row.chain_context || row.session_id === argv[session + 1] ||
       row.parent_job && jobs.some(parent => parent.job_id === row.parent_job && parent.session_id === argv[session + 1]))
-    const data = argv[1] === 'jobs' ? { generated_at: now, jobs } : argv[1] === 'peek' ? peek : { ...fullUsage, generated_at: usageAt }
-    const failed = failure === 'all' || (failure === 'peek' && argv[1] === 'peek')
+    // A peek answers for the job it names, in that job's state.
+    const peeked = argv[1] === 'peek' && argv[2] !== peek.job_id
+      ? { ...peek, job_id: argv[2], state: [...jobs, ...(w.helpers ?? [])].find(row => row.job_id === argv[2])?.state ?? 'done' }
+      : peek
+    const data = argv[1] === 'jobs' ? { generated_at: now, jobs } : argv[1] === 'peek' ? peeked : { ...fullUsage, generated_at: usageAt }
+    const failed = failure === 'all' || ((failure === 'peek' || w.peekFails) && argv[1] === 'peek')
     return { value: { exitCode: failed ? 1 : 0, stdout: JSON.stringify(data) } } as never
   })
   return { calls, clock, viewed, opened: () => pane, hidePane: () => { pane = null } }
@@ -979,4 +985,82 @@ test('attaching waits on no csa process, and the band draws its rows before any 
   // The reads start on the next tick of the clock.
   await clock.advance(1)
   expect(calls.some(call => call.startsWith('csa jobs'))).toBe(true)
+})
+
+// csa processes started per 10 minutes (the proof note's spawn counts): idle with no pane, with the
+// Agents pane open on this session and on All; peeks read when Finished unfolds (its first rows,
+// here two), and per press on a finished job, twice.
+test('csa process spawns per 10 minutes idle and with the Agents pane open, and per press', async ($, on) => {
+  const finished: Job[] = [{ ...job, job_id: 'end-1', title: 'Ended job', state: 'done', outcome: 'success',
+    session_id: 'desktop-session', started_at: job.started_at! - 100, duration_seconds: 60 }]
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], helpers: finished }
+  const { calls, clock, hidePane } = panelWorld(on, w)
+  const csa = () => calls.filter(call => call.startsWith('csa ')).length
+  await attachDesktop($, clock)
+  await clock.advance(60_000)
+  const span = async (ms: number) => {
+    const before = csa()
+    await clock.advance(ms)
+    return csa() - before
+  }
+  const idle = await span(600_000)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  await clock.advance(1)
+  const session = await span(600_000)
+  await pane.press({ key: 'csa-scope-all' })
+  await clock.advance(1)
+  const all = await span(600_000)
+  await pane.press({ key: 'csa-scope-session' })
+  await clock.advance(1)
+  const peeks = () => calls.filter(call => call.startsWith('csa peek')).length
+  const unfolded = peeks()
+  await pane.press({ key: 'csa-finished' })
+  await clock.advance(1)
+  const expand = peeks() - unfolded
+  const press = async () => {
+    const before = calls.filter(call => call.startsWith('csa peek')).length
+    await pane.press({ key: 'csa-open-job-end-1' })
+    await clock.advance(1)
+    await pane.press({ key: 'csa-back' })
+    return calls.filter(call => call.startsWith('csa peek')).length - before
+  }
+  const first = await press()
+  const second = await press()
+  hidePane()
+  // Before this branch (d70c5cf): idle 12, session 62, all 121, expand 0, first 1, second 1.
+  expect({ idle, session, all, expand, first, second }).toEqual({ idle: 12, session: 62, all: 71, expand: 2, first: 0, second: 0 })
+})
+
+test('a finished job opens from its kept peek at once; Refresh reads again and a failed one keeps the details', async ($, on) => {
+  const finished: Job[] = [{ ...job, job_id: 'end-1', title: 'Ended job', state: 'done', outcome: 'success',
+    session_id: 'desktop-session', started_at: job.started_at! - 100, duration_seconds: 60 }]
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], helpers: finished }
+  const { calls, clock } = panelWorld(on, w)
+  const peeks = () => calls.filter(call => call === 'csa peek end-1 --json').length
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  await clock.advance(1)
+  await pane.press({ key: 'csa-finished' })
+  await clock.advance(1)
+  expect(peeks()).toBe(1)
+  await pane.press({ key: 'csa-open-job-end-1' })
+  const opened = await paneText(pane)
+  expect(opened).toContain(peek.now)
+  expect(opened).not.toContain('Reading job details…')
+  await clock.advance(1)
+  expect(peeks()).toBe(1)
+  await pane.press({ key: 'csa-refresh-job' })
+  await clock.advance(1)
+  expect(peeks()).toBe(2)
+  w.peekFails = true
+  await pane.press({ key: 'csa-refresh-job' })
+  await clock.advance(1)
+  const kept = await paneText(pane)
+  expect(kept).toContain(peek.now)
+  expect(kept).toContain("Couldn't refresh · showing the last details read")
+  expect(kept).not.toContain('Job details unavailable')
 })

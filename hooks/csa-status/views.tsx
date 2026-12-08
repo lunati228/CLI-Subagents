@@ -491,6 +491,8 @@ export type DetailModel = {
   // The row's model and effort, shown at once; the job's own report replaces it once read.
   model: string | null
   loading: boolean
+  // The last read failed; `data`, if any, is from before it.
+  failed: boolean
   data: { model: string | null; state: string; now: string | null; message: string | null; tools: string[]; lastNote: string | null; lastMessage: string | null } | null
 }
 
@@ -540,6 +542,7 @@ export const detailPane = (ui: Ui, m: DetailModel, press: { back: Press; refresh
         )}
       </Box>
       {!m.loading && m.data === null && <Text dimColor>{'Job details unavailable'}</Text>}
+      {!m.loading && m.failed && m.data !== null && <Text size="footnote" dimColor>{"Couldn't refresh · showing the last details read"}</Text>}
       {now && now.length > 0 && (
         <Box key="detail-now" flexDirection="column" rowGap="xs">
           <Text size="footnote" weight="semibold" dimColor>{'Now'}</Text>

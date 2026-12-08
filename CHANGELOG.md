@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.68
 
 - The Agents pane folds a continued job into one card with the chain's duration and cost. The card opens the newest run.
 - Antigravity job cards show effort encoded in the model ID, including Opus and Neon.

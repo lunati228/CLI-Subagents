@@ -4,6 +4,7 @@
 
 - Retry short-lived Windows file locks when quarantining newly created protected paths.
 - Stabilize Windows live-event, shell relay, and sandbox rename tests. Test fixtures also keep Claude transcript paths short and reap detached runners before cleanup.
+- Close the OpenCode session database after reading model identity so the lookup releases the Windows file handle.
 
 ## 0.2.66
 

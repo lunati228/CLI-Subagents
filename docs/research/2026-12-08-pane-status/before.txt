@@ -1,0 +1,28 @@
+# Failing tests before each fix (claude plugin test ., 2026-12-08, a Windows 11 PC)
+
+## 'a session read that times out keeps the finished jobs and the session filter', code at d70c5cf
+tests\csa-band.test.ts:
+(fail) a session read that times out keeps the finished jobs and the session filter [225.69ms]
+  AssertionError: expect(received).toContain()
+  
+  Expected: containing "Finished 1"
+  Received: "Running 1\nDeepSeek V4.1 Flash (free) max  Fix the date parser ›\nDeepSeek V4.1 Flash (free) max\n  Fix the date parser\n ›\nOpenCode (free)\n● DeepSeek V4.1 Flash is running the unit tests\n● \n16m\nThis session\nAll\nDeepSeek V4.1 Flash (free) max  Fix the date parser ›\nOpenCode (free)\n● DeepSeek V4.1 Flash is running the unit tests"
+  
+  the engine reported:
+    test's process.run hook was skipped: test: csa jobs ran past its timeout
+
+## 'attaching waits on no csa process ...', code at 598d47e (before 0479a38)
+(fail) attaching waits on no csa process, and the band draws its rows before any csa figure [2018.60ms]
+  AssertionError: expect(received).toBe()
+  
+  Expected: "attached"
+  Received: "held"
+
+tests\csa-panel-data.test.ts:
+
+## Spawn measurement test, hooks and types from d70c5cf
+(fail) csa process spawns per 10 minutes idle and with the Agents pane open, and per press [1465.83ms]
+  AssertionError: expect(received).toEqual()
+  
+  Expected: { idle: -1, session: -1, all: -1, first: -1, second: -1 }
+  Received: { idle: 12, session: 62, all: 121, first: 1, second: 1 }

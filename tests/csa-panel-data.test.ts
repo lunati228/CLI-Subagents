@@ -68,6 +68,34 @@ test('finished rows carry outcome and duration, never a heartbeat', () => {
   expect(finished.find(r => r.key === 'native-n1')!.open).toEqual({ kind: 'view', agentId: 'n1' })
 })
 
+test('continuations use the newest run and total the chain duration and cost', () => {
+  const origin = { ...job, job_id: 'origin', state: 'failed', outcome: 'failed', session_id: 'other',
+    started_at: now - 900, duration_seconds: 300, cost: { usd: 1.25, kind: 'billed' } as const }
+  const middle = { ...origin, job_id: 'middle', continues: 'origin', started_at: now - 60, duration_seconds: 120, cost: null }
+  const latest = { ...job, job_id: 'latest', continues: 'middle', session_id: 'me', started_at: now - 60,
+    duration_seconds: 60, cost: { usd: 0.25, kind: 'billed' } as const, runtime: 'antigravity',
+    model: 'claude-opus-5-5-medium', effort: 'medium' }
+  const relay = native('viewer', { type: 'cli-subagents:cli-subagents-opencode' })
+  const feed = parseJobs({ jobs: [middle, origin, latest] })!
+  const session = sessionJobs(feed, 'me', '/repo')
+  expect(session.map(row => row.job_id)).toEqual(['middle', 'origin', 'latest'])
+  expect(session.filter(row => row.chain_context).map(row => row.job_id)).toEqual(['middle', 'origin'])
+  const { running, finished } = agentRows([relay], feed, { viewer: 'origin' }, now * 1000)
+  expect(running).toHaveLength(1)
+  expect(finished).toHaveLength(0)
+  expect(running[0]).toMatchObject({
+    meta: 'Opus 5.5 medium · Antigravity (free)', continuation: 'continued ×2 · 8m · $1.50',
+    status: '1m', line: latest.heartbeat, open: { kind: 'peek', jobId: 'latest' },
+  })
+  const done = { ...latest, state: 'done', outcome: 'success', model: 'gemini-4-neon-high', effort: 'high' }
+  const completed = agentRows([], [origin, done, middle], {}, now * 1000).finished
+  expect(completed).toHaveLength(1)
+  expect(completed[0]).toMatchObject({
+    meta: 'Gemini 4 Neon high · Antigravity (free)', continuation: 'continued ×2 · 8m · $1.50',
+    status: 'done', line: null, sortAt: now * 1000,
+  })
+})
+
 test('usage hides key-only accounts and treats a passed timestamped reset as refreshing', () => {
   const feed = {
     accounts: [

@@ -159,7 +159,7 @@ class JobsFeedTests(JobFiles):
         row = data["jobs"][0]
         self.assertEqual(set(row), {"job_id", "runtime", "account", "model", "effort", "access", "state", "title",
                                    "cwd", "parent_job", "session_id", "started_at", "updated_at", "heartbeat",
-                                   "heartbeat_at", "outcome", "duration_seconds", "cost"})
+                                   "heartbeat_at", "outcome", "duration_seconds", "cost", "continues", "continued_by"})
         self.assertEqual(row["job_id"], active)
         self.assertEqual(row["title"], "task")
         self.assertEqual(row["state"], "waiting")
@@ -243,6 +243,57 @@ class JobsFeedTests(JobFiles):
             latest = tools.continue_job(continued, "The second follow-up.")["new_job"]["job_id"]
             self.assertEqual(jobs.read_spec(latest).title, task)
             self.assertEqual(json_command("jobs")["jobs"][0]["title"], task)
+
+    def test_session_can_find_a_chain_resumed_from_another_session(self):
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "host-a"}):
+            origin = self.make_job()
+        self.finish(origin, session_id="worker-session", account="a1")
+        create = jobs.create_job
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "host-b"}),
+              patch.object(jobs, "create_job", side_effect=lambda **kwargs: create(**kwargs, start=False))):
+            continuation = tools.continue_job(origin, "Keep going.")["new_job"]["job_id"]
+        unrelated = self.make_job()
+        for session in ("host-a", "host-b"):
+            with self.subTest(session=session):
+                rows = {row["job_id"]: row for row in json_command("jobs", "--all", "--session", session)["jobs"]}
+                self.assertEqual(set(rows), {origin, continuation})
+                self.assertNotIn(unrelated, rows)
+                self.assertEqual(rows[origin]["continued_by"], continuation)
+                self.assertEqual(rows[continuation]["continues"], origin)
+                self.assertEqual(rows[continuation]["session_id"], "host-b")
+                self.assertEqual({job_id for job_id, row in rows.items() if row.get("chain_context")},
+                                 {continuation} if session == "host-a" else {origin})
+                active = json_command("jobs", "--session", session)["jobs"]
+                self.assertEqual([row["job_id"] for row in active], [continuation])
+        self.assertEqual(set(row["job_id"] for row in json_command("jobs", "--all")["jobs"]),
+                         {origin, continuation, unrelated})
+
+    def test_default_history_keeps_older_runs_in_a_recent_chain(self):
+        ids = ["chain-origin", *[f"middle-{i:02}" for i in range(19)], "recent-run"]
+        with patch.object(jobs, "new_job_id", side_effect=ids):
+            origin = self.make_job()
+            self.finish(origin)
+            for _ in range(19):
+                self.finish(self.make_job())
+            latest = self.make_job(continues=origin)
+        rows = {row["job_id"]: row for row in json_command("jobs", "--all")["jobs"]}
+        self.assertEqual(set(rows), set(ids))
+        self.assertEqual(rows[origin]["continued_by"], latest)
+        limited = {row["job_id"] for row in json_command("jobs", "--all", "--limit", "20")["jobs"]}
+        self.assertEqual(limited, set(ids) - {origin})
+
+    def test_antigravity_effort_comes_from_the_model_id(self):
+        models = {
+            "claude-opus-5-5-medium": "medium",
+            "claude-opus-5-5-high": "high",
+            "claude-opus-5-5-xhigh": "xhigh",
+            "gemini-4-neon-high": "high",
+            "claude-opus-5-5": None,
+        }
+        for model in models:
+            self.make_job("antigravity", model=model)
+        rows = json_command("jobs")["jobs"]
+        self.assertEqual({row["model"]: row["effort"] for row in rows}, models)
 
     def test_shell_heartbeat_unwraps_commands(self):
         def codex_shell(command, item_id):

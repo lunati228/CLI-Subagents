@@ -30,6 +30,7 @@ from cli_subagents.fsutil import read_json, recorded_process_alive
 from cli_subagents.identity import WorkerRecord, clean
 from cli_subagents.job_cost import JobCost, event_rows
 from cli_subagents.limits import STALE_RUNNER_SECONDS
+from cli_subagents.runtimes.antigravity import EFFORT_SUFFIX_RE
 from cli_subagents.runtimes.base import CANCELLED, SUCCESS, USAGE_LIMIT
 
 DEFAULT_TOOL_CALLS = 8
@@ -228,31 +229,50 @@ def _feed_spec(folder: Path) -> dict:
     return spec if isinstance(spec, dict) else {}
 
 
-def _session_specs(folders: list[Path], session_id: str) -> dict[str, dict]:
-    specs = {}
+def _session_jobs(folders: list[Path], session_id: str) -> tuple[dict[str, tuple[dict, dict]], set[str]]:
+    entries = {}
     children = defaultdict(list)
-    pending = []
+    continuations = defaultdict(list)
+    members = []
     for folder in folders:
+        job_id = folder.name
         try:
+            jobs.job_dir(job_id)
+            status = jobs.load_status(folder, repair=False)
+            if not status:
+                continue
             spec = _feed_spec(folder)
-        except OSError:
+        except (OSError, ValueError):
             continue
-        specs[folder.name] = spec
+        entries[job_id] = spec, status
         parent = spec.get("parent_job")
         if isinstance(parent, str):
-            children[parent].append(folder.name)
+            children[parent].append(job_id)
+        previous = status.get("continues")
+        if isinstance(previous, str):
+            continuations[previous].append(job_id)
+            continuations[job_id].append(previous)
         if spec.get("host_session_id") == session_id:
-            pending.append(folder.name)
-    matched = {}
-    while pending:
-        job_id = pending.pop()
-        if job_id not in matched:
-            matched[job_id] = specs[job_id]
-            pending.extend(children[job_id])
-    return matched
+            members.append(job_id)
+
+    def reachable(pending: list[str], *, follow_continuations: bool = False) -> set[str]:
+        seen = set()
+        while pending:
+            job_id = pending.pop()
+            if job_id in entries and job_id not in seen:
+                seen.add(job_id)
+                pending.extend(children[job_id])
+                if follow_continuations:
+                    pending.extend(continuations[job_id])
+        return seen
+
+    own = reachable(members)
+    matched = reachable(list(own), follow_continuations=True)
+    return {job_id: entries[job_id] for job_id in matched}, own
 
 
-def job_feed(limit: int | None, *, include_finished: bool = False, session_id: str | None = None) -> dict[str, Any]:
+def job_feed(limit: int | None, *, include_finished: bool = False, session_id: str | None = None,
+             include_chain_history: bool = False) -> dict[str, Any]:
     """Read the job feed without recovering jobs or marking any messages seen."""
 
     now = time.time()
@@ -260,28 +280,59 @@ def job_feed(limit: int | None, *, include_finished: bool = False, session_id: s
     rows = []
     config = load_config()
     folders = sorted((path for path in root.iterdir() if path.is_dir()), reverse=True) if root.is_dir() else []
-    selected = _session_specs(folders, session_id) if session_id is not None else None
-    for folder in folders:
-        if limit is not None and len(rows) >= limit:
-            break
-        if selected is not None and folder.name not in selected:
-            continue
+    selected, own = _session_jobs(folders, session_id) if session_id is not None else (None, set())
+
+    def read_row(job_id: str) -> dict[str, Any] | None:
         try:
-            jobs.job_dir(folder.name)  # ignore folders that are not valid job IDs
-            status = jobs.load_status(folder, repair=False)
-            if not status:
-                continue
+            folder = jobs.job_dir(job_id)
+            if selected is None:
+                status = jobs.load_status(folder, repair=False)
+                if not status:
+                    return None
+            else:
+                if job_id not in selected:
+                    return None
+                spec, status = selected[job_id]
             state = status.get("state")
             if state in jobs.ACTIVE_STATES:
                 state = _liveness(folder.name, status)["state"]
             if state not in jobs.ACTIVE_STATES and not include_finished:
-                continue
-            spec = _feed_spec(folder) if selected is None else selected[folder.name]
+                return None
+            if selected is None:
+                spec = _feed_spec(folder)
             runtime = status.get("runtime") or spec.get("runtime")
             runtime_config = config.runtime(runtime) if runtime in config.runtimes else None
-            rows.append(_job_row(folder, status, spec, state, runtime, runtime_config, now))
+            row = _job_row(folder, status, spec, state, runtime, runtime_config, now)
+            if selected is not None and job_id not in own:
+                # The pane needs these runs for chain totals. Their spend belongs to another session.
+                row["chain_context"] = True
+            return row
         except (OSError, ValueError):
-            continue
+            return None
+
+    for folder in folders:
+        if limit is not None and len(rows) >= limit:
+            break
+        if (row := read_row(folder.name)) is not None:
+            rows.append(row)
+
+    if include_chain_history:
+        # Older runs contribute to a recent continuation's card even across the default cutoff.
+        seen = {row["job_id"] for row in rows}
+        for row in rows:
+            previous = row["continues"]
+            if previous and previous not in seen:
+                seen.add(previous)
+                if (ancestor := read_row(previous)) is not None:
+                    rows.append(ancestor)
+        rows.sort(key=lambda row: row["job_id"], reverse=True)
+
+    continued_by = {}
+    for row in rows:  # newest first, like the plain jobs list
+        if row["continues"]:
+            continued_by.setdefault(row["continues"], row["job_id"])
+    for row in rows:
+        row["continued_by"] = continued_by.get(row["job_id"])
     return {"generated_at": int(now), "jobs": rows}
 
 
@@ -305,6 +356,9 @@ def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | 
     events = folder / "events.jsonl"
     account = status.get("account") or status.get("assigned_account") or spec.get("account")
     model = spec.get("model") or (config.default_model if config else None)
+    effort = spec.get("effort")
+    if runtime == "antigravity" and isinstance(model, str) and (suffix := EFFORT_SUFFIX_RE.search(model)):
+        effort = suffix.group()[1:]
     init = status.get("init") if isinstance(status.get("init"), dict) else {}
     reported_model = clean(init.get("model")) or model
     cost = JobCost(runtime or "", account, reported_model, status, spec, config)
@@ -324,13 +378,15 @@ def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | 
     updated_at = status.get("updated_at")
     ended_at = now if active else status.get("finished_at") or updated_at
     elapsed = round(max(0, float(ended_at) - float(started_at)), 1) if started_at and ended_at else None
+    previous = status.get("continues")
     return {
         "job_id": job_id, "runtime": runtime,
         "account": account,
-        "model": model, "effort": spec.get("effort"), "access": spec.get("access"),
+        "model": model, "effort": effort, "access": spec.get("access"),
         "state": state, "title": jobs.job_title(spec, status),
         "cwd": spec.get("cwd") or status.get("cwd"),
         "parent_job": spec.get("parent_job"), "session_id": spec.get("host_session_id"),
+        "continues": previous if isinstance(previous, str) else None,
         "started_at": int(started_at) if started_at is not None else None,
         "updated_at": int(updated_at) if updated_at is not None else None,
         "heartbeat": heartbeat, "heartbeat_at": heartbeat_at,

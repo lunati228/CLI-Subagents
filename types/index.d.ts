@@ -19,6 +19,9 @@ export type Job = {
   account?: string | null
   effort?: string | null
   parent_job?: string | null
+  continues?: string | null
+  continued_by?: string | null
+  chain_context?: boolean
   outcome?: string | null
   duration_seconds?: number | null
   cost?: JobCost | null

@@ -33,6 +33,8 @@ const isJob = (row: unknown): row is Job =>
   text(row.state) && text(row.title) && text(row.cwd) && nullableText(row.session_id) &&
   nullableNumber(row.started_at) && nullableText(row.heartbeat) &&
   optional(row.account, nullableText) && optional(row.effort, nullableText) &&
+  optional(row.continues, nullableText) && optional(row.continued_by, nullableText) &&
+  optional(row.chain_context, v => typeof v === 'boolean') &&
   optional(row.parent_job, nullableText) && optional(row.outcome, nullableText) &&
   optional(row.duration_seconds, nullableNumber) && optional(row.cost, v => v === null || isCost(v))
 
@@ -144,23 +146,50 @@ const comparablePath = (path: string) => isWindowsPath(path)
   ? path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
   : path.replace(/\/+$/, '') || '/'
 
-// The fallback for a csa without `--session`: the session's own jobs, jobs without a session in
-// its folder, and the helpers those jobs started.
+const addLink = (links: Map<string, Job[]>, id: string, job: Job) => {
+  const linked = links.get(id)
+  if (linked) linked.push(job)
+  else links.set(id, [job])
+}
+
+const continuations = (jobs: Job[]) => {
+  const byId = new Map(jobs.map(job => [job.job_id, job]))
+  const links = new Map<string, Job[]>()
+  const superseded = new Set<string>()
+  for (const job of jobs) {
+    const previous = job.continues ? byId.get(job.continues) : undefined
+    if (!previous || previous === job) continue
+    addLink(links, previous.job_id, job)
+    addLink(links, job.job_id, previous)
+    superseded.add(previous.job_id)
+  }
+  return { links, superseded }
+}
+
+const reachableJobs = (pending: Job[], links: Map<string, Job[]>, extra?: Map<string, Job[]>) => {
+  const seen = new Map<string, Job>()
+  while (pending.length) {
+    const job = pending.pop()!
+    if (seen.has(job.job_id)) continue
+    seen.set(job.job_id, job)
+    for (const linked of links.get(job.job_id) ?? []) pending.push(linked)
+    for (const linked of extra?.get(job.job_id) ?? []) pending.push(linked)
+  }
+  return seen
+}
+
+// Fallback for older csa versions without `--session`.
 export const sessionJobs = (jobs: Job[], sessionId: string, cwd: string) => {
   const dir = comparablePath(cwd)
-  const mine = new Set(jobs
-    .filter(job => job.session_id === null ? comparablePath(job.cwd) === dir : job.session_id === sessionId)
-    .map(job => job.job_id))
-  for (let grew = true; grew;) {
-    grew = false
-    for (const job of jobs) {
-      if (!mine.has(job.job_id) && job.parent_job && mine.has(job.parent_job)) {
-        mine.add(job.job_id)
-        grew = true
-      }
-    }
+  const children = new Map<string, Job[]>()
+  for (const job of jobs) {
+    if (job.parent_job) addLink(children, job.parent_job, job)
   }
-  return jobs.filter(job => mine.has(job.job_id))
+  const own = reachableJobs(jobs.filter(job => job.session_id === null
+    ? comparablePath(job.cwd) === dir : job.session_id === sessionId), children)
+  const matched = reachableJobs([...own.values()], children, continuations(jobs).links)
+  return jobs.filter(job => matched.has(job.job_id))
+    .map(job => own.has(job.job_id) ? job : { ...job, chain_context: true })
 }
 
 export const activeJob = (job: Job) => job.state === 'queued' || job.state === 'running' || job.state === 'waiting'
@@ -180,6 +209,7 @@ export type AgentRow = {
   tone: RowTone
   // What it is doing now; finished rows have none.
   line: string | null
+  continuation?: string
   open: RowOpen
   sortAt: number
 }
@@ -228,26 +258,41 @@ const jobOutcome = (job: Job): { status: string; tone: RowTone } => {
 // The task part of a relay's description, "<model> · <access> · <task>".
 const relayTask = (agent: AgentInfo | undefined) => capital(agent?.description.split(' · ').slice(2).join(' · ').trim() ?? '') || null
 
-export const jobRow = (job: Job, now: number, relay?: AgentInfo): AgentRow => {
+const continuationNote = (chain: Job[]) => {
+  const times = chain.flatMap(job => job.duration_seconds == null ? [] : [job.duration_seconds])
+  const total = combinedCost(null, chain)
+  const estimated = chain.some(job => job.cost?.kind === 'api_estimate' && job.cost.usd !== null)
+  return [
+    `continued ×${chain.length - 1}`,
+    times.length ? ago(times.reduce((sum, seconds) => sum + seconds, 0) * 1000) : null,
+    total === null ? null : `${usd(total)}${estimated ? ' est.' : ''}`,
+  ].filter(Boolean).join(' · ')
+}
+
+export const jobRow = (job: Job, now: number, relay?: AgentInfo, chain = [job]): AgentRow => {
   const active = activeJob(job)
   const startedMs = job.started_at === null ? null : job.started_at * 1000
-  const model = `${modelName(job.model) ?? runtimeName(job.runtime)}${effortText(job.effort)}`
+  const suffix = `-${job.effort}`
+  const id = job.runtime === 'antigravity' && job.effort && job.model?.endsWith(suffix)
+    ? job.model.slice(0, -suffix.length) : job.model
+  const model = `${modelName(id) ?? runtimeName(job.runtime)}${effortText(job.effort)}`
   const where = job.account && job.account !== 'primary' ? `${runtimeName(job.runtime)} (${job.account})` : runtimeName(job.runtime)
   const title = cleanTitle(job.title) ?? relayTask(relay) ?? `${runtimeName(job.runtime)} job`
-  const open: RowOpen = relay ? { kind: 'view', agentId: relay.id } : { kind: 'peek', jobId: job.job_id }
+  const continuation = chain.length > 1 ? continuationNote(chain) : undefined
+  const open: RowOpen = relay && !continuation ? { kind: 'view', agentId: relay.id } : { kind: 'peek', jobId: job.job_id }
   if (active) {
     const waiting = job.state === 'waiting'
     return {
       key: `job-${job.job_id}`, title, meta: `${model} · ${where}`,
       status: waiting ? 'needs an answer' : startedMs === null ? 'running' : ago(now - startedMs),
       tone: waiting ? 'warning' : undefined,
-      line: heartbeatLine(job), open, sortAt: startedMs ?? now,
+      line: heartbeatLine(job), continuation, open, sortAt: startedMs ?? now,
     }
   }
   const { status, tone } = jobOutcome(job)
-  const took = job.duration_seconds != null ? ` · ${ago(job.duration_seconds * 1000)}` : ''
+  const took = !continuation && job.duration_seconds != null ? ` · ${ago(job.duration_seconds * 1000)}` : ''
   const ended = startedMs !== null && job.duration_seconds != null ? startedMs + job.duration_seconds * 1000 : startedMs ?? 0
-  return { key: `job-${job.job_id}`, title, meta: `${model} · ${where}${took}`, status, tone, line: null, open, sortAt: ended }
+  return { key: `job-${job.job_id}`, title, meta: `${model} · ${where}${took}`, status, tone, line: null, continuation, open, sortAt: ended }
 }
 
 const firstLine = (value: string) => value.split('\n').map(line => line.trim()).find(Boolean) ?? ''
@@ -287,7 +332,20 @@ export const agentRows = (native: AgentInfo[], jobs: Job[], spawned: Record<stri
     const row = nativeRow(agent, now);
     (ACTIVE_NATIVE.includes(agent.status) ? running : finished).push(row)
   }
-  for (const job of jobs) (activeJob(job) ? running : finished).push(jobRow(job, now, relays.get(job.job_id)))
+  const { links, superseded } = continuations(jobs)
+  const seen = new Set<string>()
+  for (const job of jobs) {
+    if (seen.has(job.job_id)) continue
+    const chain = [...reachableJobs([job], links).values()]
+    for (const run of chain) seen.add(run.job_id)
+    // A continuation can share a timestamp with its predecessor, so prefer a chain tip.
+    const newestFirst = (a: Job, b: Job) =>
+      Number(superseded.has(a.job_id)) - Number(superseded.has(b.job_id)) ||
+      (b.started_at ?? 0) - (a.started_at ?? 0) || b.job_id.localeCompare(a.job_id)
+    const latest = chain.sort(newestFirst)[0]!
+    const section = activeJob(latest) ? running : finished
+    section.push(jobRow(latest, now, relays.get(latest.job_id), chain))
+  }
   running.sort((a, b) => b.sortAt - a.sortAt)
   finished.sort((a, b) => b.sortAt - a.sortAt)
   return { running, finished }

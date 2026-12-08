@@ -375,6 +375,7 @@ const agentCard = (ui: Ui, row: AgentRow, open: (row: AgentRow) => Press, isFini
     <Box key="body" flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
       {line(`csa-open-${row.key}`, head)}
       {rest && line(`csa-open-${row.key}-meta`, <Text size="footnote" dimColor wrap="truncate-end">{rest}</Text>)}
+      {row.continuation && line(`csa-open-${row.key}-continued`, <Text size="footnote" dimColor wrap="truncate-end">{row.continuation}</Text>)}
       {live && line(`csa-open-${row.key}-now`, (
         <Text size="footnote" wrap="wrap" maxLines={2}>
           <Text color={row.tone === 'warning' ? 'warning' : 'success'}>{'● '}</Text>

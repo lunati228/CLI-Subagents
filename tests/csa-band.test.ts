@@ -475,7 +475,7 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,
       if (session !== -1) jobs.push({ ...job, job_id: 'mine-done', title: 'My finished job', state: 'done', outcome: 'success', duration_seconds: 600,
         session_id: 'desktop-session', cost: { usd: 2.25, kind: 'api_estimate' } }, ...(w.helpers ?? []))
     }
-    if (session !== -1) jobs = jobs.filter(row => row.session_id === argv[session + 1] ||
+    if (session !== -1) jobs = jobs.filter(row => row.chain_context || row.session_id === argv[session + 1] ||
       row.parent_job && jobs.some(parent => parent.job_id === row.parent_job && parent.session_id === argv[session + 1]))
     const data = argv[1] === 'jobs' ? { generated_at: now, jobs } : argv[1] === 'peek' ? peek : { ...fullUsage, generated_at: usageAt }
     const failed = failure === 'all' || (failure === 'peek' && argv[1] === 'peek')
@@ -508,6 +508,8 @@ test('pressing the total opens Spend with this session’s jobs and helper costs
     agents: [agent('native', 'completed', { model: 'claude-haiku-5-5', cost: { usd: 0.25 } })],
     weekly: 10, isNotifySent: false, toasts: [], notes: [],
     helpers: [
+      { ...job, job_id: 'prior-run', chain_context: true, model: 'gpt-6.2-sol', state: 'done',
+        session_id: 'other-session', cost: { usd: 1.0, kind: 'billed' } },
       { ...job, job_id: 'helper', parent_job: 'mine-done', model: 'gpt-6.2-sol', state: 'done',
         session_id: null, cost: { usd: 0.75, kind: 'billed' } },
       { ...job, job_id: 'paid-helper', parent_job: 'mine-done', model: 'claude-haiku-5-5', state: 'done',
@@ -669,9 +671,12 @@ test('a failed peek stays in the pane with a route back to the jobs', async ($, 
 test('a continued job uses its wrapping title as the action that opens details', async ($, on) => {
   const title = 'Make the csa status band use the full width, and move the cost breakdown into a side pane'
   const heartbeat = 'Codex: messaging the manager'
-  const { clock } = panelWorld(on, {
+  const { calls, clock } = panelWorld(on, {
     agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [],
-    activeJob: { ...job, title, heartbeat, runtime: 'codex', model: 'gpt-6.2-sol' },
+    activeJob: { ...job, title, heartbeat, continues: 'origin', runtime: 'antigravity',
+      model: 'claude-opus-5-5-medium', effort: 'medium', duration_seconds: 120 },
+    helpers: [{ ...job, job_id: 'origin', title, state: 'done', outcome: 'success',
+      session_id: 'other-session', chain_context: true, duration_seconds: 180, cost: { usd: 1.5, kind: 'billed' } }],
   })
   await attachDesktop($)
   const band = await mountBand($)
@@ -681,10 +686,17 @@ test('a continued job uses its wrapping title as the action that opens details',
   expect(await pane.find({ type: 'Button', key, text: title })).toBeDefined()
   expect((await pane.find({ type: 'Text', text: title }))?.props.maxLines).toBe(2)
   expect((await pane.find({ type: 'Text', text: heartbeat }))?.props.maxLines).toBe(2)
-  await pane.press({ key })
+  expect(await pane.find({ type: 'Text', text: 'Opus 5.5 medium' })).toBeDefined()
+  const note = (await pane.findAll({ type: 'Text' })).find(line => line.text?.includes('continued ×1'))
+  expect(note?.props.dimColor).toBe(true)
+  expect(note?.text).toContain('5m')
+  expect(note?.text).toContain('$1.50')
+  expect(await paneText(pane)).toContain('Finished 1')
+  await pane.press({ key: `${key}-continued` })
   await clock.advance(1)
   expect(await paneText(pane)).toContain(peek.now)
   expect(await pane.find({ key: 'csa-back' })).toBeDefined()
+  expect(calls.some(call => call.startsWith(`csa peek ${job.job_id} `))).toBe(true)
 })
 
 test('each card leads with the model and effort in the accent, and every line of it opens the job', async ($, on) => {

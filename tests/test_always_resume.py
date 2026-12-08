@@ -297,7 +297,9 @@ class ResumeTests(TempHome):
         self.assertIn(f"{job}: lost", text)
         self.assertIn(f"csa message {job} --watch", text)
         self.message({"job_id": job, "text": "continue"})
-        self.assertIsNone(hooks.pending_context({"cwd": str(self.project)}))  # continued: no longer listed
+        # Continued: the lost job is no longer listed (its continuation may be, as a job to watch).
+        after = hooks.pending_context({"cwd": str(self.project)})
+        self.assertNotIn(f"{job}: lost", after["hookSpecificOutput"]["additionalContext"] if after else "")
 
     def test_job_that_never_started_says_to_start_again(self):
         status = jobs.create_job(runtime="codex", prompt="x", cwd=str(self.project), start=False)

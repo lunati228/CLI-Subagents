@@ -1,6 +1,6 @@
 {
   "modules": ["./csa-status/register.tsx"],
-  "description": "CLI Subagents: wake the main session when a subagent finishes or asks something (watched again after each subagent_message), and name uncollected results after resume or compaction.",
+  "description": "CLI Subagents: wake the main session when a subagent finishes or asks something (watched again after each subagent_message), and name uncollected results and re-attach watchers to running jobs after a restart, resume or compaction.",
   "hooks": {
     "PreToolUse": [
       {
@@ -43,7 +43,7 @@
     ],
     "SessionStart": [
       {
-        "matcher": "resume|compact",
+        "matcher": "startup|resume|compact",
         "hooks": [
           {
             "type": "command",

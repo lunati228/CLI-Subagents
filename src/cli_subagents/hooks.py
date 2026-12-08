@@ -5,9 +5,11 @@
   the main session, even when it is idle, and shows it the summary printed on
   stderr. It runs again after each subagent_message, so a job that woke the
   session with a question is watched again once it is answered.
-* `pending` (SessionStart on resume and compact): names finished jobs whose
-  result nobody collected yet, and jobs lost when their runner died (the PC was
-  switched off), with how to continue them.
+* `pending` (SessionStart on startup, resume and compact): names finished jobs
+  whose result nobody collected yet, and jobs lost when their runner died (the PC
+  was switched off), with how to continue them. It also lists this session's jobs
+  that still run, each with the `csa watch` command that re-attaches its watcher:
+  restarting the app kills the manager's background watchers, not the jobs.
 * `inbox` (PostToolUse inside a Claude worker): hands the worker follow-ups the
   main session sent, as additional context next to the tool result.
 * `relay-write` (PreToolUse on Write): allows only a known relay's new payload
@@ -223,10 +225,44 @@ def resume_hint(status: dict[str, Any]) -> str | None:
     return hint(status)
 
 
-def pending_context(payload: dict[str, Any]) -> dict[str, Any] | None:
-    found = pending_jobs(str(payload.get("cwd") or os.getcwd()))
-    if not found:
-        return None
+def active_jobs(session_id: str, cwd: str, limit: int = MAX_PENDING_JOBS) -> list[dict[str, Any]]:
+    """Jobs this session started that still run, oldest first. Reads status and spec files only.
+
+    A job belongs to the session when its spec names the session; a job with no recorded session
+    (an older csa) matches on its working folder instead. Helpers a worker started are the
+    worker's to watch, and a job whose runner is gone doesn't count.
+    """
+
+    from cli_subagents.peek import _liveness
+
+    folder = jobs_dir()
+    if not folder.is_dir():
+        return []
+    found: list[dict[str, Any]] = []
+    for path in folder.iterdir():
+        if not path.is_dir():
+            continue
+        try:
+            status = jobs.load_status(path, repair=False)
+            if not status or status.get("state") not in jobs.ACTIVE_STATES:
+                continue
+            spec = read_json(path / "spec.json", {}) or {}
+            if not isinstance(spec, dict) or spec.get("parent_job"):
+                continue
+            recorded = spec.get("host_session_id")
+            if recorded:
+                if not session_id or recorded != session_id:
+                    continue
+            elif not _same_dir(str(spec.get("cwd") or status.get("cwd") or ""), cwd):
+                continue
+            if _liveness(path.name, status)["state"] in jobs.ACTIVE_STATES:
+                found.append(status)
+        except (OSError, ValueError):
+            continue
+    return sorted(found, key=lambda status: float(status.get("created_at") or 0))[:limit]
+
+
+def _finished_lines(found: list[dict[str, Any]]) -> list[str]:
     lines = ["CLI Subagents jobs that finished without their result being collected (newest first):"]
     for status in found:
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(status.get("finished_at") or status.get("updated_at") or 0))
@@ -237,6 +273,30 @@ def pending_context(payload: dict[str, Any]) -> dict[str, Any] | None:
             line += f". {hint}"
         lines.append(line)
     lines.append("Call subagent_result with a job_id to read one.")
+    return lines
+
+
+def _active_lines(found: list[dict[str, Any]]) -> list[str]:
+    lines = ["CLI Subagents jobs of this session that are still running. Restarting the app ended the background "
+             "watchers that were waiting for them; the jobs themselves kept running:"]
+    for status in found:
+        lines.append(f"- {status['job_id']} ({status.get('runtime')}, {status.get('state')}): csa watch {status['job_id']}")
+    lines.append("Re-attach now, without asking the user: run each `csa watch <job>` above as its own background "
+                 "command (it wakes you when the job ends or asks a question). Run `csa peek <job>` first if you "
+                 "are unsure whether a job still needs watching.")
+    return lines
+
+
+def pending_context(payload: dict[str, Any]) -> dict[str, Any] | None:
+    cwd = str(payload.get("cwd") or os.getcwd())
+    lines: list[str] = []
+    # A fresh start (or /clear) gets no list of old results, only this session's own running jobs.
+    if payload.get("source") not in ("startup", "clear") and (found := pending_jobs(cwd)):
+        lines += _finished_lines(found)
+    if running := active_jobs(str(payload.get("session_id") or ""), cwd):
+        lines += _active_lines(running)
+    if not lines:
+        return None
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "\n".join(lines)}}
 
 

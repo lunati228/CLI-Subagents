@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 import time
 from typing import Any
 
-from cli_subagents import accounts, openrouter, quota, spend
+from cli_subagents import accounts, quota, spend
 from cli_subagents.config import Config, RUNTIMES, jobs_dir, state_dir
 from cli_subagents.fsutil import read_json, recorded_process_alive, unlock
 from cli_subagents.plans import Limits, account_limits, cap_effort, model_allowed
@@ -226,6 +226,8 @@ def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | Non
                 result.spend_blocked.append((account, summary))
                 continue
         if account.openrouter_weekly_cap_usd is not None and not override:
+            from cli_subagents import openrouter
+
             used = openrouter.weekly_usage(account, now)
             if used is None:
                 result.notes.append(f"could not read the OpenRouter key's weekly spend for '{account.name}'; "
@@ -449,6 +451,8 @@ def admit(
         raise _refusal(config, " ".join(spend.refusal(account, summary)
                                        for account, summary in current.spend_blocked), overridable=False)
     if current.soft_capped:
+        from cli_subagents import openrouter
+
         # Overridable, but with its own wording: the generic hint is about parallel jobs.
         raise _refusal(config, " ".join(openrouter.refusal(account, used)
                                        for account, used in current.soft_capped), overridable=False)

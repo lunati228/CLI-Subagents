@@ -11,8 +11,7 @@ from typing import Any, Iterator
 from cli_subagents.config import RuntimeConfig
 from cli_subagents.follow import decode
 from cli_subagents.identity import clean, rollout_settings
-from cli_subagents.runtimes.antigravity import EFFORT_SUFFIX_RE
-from cli_subagents.runtimes.codex import find_rollout
+from cli_subagents.runtimes.base import EFFORT_SUFFIX_RE
 
 
 @dataclass(frozen=True)
@@ -229,6 +228,8 @@ class JobCost:
     def _codex_turns(self) -> None:
         if self.codex_usage is None:
             return
+        from cli_subagents.runtimes.codex import find_rollout  # codex's adapter is heavy: only Codex jobs need it
+
         tokens = self.codex_usage
         self.codex_usage = None
         model = self.model

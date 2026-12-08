@@ -1,0 +1,37 @@
+launcher=module runs=10 jobs=30 python=3.12.10 trees={'before': 'C:/Users/me/AppData/Local/Temp/before/src', 'after': 'C:/GitHub/.worktrees/CLI-Subagents-csa-startup/src'}
+python -c pass                 before   median     55 ms  p90    113 ms  min     40  max    113
+python -c pass                 after    median     46 ms  p90     94 ms  min     43  max     94
+--version                      before   median   1186 ms  p90   3859 ms  min    705  max   3859
+--version                      after    median    632 ms  p90   1806 ms  min    317  max   1806
+jobs --json                    before   median   1715 ms  p90   6225 ms  min   1390  max   6225
+jobs --json                    after    median   1274 ms  p90  18679 ms  min    914  max  18679
+jobs --json --all              before   median   5646 ms  p90  13820 ms  min   1798  max  13820
+jobs --json --all              after    median   2718 ms  p90   9957 ms  min    949  max   9957
+jobs --json --all --session    before   median   2219 ms  p90  20775 ms  min   1326  max  20775
+jobs --json --all --session    after    median   1502 ms  p90   8224 ms  min    880  max   8224
+peek <finished> --json         before   median   1577 ms  p90  21371 ms  min    627  max  21371
+peek <finished> --json         after    median    760 ms  p90   7976 ms  min    363  max   7976
+usage --json --cached          before   median    523 ms  p90    784 ms  min    476  max    784
+usage --json --cached          after    median    424 ms  p90   2033 ms  min    328  max   2033
+status <finished>              before   median    564 ms  p90   2275 ms  min    452  max   2275
+status <finished>              after    median    350 ms  p90    643 ms  min    282  max    643
+result <finished>              before   median   1145 ms  p90  15727 ms  min    484  max  15727
+result <finished>              after    median   1352 ms  p90  24771 ms  min    291  max  24771
+-- importtime --version: 35 cli_subagents modules
+     388.4 ms  cli_subagents.cli
+      96.8 ms  cli_subagents.setup
+      89.1 ms  cli_subagents.tools
+      80.0 ms  cli_subagents.usage_view
+      77.5 ms  cli_subagents.accounts
+      69.7 ms  cli_subagents.jobs
+      60.0 ms  cli_subagents.limits
+      59.3 ms  cli_subagents.runtimes.antigravity
+-- importtime jobs --json --all: 38 cli_subagents modules
+     349.8 ms  cli_subagents.cli
+      72.4 ms  cli_subagents.accounts
+      71.4 ms  cli_subagents.setup
+      68.1 ms  cli_subagents.jobs
+      63.2 ms  cli_subagents.tools
+      57.7 ms  cli_subagents.limits
+      55.8 ms  cli_subagents.usage_view
+      43.6 ms  cli_subagents.config

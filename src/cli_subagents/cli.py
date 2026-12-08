@@ -13,7 +13,9 @@ import sys
 import time
 from typing import Any
 
-from cli_subagents import __version__, accounts, context, jobs, rules, setup, spend, sync, tools, usage_view
+from cli_subagents import __version__, context, rules
+from cli_subagents.constants import DEFAULT_MAX_WAIT, DEFAULT_WINDOW
+from cli_subagents.errors import ToolError
 from cli_subagents.config import NAME_RE, Account, config_lock, homes_dir, load_config, save_config
 from cli_subagents.fsutil import make_private_dir
 from cli_subagents.runtimes import AVAILABLE as RUNTIMES, get_runtime
@@ -69,6 +71,8 @@ def _job_arguments(parser: argparse.ArgumentParser, *, optional_prompt: bool = F
 
 
 def _start(args: argparse.Namespace) -> dict[str, Any]:
+    from cli_subagents import jobs
+
     relay_file = getattr(args, "relay_file", None)
     relay = getattr(args, "relay", False) or relay_file is not None
     if getattr(args, "prompt_file", None) is not None:
@@ -126,6 +130,7 @@ def _resume(args: argparse.Namespace, options: dict[str, Any], text: str) -> dic
     For a relay that has no job of its own yet, e.g. after a PC restart or when the job's
     first relay died. The task text is the follow-up. A stopped Antigravity job accepts an explicit model.
     """
+    from cli_subagents import jobs, tools
 
     job_id = options["resume"]
     status = jobs.read_status(job_id)
@@ -199,6 +204,8 @@ def _relay_prompt(text: str) -> tuple[dict[str, Any], str]:
 
 
 def cmd_accounts(args: argparse.Namespace) -> int:
+    from cli_subagents import accounts, setup, tools
+
     config = load_config()
     runtime_config = config.runtime(args.runtime)
     runtime = get_runtime(args.runtime)
@@ -315,6 +322,8 @@ def _login(runtime_config, runtime, account: Account) -> int:
 
 
 def cmd_setup(args: argparse.Namespace) -> int:
+    from cli_subagents import setup
+
     code, report = setup.run_setup(
         load_config(), args.host or ["auto"], args.account, dry_run=args.dry_run, claude_route=args.claude_route,
         sandbox=not args.no_sandbox, context=not args.no_context,
@@ -325,6 +334,8 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
 
 def cmd_update(args: argparse.Namespace) -> int:
+    from cli_subagents import setup
+
     code, report = setup.run_update(load_config(), args.host or ["auto"], dry_run=args.dry_run, package=not args.no_package,
                                     sandbox=not args.no_sandbox)
     print()
@@ -336,6 +347,8 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    from cli_subagents import jobs, setup, spend, sync, tools
+
     config = load_config()
     runtime_config = config.runtime(args.runtime)
     runtime = get_runtime(args.runtime)
@@ -476,11 +489,13 @@ def cmd_relay_path(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    from cli_subagents import jobs, tools
+
     if args.watch and args.follow:
         raise ValueError("--watch and --follow cannot be combined")
     try:
         status = _start(args)
-    except (ValueError, RuntimeError, OSError, tools.ToolError) as exc:
+    except (ValueError, RuntimeError, OSError, ToolError) as exc:
         if not args.relay and args.relay_file is None:
             raise
         from cli_subagents.follow import failed_start
@@ -508,8 +523,6 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def _follow_wait(args: argparse.Namespace) -> float:
-    from cli_subagents.follow import DEFAULT_MAX_WAIT
-
     return DEFAULT_MAX_WAIT if args.max_wait is None else args.max_wait
 
 
@@ -544,7 +557,7 @@ def cmd_peek(args: argparse.Namespace) -> int:
 def cmd_message(args: argparse.Namespace) -> int:
     try:
         return _message(args)
-    except (ValueError, RuntimeError, OSError, tools.ToolError) as exc:
+    except (ValueError, RuntimeError, OSError, ToolError) as exc:
         if args.relay_file is None:
             raise
         from cli_subagents.follow import failed_start
@@ -553,6 +566,8 @@ def cmd_message(args: argparse.Namespace) -> int:
 
 
 def _message(args: argparse.Namespace) -> int:
+    from cli_subagents import tools
+
     if args.watch and args.follow:
         raise ValueError("--watch and --follow cannot be combined")
     if args.from_offset is not None:
@@ -620,26 +635,43 @@ def _message_override(text: str) -> tuple[str | None, str]:
 
 
 def cmd_start(args: argparse.Namespace) -> int:
+    from cli_subagents import tools
+
     _print(tools.summarize(_start(args)))
     return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
+    from cli_subagents import jobs, tools
+
     _print(tools.summarize(jobs.wait_for(args.job_id, args.wait)))
     return 0
 
 
 def cmd_result(args: argparse.Namespace) -> int:
+    from cli_subagents import tools
+
     _print(tools.call("subagent_result", {"job_id": args.job_id, "max_chars": args.max_chars}))
     return 0
 
 
+def cmd_wait(args: argparse.Namespace) -> int:
+    from cli_subagents import tools
+
+    _print(tools.call("subagent_wait", {"job_ids": args.job_ids, "timeout_seconds": args.timeout}))
+    return 0
+
+
 def cmd_cancel(args: argparse.Namespace) -> int:
+    from cli_subagents import jobs, tools
+
     _print(tools.summarize(jobs.cancel(args.job_id)))
     return 0
 
 
 def cmd_usage(args: argparse.Namespace) -> int:
+    from cli_subagents import usage_view
+
     if args.json:
         _print(usage_view.json_snapshot(load_config, cached=args.cached, force=args.refresh))
     else:
@@ -648,6 +680,8 @@ def cmd_usage(args: argparse.Namespace) -> int:
 
 
 def cmd_jobs(args: argparse.Namespace) -> int:
+    from cli_subagents import jobs
+
     if getattr(args, "json", False):
         from cli_subagents.peek import job_feed
 
@@ -681,6 +715,7 @@ def cmd_jobs(args: argparse.Namespace) -> int:
 
 def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
     """Open an interactive CLI on the account with the most room, with the shared setup."""
+    from cli_subagents import accounts
 
     config = load_config()
     runtime_config = config.runtime(args.runtime)
@@ -849,8 +884,6 @@ def build_parser() -> argparse.ArgumentParser:
                          help="With --follow: stop watching after this many seconds (default 540). "
                          "With --watch: no limit unless given.")
     message.add_argument("--text-file", metavar="PATH", help="Read the message from this UTF-8 file (kept as is).")
-    from cli_subagents.follow import DEFAULT_WINDOW
-
     for watcher in (run_parser, follow_parser, message):
         watcher.add_argument("--window", type=_positive_seconds, nargs="?", const=DEFAULT_WINDOW, metavar="SECONDS",
                              help="Relay mode: print only the worker's messages, return as soon as a new one is "
@@ -981,7 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
             "cancel": cmd_cancel,
             "jobs": cmd_jobs,
             "usage": cmd_usage,
-            "wait": lambda a: _print(tools.call("subagent_wait", {"job_ids": a.job_ids, "timeout_seconds": a.timeout})) or 0,
+            "wait": cmd_wait,
             "message": cmd_message,
             "follow": cmd_follow,
             "watch": cmd_watch,
@@ -991,7 +1024,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "launch":
             return cmd_launch(args, extra)
         return handlers[args.command](args)
-    except (ValueError, RuntimeError, tools.ToolError) as exc:
+    except (ValueError, RuntimeError, ToolError) as exc:
         print(f"csa: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

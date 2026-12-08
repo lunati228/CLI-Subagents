@@ -7,8 +7,9 @@ import re
 import time
 from typing import Any
 
-from cli_subagents import accounts, jobs, limits, messages, openrouter, plans, quota, spend, usage_view
+from cli_subagents import accounts, jobs, limits, messages, plans, quota, spend, usage_view
 from cli_subagents.config import load_config
+from cli_subagents.errors import ToolError  # noqa: F401  (re-exported)
 from cli_subagents.hosts import detect_host
 from cli_subagents.runtimes import AVAILABLE as RUNTIMES, get_runtime, offered_runtimes
 from cli_subagents.runtimes.base import ACCESS_LEVELS
@@ -21,10 +22,6 @@ CODEX_MAX_WAIT_SECONDS = 240
 MAX_RESULT_CHARS = 80000
 PING_SECONDS = 15
 WAIT_PING_SECONDS = 3
-
-
-class ToolError(Exception):
-    """A user-facing error returned to the host as a failed tool call."""
 
 
 def _schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -604,6 +601,8 @@ def runtime_limits(config: Any) -> dict[str, Any]:
 
 
 def account_report(runtime_name: str) -> dict[str, Any]:
+    from cli_subagents import openrouter
+
     config = load_config().runtime(runtime_name)
     runtime = get_runtime(runtime_name)
     binary = runtime.find_binary(config)

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- After a restart, the `SessionStart` hook (now also on `startup`) lists this session's running jobs with the `csa watch <job>` command to re-attach each watcher, so the agent does it without being asked.
+- Faster start for the read commands (`jobs --json`, `peek`, `status`, `result`, `usage --json --cached`, `--version`): they no longer import setup, OpenRouter, the runtime adapters or `urllib`. Median `jobs --json --all` and `peek --json` on the owner's PC: see `docs/research/2026-12-08-csa-startup/README.md`.
+
 ## 0.2.69
 
 - The Agents pane no longer empties when a `csa jobs` read is slow. A timed-out read used to switch the pane to the running-only feed for the rest of the session, so finished jobs vanished and the pane said "No agents or jobs". Now only a csa that rejects `--session` turns the filter off, and a failed read keeps the last list with "Updating…". Job details and the git line keep what they showed the same way. Proof: `docs/research/2026-12-08-pane-status/README.md`.

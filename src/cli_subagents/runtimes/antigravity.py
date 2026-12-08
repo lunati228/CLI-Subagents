@@ -62,6 +62,7 @@ from cli_subagents.hosts import parent_note
 from cli_subagents.jobs import job_dir
 from cli_subagents.runtimes.base import (
     AUTH,
+    EFFORT_SUFFIX_RE,
     ERROR,
     NEUTRAL_DELEGATE_NOTE,
     PARENT_SERVER,
@@ -83,7 +84,6 @@ USAGE_TIMEOUT_SECONDS = 5
 
 # agy rejects --effort for third-party models ("--effort is not supported for model ...", checked with
 # claude-sonnet-4-6 in agy 1.4.0), and ids like gemini-4-hydrogen-high or gpt-oss-120b-medium carry their level.
-EFFORT_SUFFIX_RE = re.compile(r"-(minimal|low|medium|high|xhigh|max)$")
 
 
 def takes_effort(model: str | None) -> bool:

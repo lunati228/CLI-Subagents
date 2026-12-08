@@ -236,7 +236,7 @@ class AwaitHookTests(LifecycleBase):
         )
         self.assertGreater(handler["timeout"], hooks.AWAIT_DEADLINE_SECONDS)
         start = data["hooks"]["SessionStart"][0]
-        self.assertEqual((start["matcher"], start["hooks"][0]["command"]), ("resume|compact", "csa hook pending"))
+        self.assertEqual((start["matcher"], start["hooks"][0]["command"]), ("startup|resume|compact", "csa hook pending"))
 
 
 class PendingHookTests(LifecycleBase):

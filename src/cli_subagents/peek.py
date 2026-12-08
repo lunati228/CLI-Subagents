@@ -30,8 +30,7 @@ from cli_subagents.fsutil import read_json, recorded_process_alive
 from cli_subagents.identity import WorkerRecord, clean
 from cli_subagents.job_cost import JobCost, event_rows
 from cli_subagents.limits import STALE_RUNNER_SECONDS
-from cli_subagents.runtimes.antigravity import EFFORT_SUFFIX_RE
-from cli_subagents.runtimes.base import CANCELLED, SUCCESS, USAGE_LIMIT
+from cli_subagents.runtimes.base import CANCELLED, EFFORT_SUFFIX_RE, SUCCESS, USAGE_LIMIT
 
 DEFAULT_TOOL_CALLS = 8
 MAX_TOOL_CALLS = 50

@@ -64,7 +64,7 @@ test('finished rows carry outcome and duration, never a heartbeat', () => {
   expect(row.status).toBe('done')
   expect(row.line).toBe(null)
   expect(row.meta).toContain('· 42m')
-  expect(finished.find(r => r.key === 'job-limit')!.status).toBe('hit a usage limit')
+  expect(finished.find(r => r.key === 'job-limit')!.status).toBe('hit usage limit')
   expect(finished.find(r => r.key === 'native-n1')!.open).toEqual({ kind: 'view', agentId: 'n1' })
 })
 
@@ -192,4 +192,44 @@ test('peek projects the selected job details and rejects unrelated or malformed 
   })
   expect(parsePeek(peek, 'wrong-job')).toBe(null)
   expect(parsePeek({ ...peek, tool_calls: null }, job.job_id)).toBe(null)
+})
+
+test('each finished outcome reads as done, failed, a usage limit or a cancel', () => {
+  const ended = (outcome: string) => ({ ...job, job_id: `o-${outcome.replace(/_/g, '-')}`, state: 'done', outcome, duration_seconds: 60 })
+  const outcomes = ['success', 'usage_limit', 'cancelled', 'failed']
+  const { finished } = agentRows([
+    native('ok', { status: 'completed' }), native('broke', { status: 'failed' }), native('stopped', { status: 'killed' }),
+  ], outcomes.map(ended), {}, now * 1000)
+  const by = (key: string) => finished.find(row => row.key === key)!
+  const seen = (key: string) => [by(key).status, by(key).result]
+  expect(seen('job-o-success')).toEqual(['done', 'done'])
+  expect(seen('job-o-usage-limit')).toEqual(['hit usage limit', 'limit'])
+  expect(seen('job-o-cancelled')).toEqual(['cancelled', 'cancelled'])
+  expect(seen('job-o-failed')).toEqual(['failed', 'failed'])
+  expect(seen('native-ok')).toEqual(['done', 'done'])
+  expect(seen('native-broke')).toEqual(['failed', 'failed'])
+  expect(seen('native-stopped')).toEqual(['stopped', 'cancelled'])
+  // A running row has no result: its status stays the default colour.
+  expect(agentRows([native('live')], [job], {}, now * 1000).running.every(row => row.result === undefined)).toBe(true)
+})
+
+test('a csa job counts as active while queued, running or waiting on an answer, never once ended', () => {
+  // The feed (peek.py `_job_row`) writes `running` for a worker inside a long command, `starting`
+  // included, and `waiting` for one with an open question.
+  for (const state of ['queued', 'running', 'waiting']) expect(activeJob({ ...job, state })).toBe(true)
+  for (const state of ['done', 'failed', 'cancelled']) expect(activeJob({ ...job, state })).toBe(false)
+})
+
+// The owner's Agents pane of 2026-12-08 showed "Haiku 5.5 xhigh · ... · cli-subagents:cli-subagents-codex":
+// a relay for a Codex job of another session, absent from this session's feed.
+test('a relay whose job is not listed shows the model and runtime its description names, never its own', () => {
+  const relay = native('relay', { type: 'cli-subagents:cli-subagents-codex', model: 'claude-haiku-5-5',
+    description: 'Sol 6.2 xhigh · edit · logging core and DevTest' })
+  const { running } = agentRows([relay], [], { relay: '20261208-170518-df36f0' }, now * 1000)
+  expect(running).toHaveLength(1)
+  expect(running[0]!.meta).toBe('Sol 6.2 xhigh · Codex')
+  expect(running[0]!.title).toBe('Logging core and DevTest')
+  const plain = agentRows([{ ...relay, description: 'watch a job' }], [], {}, now * 1000).running[0]!
+  expect(plain.meta).toBe('Codex · Codex')
+  expect(plain.meta).not.toContain('Haiku')
 })

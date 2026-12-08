@@ -60,7 +60,8 @@ export type Spend = {
   source?: string
 }
 export type Usage = { accounts: Account[]; spend: Spend[] }
-export type Reading<T> = { at: number; data: T | null }
+// `failed`: the last read failed and `data` is the one before it.
+export type Reading<T> = { at: number; data: T | null; failed?: true }
 // `at`: the last read or refresh attempt; `generatedAt`: when csa made the figures (epoch seconds).
 export type QuotaReading = Reading<Usage> & { generatedAt: number | null; refreshing: boolean; refreshFailed?: boolean }
 
@@ -74,8 +75,9 @@ export type Peek = {
   lastMessage: string | null
 }
 
-// `model`: the row's model and effort, shown before the peek arrives.
-export type JobDetail = { request: number; id: string; title: string; model?: string | null; loading: boolean; data: Peek | null }
+// `model`: the row's model and effort, shown before the peek arrives. `failed`: the last read
+// failed and `data`, if any, is from before it.
+export type JobDetail = { request: number; id: string; title: string; model?: string | null; loading: boolean; data: Peek | null; failed?: true }
 
 export type Limit = { kind: string; percent: number; resetsAt: string | null }
 
@@ -100,6 +102,8 @@ export type Snapshot = {
   nativeActive: number
   // Viewer relays among the active native agents: counted only when csa itself can't be read.
   relayActive?: number
+  // Each active viewer relay's job, as its spawn named it (null: spawned before this mod loaded).
+  relayJobs?: (string | null)[]
   runs: WorkflowRun[]
 }
 

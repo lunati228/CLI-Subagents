@@ -198,7 +198,10 @@ export const activeJob = (job: Job) => job.state === 'queued' || job.state === '
 // The Agents pane: one row per piece of work, a csa job and its viewer relay folded together.
 
 export type RowOpen = { kind: 'view'; agentId: string } | { kind: 'peek'; jobId: string } | null
-export type RowTone = 'warning' | 'error' | 'success' | undefined
+// Amber for running work that waits on the person; a finished row's colour comes from its result.
+export type RowTone = 'warning' | undefined
+// How a finished piece of work ended, which sets its status colour.
+export type RowResult = 'done' | 'failed' | 'limit' | 'cancelled'
 export type AgentRow = {
   key: string
   title: string
@@ -207,6 +210,8 @@ export type AgentRow = {
   // Right of the title: age while running, outcome once finished.
   status: string
   tone: RowTone
+  // Finished rows only.
+  result?: RowResult
   // What it is doing now; finished rows have none.
   line: string | null
   continuation?: string
@@ -215,7 +220,10 @@ export type AgentRow = {
 }
 
 const RELAY_TYPE = /(?:^|:)cli-subagents-(claude|codex|antigravity|opencode)$/
+// A native agent still at work, for the band's count and the pane's Running alike: `idle` too, the
+// state of a subagent between turns until a message (a finished command, a timer) wakes it.
 const ACTIVE_NATIVE = ['pending', 'running', 'waiting', 'idle']
+export const activeAgent = (agent: Pick<AgentInfo, 'status'>) => ACTIVE_NATIVE.includes(agent.status)
 const MATCH_WINDOW_MS = 10 * 60_000
 
 export const relayRuntime = (agent: Pick<AgentInfo, 'type'>) => RELAY_TYPE.exec(agent.type)?.[1] ?? null
@@ -247,12 +255,14 @@ export const matchRelays = (native: AgentInfo[], jobs: Job[], spawned: Record<st
 
 const effortText = (effort: string | null | undefined) => effort && effort !== 'default' ? ` ${effort}` : ''
 
-const jobOutcome = (job: Job): { status: string; tone: RowTone } => {
+// The feed names success, cancelled and usage_limit; every other ending reaches it as `failed`,
+// without its reason (peek.py `_job_row`), which `csa peek` keeps.
+const jobOutcome = (job: Job): { status: string; result: RowResult } => {
   const outcome = job.outcome ?? (job.state === 'done' ? 'success' : job.state)
-  if (outcome === 'success' || outcome === 'done') return { status: 'done', tone: 'success' }
-  if (outcome === 'cancelled') return { status: 'cancelled', tone: undefined }
-  if (outcome === 'usage_limit') return { status: 'hit a usage limit', tone: 'warning' }
-  return { status: 'failed', tone: 'error' }
+  if (outcome === 'success' || outcome === 'done') return { status: 'done', result: 'done' }
+  if (outcome === 'cancelled') return { status: 'cancelled', result: 'cancelled' }
+  if (outcome === 'usage_limit') return { status: 'hit usage limit', result: 'limit' }
+  return { status: 'failed', result: 'failed' }
 }
 
 // The task part of a relay's description, "<model> · <access> · <task>".
@@ -289,10 +299,10 @@ export const jobRow = (job: Job, now: number, relay?: AgentInfo, chain = [job]):
       line: heartbeatLine(job), continuation, open, sortAt: startedMs ?? now,
     }
   }
-  const { status, tone } = jobOutcome(job)
+  const { status, result } = jobOutcome(job)
   const took = !continuation && job.duration_seconds != null ? ` · ${ago(job.duration_seconds * 1000)}` : ''
   const ended = startedMs !== null && job.duration_seconds != null ? startedMs + job.duration_seconds * 1000 : startedMs ?? 0
-  return { key: `job-${job.job_id}`, title, meta: `${model} · ${where}${took}`, status, tone, line: null, continuation, open, sortAt: ended }
+  return { key: `job-${job.job_id}`, title, meta: `${model} · ${where}${took}`, status, tone: undefined, result, line: null, continuation, open, sortAt: ended }
 }
 
 const firstLine = (value: string) => value.split('\n').map(line => line.trim()).find(Boolean) ?? ''
@@ -302,20 +312,28 @@ const firstLine = (value: string) => value.split('\n').map(line => line.trim()).
 const ROUTED = /^(.+?) · (?:read|edit|write|full|plan|review) · (.+)$/
 
 export const nativeRow = (agent: AgentInfo, now: number): AgentRow => {
-  const active = ACTIVE_NATIVE.includes(agent.status)
+  const active = activeAgent(agent)
   const label = tidyLine(firstLine(agent.label ?? ''))
   const routed = ROUTED.exec(agent.description ?? '')
   const effort = routed ? / (low|medium|high|xhigh|max)$/.exec(routed[1]!)?.[1] : undefined
-  const model = `${modelName(agent.model) ?? 'model unavailable'}${effort ? ` ${effort}` : ''}`
-  const status = !active ? (agent.status === 'completed' ? 'done' : agent.status)
-    : agent.status === 'running' ? ago(now - agent.startTime) : agent.status
+  // A viewer relay whose job is not in the list runs on a small model of its own: the work's model
+  // and effort are the ones its description names, and it runs in the job's runtime.
+  const relay = relayRuntime(agent)
+  const model = relay ? routed?.[1] ?? runtimeName(relay)
+    : `${modelName(agent.model) ?? 'model unavailable'}${effort ? ` ${effort}` : ''}`
+  const where = relay ? runtimeName(relay) : agent.type === 'general-purpose' ? 'subagent' : agent.type
+  // A killed agent was stopped, as a cancelled job was.
+  const result: RowResult | undefined = active ? undefined
+    : agent.status === 'completed' ? 'done' : agent.status === 'killed' ? 'cancelled' : 'failed'
+  const status = result === 'done' ? 'done' : result === 'cancelled' ? 'stopped'
+    : !active || agent.status !== 'running' ? agent.status : ago(now - agent.startTime)
   return {
     key: `native-${agent.id}`,
     title: capital(routed?.[2] ?? (agent.description || agent.type)),
-    meta: `${model} · ${agent.type === 'general-purpose' ? 'subagent' : agent.type}`,
+    meta: `${model} · ${where}`,
     status,
-    tone: agent.status === 'failed' || agent.status === 'killed' ? 'error' : agent.status === 'waiting' ? 'warning'
-      : agent.status === 'completed' ? 'success' : undefined,
+    tone: agent.status === 'waiting' ? 'warning' : undefined,
+    result,
     line: active && label && label !== agent.description ? label : null,
     open: { kind: 'view', agentId: agent.id },
     sortAt: agent.startTime,
@@ -330,7 +348,7 @@ export const agentRows = (native: AgentInfo[], jobs: Job[], spawned: Record<stri
   for (const agent of native) {
     if (folded.has(agent.id)) continue
     const row = nativeRow(agent, now);
-    (ACTIVE_NATIVE.includes(agent.status) ? running : finished).push(row)
+    (activeAgent(agent) ? running : finished).push(row)
   }
   const { links, superseded } = continuations(jobs)
   const seen = new Set<string>()

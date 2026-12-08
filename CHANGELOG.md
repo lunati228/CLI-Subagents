@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The Agents pane no longer empties when a `csa jobs` read is slow. A timed-out read used to switch the pane to the running-only feed for the rest of the session, so finished jobs vanished and the pane said "No agents or jobs". Now only a csa that rejects `--session` turns the filter off, and a failed read keeps the last list with "Updating…". Job details and the git line keep what they showed the same way. Proof: `docs/research/2026-12-08-pane-status/README.md`.
+- Finished cards colour their status: done in green, failed and "hit usage limit" in red, cancelled in blue. The Finished line counts each kind in the same colours.
+- The status band draws as soon as a chat opens. The session hooks no longer wait on `csa` before they return.
+- Job details open at once for finished jobs. Their peek is kept, and unfolding Finished reads the first three in the background. With the Agents pane on All, this session's list is read once a minute instead of every 10 seconds: 71 `csa` starts per 10 minutes instead of 121.
+- The band counts a subagent that is waiting between turns, for example on a long command or a timer, so the count no longer drops and comes back.
+- A viewer relay for a job from another session shows that job's model and effort, not the relay's own Haiku, and counts in the band.
+- Band buttons ask for focus when they open a pane, so the pane can come up over the app's Background tasks panel.
 - Fix portable test fixtures for setup, sandboxing, and reviewer commands, and remove the test suite's dependency on a local OpenCode install.
 - Fix a timing flake in the worker MCP server test: a slow runner could end `serve()` before the `subagent_wait` reply.
 

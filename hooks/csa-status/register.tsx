@@ -3,9 +3,9 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, ModelUsage, ProcessRunResult, Register, RenderInput } from 'claude-code'
 
-import type { Job, Limit, QuotaReading, Reading, Snapshot, WorkflowRun } from '../../types'
+import type { Job, Limit, Peek, QuotaReading, Reading, Snapshot, WorkflowRun } from '../../types'
 import {
-  activeJob, agentRows, ago, appRow, combinedCost, costSummary, modelName, parseJobs, parsePeek, parseUsage,
+  activeAgent, activeJob, agentRows, ago, appRow, combinedCost, costSummary, modelName, parseJobs, parsePeek, parseUsage,
   relayJobId, relayRuntime, sessionJobs, usageView, windowLabel, workflowActive,
 } from './data'
 import type { AgentRow } from './data'
@@ -29,8 +29,6 @@ const MAX_RELAYS = 50
 // Server tools (web search, advisor, ...) the API ran inside the main loop's current turn.
 let serverTurnId: string | null = null
 let serverTools: Record<string, number> = {}
-
-const ACTIVE = ['pending', 'running', 'waiting']
 
 const REFRESH_MS = 60_000
 const WARN_AT = [95, 80]
@@ -80,13 +78,14 @@ const warn = async ($: EngineInterface, limits: Limit[], now: number) => {
 const refresh = async ($: EngineInterface) => {
   if (!(await isOnDesktop($))) return
 
-  const [usage, now, agents, prompts, tracked] = await Promise.all([
+  const [usage, now, agents, prompts, tracked, spawned] = await Promise.all([
     // A local estimate (no API calls), asked for only its compaction window.
     $.session.usage({ breakdown: 'summary' }),
     $.clock.now(),
     $.agent.list(),
     $.session.turns(),
     read($, workflowRuns),
+    read($, relays),
   ])
   // `$.agent.list()` leaves a workflow's agents out, so runs are counted from their own spawn and
   // turn.complete events while any agent is active and the run is not stale.
@@ -108,7 +107,8 @@ const refresh = async ($: EngineInterface) => {
   // autoCompactWindow setting, /autocompact, CLAUDE_CODE_AUTO_COMPACT_WINDOW), as /context does.
   const { tokens: contextTokens, window: modelWindow, breakdown } = usage.context
   const contextWindow = breakdown?.isAutoCompactEnabled ? Math.min(modelWindow, breakdown.rawMaxTokens) : modelWindow
-  const active = agents.filter(a => ACTIVE.includes(a.status))
+  // An idle teammate waits for its next task, so the band leaves it out; the pane lists it.
+  const active = agents.filter(a => activeAgent(a) && !(a.status === 'idle' && a.teammateId))
 
   const snap: Snapshot = {
     at: now,
@@ -122,6 +122,7 @@ const refresh = async ($: EngineInterface) => {
     // A viewer relay mirrors a csa job, which the csa feed counts already.
     nativeActive: active.filter(a => !relayRuntime(a)).length,
     relayActive: active.filter(a => relayRuntime(a)).length,
+    relayJobs: active.flatMap(a => relayRuntime(a) ? [spawned[a.id] ?? null] : []),
     runs,
   }
 
@@ -140,6 +141,8 @@ const JOBS_PANE_MS = 10_000
 const USAGE_FRESH_MS = 5 * 60_000
 const GIT_MS = 30_000
 const COMMAND_TIMEOUT_MS = 5_000
+// A read a press starts waits this long, so the redraw the press asked for goes out first.
+const AFTER_DRAW_MS = 50
 const USAGE_TIMEOUT_MS = 22_000 // Allow for another writer and bounded provider reads.
 
 const jobs = atom({ plugin: 'cli-subagents', key: 'jobs' } as const, null)
@@ -152,22 +155,34 @@ const finishedShown = atom({ plugin: 'cli-subagents', key: 'finishedShown' } as 
 const viewDenied = atom({ plugin: 'cli-subagents', key: 'viewDenied' } as const, null)
 const git = atom({ plugin: 'cli-subagents', key: 'git' } as const, null)
 
-const payload = async (command: () => Promise<ProcessRunResult>): Promise<unknown> => {
+// A command's result, or null when it could not start or ran past its timeout.
+const run = async (command: () => Promise<ProcessRunResult>) => {
   try {
-    const result = await command()
-    return result.exitCode === 0 && !result.isStdoutTruncated ? JSON.parse(result.stdout) : null
+    return await command()
   } catch {
     return null
   }
 }
 
-const output = async (run: Promise<ProcessRunResult>) => {
+const json = (result: ProcessRunResult | null): unknown => {
+  if (!result || result.exitCode !== 0 || result.isStdoutTruncated) return null
   try {
-    const ran = await run
-    return ran.exitCode === 0 ? ran.stdout.trim() : null
+    return JSON.parse(result.stdout)
   } catch {
     return null
   }
+}
+
+const payload = async (command: () => Promise<ProcessRunResult>) => json(await run(command))
+
+// What a read that failed leaves: the last good figures, marked, never null or empty in their place.
+const kept = <T,>(prev: Reading<T> | null, data: T | null, now: number): Reading<T> =>
+  data !== null || !prev?.data ? { at: now, data } : { ...prev, at: now, failed: true }
+
+// git's answer, null when it ran and failed (no repository), undefined when it never answered.
+const output = async (command: () => Promise<ProcessRunResult>) => {
+  const ran = await run(command)
+  return ran === null ? undefined : ran.exitCode === 0 ? ran.stdout.trim() : null
 }
 
 let panelsStarted = false
@@ -175,37 +190,75 @@ let pollingJobs = false
 let readingAll = false
 let refreshingQuota = false
 let peekRequest = 0
-// csa before `jobs --session` answers it with an error: then the plain feed, filtered here.
+let prefetching = false
+// Peeks read this session, newest last. A finished job's never changes, so its own is the answer.
+const peeks = new Map<string, Peek>()
+const PEEKS_KEPT = 100
+const PREFETCH_ROWS = 3
+const LIVE_STATES = ['queued', 'running', 'waiting']
+const isFinal = (peek: Peek | undefined): peek is Peek => peek !== undefined && !LIVE_STATES.includes(peek.state)
+// csa before `jobs --session` refuses the argument as argparse does (exit 2, "unrecognized
+// arguments"): then its whole recent feed, filtered here. Only that refusal turns the filter off;
+// a slow or failed read is a failed read.
 let hasSessionFilter = true
+const refusesArgument = (result: ProcessRunResult | null) =>
+  result?.exitCode === 2 && /unrecognized arguments/.test(result.stderr)
 
 const readSessionJobs = async ($: EngineInterface): Promise<Job[] | null> => {
   const [id, cwd] = await Promise.all([$.session.id(), $.session.cwd()])
   if (hasSessionFilter) {
-    const filtered = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all', '--session', id], { timeoutMs: COMMAND_TIMEOUT_MS })))
-    if (filtered !== null) return filtered
+    const result = await run(() => $.process.run(['csa', 'jobs', '--json', '--all', '--session', id], { timeoutMs: COMMAND_TIMEOUT_MS }))
+    if (!refusesArgument(result)) return parseJobs(json(result))
+    hasSessionFilter = false
   }
-  const plain = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json'], { timeoutMs: COMMAND_TIMEOUT_MS })))
-  if (plain === null) return null
-  hasSessionFilter = false
-  return sessionJobs(plain, id, cwd)
+  const all = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: COMMAND_TIMEOUT_MS })))
+  return all && sessionJobs(all, id, cwd)
 }
 
-// The pane switches to the job at once, with what its row already knew; the peek runs after the
-// press has returned, so a slow read never holds the press, and a later press supersedes it.
-const loadJob = async ($: EngineInterface, id: string, title: string, model: string | null = null) => {
+// The pane switches to the job at once, with what its row already knew or a peek read before; the
+// peek runs after the press has returned, so a slow read never holds the press, and a later press
+// supersedes it. A finished job's kept peek is final: no read, unless Refresh asks for one.
+const loadJob = async ($: EngineInterface, id: string, title: string, model: string | null = null, force = false) => {
   const request = ++peekRequest
+  const known = peeks.get(id)
+  const settled = !force && isFinal(known)
   await update($, jobDetail, before => request !== peekRequest ? before : ({
     request, id, title, model: model ?? (before?.id === id ? before.model ?? null : null),
-    loading: true, data: before?.id === id ? before.data : null,
+    loading: !settled, data: known ?? (before?.id === id ? before.data : null),
   }))
-  $.clock.after(1, () => void readPeek($, id, request).catch(() => undefined))
+  if (!settled) $.clock.after(1, () => void readPeek($, id, request).catch(() => undefined))
 }
 
+const fetchPeek = async ($: EngineInterface, id: string) => {
+  const data = parsePeek(await payload(() => $.process.run(['csa', 'peek', id, '--json'], { timeoutMs: COMMAND_TIMEOUT_MS })), id)
+  if (data === null) return null
+  peeks.delete(id)
+  peeks.set(id, data)
+  if (peeks.size > PEEKS_KEPT) peeks.delete(peeks.keys().next().value!)
+  return data
+}
+
+// A failed read keeps the details shown, marked; it never blanks them.
 const readPeek = async ($: EngineInterface, id: string, request: number) => {
   if (request !== peekRequest) return
-  const result = await payload(() => $.process.run(['csa', 'peek', id, '--json'], { timeoutMs: COMMAND_TIMEOUT_MS }))
-  const data = parsePeek(result, id)
-  await update($, jobDetail, current => current?.request === request ? { ...current, loading: false, data } : current)
+  const data = await fetchPeek($, id)
+  await update($, jobDetail, current => {
+    if (current?.request !== request) return current
+    const { failed: _, ...shown } = current
+    return data === null ? { ...shown, loading: false, failed: true as const } : { ...shown, loading: false, data }
+  })
+}
+
+// The first finished rows a press shows, read one at a time in the background, so their details
+// open at once. Finished jobs only: their peeks never change.
+const prefetchPeeks = async ($: EngineInterface, ids: string[]) => {
+  if (prefetching) return
+  prefetching = true
+  try {
+    for (const id of ids) if (!isFinal(peeks.get(id))) await fetchPeek($, id)
+  } finally {
+    prefetching = false
+  }
 }
 
 const clearJob = async ($: EngineInterface) => {
@@ -221,8 +274,8 @@ const readAllJobs = async ($: EngineInterface, now: number) => {
   if (readingAll) return
   readingAll = true
   try {
-    const result = await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: COMMAND_TIMEOUT_MS }))
-    await update($, jobs, () => ({ at: now, data: parseJobs(result) }))
+    const data = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: COMMAND_TIMEOUT_MS })))
+    await update($, jobs, prev => kept(prev, data, now))
   } finally {
     readingAll = false
   }
@@ -239,8 +292,9 @@ const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, s
   try {
     const [own, all, showAll] = await Promise.all([read($, ownJobs), read($, jobs), read($, allJobs)])
     const reads: Promise<unknown>[] = []
-    if (stale(own, now, agentsShown || spendShown ? JOBS_PANE_MS : BAND_MS)) {
-      reads.push(readSessionJobs($).then(data => update($, ownJobs, () => ({ at: now, data }))))
+    // The session's list at the pane's pace only while a pane shows it; else at the band's.
+    if (stale(own, now, (agentsShown && !showAll) || spendShown ? JOBS_PANE_MS : BAND_MS)) {
+      reads.push(readSessionJobs($).then(data => update($, ownJobs, prev => kept(prev, data, now))))
     }
     if (agentsShown && showAll && stale(all, now, JOBS_PANE_MS)) reads.push(readAllJobs($, now))
     await Promise.all(reads)
@@ -252,9 +306,11 @@ const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, s
 const readGit = async ($: EngineInterface, now: number) => {
   const cwd = await $.session.cwd()
   const [status, dirs] = await Promise.all([
-    output($.process.run(['git', 'status', '--porcelain=v2', '--branch'], { cwd, timeoutMs: 5000 })),
-    output($.process.run(['git', 'rev-parse', '--git-dir', '--git-common-dir'], { cwd, timeoutMs: 5000 })),
+    output(() => $.process.run(['git', 'status', '--porcelain=v2', '--branch'], { cwd, timeoutMs: 5000 })),
+    output(() => $.process.run(['git', 'rev-parse', '--git-dir', '--git-common-dir'], { cwd, timeoutMs: 5000 })),
   ])
+  // A git that never answered leaves the branch shown; one that answered "no repository" clears it.
+  if (status === undefined) return update($, git, prev => prev && { ...prev, at: now })
   if (status === null) return update($, git, () => ({ at: now, branch: null, isWorktree: false, ahead: 0, behind: 0, changed: 0 }))
   const lines = status.split('\n')
   const head = lines.find(l => l.startsWith('# branch.head '))?.slice(14)
@@ -337,7 +393,9 @@ const startPanelPolling = async ($: EngineInterface) => {
 
 const openPanel = async ($: EngineInterface, id: keyof typeof PANEL_TITLES) => {
   if (id === AGENTS_PANE) await clearJob($)
-  const pane = await $.ui.open({ id, title: PANEL_TITLES[id], closeOnEscape: true })
+  // `focus` asks the surface to raise the pane over what is shown in its seat (the app's own
+  // Background tasks among them); the surface grants it only over an empty composer.
+  const pane = await $.ui.open({ id, title: PANEL_TITLES[id], focus: true, closeOnEscape: true })
   if (!pane.isPlaced) return
   // Read every session's jobs once in the background, so a switch to All shows them at once.
   if (id === AGENTS_PANE) {
@@ -376,24 +434,29 @@ const sessionLines = async ($: EngineInterface, snap: Snapshot) => {
   return lines
 }
 
-const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>, now: number) => {
+// Every read a draw needs goes out at once, one round trip, so a press redraws without a wait.
+const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>) => {
   const ui = $.ui.resolve(e)
-  const detail = await read($, jobDetail)
+  const [now, detail, native, own, all, showAll, snap, spawned, more, denied] = await Promise.all([
+    $.clock.now(), read($, jobDetail), $.agent.list().catch((): AgentInfo[] => []), read($, ownJobs), read($, jobs),
+    read($, allJobs), read($, snapshot), read($, relays), read($, finishedShown), read($, viewDenied),
+  ])
   if (detail !== null) {
     const { id, title, loading, data } = detail
     const model = detail.model ?? null
     return detailPane(ui, {
-      title, model, loading,
+      title, model, loading, failed: detail.failed === true,
       data: data && { ...data, model: modelName(data.model) },
-    }, { back: () => clearJob($), refresh: () => loadJob($, id, title, model) })
+    }, { back: () => clearJob($), refresh: () => loadJob($, id, title, model, true) })
   }
 
-  const [native, own, all, showAll, snap, spawned, more, denied] = await Promise.all([
-    $.agent.list().catch((): AgentInfo[] => []), read($, ownJobs), read($, jobs), read($, allJobs),
-    read($, snapshot), read($, relays), read($, finishedShown), read($, viewDenied),
-  ])
   const reading = showAll ? all : own
-  const { running, finished } = agentRows(native, reading?.data ?? [], spawned, now)
+  const listed = reading?.data ?? []
+  // A relay here may watch a job of another session: that job from every session's list, if read.
+  const ids = new Set(listed.map(job => job.job_id))
+  const watched = new Set(native.flatMap(agent => spawned[agent.id] ?? []))
+  const elsewhere = (all?.data ?? []).filter(job => !ids.has(job.job_id) && watched.has(job.job_id))
+  const { running, finished } = agentRows(native, [...listed, ...elsewhere], spawned, now)
   return agentsPane(ui, {
     showAll,
     running,
@@ -408,16 +471,22 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
     finishedShown: more,
     notice: denied ? `Couldn't show that agent: ${denied.reason}` : null,
     csaState: reading === null ? 'reading' : reading.data === null ? 'missing' : 'ready',
-    // A list kept from an earlier look, while its fresh read runs; a regular poll never shows it.
-    isUpdating: reading !== null && now - reading.at >= 2 * JOBS_PANE_MS,
+    // A list kept from an earlier look while its fresh read runs, or from before a read that failed;
+    // a regular poll never shows it.
+    isUpdating: reading !== null && (reading.failed === true || now - reading.at >= 2 * JOBS_PANE_MS),
   }, {
-    // The switch draws from the kept list at once; the fresh read runs after the press returns.
+    // The switch draws from the kept list at once; the fresh read runs after that redraw.
     scope: value => async () => {
       await update($, allJobs, () => value)
-      $.clock.after(1, () => void tick($).catch(() => undefined))
+      $.clock.after(AFTER_DRAW_MS, () => void tick($).catch(() => undefined))
     },
     open: row => openRow($, row),
-    finished: shown => () => update($, finishedShown, () => shown),
+    finished: shown => async () => {
+      await update($, finishedShown, () => shown)
+      const ids = finished.slice(0, shown).flatMap(row => row.open?.kind === 'peek' ? [row.open.jobId] : [])
+        .filter(id => !isFinal(peeks.get(id))).slice(0, PREFETCH_ROWS)
+      if (ids.length) $.clock.after(AFTER_DRAW_MS, () => void prefetchPeeks($, ids).catch(() => undefined))
+    },
   })
 }
 
@@ -450,8 +519,13 @@ const renderPane = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>)
     const cost = costSummary(snap?.costUsd ?? null, model, agents, own?.data?.filter(job => !job.chain_context) ?? [])
     return spendPane($.ui.resolve(e), cost, own === null ? 'reading' : own.data === null ? 'missing' : 'ready')
   }
-  const now = await $.clock.now()
-  return e.requestId === AGENTS_PANE ? renderAgents($, e, now) : renderUsage($, e, now)
+  return e.requestId === AGENTS_PANE ? renderAgents($, e) : renderUsage($, e, await $.clock.now())
+}
+
+// The desktop app attaches on its first ask to draw, so a session hook waits on nothing: the band
+// draws at once from what is known, and the figures fill in as their reads land.
+const begin = ($: EngineInterface) => {
+  $.clock.after(1, () => void Promise.all([refresh($), startPanelPolling($)]).catch(() => undefined))
 }
 
 export const register: Register = (on, options) => {
@@ -461,7 +535,7 @@ export const register: Register = (on, options) => {
   const cacheTtlMs = options.cache_ttl === '5m' ? 5 * 60_000 : 60 * 60_000
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    await Promise.all([refresh($), startPanelPolling($)])
+    begin($)
     $.clock.every(REFRESH_MS, () => void refresh($))
 
     return started
@@ -469,7 +543,7 @@ export const register: Register = (on, options) => {
 
   on('session.attach', { surface: 'desktop' }, async ($, e, next) => {
     const attached = await next(e)
-    await Promise.all([refresh($), startPanelPolling($)])
+    begin($)
 
     return attached
   })
@@ -609,16 +683,18 @@ export const register: Register = (on, options) => {
 
     const ui = $.ui.resolve(e)
     const { Box } = ui
-    const [snap, turn, own] = await Promise.all([read($, snapshot), read($, lastTurn), read($, ownJobs)])
+    // The band is one site for every plugin: what the plugins beneath draw stays, under this one.
+    const [snap, turn, own, below] = await Promise.all([read($, snapshot), read($, lastTurn), read($, ownJobs), next(e)])
     const turnShown = snap !== null && turn !== null && turn.at >= snap.startedAt
     const idleMs = turnShown && !e.props.isWorking ? Math.max(0, snap.at - turn.at) : null
     const app = snap && appRow(snap.limits, snap.at)
     const csaJobs = own?.data ?? null
+    // A relay counts through its job, or alone when it watches a job of another session.
+    const watchedElsewhere = (snap?.relayJobs ?? []).filter(id => id !== null && !csaJobs?.some(job => job.job_id === id)).length
     const agents = snap
-      ? snap.nativeActive + (csaJobs?.filter(activeJob).length ?? snap.relayActive ?? 0) + workflowActive(snap.runs ?? [])
+      ? snap.nativeActive + (csaJobs ? csaJobs.filter(activeJob).length + watchedElsewhere : snap.relayActive ?? 0) +
+        workflowActive(snap.runs ?? [])
       : null
-    // The band is one site for every plugin: what the plugins beneath draw stays, under this one.
-    const below = await next(e)
 
     return (
       <Box flexDirection="column" rowGap="sm">

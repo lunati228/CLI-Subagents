@@ -1,8 +1,8 @@
 // What the band and the panes draw, from view models built in data.ts. No state is read here:
 // register.tsx gathers it and passes the presses in.
-import type { Elements, RenderChildren } from 'claude-code'
+import type { Color, Elements, RenderChildren } from 'claude-code'
 
-import type { AgentRow, CostSummary, Gauge, QuotaRow, QuotaSection, SpendRow, Tightest } from './data'
+import type { AgentRow, CostSummary, Gauge, QuotaRow, QuotaSection, RowResult, SpendRow, Tightest } from './data'
 import { bar, percentUsed, spendBar, usd, usedTone } from './data'
 
 type Ui = Elements['desktop']
@@ -330,6 +330,12 @@ const CARD = 'rgba(128,128,128,0.10)'
 const CARD_HOVER = 'rgba(128,128,128,0.18)'
 const CARD_OUTLINE = 'suggestion'
 const FINISHED_PAGE = 10
+// A finished row's status word, in the theme's own colours: done green, a failure or a usage limit
+// red. A cancel is neither error nor success, so it takes a calm blue, which stays apart from both
+// for red-green colour blindness too, where grey would read as the dimmed meta beside it. For grey
+// instead, set CANCELLED to undefined.
+const CANCELLED: Color | undefined = 'suggestion'
+const RESULT_TONE: Record<RowResult, Color | undefined> = { done: 'success', failed: 'error', limit: 'error', cancelled: CANCELLED }
 
 export type WorkflowGroup = { runId: string; active: { id: string; name: string; model: string; age: string }[]; summary: string }
 
@@ -353,14 +359,14 @@ const card = (ui: Ui, key: string, children: RenderChildren[]) => {
 
 // Every line of a card opens it, so a press lands wherever the card is pressed; the first line
 // keeps the row's own key. A Button holds only Text, so each line is its own. Amber belongs to
-// the model here: of the outcomes only a failure keeps its colour, and of the running states
-// only the one that waits on the person.
-const agentCard = (ui: Ui, row: AgentRow, open: (row: AgentRow) => Press, isFinished = false) => {
+// the model here: of the running states only the one that waits on the person takes it, and a
+// finished row's status takes its result's colour (RESULT_TONE).
+const agentCard = (ui: Ui, row: AgentRow, open: (row: AgentRow) => Press) => {
   const { Box, Button, Text } = ui
   const { model, rest } = splitMeta(row.meta)
   const press = row.open ? open(row) : null
   const live = row.line !== null
-  const tone = row.tone === 'error' || (row.tone === 'warning' && !isFinished) ? row.tone : undefined
+  const tone = row.result ? RESULT_TONE[row.result] : row.tone
   const line = (key: string, body: RenderChildren) => press
     ? <Button key={key} plain onPress={press}>{body}</Button>
     : body
@@ -432,8 +438,10 @@ export const agentsPane = (ui: Ui, m: {
   const { Box, Button, Text } = ui
   const runningCount = m.running.length + m.workflows.reduce((n, run) => n + run.active.length, 0)
   const empty = runningCount === 0 && m.finished.length === 0
-  const failed = m.finished.filter(row => row.tone === 'error').length
-  const limited = m.finished.filter(row => row.tone === 'warning').length
+  const count = (result: RowResult) => m.finished.filter(row => row.result === result).length
+  const tallies = ([['failed', 'failed'], ['limit', 'hit usage limit'], ['cancelled', 'cancelled']] as const)
+    .map(([result, words]) => ({ result, n: count(result), words }))
+    .filter(tally => tally.n > 0)
   const shown = m.finished.slice(0, m.finishedShown)
   const more = Math.min(FINISHED_PAGE, m.finished.length - shown.length)
   return (
@@ -456,15 +464,15 @@ export const agentsPane = (ui: Ui, m: {
             <Button key="csa-finished" plain onPress={press.finished(m.finishedShown ? 0 : FINISHED_PAGE)}>
               <Text size="footnote" weight="semibold" dimColor tabular>
                 {`Finished ${m.finished.length}`}
-                {failed > 0 && <Text dimColor>{' · '}</Text>}
-                {failed > 0 && <Text color="error">{`${failed} failed`}</Text>}
-                {limited > 0 && <Text dimColor>{' · '}</Text>}
-                {limited > 0 && <Text dimColor>{`${limited} hit a usage limit`}</Text>}
+                {tallies.flatMap(({ result, n, words }) => [
+                  <Text key={`csa-tally-gap-${result}`} dimColor>{' · '}</Text>,
+                  <Text key={`csa-tally-${result}`} color={RESULT_TONE[result]} dimColor={!RESULT_TONE[result]}>{`${n} ${words}`}</Text>,
+                ])}
                 <Text dimColor>{m.finishedShown ? ' ⌄' : ' ›'}</Text>
               </Text>
             </Button>
           </Box>
-          {shown.map(row => agentCard(ui, row, press.open, true))}
+          {shown.map(row => agentCard(ui, row, press.open))}
           {m.finishedShown > 0 && more > 0 && (
             <Box flexDirection="row">
               <Button key="csa-finished-more" plain dimColor label={`Show ${more} more`} onPress={press.finished(m.finishedShown + FINISHED_PAGE)} />
@@ -483,6 +491,8 @@ export type DetailModel = {
   // The row's model and effort, shown at once; the job's own report replaces it once read.
   model: string | null
   loading: boolean
+  // The last read failed; `data`, if any, is from before it.
+  failed: boolean
   data: { model: string | null; state: string; now: string | null; message: string | null; tools: string[]; lastNote: string | null; lastMessage: string | null } | null
 }
 
@@ -532,6 +542,7 @@ export const detailPane = (ui: Ui, m: DetailModel, press: { back: Press; refresh
         )}
       </Box>
       {!m.loading && m.data === null && <Text dimColor>{'Job details unavailable'}</Text>}
+      {!m.loading && m.failed && m.data !== null && <Text size="footnote" dimColor>{"Couldn't refresh · showing the last details read"}</Text>}
       {now && now.length > 0 && (
         <Box key="detail-now" flexDirection="column" rowGap="xs">
           <Text size="footnote" weight="semibold" dimColor>{'Now'}</Text>

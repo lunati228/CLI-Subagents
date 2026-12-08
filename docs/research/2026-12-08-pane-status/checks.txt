@@ -1,0 +1,70 @@
+# claude plugin test . (CLAUDE_CONFIG_DIR = fresh temp folder), 2026-12-08T17:36:09Z, code at 95038bb
+
+tests\csa-band.test.ts:
+(pass) a workflow run shows each active agent in the pane and counts spawns and answers [153.79ms]
+(pass) an ordinary subagent is never folded into a run, and its answer touches no run [117.73ms]
+(pass) a refused or errored answer counts as failed [70.09ms]
+(pass) an answer that lands before its spawn is recorded still counts [65.51ms]
+(pass) an agent out an hour with no answer stops counting, and a later spawn does not revive it [64.65ms]
+(pass) a workflow spawn with no local agentId (remote) adds no run [49.83ms]
+(pass) only the newest 20 runs are kept [129.23ms]
+(pass) the band summarizes active agents and the pane shows every agent and state [84.50ms]
+(pass) the idle teammate remains listed when there are no active agents [63.90ms]
+(pass) server tools of the main loop are counted per turn [112.73ms]
+(pass) a usage-limit warning goes out as a notification, the toast only when none was sent [95.58ms]
+(pass) the toast stands in when no notification channel sent it [48.88ms]
+(pass) the band keeps what the plugins beneath draw [61.59ms]
+(pass) the combined band hides a duplicate upstream row when its own row is present [63.33ms]
+(pass) a narrow band keeps the context and 5-hour meters and cache status while secondary figures stay in Usage [51.88ms]
+(pass) a wide band groups context and session, quota windows, and cache and actions on three rows [104.04ms]
+(pass) the band fits wider tracks and keeps full labels at every width [214.96ms]
+(pass) the first render and a snapshot without limits keep all three rows and reserve cache space [137.69ms]
+(pass) the Agents button highlights only the running count and mutes the zero state [60.85ms]
+(pass) pressing the total opens Spend with this session’s jobs and helper costs [127.31ms]
+(pass) the band counts csa jobs of this session and opens the agents pane with running and finished sections [111.15ms]
+(pass) a viewer relay folds into its csa job: one row, the job model, and a press opens the transcript [161.11ms]
+(pass) a press on an agent the app cannot show leaves a short note in the pane [76.35ms]
+(pass) clicking a csa job without a viewer reads one peek and allows refresh and return [99.55ms]
+(pass) a failed peek stays in the pane with a route back to the jobs [76.15ms]
+(pass) a continued job uses its wrapping title as the action that opens details [94.17ms]
+(pass) each card leads with the model and effort in the accent, and every line of it opens the job [104.18ms]
+(pass) Finished folds into one line that names failures, opens on a press and pages by ten [130.09ms]
+(pass) a list kept from an earlier look shows at once with a quiet note until its fresh read lands [120.90ms]
+(pass) Usage opens on the shared snapshot at once and refreshes in the background every 5 minutes [287.56ms]
+(pass) manual Usage refresh shows progress, replaces the figures and preserves them on failure [101.27ms]
+(pass) csa failures leave the native band and agents pane usable [167.41ms]
+(pass) a session read that times out keeps the finished jobs and the session filter [125.25ms]
+(pass) a csa without `jobs --session` is read once through its whole feed, filtered here [95.07ms]
+(pass) finished statuses read at a glance: done green, failures and usage limits red, cancels blue [68.98ms]
+(pass) attaching waits on no csa process, and the band draws its rows before any csa figure [166.75ms]
+(pass) csa process spawns per 10 minutes idle and with the Agents pane open, and per press [1161.43ms]
+(pass) a finished job opens from its kept peek at once; Refresh reads again and a failed one keeps the details [81.80ms]
+(pass) the band keeps counting a subagent waiting between turns and drops one that ended [123.86ms]
+(pass) a relay watching a job of another session shows that job and counts once in the band [105.78ms]
+(pass) a press on the band opens its pane asking for the front, so it shows over the app’s own panel [55.91ms]
+
+tests\csa-panel-data.test.ts:
+(pass) job scoping checks the session first, normalizes Windows cwd only for missing IDs, and follows helpers [2.17ms]
+(pass) titles drop the routing header and heartbeats read as what a command does [1.05ms]
+(pass) a viewer relay and its csa job are one row with the job model, title and heartbeat, opening the transcript [1.26ms]
+(pass) finished rows carry outcome and duration, never a heartbeat [0.66ms]
+(pass) continuations use the newest run and total the chain duration and cost [1.05ms]
+(pass) usage hides key-only accounts and treats a passed timestamped reset as refreshing [1.28ms]
+(pass) usage puts important pools first and leaves muted pools out of the closest-limit summary [0.69ms]
+(pass) spend over its cap stands out, and app windows convert percent used [0.37ms]
+(pass) the cost adds the session to its jobs by model and labels billed, estimated and missing figures [0.73ms]
+(pass) data readers reject malformed JSON shapes and accept empty CLI lists and older feeds [0.53ms]
+(pass) peek projects the selected job details and rejects unrelated or malformed reports [0.37ms]
+(pass) each finished outcome reads as done, failed, a usage limit or a cancel [0.62ms]
+(pass) a csa job counts as active while queued, running or waiting on an answer, never once ended [0.41ms]
+(pass) a relay whose job is not listed shows the model and runtime its description names, never its own [0.40ms]
+
+ 55 pass
+ 0 fail
+Ran 55 tests across 2 files. [5.70s]
+
+# claude plugin validate .
+✔ Validation passed
+
+# claude --version
+2.1.332 (Claude Code)

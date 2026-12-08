@@ -291,21 +291,32 @@ class LauncherTests(TempHome):
 
     def assert_quarantined(self, target, got):
         self.assertEqual(got.returncode, 125, got.stderr)
-        self.assertIn(str(target), got.stderr)
-        self.assertIn("quarantin", got.stderr)
+        self.assert_saved_item(target, got.stderr)
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def assert_saved_item(self, target, diagnostic):
+        self.assertIn(str(target), diagnostic)
+        self.assertIn("quarantin", diagnostic)
         self.assertFalse(os.path.lexists(target))
         [saved] = target.parent.glob(target.name + ".csa-quarantine-*")
         self.assertEqual((saved / "item" / "payload").read_text(), "preserved")
-        self.assertIn(str(saved), got.stderr)
-        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertIn(str(saved), diagnostic)
 
     def test_rename_onto_each_protected_name_fails_and_preserves_the_item(self):
         # The backend's default protections apply even without protected_names.
-        for name in policy.PROTECTED_NAMES:
-            with self.subTest(name=name):
-                target = self.project / name
-                got = self.run_request(self.request(self.plant(target)))
-                self.assert_quarantined(target, got)
+        targets = [self.project / name for name in policy.PROTECTED_NAMES]
+        code = "; ".join(self.plant(target) for target in targets)
+        command = Command([sys.executable, "-c", code], str(self.project), dict(os.environ))
+        # Exercise one launcher transaction. Other tests cover the CLI request
+        # wrapper and its exit codes.
+        with self.assertRaises(launcher.QuarantineError) as caught:
+            launcher.execute(Policy([str(self.project)]), command, self.backend, self.folder, parent_pid=os.getpid())
+        diagnostic = str(caught.exception)
+        self.assertFalse(caught.exception.unresolved, diagnostic)
+        for target in targets:
+            with self.subTest(name=target.name):
+                self.assert_saved_item(target, diagnostic)
+        self.assertEqual(list(self.folder.iterdir()), [])
 
     def test_new_protected_file_overrides_an_unsuccessful_command(self):
         target = self.project / "opencode.json"
@@ -428,6 +439,34 @@ class LauncherTests(TempHome):
         self.assertTrue(swap_errors, "expected Windows handle pin to block concurrent rename of parent")
         self.assertFalse(target.exists())
         self.assertEqual(len(list(nested.glob(".git.csa-quarantine-*"))), 1)
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows disallows directory rename while a file is open")
+    def test_quarantine_retries_a_transient_windows_rename_lock(self):
+        target = self.project / ".git"
+        target.mkdir()
+        payload = target / "payload"
+        payload.write_text("preserved")
+        rename = Path.rename
+        errors = []
+
+        with payload.open("rb") as reader:
+            def close_after_blocked_rename(path, destination):
+                try:
+                    return rename(path, destination)
+                except PermissionError as exc:
+                    errors.append(exc.winerror)
+                    reader.close()
+                    raise
+
+            with patch.object(Path, "rename", autospec=True, side_effect=close_after_blocked_rename), \
+                    self.assertRaises(launcher.QuarantineError) as caught:
+                launcher._quarantine_new_paths([(target, self.project)])
+
+        self.assertEqual(len(errors), 1)
+        self.assertIn(errors[0], (5, 32, 33))
+        self.assertFalse(caught.exception.unresolved, str(caught.exception))
+        self.assert_saved_item(target, str(caught.exception))
         self.assertEqual(list(self.folder.iterdir()), [])
 
     def test_snapshot_errors_fail_before_starting_the_command(self):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 import json
 import os
@@ -277,7 +277,21 @@ def _quarantine_new_paths(missing: list[tuple[Path, Path]]) -> None:
                         continue
                     saved = Path(tempfile.mkdtemp(prefix=f"{path.name}.csa-quarantine-{stamp}-", dir=path.parent))
                     destination = saved / "item"
-                    path.rename(destination)
+                    try:
+                        for attempt in range(5):
+                            try:
+                                path.rename(destination)
+                                break
+                            except PermissionError as exc:
+                                # An open file inside the directory can report access denied
+                                # instead of a sharing violation. Keep the parent pinned.
+                                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 4:
+                                    raise
+                                time.sleep(0.05)
+                    except OSError:
+                        with suppress(OSError):
+                            saved.rmdir()
+                        raise
             else:
                 with _pin_posix_parent(path.parent, root) as parent_fd:
                     try:

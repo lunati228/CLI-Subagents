@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 
+from cli_subagents.fsutil import worker_process
+
 
 ROOT = Path(__file__).resolve().parent.parent
 DELIMITER = "CSA_RELAY_PAYLOAD_8c85aaf97de2456c9a544d2c09b16eb1"
@@ -49,7 +51,16 @@ class RelayShellTests(unittest.TestCase):
                     f"function csa {{ $input | & {quote(sys.executable)} {quote(self.capture)} @args }}\n")
             encoded = base64.b64encode((stub + source).encode("utf-16-le")).decode("ascii")
             argv = [binary, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
-        return subprocess.run(argv, env=env, capture_output=True, text=True, encoding="utf-8", timeout=20)
+        # A cold shell can take tens of seconds under Windows load. Use files
+        # for output and contain the tree so a timed-out shell cannot leave its
+        # capture child alive and holding a pipe open.
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stdout, \
+                tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stderr:
+            with worker_process(argv, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr) as process:
+                code = process.wait(timeout=60)
+            stdout.seek(0)
+            stderr.seek(0)
+            return subprocess.CompletedProcess(argv, code, stdout.read(), stderr.read())
 
     def bash_payload(self, command, payload, delimiter=DELIMITER):
         while delimiter in payload.split("\n"):

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Retry short-lived Windows file locks when quarantining newly created protected paths.
+- Stabilize Windows live-event, shell relay, and sandbox rename tests. Test fixtures also keep Claude transcript paths short and reap detached runners before cleanup.
+
 ## 0.2.66
 
 - The Desktop status band keeps all three rows present while usage loads, gives labels and percentages more room, grows the meter tracks with the window, and highlights the active subagent count.

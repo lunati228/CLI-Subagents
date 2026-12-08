@@ -7,6 +7,7 @@
   "repository": "https://github.com/lunati228/CLI-Subagents",
   "license": "Apache-2.0",
   "keywords": ["subagents", "multi-account", "mcp", "delegation", "claude-code", "codex"],
+  "hooks": "./hooks/codex.json",
   "types": "./types/index.d.ts",
   "userConfig": {
     "desktop_status": {

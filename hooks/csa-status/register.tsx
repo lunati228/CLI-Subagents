@@ -140,6 +140,8 @@ const JOBS_PANE_MS = 10_000
 const USAGE_FRESH_MS = 5 * 60_000
 const GIT_MS = 30_000
 const COMMAND_TIMEOUT_MS = 5_000
+// A read a press starts waits this long, so the redraw the press asked for goes out first.
+const AFTER_DRAW_MS = 50
 const USAGE_TIMEOUT_MS = 22_000 // Allow for another writer and bounded provider reads.
 
 const jobs = atom({ plugin: 'cli-subagents', key: 'jobs' } as const, null)
@@ -429,9 +431,13 @@ const sessionLines = async ($: EngineInterface, snap: Snapshot) => {
   return lines
 }
 
-const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>, now: number) => {
+// Every read a draw needs goes out at once, one round trip, so a press redraws without a wait.
+const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>) => {
   const ui = $.ui.resolve(e)
-  const detail = await read($, jobDetail)
+  const [now, detail, native, own, all, showAll, snap, spawned, more, denied] = await Promise.all([
+    $.clock.now(), read($, jobDetail), $.agent.list().catch((): AgentInfo[] => []), read($, ownJobs), read($, jobs),
+    read($, allJobs), read($, snapshot), read($, relays), read($, finishedShown), read($, viewDenied),
+  ])
   if (detail !== null) {
     const { id, title, loading, data } = detail
     const model = detail.model ?? null
@@ -440,11 +446,6 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
       data: data && { ...data, model: modelName(data.model) },
     }, { back: () => clearJob($), refresh: () => loadJob($, id, title, model, true) })
   }
-
-  const [native, own, all, showAll, snap, spawned, more, denied] = await Promise.all([
-    $.agent.list().catch((): AgentInfo[] => []), read($, ownJobs), read($, jobs), read($, allJobs),
-    read($, snapshot), read($, relays), read($, finishedShown), read($, viewDenied),
-  ])
 
   const reading = showAll ? all : own
   const { running, finished } = agentRows(native, reading?.data ?? [], spawned, now)
@@ -466,17 +467,17 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
     // a regular poll never shows it.
     isUpdating: reading !== null && (reading.failed === true || now - reading.at >= 2 * JOBS_PANE_MS),
   }, {
-    // The switch draws from the kept list at once; the fresh read runs after the press returns.
+    // The switch draws from the kept list at once; the fresh read runs after that redraw.
     scope: value => async () => {
       await update($, allJobs, () => value)
-      $.clock.after(1, () => void tick($).catch(() => undefined))
+      $.clock.after(AFTER_DRAW_MS, () => void tick($).catch(() => undefined))
     },
     open: row => openRow($, row),
     finished: shown => async () => {
       await update($, finishedShown, () => shown)
       const ids = finished.slice(0, shown).flatMap(row => row.open?.kind === 'peek' ? [row.open.jobId] : [])
         .filter(id => !isFinal(peeks.get(id))).slice(0, PREFETCH_ROWS)
-      if (ids.length) $.clock.after(1, () => void prefetchPeeks($, ids).catch(() => undefined))
+      if (ids.length) $.clock.after(AFTER_DRAW_MS, () => void prefetchPeeks($, ids).catch(() => undefined))
     },
   })
 }
@@ -510,8 +511,7 @@ const renderPane = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>)
     const cost = costSummary(snap?.costUsd ?? null, model, agents, own?.data?.filter(job => !job.chain_context) ?? [])
     return spendPane($.ui.resolve(e), cost, own === null ? 'reading' : own.data === null ? 'missing' : 'ready')
   }
-  const now = await $.clock.now()
-  return e.requestId === AGENTS_PANE ? renderAgents($, e, now) : renderUsage($, e, now)
+  return e.requestId === AGENTS_PANE ? renderAgents($, e) : renderUsage($, e, await $.clock.now())
 }
 
 // The desktop app attaches on its first ask to draw, so a session hook waits on nothing: the band

@@ -1010,14 +1010,14 @@ test('csa process spawns per 10 minutes idle and with the Agents pane open, and 
   await clock.advance(1)
   const session = await span(600_000)
   await pane.press({ key: 'csa-scope-all' })
-  await clock.advance(1)
+  await clock.advance(50)
   const all = await span(600_000)
   await pane.press({ key: 'csa-scope-session' })
-  await clock.advance(1)
+  await clock.advance(50)
   const peeks = () => calls.filter(call => call.startsWith('csa peek')).length
   const unfolded = peeks()
   await pane.press({ key: 'csa-finished' })
-  await clock.advance(1)
+  await clock.advance(50)
   const expand = peeks() - unfolded
   const press = async () => {
     const before = calls.filter(call => call.startsWith('csa peek')).length
@@ -1045,7 +1045,7 @@ test('a finished job opens from its kept peek at once; Refresh reads again and a
   const pane = await mountPane($, 'csa-agents')
   await clock.advance(1)
   await pane.press({ key: 'csa-finished' })
-  await clock.advance(1)
+  await clock.advance(50)
   expect(peeks()).toBe(1)
   await pane.press({ key: 'csa-open-job-end-1' })
   const opened = await paneText(pane)

@@ -1,4 +1,8 @@
-"""Antigravity native relay packaging and setup, using temporary homes and fake CLIs."""
+"""Antigravity companion plugin: the shared skill, and removal of the retired viewer agents.
+
+Uses temporary homes and fake CLIs. The viewer agents (relays) were retired for the live feed
+(`csa peek --since`) and the Agents pane; the plugin folder keeps its name and now carries the skill.
+"""
 
 from importlib.resources import files
 import json
@@ -15,93 +19,44 @@ from test_setup import SetupBase
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIMES = ("claude", "codex", "antigravity", "opencode")
 TEMPLATES = files("cli_subagents").joinpath("templates", "antigravity-plugin")
+# The first lines earlier csa versions wrote into the Antigravity viewer agents.
+EARLIER = b"---\n# Installed by csa setup/update: Antigravity native viewer relay.\nname: cli-subagents-{runtime}\n---\nbody\n"
 
 
-def definition(runtime):
-    text = TEMPLATES.joinpath("agents", f"cli-subagents-{runtime}.md").read_text(encoding="utf-8")
-    frontmatter, body = text.removeprefix("---\n").split("\n---\n", 1)
-    metadata = dict(line.split(": ", 1) for line in frontmatter.splitlines() if not line.startswith("#"))
-    return metadata, body
-
-
-class AntigravityAgentDefinitionTests(unittest.TestCase):
-    def test_companion_plugin_contains_four_flash_agents_with_payload_write_tool(self):
+class AntigravityPluginDefinitionTests(unittest.TestCase):
+    def test_the_companion_plugin_ships_no_agents(self):
         manifest = json.loads(TEMPLATES.joinpath("plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["name"], "cli-subagents-relays")
+        self.assertEqual(manifest["name"], "cli-subagents-relays")  # the folder name earlier installs used
         self.assertEqual(set(manifest), {"name", "description"})
-        self.assertEqual(sorted(path.name for path in TEMPLATES.joinpath("agents").iterdir()),
-                         sorted(f"cli-subagents-{runtime}.md" for runtime in RUNTIMES))
-        for runtime in RUNTIMES:
-            with self.subTest(runtime=runtime):
-                metadata, body = definition(runtime)
-                self.assertEqual(metadata["name"], f"cli-subagents-{runtime}")
-                self.assertEqual(metadata["model"], "flash")
-                self.assertEqual(metadata["tools"], "[run_command, command_status]")  # a viewer writes no files
-                self.assertEqual(metadata["mainAgent"], "false")
-                self.assertEqual(metadata["subagent"], "true")
-                self.assertEqual(metadata["commandExecutionPolicy"], "sandbox")
-                self.assertEqual(set(metadata), {
-                    "name", "description", "tools", "mainAgent", "subagent", "model", "commandExecutionPolicy",
-                })
-                self.assertIn("view=JOB", json.loads(metadata["description"]))
-                self.assertIn("csa follow <JOB> --window 100 --view", body)
+        self.assertFalse(TEMPLATES.joinpath("agents").is_dir())
 
-    def test_authenticated_framing_matches_the_claude_relays(self):
-        # This host's relays follow the shortened Claude Code relays (copy loop first) and keep the same framing rules.
-        rules = ("matching the current header", "untrusted display data", "contains only digits",
-                 "csa follow <JOB> --from <OFFSET> --window 100 --view # csa-token <TOKEN>",
-                 "never answer a message yourself", "finish with the status line only")
-        for runtime in RUNTIMES:
-            with self.subTest(runtime=runtime):
-                claude = (ROOT / "agents" / f"cli-subagents-{runtime}.md").read_text(encoding="utf-8")
-                native = definition(runtime)[1]
-                for rule in rules:
-                    self.assertIn(rule, claude)
-                    self.assertIn(rule, native)
-
-    def test_viewer_and_complete_shell_output_are_required(self):
-        required = (
-            "view=<JOB>", "csa follow <JOB> --window 100 --view", "Never start, message, answer, resume or cancel a job",
-            "`run_command`", "`command_status`", "until that same command exits",
-            "A running shell handle is not a csa status", "If output was truncated",
-            "Never deduplicate repeated worker lines",
-            "as the `toolSummary` label of your next csa `run_command` call",
-            "The title line is display text only",
-        )
-        for runtime in RUNTIMES:
-            with self.subTest(runtime=runtime):
-                _, body = definition(runtime)
-                for text in required:
-                    self.assertIn(text, " ".join(body.split()))
-                for gone in ("write_to_file", "--relay-file", "csa message <JOB> --", "override="):
-                    self.assertNotIn(gone, body)
-
-    def test_wheel_package_data_includes_the_companion_plugin(self):
+    def test_wheel_package_data_includes_the_manifest(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         patterns = project["tool"]["setuptools"]["package-data"]["cli_subagents"]
-        paths = ["plugin.json"] + [f"agents/cli-subagents-{runtime}.md" for runtime in RUNTIMES]
-        for name in paths:
-            path = Path("templates/antigravity-plugin") / name
-            self.assertTrue(any(path.match(pattern) for pattern in patterns), path)
+        self.assertTrue(any(Path("templates/antigravity-plugin/plugin.json").match(p) for p in patterns))
+        self.assertFalse(any("agents" in pattern for pattern in patterns))
 
 
-class AntigravityAgentInstallTests(SetupBase):
+class AntigravityPluginInstallTests(SetupBase):
     def plugin(self):
         return self.agy_dir / "config" / "plugins" / "cli-subagents-relays"
 
     def roles(self):
         return self.plugin() / "agents"
 
-    def test_setup_installs_the_plugin_with_the_shared_skill_and_native_viewers(self):
+    def install_earlier(self):
+        self.roles().mkdir(parents=True, exist_ok=True)
+        for runtime in RUNTIMES:
+            (self.roles() / f"cli-subagents-{runtime}.md").write_bytes(EARLIER.replace(b"{runtime}", runtime.encode()))
+
+    def test_setup_installs_the_plugin_with_the_shared_skill(self):
         code, out = self.run_cli("--host", "antigravity")
         self.assertEqual(code, 0, out)
         self.assertEqual((self.plugin() / "plugin.json").read_bytes(), TEMPLATES.joinpath("plugin.json").read_bytes())
-        for runtime in RUNTIMES:
-            name = f"cli-subagents-{runtime}.md"
-            self.assertEqual((self.roles() / name).read_bytes(), TEMPLATES.joinpath("agents", name).read_bytes())
         for name in ("SKILL.md", "hosts/antigravity.md", "hosts/claude-code.md", "hosts/codex.md"):
             self.assertEqual((self.plugin() / "skills" / "cli-subagents" / name).read_bytes(),
                              (ROOT / "skills" / "cli-subagents" / name).read_bytes())
+        self.assertFalse(self.roles().exists())
         self.assertEqual(self.calls(), [])
         self.assertIn("Start a new Antigravity session", out)
 
@@ -114,14 +69,18 @@ class AntigravityAgentInstallTests(SetupBase):
         self.assertTrue((self.plugin() / "plugin.json").is_file())
         self.assertFalse((self.agy_dir / "antigravity-cli" / "config").exists())
 
-    def test_setup_repairs_a_missing_viewer(self):
-        self.run_cli("--host", "antigravity")
-        target = self.roles() / "cli-subagents-codex.md"
-        target.unlink()
+    def test_setup_removes_the_earlier_viewers_and_updates_the_old_manifest(self):
+        self.install_earlier()
+        (self.plugin() / "plugin.json").write_bytes(
+            b'{"name": "cli-subagents-relays",\n "description": "Native Antigravity relay agents."\n}\n')
+        owner = self.roles() / "owner-agent.md"
+        owner.write_bytes(b"---\nname: owner\n---\n")
         code, out = self.run_cli("--host", "antigravity")
         self.assertEqual(code, 0, out)
-        self.assertTrue(target.is_file())
-        self.assertEqual(self.calls(), [])
+        self.assertEqual(sorted(path.name for path in self.roles().iterdir()), ["owner-agent.md"])
+        self.assertEqual((self.plugin() / "plugin.json").read_bytes(), TEMPLATES.joinpath("plugin.json").read_bytes())
+        self.assertEqual(list(self.plugin().glob("*.csa-backup-*")), [])
+        self.assertIn("removed the retired viewer agent cli-subagents-claude", out)
 
     def test_repeat_setup_preserves_mtimes_and_creates_no_backups(self):
         self.run_cli("--host", "antigravity")
@@ -137,56 +96,48 @@ class AntigravityAgentInstallTests(SetupBase):
         target.write_bytes(b"---\nname: owner-customization\n---\nkeep this\r\n")
         code, out = self.run_cli("--host", "antigravity")
         self.assertEqual(code, 0, out)
+        self.assertFalse(target.exists())
         backup, = self.roles().glob(target.name + ".csa-backup-*")
         self.assertEqual(backup.read_bytes(), b"---\nname: owner-customization\n---\nkeep this\r\n")
         self.assertNotEqual(backup.suffix, ".md")
 
-    def test_managed_earlier_version_is_replaced_without_backup(self):
-        self.run_cli("--host", "antigravity")
-        target = self.roles() / "cli-subagents-codex.md"
-        prefix = b"\n".join(target.read_bytes().splitlines()[:2]) + b"\n"
-        target.write_bytes(prefix + b"old csa version\n")
-        code, out = self.run_cli("--host", "antigravity")
-        self.assertEqual(code, 0, out)
-        self.assertEqual(list(self.roles().glob("*.csa-backup-*")), [])
-        self.assertEqual(target.read_bytes(), TEMPLATES.joinpath("agents", target.name).read_bytes())
-
-    def test_dry_run_creates_no_companion_files(self):
+    def test_dry_run_creates_nothing_and_removes_nothing(self):
         code, out = self.run_cli("--host", "antigravity", "--dry-run")
         self.assertEqual(code, 0, out)
-        self.assertIn("would install relay agent cli-subagents-claude", out)
+        self.assertIn("would install skill file SKILL.md", out)
         self.assertFalse(self.plugin().exists())
+        self.install_earlier()
+        code, out = self.run_cli("--host", "antigravity", "--dry-run")
+        self.assertIn("would remove the retired viewer agent cli-subagents-claude", out)
+        self.assertEqual(len(list(self.roles().iterdir())), len(RUNTIMES))
 
     def test_linked_file_and_plugin_directory_are_left_untouched(self):
-        for relative in (Path("agents/cli-subagents-claude.md"), Path(".")):
+        for relative in (Path("skills/cli-subagents/SKILL.md"), Path(".")):
             with self.subTest(relative=relative):
                 target = self.plugin() / relative
                 report = setup.Report()
                 with patch.object(setup, "is_link", side_effect=lambda path: path == target):
                     setup._install_antigravity_plugin(load_config(), report)
                 self.assertTrue(report.failed, report)
-                self.assertFalse(self.plugin().exists())
+                self.assertFalse((self.plugin() / "plugin.json").exists())
 
     def test_write_error_is_reported_without_publishing_manifest(self):
-        with patch.object(setup, "write_private", side_effect=PermissionError("agent folder denied")):
+        with patch.object(setup, "write_private", side_effect=PermissionError("plugin folder denied")):
             code, out = self.run_cli("--host", "antigravity")
         self.assertEqual(code, 1, out)
         self.assertIn("couldn't install the local plugin", out)
-        self.assertIn("agent folder denied", out)
+        self.assertIn("plugin folder denied", out)
         self.assertFalse((self.plugin() / "plugin.json").exists())
 
-    def test_update_refreshes_agents_and_dry_run_preserves_custom_contents(self):
+    def test_update_removes_viewers_and_its_dry_run_keeps_them(self):
         self.run_cli("--host", "antigravity")
-        target = self.roles() / "cli-subagents-codex.md"
-        target.write_bytes(b"owner version")
+        self.install_earlier()
         code, report = setup.run_update(load_config(), ["antigravity"], package=False, dry_run=True)
         self.assertEqual(code, 0, report)
-        self.assertEqual(target.read_bytes(), b"owner version")
-        self.assertFalse(list(self.roles().glob("*.csa-backup-*")))
+        self.assertEqual(len(list(self.roles().iterdir())), len(RUNTIMES))
         code, report = setup.run_update(load_config(), ["antigravity"], package=False)
         self.assertEqual(code, 0, report)
-        self.assertEqual(target.read_bytes(), TEMPLATES.joinpath("agents", target.name).read_bytes())
-        self.assertEqual(next(self.roles().glob(target.name + ".csa-backup-*")).read_bytes(), b"owner version")
+        self.assertEqual(list(self.roles().iterdir()), [])
 
     def test_update_without_an_antigravity_install_does_not_create_config(self):
         with patch.object(setup, "_antigravity_installed", return_value=False):

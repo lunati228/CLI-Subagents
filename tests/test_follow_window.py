@@ -56,11 +56,6 @@ class FollowWindowTests(TempHome):
         out = io.StringIO()
         follow(job_id, max_wait=0, out=out, window=300)
         self.assertRegex(out.getvalue(), rf"csa follow {job_id} --from 0 --window 300 #")  # the protocol keeps the option
-        root = Path(__file__).resolve().parents[1]
-        for runtime in ("claude", "codex", "antigravity", "opencode"):
-            text = (root / "agents" / f"cli-subagents-{runtime}.md").read_text(encoding="utf-8")
-            self.assertIn("If Claude Code moves a csa call to the background", text)
-            self.assertIn("run the same validated command again", text)
 
     def test_all_three_commands_forward_window(self):
         job_id = self.job()
@@ -94,14 +89,3 @@ class FollowWindowTests(TempHome):
         lines = describer.describe({"type": "item.completed", "item": {"type": "reasoning", "text": "word " * 200}})
         self.assertEqual(len(lines), 1)
         self.assertLessEqual(len(lines[0]), len("thinking: ") + 200)
-
-    def test_claude_relays_use_window_with_validated_continuations(self):
-        # 0.2.58: the relays are viewers; they follow a job the manager started and send it nothing.
-        root = Path(__file__).resolve().parents[1]
-        for runtime in ("claude", "codex", "antigravity", "opencode"):
-            text = (root / "agents" / f"cli-subagents-{runtime}.md").read_text(encoding="utf-8")
-            self.assertIn("csa follow <JOB> --window 100 --view", text)
-            self.assertIn("csa follow <JOB> --from <OFFSET> --window 100 --view # csa-token <TOKEN>", text)
-            self.assertIn("contains only digits", text)
-            self.assertIn("matching the current header", text)
-            self.assertNotIn("csa message <JOB> --", text)

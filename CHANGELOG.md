@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.69
 
 - The Agents pane no longer empties when a `csa jobs` read is slow. A timed-out read used to switch the pane to the running-only feed for the rest of the session, so finished jobs vanished and the pane said "No agents or jobs". Now only a csa that rejects `--session` turns the filter off, and a failed read keeps the last list with "Updating…". Job details and the git line keep what they showed the same way. Proof: `docs/research/2026-12-08-pane-status/README.md`.
 - Finished cards colour their status: done in green, failed and "hit usage limit" in red, cancelled in blue. The Finished line counts each kind in the same colours.

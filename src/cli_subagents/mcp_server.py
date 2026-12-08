@@ -45,6 +45,9 @@ class Server:
                  host: str | None = None, neutral: bool = False) -> None:
         self._write = write
         self._worker_job = worker_job
+        # The job-tools server gets the caller's id from the worker environment.
+        # --worker instead selects the separate parent messaging server.
+        self._helper_root = os.environ.get("CLI_SUBAGENTS_JOB_ID") or None
         self._client: str | None = None
         self._host = host  # the CLI that started this server, when its client name may not say
         self._neutral = neutral and not worker_job
@@ -104,7 +107,7 @@ class Server:
                     })
             try:
                 value = tools.call(str(name), arguments, progress=progress, worker_job=self._worker_job,
-                                   client=self._host or self._client)
+                                   client=self._host or self._client, helper_root=self._helper_root)
                 is_error = False
             except tools.ToolError as exc:
                 value = {"error": str(exc)}
@@ -164,7 +167,7 @@ def main(worker_job: str | None = None, *, host: str | None = None, neutral: boo
     for key in os.environ.pop("CLI_SUBAGENTS_UNSET_ENV", "").split(","):
         if key.strip():
             os.environ.pop(key.strip(), None)
-    if worker_job is None:
+    if worker_job is None and not os.environ.get("CLI_SUBAGENTS_JOB_ID"):
         tools.startup()
     serve(worker_job=worker_job, host=host, neutral=neutral)
     return 0

@@ -129,18 +129,20 @@ class ToolLog(Activity):
                 step["error"] = True
 
 
-def _chain(job_id: str) -> dict[str, Any]:
+def _chain(job_id: str, helper_root: str | None = None) -> dict[str, Any]:
     """The continuation chain around a job, read without touching any status."""
 
     chain: dict[str, Any] = {}
     status = jobs.load_status(jobs.job_dir(job_id), repair=False) or {}
-    if status.get("continues"):
-        chain["continues"] = status["continues"]
+    previous = status.get("continues")
+    if previous and jobs.job_visible(previous, helper_root):
+        chain["continues"] = previous
     current, seen = job_id, {job_id}
     while True:
         try:
             nxt = (read_json(jobs.job_dir(current) / "continued-by.json", {}) or {}).get("job_id")
-            if not isinstance(nxt, str) or not nxt or nxt in seen or not jobs.job_dir(nxt).is_dir():
+            if (not isinstance(nxt, str) or not nxt or nxt in seen
+                    or not jobs.job_visible(nxt, helper_root) or not jobs.job_dir(nxt).is_dir()):
                 break
         except ValueError:
             break
@@ -336,7 +338,8 @@ def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | 
     }
 
 
-def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = True) -> dict[str, Any]:
+def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = True,
+             helper_root: str | None = None) -> dict[str, Any]:
     """Everything peek shows, as data. Reads only; see the module docstring."""
 
     folder = jobs.job_dir(job_id)
@@ -355,7 +358,7 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
         except Exception:
             model = None
     live = _liveness(job_id, status)
-    chain = _chain(job_id)
+    chain = _chain(job_id, helper_root)
 
     log = ToolLog(runtime, str(spec.get("cwd") or ""))
     record, last_text = _read_activity(folder / "events.jsonl", log)

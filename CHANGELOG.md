@@ -5,6 +5,7 @@
 - Managed context and delegation-rule changes preserve hard links to account homes.
 - Antigravity setup and update install the local plugin and register the MCP server with the installed `csa` path. Desktop-only installs work without `agy`.
 - Codex loads a compatible hook configuration while Claude Code still loads the desktop status mod and lifecycle hooks.
+- A worker's MCP job tools can see and manage only the helpers it started and their descendants. Main sessions still see all jobs.
 
 ## 0.2.66
 

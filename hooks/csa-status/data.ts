@@ -219,7 +219,10 @@ export type AgentRow = {
 }
 
 const RELAY_TYPE = /(?:^|:)cli-subagents-(claude|codex|antigravity|opencode)$/
+// A native agent still at work, for the band's count and the pane's Running alike: `idle` too, the
+// state of a subagent between turns until a message (a finished command, a timer) wakes it.
 const ACTIVE_NATIVE = ['pending', 'running', 'waiting', 'idle']
+export const activeAgent = (agent: Pick<AgentInfo, 'status'>) => ACTIVE_NATIVE.includes(agent.status)
 const MATCH_WINDOW_MS = 10 * 60_000
 
 export const relayRuntime = (agent: Pick<AgentInfo, 'type'>) => RELAY_TYPE.exec(agent.type)?.[1] ?? null
@@ -312,7 +315,7 @@ const firstLine = (value: string) => value.split('\n').map(line => line.trim()).
 const ROUTED = /^(.+?) · (?:read|edit|write|full|plan|review) · (.+)$/
 
 export const nativeRow = (agent: AgentInfo, now: number): AgentRow => {
-  const active = ACTIVE_NATIVE.includes(agent.status)
+  const active = activeAgent(agent)
   const label = tidyLine(firstLine(agent.label ?? ''))
   const routed = ROUTED.exec(agent.description ?? '')
   const effort = routed ? / (low|medium|high|xhigh|max)$/.exec(routed[1]!)?.[1] : undefined
@@ -343,7 +346,7 @@ export const agentRows = (native: AgentInfo[], jobs: Job[], spawned: Record<stri
   for (const agent of native) {
     if (folded.has(agent.id)) continue
     const row = nativeRow(agent, now);
-    (ACTIVE_NATIVE.includes(agent.status) ? running : finished).push(row)
+    (activeAgent(agent) ? running : finished).push(row)
   }
   const { links, superseded } = continuations(jobs)
   const seen = new Set<string>()

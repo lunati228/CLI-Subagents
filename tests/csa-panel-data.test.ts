@@ -218,3 +218,10 @@ test('each finished outcome reads as done, a failure with its reason, a usage li
   // A running row has no result: its status stays the default colour.
   expect(agentRows([native('live')], [job], {}, now * 1000).running.every(row => row.result === undefined)).toBe(true)
 })
+
+test('a csa job counts as active while queued, running or waiting on an answer, never once ended', () => {
+  // The feed (peek.py `_job_row`) writes `running` for a worker inside a long command, `starting`
+  // included, and `waiting` for one with an open question.
+  for (const state of ['queued', 'running', 'waiting']) expect(activeJob({ ...job, state })).toBe(true)
+  for (const state of ['done', 'failed', 'cancelled']) expect(activeJob({ ...job, state })).toBe(false)
+})

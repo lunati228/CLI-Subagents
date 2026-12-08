@@ -231,8 +231,9 @@ test('the band summarizes active agents and the pane shows every agent and state
   ]
   await completeTurn($, 't0')
 
+  // An idle subagent waits on its own command or timer and counts; the idle teammate does not.
   const text = await bandText($)
-  expect(text).toContain('3 subagents running')
+  expect(text).toContain('4 subagents running')
   expect(text).not.toContain('Task a1')
   const mounted = await mountPane($, 'csa-agents')
   // Finished folds into one line until it is pressed, as the app's own task list does.
@@ -1063,4 +1064,22 @@ test('a finished job opens from its kept peek at once; Refresh reads again and a
   expect(kept).toContain(peek.now)
   expect(kept).toContain("Couldn't refresh · showing the last details read")
   expect(kept).not.toContain('Job details unavailable')
+})
+
+// The owner's report of 2026-12-08: the count fell while subagents waited on a long command or a
+// timer, then came back. Such a subagent is `idle` between its turns.
+test('the band keeps counting a subagent waiting between turns and drops one that ended', async ($, on) => {
+  const w: World = { agents: [agent('a1', 'running'), agent('a2', 'running')], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
+  world(on, w)
+  await completeTurn($, 't0')
+  expect(await bandText($)).toContain('2 subagents running')
+  w.agents = [agent('a1', 'idle'), agent('a2', 'waiting')]
+  await completeTurn($, 't1')
+  expect(await bandText($)).toContain('2 subagents running')
+  for (const ended of ['completed', 'failed', 'killed'] as const) {
+    w.agents = [agent('a1', 'idle'), agent('a2', ended)]
+    await completeTurn($, `t-${ended}`)
+    expect(await bandText($)).toContain('1 subagent running')
+    expect(await viewText($, 'csa-agents')).toContain('Running 1')
+  }
 })

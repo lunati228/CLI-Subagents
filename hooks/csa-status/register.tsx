@@ -5,7 +5,7 @@ import type { AgentInfo, EngineInterface, ModelUsage, ProcessRunResult, Register
 
 import type { Job, Limit, Peek, QuotaReading, Reading, Snapshot, WorkflowRun } from '../../types'
 import {
-  activeJob, agentRows, ago, appRow, combinedCost, costSummary, modelName, parseJobs, parsePeek, parseUsage,
+  activeAgent, activeJob, agentRows, ago, appRow, combinedCost, costSummary, modelName, parseJobs, parsePeek, parseUsage,
   relayJobId, relayRuntime, sessionJobs, usageView, windowLabel, workflowActive,
 } from './data'
 import type { AgentRow } from './data'
@@ -29,8 +29,6 @@ const MAX_RELAYS = 50
 // Server tools (web search, advisor, ...) the API ran inside the main loop's current turn.
 let serverTurnId: string | null = null
 let serverTools: Record<string, number> = {}
-
-const ACTIVE = ['pending', 'running', 'waiting']
 
 const REFRESH_MS = 60_000
 const WARN_AT = [95, 80]
@@ -108,7 +106,8 @@ const refresh = async ($: EngineInterface) => {
   // autoCompactWindow setting, /autocompact, CLAUDE_CODE_AUTO_COMPACT_WINDOW), as /context does.
   const { tokens: contextTokens, window: modelWindow, breakdown } = usage.context
   const contextWindow = breakdown?.isAutoCompactEnabled ? Math.min(modelWindow, breakdown.rawMaxTokens) : modelWindow
-  const active = agents.filter(a => ACTIVE.includes(a.status))
+  // An idle teammate waits for its next task, so the band leaves it out; the pane lists it.
+  const active = agents.filter(a => activeAgent(a) && !(a.status === 'idle' && a.teammateId))
 
   const snap: Snapshot = {
     at: now,

@@ -393,7 +393,9 @@ const startPanelPolling = async ($: EngineInterface) => {
 
 const openPanel = async ($: EngineInterface, id: keyof typeof PANEL_TITLES) => {
   if (id === AGENTS_PANE) await clearJob($)
-  const pane = await $.ui.open({ id, title: PANEL_TITLES[id], closeOnEscape: true })
+  // `focus` asks the surface to raise the pane over what is shown in its seat (the app's own
+  // Background tasks among them); the surface grants it only over an empty composer.
+  const pane = await $.ui.open({ id, title: PANEL_TITLES[id], focus: true, closeOnEscape: true })
   if (!pane.isPlaced) return
   // Read every session's jobs once in the background, so a switch to All shows them at once.
   if (id === AGENTS_PANE) {

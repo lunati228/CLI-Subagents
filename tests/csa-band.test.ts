@@ -457,10 +457,12 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,
   const clock = world(on, w, now * 1000)
   const calls: string[] = []
   const viewed: string[] = []
+  const focused: string[] = []
   let pane: string | null = null
   on('session.id', () => ({ value: 'desktop-session' }) as never)
   on('session.attach', (_$, e) => ({ clientId: e.clientId }) as never)
   on('ui.open', (_$, e) => {
+    if (e.focus) focused.push(e.id)
     pane = e.id
     return { value: { isPlaced: true } } as never
   })
@@ -497,7 +499,7 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,
     const failed = failure === 'all' || ((failure === 'peek' || w.peekFails) && argv[1] === 'peek')
     return { value: { exitCode: failed ? 1 : 0, stdout: JSON.stringify(data) } } as never
   })
-  return { calls, clock, viewed, opened: () => pane, hidePane: () => { pane = null } }
+  return { calls, clock, viewed, focused, opened: () => pane, hidePane: () => { pane = null } }
 }
 
 // The attach starts the csa reads on the clock's next tick: given the clock, they have run.
@@ -1100,4 +1102,12 @@ test('a relay watching a job of another session shows that job and counts once i
   expect(text).toContain('Running 2')
   expect(text).toContain('DeepSeek V4.1 Flash (free) max  Other session job')
   expect(text).not.toContain('Haiku')
+})
+
+test('a press on the band opens its pane asking for the front, so it shows over the app’s own panel', async ($, on) => {
+  const { clock, focused } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  for (const key of ['csa-agents', 'csa-quota', 'csa-cost']) await band.press({ key })
+  expect(focused).toEqual(['csa-agents', 'csa-quota', 'csa-spend'])
 })

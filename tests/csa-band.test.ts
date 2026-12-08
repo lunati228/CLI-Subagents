@@ -919,3 +919,34 @@ test('a csa without `jobs --session` is read once through its whole feed, filter
   expect(await paneText(pane)).toContain('Fix the date parser')
   expect(await paneText(pane)).not.toContain('Other session job')
 })
+
+test('finished statuses read at a glance: done green, failures and usage limits red, cancels blue', async ($, on) => {
+  const ended = (outcome: string, i: number): Job => ({
+    ...job, job_id: `end-${i}`, title: `Ended ${outcome}`, state: 'done', outcome, session_id: 'desktop-session',
+    started_at: job.started_at! - 100 * (i + 1), duration_seconds: 60,
+  })
+  const helpers = ['usage_limit', 'cancelled', 'timeout', 'error'].map(ended)
+  const { clock } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], helpers })
+  await attachDesktop($)
+  await clock.advance(1)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  const texts = async () => await pane.findAll({ type: 'Text' })
+  const colour = async (text: string) => (await texts()).find(item => item.text === text)?.props.color
+  expect(await pane.find({ type: 'Button', key: 'csa-finished', text: 'Finished 5 · 2 failed · 1 hit usage limit · 1 cancelled ›' })).toBeDefined()
+  expect(await colour('2 failed')).toBe('error')
+  expect(await colour('1 hit usage limit')).toBe('error')
+  expect(await colour('1 cancelled')).toBe('suggestion')
+  await pane.press({ key: 'csa-finished' })
+  expect(await colour('done')).toBe('success')
+  expect(await colour('hit usage limit')).toBe('error')
+  expect(await colour('cancelled')).toBe('suggestion')
+  expect(await colour('timed out')).toBe('error')
+  expect(await colour('failed')).toBe('error')
+  // Colour sits on the status word alone: the title and the model keep theirs.
+  expect(await colour('  Ended cancelled')).toBeUndefined()
+  // A running row's age stays the default, dimmed meta.
+  const age = (await texts()).find(item => item.text === '16m')
+  expect(age?.props.color).toBeUndefined()
+})

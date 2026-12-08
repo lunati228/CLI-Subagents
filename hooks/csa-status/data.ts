@@ -199,6 +199,8 @@ export const activeJob = (job: Job) => job.state === 'queued' || job.state === '
 
 export type RowOpen = { kind: 'view'; agentId: string } | { kind: 'peek'; jobId: string } | null
 export type RowTone = 'warning' | 'error' | 'success' | undefined
+// How a finished piece of work ended, which sets its status colour.
+export type RowResult = 'done' | 'failed' | 'limit' | 'cancelled'
 export type AgentRow = {
   key: string
   title: string
@@ -207,6 +209,8 @@ export type AgentRow = {
   // Right of the title: age while running, outcome once finished.
   status: string
   tone: RowTone
+  // Finished rows only.
+  result?: RowResult
   // What it is doing now; finished rows have none.
   line: string | null
   continuation?: string
@@ -247,12 +251,18 @@ export const matchRelays = (native: AgentInfo[], jobs: Job[], spawned: Record<st
 
 const effortText = (effort: string | null | undefined) => effort && effort !== 'default' ? ` ${effort}` : ''
 
-const jobOutcome = (job: Job): { status: string; tone: RowTone } => {
+// A failure the feed's outcome names (runtimes/base.py), in the words the status shows.
+const FAILURES: Record<string, string> = {
+  timeout: 'timed out', auth: 'sign-in failed', max_turns: 'hit turn limit', budget: 'over budget',
+  no_account: 'no free account', lost: 'runner lost',
+}
+
+const jobOutcome = (job: Job): { status: string; result: RowResult } => {
   const outcome = job.outcome ?? (job.state === 'done' ? 'success' : job.state)
-  if (outcome === 'success' || outcome === 'done') return { status: 'done', tone: 'success' }
-  if (outcome === 'cancelled') return { status: 'cancelled', tone: undefined }
-  if (outcome === 'usage_limit') return { status: 'hit a usage limit', tone: 'warning' }
-  return { status: 'failed', tone: 'error' }
+  if (outcome === 'success' || outcome === 'done') return { status: 'done', result: 'done' }
+  if (outcome === 'cancelled') return { status: 'cancelled', result: 'cancelled' }
+  if (outcome === 'usage_limit') return { status: 'hit usage limit', result: 'limit' }
+  return { status: FAILURES[outcome] ?? 'failed', result: 'failed' }
 }
 
 // The task part of a relay's description, "<model> · <access> · <task>".
@@ -289,10 +299,10 @@ export const jobRow = (job: Job, now: number, relay?: AgentInfo, chain = [job]):
       line: heartbeatLine(job), continuation, open, sortAt: startedMs ?? now,
     }
   }
-  const { status, tone } = jobOutcome(job)
+  const { status, result } = jobOutcome(job)
   const took = !continuation && job.duration_seconds != null ? ` · ${ago(job.duration_seconds * 1000)}` : ''
   const ended = startedMs !== null && job.duration_seconds != null ? startedMs + job.duration_seconds * 1000 : startedMs ?? 0
-  return { key: `job-${job.job_id}`, title, meta: `${model} · ${where}${took}`, status, tone, line: null, continuation, open, sortAt: ended }
+  return { key: `job-${job.job_id}`, title, meta: `${model} · ${where}${took}`, status, tone: undefined, result, line: null, continuation, open, sortAt: ended }
 }
 
 const firstLine = (value: string) => value.split('\n').map(line => line.trim()).find(Boolean) ?? ''
@@ -307,15 +317,18 @@ export const nativeRow = (agent: AgentInfo, now: number): AgentRow => {
   const routed = ROUTED.exec(agent.description ?? '')
   const effort = routed ? / (low|medium|high|xhigh|max)$/.exec(routed[1]!)?.[1] : undefined
   const model = `${modelName(agent.model) ?? 'model unavailable'}${effort ? ` ${effort}` : ''}`
-  const status = !active ? (agent.status === 'completed' ? 'done' : agent.status)
-    : agent.status === 'running' ? ago(now - agent.startTime) : agent.status
+  // A killed agent was stopped, as a cancelled job was.
+  const result: RowResult | undefined = active ? undefined
+    : agent.status === 'completed' ? 'done' : agent.status === 'killed' ? 'cancelled' : 'failed'
+  const status = result === 'done' ? 'done' : result === 'cancelled' ? 'stopped'
+    : !active || agent.status !== 'running' ? agent.status : ago(now - agent.startTime)
   return {
     key: `native-${agent.id}`,
     title: capital(routed?.[2] ?? (agent.description || agent.type)),
     meta: `${model} · ${agent.type === 'general-purpose' ? 'subagent' : agent.type}`,
     status,
-    tone: agent.status === 'failed' || agent.status === 'killed' ? 'error' : agent.status === 'waiting' ? 'warning'
-      : agent.status === 'completed' ? 'success' : undefined,
+    tone: agent.status === 'waiting' ? 'warning' : undefined,
+    result,
     line: active && label && label !== agent.description ? label : null,
     open: { kind: 'view', agentId: agent.id },
     sortAt: agent.startTime,

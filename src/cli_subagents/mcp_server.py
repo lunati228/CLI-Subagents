@@ -127,6 +127,10 @@ class _RpcError(Exception):
         self.code = code
 
 
+# How long serve() waits at end of input for calls still running before it returns.
+SHUTDOWN_JOIN_SECONDS = 5
+
+
 def serve(stdin=None, stdout=None, worker_job: str | None = None, *, host: str | None = None,
           neutral: bool = False) -> None:
     stdin = stdin or sys.stdin.buffer
@@ -158,7 +162,7 @@ def serve(stdin=None, stdout=None, worker_job: str | None = None, *, host: str |
                 threads.append(thread)
         threads = [thread for thread in threads if thread.is_alive()]
     for thread in threads:
-        thread.join(timeout=5)
+        thread.join(timeout=SHUTDOWN_JOIN_SECONDS)
 
 
 def main(worker_job: str | None = None, *, host: str | None = None, neutral: bool = False) -> int:

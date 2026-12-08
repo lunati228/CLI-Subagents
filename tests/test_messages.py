@@ -119,7 +119,8 @@ class MessageTests(TempHome):
         names = [tool["name"] for tool in json.loads(stdout.getvalue().decode().splitlines()[0])["result"]["tools"]]
         self.assertEqual(names, ["message_parent", "ask_parent", "check_parent_messages"])
 
-        with patch.object(tools, "PING_SECONDS", 0.3):
+        # The job takes 3 s plus start-up; a slow CI runner can pass the default 5 s join at end of input.
+        with patch.object(tools, "PING_SECONDS", 0.3), patch.object(mcp_server, "SHUTDOWN_JOIN_SECONDS", 60):
             stdin = io.BytesIO((json.dumps({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": {"name": "subagent_wait", "arguments": {"job_ids": [job], "timeout_seconds": 30}, "_meta": {"progressToken": "p1"}},

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fix portable test fixtures for setup, sandboxing, and reviewer commands, and remove the test suite's dependency on a local OpenCode install.
+- Fix a timing flake in the worker MCP server test: a slow runner could end `serve()` before the `subagent_wait` reply.
 
 ## 0.2.68
 

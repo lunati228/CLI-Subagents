@@ -190,53 +190,11 @@ def _create_job(
         )
     if not prompt or not prompt.strip():
         raise ValueError("prompt is empty")
-    if access not in ACCESS_LEVELS:
-        raise ValueError(f"access must be one of {ACCESS_LEVELS}")
-    path = Path(cwd).expanduser()
-    if not path.is_absolute() or not path.is_dir():
-        raise ValueError("cwd must be an existing absolute directory")
-    resolved_cwd = path.resolve()
-    if resolved_cwd == Path(path.anchor).resolve() or resolved_cwd == Path.home().resolve():
-        raise ValueError("cwd cannot be a drive root or your home folder; use a project folder")
     timeout_seconds = int(timeout_seconds)
     if not 30 <= timeout_seconds <= 6 * 3600:
         raise ValueError("timeout_seconds must be between 30 and 21600")
-    directories = []
-    resolved_dirs: list[Path] = []
-    for item in add_dirs or []:
-        directory = Path(item).expanduser()
-        if not directory.is_absolute() or not directory.is_dir():
-            raise ValueError(f"add_dirs entry is not an existing absolute folder: {item}")
-        resolved_dir = directory.resolve()
-        directories.append(str(resolved_dir))
-        resolved_dirs.append(resolved_dir)
-    if depth:
-        if not parent_job:
-            raise ValueError("nested helper cannot start without a parent job specification")
-        parent_spec = read_json(job_dir(parent_job) / "spec.json")
-        if not isinstance(parent_spec, dict):
-            raise ValueError("nested helper cannot start: parent job specification is unavailable")
-        parent_access = parent_spec.get("access")
-        parent_cwd = parent_spec.get("cwd")
-        if parent_access not in ACCESS_LEVELS or not isinstance(parent_cwd, str) or not parent_cwd:
-            raise ValueError("nested helper cannot start: parent job specification is incomplete")
-        if ACCESS_LEVELS.index(access) > ACCESS_LEVELS.index(parent_access):
-            raise ValueError(f"a worker with access={parent_access} can't start a helper with access={access}")
-        parent_raw_roots = [parent_cwd, *(parent_spec.get("add_dirs") or [])]
-        parent_roots: list[Path] = []
-        for entry in parent_raw_roots:
-            if not isinstance(entry, str) or not entry:
-                raise ValueError("nested helper cannot start: parent job roots are invalid")
-            parent_roots.append(Path(entry).expanduser().resolve())
-        if parent_access != "full":
-            # Other checkouts of a parent root's repository (registered linked worktrees, and the main
-            # checkout when the parent runs in a linked one) share its git metadata, so they count too.
-            parent_roots += [checkout for root in list(parent_roots) for checkout in repository_checkouts(root)]
-            for requested in (resolved_cwd, *resolved_dirs):
-                if not any(requested == root or requested.is_relative_to(root) for root in parent_roots):
-                    raise ValueError(
-                        f"a nested helper cannot access {requested}: it is outside the parent job's authorized folders"
-                    )
+    path, directories = _checked_access(access, cwd, add_dirs, depth, parent_job)
+    resolved_cwd = path.resolve()
 
     resume_session = None
     resume_account = None
@@ -397,6 +355,70 @@ def _create_job(
         if resume_job:
             record_continuation(resume_job, spec.job_id)
     return status
+
+
+def check_access(access: str, cwd: str, add_dirs: list[str] | None) -> tuple[str, list[str]]:
+    """Check access and folders as a start from this session would: (resolved cwd, resolved add_dirs).
+
+    For a caller that must refuse before it acts, e.g. before pausing a running job to continue
+    it with other access. Raises ValueError with the message create_job would give.
+    """
+
+    depth = int(os.environ.get("CLI_SUBAGENTS_DEPTH", "0") or 0)
+    parent_job = os.environ.get("CLI_SUBAGENTS_JOB_ID") if depth else None
+    path, directories = _checked_access(access, cwd, add_dirs, depth, parent_job)
+    return str(path.resolve()), directories
+
+
+def _checked_access(access: str, cwd: str, add_dirs: list[str] | None, depth: int,
+                    parent_job: str | None) -> tuple[Path, list[str]]:
+    """The job folder and the resolved extra folders; refuses what this caller may not grant."""
+
+    if access not in ACCESS_LEVELS:
+        raise ValueError(f"access must be one of {ACCESS_LEVELS}")
+    path = Path(cwd).expanduser()
+    if not path.is_absolute() or not path.is_dir():
+        raise ValueError("cwd must be an existing absolute directory")
+    resolved_cwd = path.resolve()
+    if resolved_cwd == Path(path.anchor).resolve() or resolved_cwd == Path.home().resolve():
+        raise ValueError("cwd cannot be a drive root or your home folder; use a project folder")
+    directories = []
+    resolved_dirs: list[Path] = []
+    for item in add_dirs or []:
+        directory = Path(item).expanduser()
+        if not directory.is_absolute() or not directory.is_dir():
+            raise ValueError(f"add_dirs entry is not an existing absolute folder: {item}")
+        resolved_dir = directory.resolve()
+        directories.append(str(resolved_dir))
+        resolved_dirs.append(resolved_dir)
+    if depth:
+        if not parent_job:
+            raise ValueError("nested helper cannot start without a parent job specification")
+        parent_spec = read_json(job_dir(parent_job) / "spec.json")
+        if not isinstance(parent_spec, dict):
+            raise ValueError("nested helper cannot start: parent job specification is unavailable")
+        parent_access = parent_spec.get("access")
+        parent_cwd = parent_spec.get("cwd")
+        if parent_access not in ACCESS_LEVELS or not isinstance(parent_cwd, str) or not parent_cwd:
+            raise ValueError("nested helper cannot start: parent job specification is incomplete")
+        if ACCESS_LEVELS.index(access) > ACCESS_LEVELS.index(parent_access):
+            raise ValueError(f"a worker with access={parent_access} can't start a helper with access={access}")
+        parent_raw_roots = [parent_cwd, *(parent_spec.get("add_dirs") or [])]
+        parent_roots: list[Path] = []
+        for entry in parent_raw_roots:
+            if not isinstance(entry, str) or not entry:
+                raise ValueError("nested helper cannot start: parent job roots are invalid")
+            parent_roots.append(Path(entry).expanduser().resolve())
+        if parent_access != "full":
+            # Other checkouts of a parent root's repository (registered linked worktrees, and the main
+            # checkout when the parent runs in a linked one) share its git metadata, so they count too.
+            parent_roots += [checkout for root in list(parent_roots) for checkout in repository_checkouts(root)]
+            for requested in (resolved_cwd, *resolved_dirs):
+                if not any(requested == root or requested.is_relative_to(root) for root in parent_roots):
+                    raise ValueError(
+                        f"a nested helper cannot access {requested}: it is outside the parent job's authorized folders"
+                    )
+    return path, directories
 
 
 def still_running(job_id: str, why: str = "") -> str:

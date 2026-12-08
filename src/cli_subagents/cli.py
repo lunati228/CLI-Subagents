@@ -596,12 +596,22 @@ def _message(args: argparse.Namespace) -> int:
     arguments = {"job_id": args.job_id, "text": text, "reply_to": args.reply_to}
     if override:
         arguments["override"] = override
+    if args.no_add_dir and args.add_dir:
+        raise ValueError("--no-add-dir cannot be combined with --add-dir")
+    if args.access:
+        arguments["access"] = args.access
+    if args.cwd:
+        arguments["cwd"] = str(Path(args.cwd).resolve())
+    if args.add_dir or args.no_add_dir:
+        arguments["add_dirs"] = [str(Path(item).resolve()) for item in args.add_dir or []]
     result = tools.call("subagent_message", arguments)
     if args.watch:
         from cli_subagents.watch import watch
 
         new_job = result.get("new_job")
-        if new_job:
+        if result.get("paused"):
+            print(f"[csa] job {args.job_id}: {result['delivered']}: job {new_job['job_id']}")
+        elif new_job:
             print(f"[csa] job {args.job_id} had stopped; continued its conversation as job {new_job['job_id']}")
         else:
             print(f"[csa] {result.get('delivered')} (message {result.get('message_id')}) · job {result['job_id']}")
@@ -865,7 +875,13 @@ def build_parser() -> argparse.ArgumentParser:
     wait = sub.add_parser("wait", help="Wait until a job finishes or sends a message.")
     wait.add_argument("job_ids", nargs="+")
     wait.add_argument("--timeout", type=int, default=1800)
-    message = sub.add_parser("message", help="Send a follow-up or an answer to a job.")
+    message = sub.add_parser(
+        "message", help="Send a follow-up or an answer to a job.",
+        description="A running job gets the message as a follow-up; a stopped job continues its conversation as a "
+        "new job. --access, --cwd and --add-dir switch the job's access, folder or extra folders, up or down: a "
+        "stopped job continues with them, a running job is paused first (its worker stops, its conversation is "
+        "kept) and then continues with them. The worker is told what changed.",
+    )
     message.add_argument("job_id")
     message.add_argument("text", nargs="?", help="The message. Use '-' to read it from stdin.")
     message.add_argument("--relay-file", metavar="PATH", help="Consume and delete a UTF-8 csa inbox message file.")
@@ -884,6 +900,14 @@ def build_parser() -> argparse.ArgumentParser:
                          help="With --follow: stop watching after this many seconds (default 540). "
                          "With --watch: no limit unless given.")
     message.add_argument("--text-file", metavar="PATH", help="Read the message from this UTF-8 file (kept as is).")
+    message.add_argument("--access", choices=ACCESS_LEVELS,
+                         help="Continue with this access (read, edit, or full only when the user asked). Pauses a "
+                         "running job first.")
+    message.add_argument("--cwd", metavar="PATH", help="Continue in this project folder (Claude Code and Codex jobs). "
+                         "Pauses a running job first.")
+    message.add_argument("--add-dir", action="append", metavar="PATH",
+                         help="Replace the job's extra folders (repeatable). Pauses a running job first.")
+    message.add_argument("--no-add-dir", action="store_true", help="Drop the job's extra folders.")
     for watcher in (run_parser, follow_parser, message):
         watcher.add_argument("--window", type=_positive_seconds, nargs="?", const=DEFAULT_WINDOW, metavar="SECONDS",
                              help="Relay mode: print only the worker's messages, return as soon as a new one is "

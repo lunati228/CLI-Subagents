@@ -443,6 +443,10 @@ class OpenCodeRuntime:
     name = "opencode"
     # The runner enables the integration; the worker itself remains on the host.
     sandbox_integration = "opencode"
+    # `run -s <id>` resolves the session's own saved folder, not the caller's
+    # (packages/cli/src/session-target.ts in v2.4.2), so a continuation can't move it.
+    resume_folder_fixed = ("OpenCode continues a session in the folder it started in, so a continuation can't "
+                           "change its folder")
 
     def __init__(self) -> None:
         self._checked: tuple[tuple[str, ...], str | None] | None = None

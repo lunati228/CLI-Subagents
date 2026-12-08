@@ -529,6 +529,10 @@ class AntigravityParser:
 class AntigravityRuntime:
     name = "antigravity"
     add_note = ADD_NOTE
+    # agy records each conversation's workspace_uris and project_id (conversation_summaries.db) and
+    # documents nothing about resuming in another folder; refused until that is checked.
+    resume_folder_fixed = ("Antigravity keeps each conversation's workspace with the conversation, and resuming "
+                           "one in another folder is untested, so a continuation can't change its folder")
 
     def __init__(self) -> None:
         self._review_log: Path | None = None

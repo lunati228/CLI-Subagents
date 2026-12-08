@@ -11,7 +11,7 @@ from cli_subagents import context
 from cli_subagents.config import load_config
 from cli_subagents.hosts import host_context, parent_note
 from cli_subagents.runtimes.opencode import _validated_parent_context
-from cli_subagents.setup import Report, setup_shared_context
+from cli_subagents.setup import Report, run_update, setup_shared_context
 
 
 class SharedContextTests(TempHome):
@@ -52,6 +52,49 @@ class SharedContextTests(TempHome):
         self.assertEqual(context.block_state(self.agents, context.render_block(self.claude)), "current")
         self.assertIn("unchanged", context.install(self.config, ("codex",))[0])
         self.assertEqual(self.agents.read_bytes(), data)
+
+    def test_setup_context_install_and_update_keep_linked_account_instructions_current(self):
+        for host in context.TARGETS:
+            with self.subTest(host=host):
+                source = context.target_file(self.config, host)
+                source.parent.mkdir(parents=True, exist_ok=True)
+                original = b"# Own notes\r\n"
+                source.write_bytes(original)
+                account = self.root / "homes" / host / "extra"
+                account.mkdir(parents=True)
+                linked = account / source.name
+                try:
+                    linked.hardlink_to(source)
+                except (OSError, NotImplementedError) as exc:
+                    self.skipTest(f"hard links unavailable: {exc}")
+
+                report = Report()
+                setup_shared_context(self.config, [host], report)
+                self.assertFalse(report.failed, report)
+                self.assertTrue(linked.samefile(source))
+                self.assertEqual(linked.read_bytes(), source.read_bytes())
+                backup = source.with_name(source.name + context.BACKUP)
+                self.assertEqual(backup.read_bytes(), original)
+
+                with patch.object(context, "CONTEXT_VERSION", context.CONTEXT_VERSION + 1):
+                    context.install(self.config, (host,))
+                    self.assertTrue(linked.samefile(source))
+                    self.assertEqual(context.block_version(linked)[0], context.CONTEXT_VERSION)
+                    before_update = source.read_bytes()
+
+                with patch("cli_subagents.setup.update_plugin", return_value=True):
+                    code, report = run_update(self.config, [host], package=False, sandbox=False)
+                self.assertEqual(code, 0, report)
+                self.assertTrue(linked.samefile(source))
+                self.assertEqual(context.block_version(linked)[0], context.CONTEXT_VERSION)
+                self.assertIn(before_update, [
+                    path.read_bytes() for path in source.parent.glob(backup.name + "-*")
+                ])
+                self.assertEqual(backup.read_bytes(), original)
+
+                context.remove(self.config, (host,))
+                self.assertTrue(linked.samefile(source))
+                self.assertIsNone(context.read_block(linked))
 
     def test_remove_leaves_own_text_and_other_manifest_entries(self):
         own = "# Mine\n\nStays.\n"

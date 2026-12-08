@@ -32,3 +32,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 "cli_subagents" = ["templates/*.md", "templates/codex-agents/*.toml", "templates/antigravity-plugin/plugin.json", "templates/antigravity-plugin/agents/*.md"]
 "cli_subagents.agy_review" = ["policy.md"]
+
+[tool.setuptools.data-files]
+"share/cli-subagents/skills/cli-subagents" = ["skills/cli-subagents/SKILL.md"]
+"share/cli-subagents/skills/cli-subagents/hosts" = ["skills/cli-subagents/hosts/*.md"]

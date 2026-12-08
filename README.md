@@ -57,7 +57,7 @@ flowchart LR
    |---|---|
    | Claude Code | `/plugin install cli-subagents --marketplace lunati228/CLI-Subagents` in a session, or `claude plugin install cli-subagents --marketplace lunati228/CLI-Subagents` in a terminal |
    | Codex | `csa setup --host codex` installs the plugin and native viewer agents |
-   | Antigravity | `agy plugin install https://github.com/lunati228/CLI-Subagents` |
+   | Antigravity | `csa setup --host antigravity` installs the plugin and registers the MCP server for the app and CLI |
    | Any MCP client | Server command `csa` with argument `mcp` |
 
 3. Optional: add your other accounts, each with the CLI's own login.
@@ -131,7 +131,7 @@ If `csa setup` fails for a host, these are the commands it runs, so you can run 
 |---|---|
 | Claude Code | `claude plugin marketplace add lunati228/CLI-Subagents` then `claude plugin install cli-subagents@cli-subagents` |
 | Codex | `codex plugin marketplace add lunati228/CLI-Subagents` then `codex plugin add cli-subagents@cli-subagents` |
-| Antigravity | `agy plugin install https://github.com/lunati228/CLI-Subagents` |
+| Antigravity | `csa setup --host antigravity` writes the local plugin and global MCP config directly |
 
 When the `claude` command can't be found (common with the Claude desktop app) or the plugin commands fail, `csa setup` declares the plugin in Claude Code's `settings.json` instead (`~/.claude/settings.json`, or the one in `$CLAUDE_CONFIG_DIR`). It keeps every other key and saves a backup next to the file. Claude Code installs the plugin on its next start, so the user has to restart it. `csa setup --claude-route settings` takes this route directly. By hand, merge this into the file:
 
@@ -144,7 +144,7 @@ When the `claude` command can't be found (common with the Claude desktop app) or
 }
 ```
 
-To update later, run `csa update` (`--dry-run` shows the plan first). It reinstalls `csa` from GitHub with the tool that installed it (pipx, uv or pip) and updates the plugin in every host that has it, then lists the restarts. On Windows it prints the package command for you to run instead, because `csa` can't replace itself while running. By hand: `pipx install --force git+https://github.com/lunati228/CLI-Subagents`, then `claude plugin marketplace update cli-subagents` and `claude plugin update cli-subagents@cli-subagents`, `codex plugin marketplace upgrade cli-subagents` and `codex plugin add cli-subagents@cli-subagents`, or `agy plugin install https://github.com/lunati228/CLI-Subagents` again.
+To update later, run `csa update` (`--dry-run` shows the plan first). It reinstalls `csa` from GitHub with the tool that installed it (pipx, uv or pip), refreshes the host plugins, and lists the restarts. On Windows it prints the package command for you to run because `csa` can't replace itself while running. After updating the package manually, run `csa update --no-package` to refresh the hosts from the new version.
 
 To register an account folder by hand: `csa accounts add <name> --home <folder> --no-login`. This defaults to Claude; add `--runtime codex` or `--runtime antigravity` for those accounts. For a new account, omit `--no-login` to open that runtime's login, which the user completes in the browser.
 

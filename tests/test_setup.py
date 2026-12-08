@@ -26,6 +26,10 @@ class SetupBase(unittest.TestCase):
         self.agy_dir = self.root / "agy-main"
         for folder in (self.claude_dir, self.codex_dir, self.agy_dir):
             folder.mkdir()
+        self.csa = self.root / ("csa.exe" if os.name == "nt" else "csa")
+        self.csa.touch()
+        # The installed Windows console entry point removes the .exe suffix from argv[0].
+        self.enterContext(patch.object(sys, "argv", [str(self.csa.with_suffix(""))]))
         self.log = self.root / "host-log.jsonl"
         fake = lambda kind: json.dumps([sys.executable, str(FAKE_HOST), kind])
         self._env = patch.dict(os.environ, {
@@ -34,6 +38,8 @@ class SetupBase(unittest.TestCase):
             "CODEX_HOME": str(self.codex_dir),
             "FAKE_AGY_HOME": str(self.agy_dir),
             "FAKE_HOST_LOG": str(self.log),
+            "LOCALAPPDATA": str(self.root / "local-appdata"),
+            "ProgramFiles": str(self.root / "program-files"),
             "CLI_SUBAGENTS_CLAUDE_COMMAND": fake("claude"),
             "CLI_SUBAGENTS_CODEX_COMMAND": fake("codex"),
             "CLI_SUBAGENTS_AGY_COMMAND": fake("agy"),
@@ -76,6 +82,42 @@ class SetupBase(unittest.TestCase):
 
 
 class PluginInstallTests(SetupBase):
+    def test_antigravity_registers_mcp_even_when_the_remote_install_would_fail(self):
+        os.environ["FAKE_HOST_FAIL"] = "install"
+        target = self.agy_dir / "config" / "mcp_config.json"
+        target.parent.mkdir()
+        other = {"command": "node", "args": ["other.js"]}
+        original = {"mcpServers": {"other": other}, "elsewhere": 42}
+        target.write_text(json.dumps(original), encoding="utf-8")
+        before = target.read_bytes()
+
+        code, out = self.run_cli("--host", "antigravity")
+        self.assertEqual(code, 0, out)
+        expected = {"command": str(self.csa), "args": ["mcp", "--host", "antigravity", "--neutral"]}
+        self.assertEqual(json.loads(target.read_bytes()), {
+            "mcpServers": {"other": other, "cli-subagents": expected}, "elsewhere": 42,
+        })
+        backup, = target.parent.glob(target.name + ".csa-backup-*")
+        self.assertEqual(backup.read_bytes(), before)
+        self.assertFalse(any(call["kind"] == "agy" for call in self.calls()))
+
+        original_mtime = target.stat().st_mtime_ns
+        code, out = self.run_cli("--host", "antigravity")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(target.stat().st_mtime_ns, original_mtime)
+        self.assertEqual(list(target.parent.glob(target.name + ".csa-backup-*")), [backup])
+
+    def test_antigravity_leaves_malformed_mcp_config_alone(self):
+        target = self.agy_dir / "config" / "mcp_config.json"
+        target.parent.mkdir()
+        for invalid in (b'{', b'{"mcpServers": []}'):
+            with self.subTest(invalid=invalid):
+                target.write_bytes(invalid)
+                code, out = self.run_cli("--host", "antigravity")
+                self.assertEqual(code, 1, out)
+                self.assertIn("mcp_config.json", out)
+                self.assertEqual(target.read_bytes(), invalid)
+
     def test_claude_installs_through_its_terminal_commands_into_the_config_dir(self):
         code, out = self.run_cli("--host", "claude")
         self.assertEqual(code, 0, out)
@@ -118,13 +160,17 @@ class PluginInstallTests(SetupBase):
         self.assertEqual(changing, [["plugin", "add", "cli-subagents@cli-subagents"]])
         self.assertIn("Start a new Codex session", out)
 
-    def test_antigravity_installs_from_the_repository_url(self):
-        code, out = self.run_cli("--host", "antigravity")
+    @unittest.skipUnless(os.name == "nt", "Windows Antigravity app install path")
+    def test_auto_setup_detects_a_fresh_windows_desktop_install_without_agy(self):
+        app = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "antigravity" / "Antigravity.exe"
+        app.parent.mkdir(parents=True)
+        app.touch()
+        with patch("cli_subagents.runtimes.antigravity.AntigravityRuntime.find_binary", return_value=None):
+            code, out = self.run_cli()
         self.assertEqual(code, 0, out)
-        self.assertIn("agy plugin install https://github.com/lunati228/CLI-Subagents", out)
-        self.assertEqual(self.plugins(self.agy_dir), {"CLI-Subagents": True})
-        code, out = self.run_cli("--host", "antigravity")
-        self.assertIn("already installed", out)
+        self.assertTrue((self.agy_dir / "config" / "mcp_config.json").is_file())
+        self.assertTrue((self.agy_dir / "config" / "plugins" / "cli-subagents-relays" / "plugin.json").is_file())
+        self.assertFalse(any(call["kind"] == "agy" for call in self.calls()))
 
     def test_dry_run_changes_nothing(self):
         (self.root / "acct").mkdir()
@@ -133,11 +179,12 @@ class PluginInstallTests(SetupBase):
         self.assertIn("dry run", out)
         for text in ("would run `claude plugin marketplace add lunati228/CLI-Subagents`",
                      "would run `codex plugin add cli-subagents@cli-subagents`",
-                     "would run `agy plugin install https://github.com/lunati228/CLI-Subagents`",
+                     "Antigravity: would register the MCP server",
                      "would register and sync"):
             self.assertIn(text, out)
         for folder in (self.claude_dir, self.codex_dir, self.agy_dir):
             self.assertFalse((folder / "fake_plugins.json").exists())
+        self.assertFalse((self.agy_dir / "config").exists())
         self.assertFalse((self.root / "csa" / "config.toml").exists())
         self.assertEqual(list((self.root / "acct").iterdir()), [])
 
@@ -597,22 +644,40 @@ class UpdateTests(SetupBase):
         ])
         self.assertIn("Restart Claude Code", out)
         self.assertIn("Start a new Codex session", out)
-        self.assertNotIn("Antigravity", out)
+        self.assertIn("Antigravity: registered the MCP server", out)
 
     def test_dry_run_and_no_package(self):
-        self.run_cli("--host", "antigravity")
-        self.log.unlink()
         code, out = self.run_update("--dry-run")
         self.assertIn("would run `python -c print('reinstalled')`", out.replace(Path(sys.executable).stem, "python"))
-        self.assertIn("would run `agy plugin install https://github.com/lunati228/CLI-Subagents`", out)
+        self.assertIn("Antigravity: would register the MCP server", out)
         self.assertTrue(all("list" in c["argv"] for c in self.calls()))
         code, out = self.run_update("--no-package", "--host", "antigravity")
         self.assertEqual(code, 0, out)
         self.assertNotIn("csa:", out)
-        self.assertIn("ran `agy plugin install", out)
+        self.assertIn("Antigravity: registered the MCP server", out)
+
+    def test_auto_update_detects_desktop_without_agy_and_repairs_its_registration(self):
+        config = self.agy_dir / "config"
+        config.mkdir()
+        target = config / "mcp_config.json"
+        target.write_text('{"mcpServers":{"cli-subagents":{"command":"csa","args":["mcp"]}}}', encoding="utf-8")
+        original = target.read_bytes()
+        with patch("cli_subagents.runtimes.antigravity.AntigravityRuntime.find_binary", return_value=None):
+            code, out = self.run_update("--dry-run", "--no-package")
+            self.assertEqual(code, 0, out)
+            self.assertIn("would register the MCP server", out)
+            self.assertEqual(target.read_bytes(), original)
+            self.assertEqual(list(config.glob("*.csa-backup-*")), [])
+            code, out = self.run_update("--no-package")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(target.read_bytes())["mcpServers"]["cli-subagents"],
+                         {"command": str(self.csa), "args": ["mcp", "--host", "antigravity", "--neutral"]})
+        backup, = config.glob(target.name + ".csa-backup-*")
+        self.assertEqual(backup.read_bytes(), original)
 
     def test_nothing_installed_and_unknown_package(self):
-        code, out = self.run_update(info=("unknown", None))
+        with patch.object(setup, "_antigravity_installed", return_value=False):
+            code, out = self.run_update(info=("unknown", None))
         self.assertEqual(code, 1)
         self.assertIn("couldn't tell how the package was installed", out)
         self.assertIn("pipx install --force git+https://github.com/lunati228/CLI-Subagents", out)

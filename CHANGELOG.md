@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix portable test fixtures for setup, sandboxing, and reviewer commands, and remove the test suite's dependency on a local OpenCode install.
+
 ## 0.2.68
 
 - The Agents pane folds a continued job into one card with the chain's duration and cost. The card opens the newest run.

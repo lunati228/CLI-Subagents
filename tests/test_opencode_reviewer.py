@@ -144,7 +144,8 @@ class ReviewerLaunchTests(OpenCodeHome):
         context, settings = self.context_of(launch)
         claude, secondary, primary = context["reviewers"]
         self.assertEqual((claude["kind"], claude["model"], claude["timeout"]), ("claude", "haiku", 75))
-        self.assertEqual(claude["command"], json.loads(os.environ["CLI_SUBAGENTS_CLAUDE_COMMAND"]))
+        python, *args = json.loads(os.environ["CLI_SUBAGENTS_CLAUDE_COMMAND"])
+        self.assertEqual(claude["command"], [str(Path(python).resolve()), *args])
         self.assertEqual(claude["env"], {"CLAUDE_CONFIG_DIR": str(self.root / "parent-claude")})
         self.assertTrue(Path(claude["work_dir"]).is_dir())
         self.assertEqual(claude["effort"], "medium")
@@ -225,8 +226,9 @@ class ReviewerLaunchTests(OpenCodeHome):
         with patch.dict(os.environ, {"CLI_SUBAGENTS_CODEX_COMMAND": json.dumps(fake)}):
             context, _settings = self.context_of(self.launch(access="edit"))
         entry = context["reviewers"][0]
+        expected_command = [str(Path(sys.executable).resolve()), "fake-codex.py"]
         self.assertEqual((entry["kind"], entry["model"], entry["timeout"], entry["command"], entry["args"]),
-                         ("codex", "gpt-6-luna", 30, fake, []))
+                         ("codex", "gpt-6-luna", 30, expected_command, []))
         self.assertEqual(entry["env"], {"CODEX_HOME": str(codex_home)})
         self.assertNotIn("effort", entry)
 

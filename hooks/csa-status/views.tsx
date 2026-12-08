@@ -21,84 +21,99 @@ export type BandModel = {
   cache: { hit: number | null; turn: string; idle: string | null; isCold: boolean } | null
   five: Gauge | null
   week: Gauge | null
-  agents: number
-  session: { age: string; prompts: number }
+  agents: number | null
+  session: { age: string; prompts: number } | null
   cost: number | null
   csaMissing: boolean
 }
 
-// bodyColumns counts the space available to the band. Cutoffs are in those cells so resizing
-// and opening a docked pane use the same layout. See the band-v3 preview for the calibration.
-const BAND_COLUMNS = { resets: 58, prompts: 46, turn: 42, idle: 39, fullTracks: 38, compact: 35, age: 30, cache: 25 }
-const BAND_TRACKS = [[BAND_COLUMNS.fullTracks, 96], [34, 80], [30, 64], [26, 48], [22, 32]] as const
+// The live band's cells are about 7.5 CSS px. Keep a budget for each half's label,
+// longest value, and gaps before sizing the tracks. See the band-polish comparison.
+const BAND_CELL_PX = 7.5
+const BAND_TRACK_HEIGHT = 8
+const BAND_COLUMNS = { resets: 97, title: 65, used: 54, prompts: 62, turn: 60, idle: 52, age: 44 }
 
 export const band = (ui: Ui, columns: number, m: BandModel, press: { agents: Press; usage: Press; cost: Press }) => {
   const { Box, Button, Svg, Text } = ui
-  const barPx = BAND_TRACKS.find(([minimum]) => columns >= minimum)?.[1] ?? 20
-  const compact = columns < BAND_COLUMNS.compact
-  const agents = columns < BAND_COLUMNS.turn ? `Agents (${m.agents})`
-    : m.agents === 0 ? 'No subagents running' : `${m.agents} subagent${m.agents === 1 ? '' : 's'} running`
-  const meter = (label: string, used: number | null, detail: string | null, quota = false) => (
+  const compact = columns < BAND_COLUMNS.used
+  const showResets = columns >= BAND_COLUMNS.resets
+  const valueSize = columns >= BAND_COLUMNS.title ? 'title' : compact ? 'body' : 'heading'
+  const halfPx = Math.floor(columns * BAND_CELL_PX / 2)
+  const quotaTextPx = compact ? 116 : 167
+  const barPx = Math.max(12, Math.min(showResets ? 320 : 112, halfPx - quotaTextPx - (showResets ? 84 : 0)))
+  const quotaLoading = m.five === null && m.week === null
+  const meter = (label: string, used: number | null, detail: string | null, loading: boolean, quota = false) => (
     <Box key={`csa-band-${label}`} flexDirection="row" alignItems="center" columnGap="xs" flexShrink={0}>
-      <Box width={compact ? 3 : quota && columns < BAND_COLUMNS.turn ? 4 : 5} flexShrink={0}>
-        <Text size="footnote" dimColor wrap="truncate-end">{label}</Text>
+      <Box minWidth={compact ? undefined : 7} flexShrink={0}>
+        <Text key={`csa-band-label-${label}`} size={compact ? 'footnote' : 'body'} weight="medium" dimColor>{label}</Text>
       </Box>
-      <Svg source={bar(used, barPx)} alt={used === null ? `${label} unavailable` : `${label} ${used}% used`} width={barPx} height={6} />
-      <Text size={compact ? 'footnote' : undefined} tabular color={usedTone(used)}>
-        {used === null ? '—' : `${used}%${quota && columns >= BAND_COLUMNS.turn ? ' used' : ''}`}
+      <Svg source={bar(used, barPx, false, BAND_TRACK_HEIGHT)}
+        alt={used === null ? `${label} ${loading ? 'loading' : 'unavailable'}` : `${label} ${used}% used`}
+        width={barPx} height={BAND_TRACK_HEIGHT} />
+      <Text size={valueSize} weight="semibold" tabular dimColor={used === null} color={usedTone(used)}>
+        {used === null ? loading ? '…' : '—' : `${used}%`}
+        {used !== null && quota && !compact && <Text size="footnote" weight="regular" dimColor>{' used'}</Text>}
       </Text>
       {detail && <Text size="footnote" dimColor tabular>{detail}</Text>}
     </Box>
   )
-  const quotaMeter = (label: string, gauge: Gauge | null) => gauge && (
-    <Box width={m.five && m.week ? '50%' : '100%'} flexShrink={0}>
-      {meter(label, percentUsed(gauge.left),
-        columns >= BAND_COLUMNS.resets && gauge.reset
-          ? gauge.reset === 'refreshing' ? gauge.reset : `${columns >= 72 ? 'resets in' : 'in'} ${gauge.reset}`
-          : null, true)}
+  const quotaMeter = (label: string, gauge: Gauge | null) => (
+    <Box width="50%" flexShrink={0}>
+      {meter(label, percentUsed(gauge?.left ?? null),
+        showResets && gauge?.reset ? gauge.reset === 'refreshing' ? gauge.reset : `resets in ${gauge.reset}` : null,
+        quotaLoading, true)}
     </Box>
   )
   const cacheDetails = m.cache && [
     columns >= BAND_COLUMNS.turn ? `turn ${m.cache.turn}` : null,
     m.cache.idle && columns >= BAND_COLUMNS.idle ? `idle ${m.cache.idle}` : null,
   ].filter(Boolean).join(' · ')
-  const cache = m.cache && columns >= BAND_COLUMNS.cache && (m.cache.hit !== null || cacheDetails || m.cache.isCold) && (
+  const hit = m.cache?.hit ?? null
+  const cold = m.cache?.isCold ?? false
+  const cache = (
     <Box key="csa-band-cache" flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
-      <Text size="footnote" dimColor>{'Cache'}</Text>
-      {m.cache.hit !== null && <Text size="footnote" tabular color={m.cache.hit < 50 ? 'warning' : undefined}>{`${m.cache.hit}% hit`}</Text>}
-      {m.cache.isCold && <Text size="footnote" color="warning">{'cold'}</Text>}
-      {cacheDetails && <Text size="footnote" dimColor tabular wrap="truncate-end">{m.cache.hit === null && !m.cache.isCold ? cacheDetails : `· ${cacheDetails}`}</Text>}
+      <Text size={compact ? 'footnote' : 'body'} weight="medium" dimColor>{'Cache'}</Text>
+      {hit !== null && <Text size="footnote" weight="semibold" tabular color={hit < 50 ? 'warning' : undefined}>{`${hit}% hit`}</Text>}
+      {cold && <Text size="footnote" color="warning">{'cold'}</Text>}
+      {cacheDetails && <Text size="footnote" dimColor tabular wrap="truncate-end">{hit === null && !cold ? cacheDetails : `· ${cacheDetails}`}</Text>}
+      {hit === null && !cold && !cacheDetails && <Text size="footnote" dimColor>{'—'}</Text>}
     </Box>
   )
+  const agentCount = m.agents ? (
+    <Text key="csa-band-agent-count" color="warning" weight="bold" tabular>{`${m.agents}`}</Text>
+  ) : null
+  const agentPrefix = m.agents ? (compact ? 'Agents (' : '')
+    : m.agents === null ? 'Subagents …' : compact ? 'Agents (0)' : 'No subagents running'
+  const agentSuffix = m.agents ? (compact ? ')' : ` subagent${m.agents === 1 ? '' : 's'} running`) : ''
   const actions = (
     <Box key="csa-band-actions" flexDirection="row" alignItems="center" columnGap="xs" flexShrink={0}>
-      <Button key="csa-agents" dimColor={m.agents === 0} label={agents} onPress={press.agents} />
+      <Button key="csa-agents" dimColor={!m.agents} onPress={press.agents}>
+        {agentPrefix}{agentCount}{agentSuffix}
+      </Button>
       <Button key="csa-quota" label="Usage" onPress={press.usage} />
       {m.csaMissing && columns >= BAND_COLUMNS.resets && <Text size="footnote" dimColor>{'csa not available'}</Text>}
     </Box>
   )
   const session = (
     <Box key="csa-band-session" flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
-      {columns >= BAND_COLUMNS.age && <Text size="footnote" dimColor tabular wrap="truncate-end">
+      {m.session && columns >= BAND_COLUMNS.age && <Text size="footnote" dimColor tabular wrap="truncate-end">
         {columns >= BAND_COLUMNS.prompts ? `${m.session.age} · ${m.session.prompts} prompt${m.session.prompts === 1 ? '' : 's'}` : m.session.age}
       </Text>}
       <Button key="csa-cost" label={m.cost === null ? 'Spend' : usd(m.cost)} onPress={press.cost} />
     </Box>
   )
   return (
-    <Box key="csa-band" flexDirection="column" width="100%" rowGap="xs">
+    <Box key="csa-band" flexDirection="column" width="100%" rowGap="sm" paddingY="xs">
       <Box key="csa-band-context-row" flexDirection="row" width="100%" alignItems="center" justifyContent="space-between" columnGap="xs">
-        {meter(compact ? 'Ctx' : 'Context', m.context.percent,
-          compact ? m.context.tokens?.replace(' / ', '/') ?? null : m.context.tokens)}
+        {meter('Context', m.context.percent,
+          compact ? m.context.tokens?.replace(' / ', '/') ?? null : m.context.tokens, m.session === null)}
         {session}
       </Box>
-      {(m.five || m.week) && (
-        <Box key="csa-band-quota-row" flexDirection="row" width="100%" alignItems="center">
-          {quotaMeter('5h', m.five)}
-          {quotaMeter('Week', m.week)}
-        </Box>
-      )}
-      <Box key="csa-band-activity-row" flexDirection="row" width="100%" alignItems="center" justifyContent={cache ? 'space-between' : 'flex-end'} columnGap="xs">
+      <Box key="csa-band-quota-row" flexDirection="row" width="100%" alignItems="center">
+        {quotaMeter('5h', m.five)}
+        {quotaMeter('Week', m.week)}
+      </Box>
+      <Box key="csa-band-activity-row" flexDirection="row" width="100%" alignItems="center" justifyContent="space-between" columnGap="xs">
         {cache}
         {actions}
       </Box>

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The Desktop status band keeps all three rows present while usage loads, gives labels and percentages more room, grows the meter tracks with the window, and highlights the active subagent count.
+
 ## 0.2.65
 
 - The Usage pane checks the Claude CLI seat directly and shows when it was checked, with a separate Fable weekly figure when available.

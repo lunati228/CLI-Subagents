@@ -198,7 +198,8 @@ export const activeJob = (job: Job) => job.state === 'queued' || job.state === '
 // The Agents pane: one row per piece of work, a csa job and its viewer relay folded together.
 
 export type RowOpen = { kind: 'view'; agentId: string } | { kind: 'peek'; jobId: string } | null
-export type RowTone = 'warning' | 'error' | 'success' | undefined
+// Amber for running work that waits on the person; a finished row's colour comes from its result.
+export type RowTone = 'warning' | undefined
 // How a finished piece of work ended, which sets its status colour.
 export type RowResult = 'done' | 'failed' | 'limit' | 'cancelled'
 export type AgentRow = {

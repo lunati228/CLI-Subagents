@@ -366,7 +366,7 @@ const agentCard = (ui: Ui, row: AgentRow, open: (row: AgentRow) => Press) => {
   const { model, rest } = splitMeta(row.meta)
   const press = row.open ? open(row) : null
   const live = row.line !== null
-  const tone = row.result ? RESULT_TONE[row.result] : row.tone === 'warning' ? 'warning' : undefined
+  const tone = row.result ? RESULT_TONE[row.result] : row.tone
   const line = (key: string, body: RenderChildren) => press
     ? <Button key={key} plain onPress={press}>{body}</Button>
     : body

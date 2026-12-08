@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cli_subagents import cli, setup
+from cli_subagents import cli, setup, tools
 from cli_subagents.config import default_primary, load_config, save_config
 from cli_subagents.runtimes.claude import ClaudeRuntime
 
@@ -478,7 +478,7 @@ class SandboxHookSettingsTests(SetupBase):
                 sandbox = {"state": "off", "reason": "fixture", "problems": [], "claude_mode": mode}
                 out = io.StringIO()
                 before = (self.claude_dir / "settings.json").read_bytes()
-                with patch.object(cli.tools, "account_report", return_value=accounts), \
+                with patch.object(tools, "account_report", return_value=accounts), \
                      patch("cli_subagents.sandbox.install.status", return_value=sandbox), redirect_stdout(out):
                     code = cli.main(["doctor"])
                 self.assertEqual(code, 0 if matches else 1, out.getvalue())

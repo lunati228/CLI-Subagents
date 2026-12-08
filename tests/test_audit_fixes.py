@@ -415,9 +415,9 @@ class HostLimitTests(TempHome):
             models.append(kwargs.get("model"))
             return {"job_id": "j"}
 
-        with patch.object(cli.tools, "account_report", return_value={"binary": "x", "accounts": []}), \
-                patch.object(cli.jobs, "create_job", side_effect=fake_create), \
-                patch.object(cli.jobs, "wait_for", return_value={"outcome": "success"}), \
+        with patch.object(tools, "account_report", return_value={"binary": "x", "accounts": []}), \
+                patch.object(jobs, "create_job", side_effect=fake_create), \
+                patch.object(jobs, "wait_for", return_value={"outcome": "success"}), \
                 contextlib.redirect_stdout(io.StringIO()):
             cli.main(["doctor", "--live", "--runtime", "codex"])
             cli.main(["doctor", "--live", "--runtime", "codex", "--model", "gpt-x"])

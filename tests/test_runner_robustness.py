@@ -458,25 +458,35 @@ class LiveEventTests(RobustnessBase):
             CLI_SUBAGENTS_CODEX_COMMAND=json.dumps([sys.executable, str(HERE / "fake_robust_worker.py")]),
             FAKE_ROBUST_MODE="stream", FAKE_ROBUST_RELEASE=str(gate),
         )
-        status = jobs.create_job(runtime="codex", prompt="task", cwd=str(self.project), account="a1", access="read")
-        path = jobs.job_dir(status["job_id"]) / "events.jsonl"
-        try:
-            self.wait_until(lambda: path.exists() and path.stat().st_size > 0, timeout=8)
-            lines = path.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(json.loads(lines[0])["type"], "thread.started")
-            self.assertEqual(jobs.read_status(status["job_id"])["state"], "running")
-        finally:
-            gate.touch()
-            final = jobs.wait_for(status["job_id"], 20)
+        runner = self.runner(account="a1")
+        runner.spec.timeout_seconds = 20  # broken streaming must not leave the gated fake waiting forever
+        path = runner.folder / "events.jsonl"
+        handle_line = runner._handle_line
+
+        def observe(raw, parser, account):
+            # Read through a separate handle while the worker is waiting for us.
+            if not gate.exists():
+                with path.open(encoding="utf-8") as events:
+                    self.assertEqual(json.loads(events.readline())["type"], "thread.started")
+                self.assertEqual(jobs.read_status(runner.job_id)["state"], "running")
+                gate.touch()
+            handle_line(raw, parser, account)
+
+        with patch.object(runner, "_handle_line", side_effect=observe):
+            runner.run()
+        self.assertTrue(gate.exists(), "the worker did not stream an event")
+        final = jobs.read_status(runner.job_id)
         self.assertEqual(final["outcome"], SUCCESS, final)
 
     def test_output_read_just_after_the_worker_exited_still_reaches_the_parser(self):
         # The reader thread can still be putting the CLI's last line when the main loop
         # sees the process gone: that line holds the final answer and must not be dropped.
+        exit_seen = threading.Event()
+
         class LateStdout:
             def __iter__(self):
-                time.sleep(0.8)  # longer than one queue wait
-                yield b'{"type":"item.completed","item":{"type":"agent_message","text":"final answer"}}\n'
+                if exit_seen.wait(10):
+                    yield b'{"type":"item.completed","item":{"type":"agent_message","text":"final answer"}}\n'
 
         class ExitedProcess:
             pid = 0
@@ -484,6 +494,7 @@ class LiveEventTests(RobustnessBase):
             stdout = LateStdout()
 
             def poll(self):
+                exit_seen.set()
                 return 0
 
         from cli_subagents.runtimes.codex import CodexParser

@@ -8,6 +8,7 @@
 - A worker's MCP job tools can see and manage only the helpers it started and their descendants. Main sessions still see all jobs.
 - Retry short-lived Windows file locks when quarantining newly created protected paths.
 - Stabilize Windows live-event, shell relay, and sandbox rename tests. Test fixtures also keep Claude transcript paths short and reap detached runners before cleanup.
+- The Desktop status band reads calmer: percentages are smaller and lead by weight, labels and details drop to plain dimmed text, and every row shares one column grid, so token counts, reset times and the Week meter line up. Tracks are a little thicker and the band sits centred in its card. Proof: `docs/research/2026-12-08-band-final/README.md`.
 
 ## 0.2.66
 

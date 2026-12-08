@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.70
 
 - `csa usage` (text) no longer crashes with a NameError on a Claude account whose figures come from `claude /usage`.
 - After a restart, the `SessionStart` hook (now also on `startup`) lists this session's running jobs with the `csa watch <job>` command to re-attach each watcher, so the agent does it without being asked.

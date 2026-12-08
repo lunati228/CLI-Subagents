@@ -547,6 +547,13 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
 
 def cmd_peek(args: argparse.Namespace) -> int:
+    if args.since is not None:
+        if not args.json:
+            raise ValueError("--since needs --json")
+        from cli_subagents import live
+
+        _print(live.feed(args.job_id, args.since, limit=args.limit))
+        return 0
     from cli_subagents import peek
 
     data = peek.snapshot(args.job_id, tool_calls=args.tools, text=not args.no_text)
@@ -908,6 +915,11 @@ def build_parser() -> argparse.ArgumentParser:
     peek_parser.add_argument("--tools", type=int, default=8, help="How many recent tool calls to show (default 8).")
     peek_parser.add_argument("--no-text", action="store_true", help="Leave out the worker's own words (messages, notes).")
     peek_parser.add_argument("--json", action="store_true", help="Print the snapshot as JSON.")
+    peek_parser.add_argument(
+        "--since", metavar="CURSOR",
+        help="With --json: only what is new since CURSOR (0 for the first read), for live views that poll. "
+        "See docs/live-feed.md.")
+    peek_parser.add_argument("--limit", type=int, default=100, help="With --since: at most this many items (default 100).")
     for parser_with_watch in (run_parser, message, watch_parser):
         if parser_with_watch is not watch_parser:
             parser_with_watch.add_argument(

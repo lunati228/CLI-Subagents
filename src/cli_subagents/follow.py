@@ -238,6 +238,11 @@ class Describer:
     def __init__(self) -> None:
         self.tool_calls = 0
         self.pending_offset: int | None = None
+        # Codex and OpenCode reasoning: one summary line for follow, the whole summary for the live feed.
+        self.full_thinking = False
+
+    def thinking(self, text: str) -> list[str]:
+        return block("thinking: ", text) if self.full_thinking else ["thinking: " + reasoning_line(text)]
 
     def describe(self, event: dict[str, Any], offset: int = 0) -> list[str]:
         return []
@@ -414,7 +419,7 @@ class CodexDescriber(Describer):
                 return [f"  exit {code}"]
             return []
         if item_type == "reasoning" and str(item.get("text") or "").strip():
-            return ["thinking: " + reasoning_line(str(item["text"]))]
+            return self.thinking(str(item["text"]))
         if item_type == "agent_message" and str(item.get("text") or "").strip():
             return block("says: ", item["text"])
         if item_type == "file_change":
@@ -563,7 +568,7 @@ class OpenCodeDescriber(Describer):
             return []
         if kind in ("text", "reasoning") and str(part.get("text") or "").strip():
             if kind == "reasoning":
-                return ["thinking: " + reasoning_line(str(part["text"]))]
+                return self.thinking(str(part["text"]))
             return block("says: ", part["text"])
         if kind == "tool_use":
             state = part.get("state")

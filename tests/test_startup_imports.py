@@ -53,7 +53,7 @@ class StartupImportTests(TempHome):
         self.loaded("usage", "--json")  # leaves the shared snapshot that --cached reads
         for argv in (("--version",), ("jobs", "--json"), ("jobs", "--json", "--all"),
                      ("jobs", "--json", "--all", "--session", "s1"), ("peek", self.job, "--json"),
-                     ("peek", self.active, "--json"), ("usage", "--json", "--cached"), ("status", self.job),
+                     ("peek", self.active, "--json"), ("peek", self.active, "--json", "--since", "0"), ("usage", "--json", "--cached"), ("status", self.job),
                      ("result", self.job)):
             with self.subTest(argv=argv):
                 self.assertEqual(self.loaded(*argv), [])

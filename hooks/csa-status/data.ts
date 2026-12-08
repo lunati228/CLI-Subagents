@@ -524,20 +524,20 @@ export const costSummary = (sessionUsd: number | null, mainModel: string | null,
 const CALM = '#5b8fd9'
 const LOW = '#d99a2b'
 const OUT = '#d9534f'
-const TRACK = '<rect width="W" height="6" rx="3" fill="#808080" fill-opacity="0.28"/>'
 
 export const percentUsed = (left: number | null) => left === null ? null : 100 - left
 export const usedTone = (used: number | null) => used === null ? undefined : used >= 95 ? 'error' : used >= 80 ? 'warning' : undefined
 
-export const bar = (fill: number | null, width: number, muted = false) => {
+export const bar = (fill: number | null, width: number, muted = false, height = 6) => {
   const value = Math.max(0, Math.min(100, fill ?? 0))
   const warning = usedTone(value)
   const tone = muted ? '#929292' : warning ? { error: OUT, warning: LOW }[warning] : CALM
   const filled = fill === null ? 0 : Math.max(value > 0 ? 3 : 0, Math.round((value / 100) * width))
+  const shape = `height="${height}" rx="${height / 2}"`
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="6" viewBox="0 0 ${width} 6">` +
-    TRACK.replace('W', `${width}`) +
-    (filled ? `<rect width="${filled}" height="6" rx="3" fill="${tone}"/>` : '') + '</svg>'
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
+    `<rect width="${width}" ${shape} fill="#808080" fill-opacity="0.28"/>` +
+    (filled ? `<rect width="${filled}" ${shape} fill="${tone}"/>` : '') + '</svg>'
   )
 }
 

@@ -323,9 +323,9 @@ test('a narrow band keeps the context and 5-hour meters and cache status while s
   await completeTurn($, 't0')
   await clock.advance(61 * 60_000)
   await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed: ['context'] })
-  const band = await mountBand($, 41)
+  const band = await mountBand($, 55)
   const found = [...await band.findAll({ type: 'Text' }), ...await band.findAll({ type: 'Button' })].map(item => item.text ?? '')
-  expect(found).toEqual(expect.arrayContaining(['Context', 'Cache', '5h', '20%', 'Week', '10%', 'Usage', 'cold', '· idle 1h 1m']))
+  expect(found).toEqual(expect.arrayContaining(['Context', 'Cache', '5h', '20% used', 'Week', '10% used', 'Usage', 'cold', '· idle 1h 1m']))
   expect(await band.findAll({ type: 'Svg' })).toHaveLength(3)
   expect(await band.find({ text: '50k / 1M' })).toBeDefined()
   expect(found.join(' ')).not.toContain('3 prompts')
@@ -355,11 +355,13 @@ test('a wide band groups context and session, quota windows, and cache and actio
   expect((await band.find({ key: 'csa-band-quota-row' }))?.text).toContain('Week')
   expect((await band.find({ key: 'csa-band-activity-row' }))?.text).toContain('No subagents running')
   expect(await band.findAll({ type: 'Svg' })).toHaveLength(3)
-  // Nothing twice.
-  expect(new Set(found.filter(Boolean)).size).toBe(found.filter(Boolean).length)
+  // The repeated unit is intentional. The meter and control labels are unique.
+  for (const label of ['Context', '5h', 'Week', 'Cache', 'No subagents running', 'Usage']) {
+    expect(found.filter(item => item === label)).toHaveLength(1)
+  }
 })
 
-test('the band removes optional detail before shortening its three equal tracks', async ($, on) => {
+test('the band fits wider tracks and keeps full labels at every width', async ($, on) => {
   const clock = world(on, {
     agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [],
     appLimits: [{ kind: 'five_hour', percentUsed: 84, resetsAt: new Date(4 * 3_600_000).toISOString() },
@@ -369,10 +371,9 @@ test('the band removes optional detail before shortening its three equal tracks'
   await clock.advance(2 * 60_000)
   await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed: ['context'] })
   const optional = ['in 3h 41m', '3 prompts', 'turn 4s', 'idle 2m', '99% hit']
-  for (const [columns, width, details] of [
-    [160, 96, optional], [80, 96, optional], [55, 96, optional.slice(1)], [45, 96, optional.slice(2)],
-    [41, 96, optional.slice(3)], [38, 96, ['99% hit']], [37, 80, ['99% hit']],
-    [31, 64, ['99% hit']], [26, 48, ['99% hit']], [24, 32, []],
+  for (const [columns, details] of [
+    [148, optional], [104, optional], [72, optional.slice(1)], [61, optional.slice(2)],
+    [55, optional.slice(3)], [42, ['99% hit']], [32, ['99% hit']],
   ] as const) {
     const band = await mountBand($, columns)
     const text = await paneText(band)
@@ -380,15 +381,63 @@ test('the band removes optional detail before shortening its three equal tracks'
     for (const key of ['csa-band-context-row', 'csa-band-quota-row', 'csa-band-activity-row']) {
       expect(await band.find({ key })).toBeDefined()
     }
-    expect((await band.findAll({ type: 'Svg' })).map(track => track.props.width)).toEqual([width, width, width])
-    expect(text).toContain(columns < 35 ? '50k/1M' : '50k / 1M')
-    expect(text).toContain(columns >= 42 ? '84% used' : '84%')
-    expect(text).toContain(columns >= 42 ? '33% used' : '33%')
+    const tracks = await band.findAll({ type: 'Svg' })
+    expect(tracks).toHaveLength(3)
+    expect(new Set(tracks.map(track => track.props.width)).size).toBe(1)
+    if (columns >= 104) expect(Number(tracks[0]?.props.width)).toBeGreaterThan(96)
+    for (const label of ['Context', '5h', 'Week']) {
+      const item = await band.find({ type: 'Text', text: label })
+      expect(item).toBeDefined()
+      expect(item?.props.wrap).toBeUndefined()
+    }
+    expect(text).toContain(columns < 54 ? '50k/1M' : '50k / 1M')
+    expect(text).toContain(columns >= 54 ? '84% used' : '84%')
+    expect(text).toContain(columns >= 54 ? '33% used' : '33%')
     expect(await band.find({ key: 'csa-agents' })).toBeDefined()
     expect(await band.find({ key: 'csa-quota' })).toBeDefined()
     expect(await band.find({ key: 'csa-cost', text: '$1.50' })).toBeDefined()
     await band.unmount()
   }
+})
+
+test('the first render and a snapshot without limits keep all three rows and reserve cache space', async ($, on) => {
+  const w: World = { agents: [], weekly: 0, appLimits: [], isNotifySent: false, toasts: [], notes: [] }
+  world(on, w)
+  const expectPlaceholders = async (count: number) => {
+    const band = await mountBand($, 100)
+    expect(await band.find({ key: 'csa-band-context-row' })).toBeDefined()
+    expect(await band.find({ key: 'csa-band-quota-row' })).toBeDefined()
+    expect(await band.find({ key: 'csa-band-activity-row' })).toBeDefined()
+    expect(await band.findAll({ type: 'Svg' })).toHaveLength(3)
+    expect((await band.findAll({ type: 'Text', text: '…' })).length).toBe(count)
+    expect((await band.find({ key: 'csa-band-cache' }))?.text).toMatch(/Cache.*—/)
+    for (const key of ['csa-cost', 'csa-agents', 'csa-quota']) expect(await band.find({ key })).toBeDefined()
+    await band.unmount()
+  }
+  await expectPlaceholders(3)
+  await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed: ['context'] })
+  await expectPlaceholders(2)
+})
+
+test('the Agents button highlights only the running count and mutes the zero state', async ($, on) => {
+  const w: World = {
+    agents: [agent('first', 'running'), agent('second', 'running')],
+    weekly: 0, isNotifySent: false, toasts: [], notes: [],
+  }
+  world(on, w)
+  await completeTurn($, 't0')
+  const active = await mountBand($, 100)
+  expect(await active.find({ key: 'csa-agents', text: '2 subagents running' })).toBeDefined()
+  expect((await active.find({ type: 'Text', text: '2' }))?.props).toMatchObject({
+    color: 'warning', weight: 'bold', tabular: true,
+  })
+  await active.unmount()
+  w.agents = []
+  await completeTurn($, 't1')
+  const idle = await mountBand($, 100)
+  expect((await idle.find({ key: 'csa-agents', text: 'No subagents running' }))?.props.dimColor).toBe(true)
+  expect(await idle.find({ type: 'Text', text: '2' })).toBeUndefined()
+  await idle.unmount()
 })
 
 const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,

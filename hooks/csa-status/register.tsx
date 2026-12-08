@@ -574,20 +574,16 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.surface !== 'desktop' || e.props.hasSurvey) return next(e)
 
-    const snap = await read($, snapshot)
-    if (snap === null) return next(e)
-
     const ui = $.ui.resolve(e)
     const { Box } = ui
-    const [turn, own] = await Promise.all([read($, lastTurn), read($, ownJobs)])
-    const turnShown = turn !== null && turn.at >= snap.startedAt
+    const [snap, turn, own] = await Promise.all([read($, snapshot), read($, lastTurn), read($, ownJobs)])
+    const turnShown = snap !== null && turn !== null && turn.at >= snap.startedAt
     const idleMs = turnShown && !e.props.isWorking ? Math.max(0, snap.at - turn.at) : null
-    const app = appRow(snap.limits, snap.at)
+    const app = snap && appRow(snap.limits, snap.at)
     const csaJobs = own?.data ?? null
-    const active = csaJobs === null
-      ? snap.nativeActive + (snap.relayActive ?? 0)
-      : snap.nativeActive + csaJobs.filter(activeJob).length
-    const sessionCost = combinedCost(snap.costUsd, csaJobs ?? [])
+    const agents = snap
+      ? snap.nativeActive + (csaJobs?.filter(activeJob).length ?? snap.relayActive ?? 0) + workflowActive(snap.runs ?? [])
+      : null
     // The band is one site for every plugin: what the plugins beneath draw stays, under this one.
     const below = await next(e)
 
@@ -595,8 +591,8 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column" rowGap="sm">
         {band(ui, e.props.bodyColumns, {
           context: {
-            percent: snap.contextPercent,
-            tokens: snap.contextTokens === null ? null : `${tokens(snap.contextTokens)} / ${tokens(snap.contextWindow)}`,
+            percent: snap?.contextPercent ?? null,
+            tokens: snap && snap.contextTokens !== null ? `${tokens(snap.contextTokens)} / ${tokens(snap.contextWindow)}` : null,
           },
           cache: turnShown ? {
             hit: turn.cacheHit,
@@ -604,11 +600,11 @@ export const register: Register = (on, options) => {
             idle: idleMs === null ? null : ago(idleMs),
             isCold: idleMs !== null && idleMs >= cacheTtlMs,
           } : null,
-          five: app.five,
-          week: app.week,
-          agents: active + workflowActive(snap.runs ?? []),
-          session: { age: ago(snap.at - snap.startedAt), prompts: snap.prompts },
-          cost: sessionCost,
+          five: app?.five ?? null,
+          week: app?.week ?? null,
+          agents,
+          session: snap && { age: ago(snap.at - snap.startedAt), prompts: snap.prompts },
+          cost: combinedCost(snap?.costUsd ?? null, csaJobs ?? []),
           csaMissing: own !== null && own.data === null,
         }, {
           agents: () => openPanel($, AGENTS_PANE),

@@ -1,0 +1,107 @@
+2026-12-08 · the test PC · 4f93d23 · Claude Code 2.1.332
+
+> claude.cmd plugin test .
+
+tests\csa-band.test.ts:
+(pass) a workflow run shows each active agent in the pane and counts spawns and answers [577.01ms]
+(pass) an ordinary subagent is never folded into a run, and its answer touches no run [262.38ms]
+(pass) a refused or errored answer counts as failed [271.27ms]
+(pass) an answer that lands before its spawn is recorded still counts [216.58ms]
+(pass) an agent out an hour with no answer stops counting, and a later spawn does not revive it [335.13ms]
+(pass) a workflow spawn with no local agentId (remote) adds no run [166.91ms]
+(pass) only the newest 20 runs are kept [284.97ms]
+(pass) the band summarizes active agents and the pane shows every agent and state [182.95ms]
+(pass) the idle teammate remains listed when there are no active agents [156.96ms]
+(pass) server tools of the main loop are counted per turn [182.58ms]
+(pass) a usage-limit warning goes out as a notification, the toast only when none was sent [125.41ms]
+(pass) the toast stands in when no notification channel sent it [150.99ms]
+(pass) the band keeps what the plugins beneath draw [134.34ms]
+(pass) the combined band hides a duplicate upstream row when its own row is present [125.84ms]
+(pass) a narrow band keeps the context and 5-hour meters and cache status while secondary figures stay in Usage [137.91ms]
+(pass) a wide band groups context and session, quota windows, and cache and actions on three rows [181.88ms]
+(pass) the band fits wider tracks and keeps full labels at every width [313.66ms]
+(pass) the first render and a snapshot without limits keep all three rows and reserve cache space [134.37ms]
+(pass) the Agents button highlights only the running count and mutes the zero state [179.55ms]
+(pass) pressing the total opens Spend with this session’s jobs and helper costs [251.28ms]
+(pass) the band counts csa jobs of this session and opens the agents pane with running and finished sections [285.28ms]
+(pass) a viewer relay folds into its csa job: one row, the job model, and a press opens the transcript [262.55ms]
+(pass) a press on an agent the app cannot show leaves a short note in the pane [278.62ms]
+(pass) clicking a csa job without a viewer reads one peek and allows refresh and return [228.19ms]
+(pass) a failed peek stays in the pane with a route back to the jobs [192.60ms]
+(pass) a continued job uses its wrapping title as the action that opens details [208.91ms]
+(pass) Usage opens on the shared snapshot at once and refreshes in the background every 5 minutes [682.84ms]
+(pass) manual Usage refresh shows progress, replaces the figures and preserves them on failure [293.78ms]
+(pass) csa failures leave the native band and agents pane usable [215.66ms]
+
+tests\csa-panel-data.test.ts:
+(pass) job scoping checks the session first, normalizes Windows cwd only for missing IDs, and follows helpers [5.14ms]
+(pass) titles drop the routing header and heartbeats read as what a command does [3.29ms]
+(pass) a viewer relay and its csa job are one row with the job model, title and heartbeat, opening the transcript [4.45ms]
+(pass) finished rows carry outcome and duration, never a heartbeat [1.61ms]
+(pass) usage hides key-only accounts and treats a passed timestamped reset as refreshing [2.99ms]
+(pass) usage puts important pools first and leaves muted pools out of the closest-limit summary [1.87ms]
+(pass) spend over its cap stands out, and app windows convert percent used [0.94ms]
+(pass) the cost adds the session to its jobs by model and labels billed, estimated and missing figures [2.11ms]
+(pass) data readers reject malformed JSON shapes and accept empty CLI lists and older feeds [1.50ms]
+(pass) peek projects the selected job details and rejects unrelated or malformed reports [0.91ms]
+
+ 39 pass
+ 0 fail
+Ran 39 tests across 2 files. [8.41s]
+
+> claude.cmd plugin validate .
+Validating marketplace manifest: C:\GitHub\.worktrees\CLI-Subagents-band-v3\.claude-plugin\marketplace.json
+
+Validating plugin: C:\GitHub\.worktrees\CLI-Subagents-band-v3\.claude-plugin\plugin.json
+
+  > types ./types/index.d.ts declares on $: nothing (no EngineInterface member)
+  > types ./types/index.d.ts declares state: cli-subagents.snap, cli-subagents.warned, cli-subagents.lastTurn, cli-subagents.compactions, cli-subagents.jobs, cli-subagents.quota, cli-subagents.allJobs, cli-subagents.jobDetail, cli-subagents.sessionJobs, cli-subagents.relays, cli-subagents.showFinished, cli-subagents.viewDenied, cli-subagents.git, cli-subagents.runTally
+
+Validating hooks: C:\GitHub\.worktrees\CLI-Subagents-band-v3\hooks\hooks.json
+
+  > ./csa-status/register.tsx hooks: session.start, session.attach{surface=desktop}, session.measure, turn.complete, turn.step, agent.spawn, tool.call{tool=Agent}, session.compact, ui.render{component=Pane} (default matcher key: plugin), ui.render{component=AbovePromptList}, ui.render{component=AbovePrompt} (default matcher key: plugin)
+  > ./csa-status/register.tsx gating hook with .catch: agent.spawn
+  > ./csa-status/register.tsx gating hook without .catch: tool.call{tool=Agent}
+  > ./csa-status/register.tsx gating hook without .catch: session.compact
+  > ./csa-status/register.tsx calls: $.agent.list (via refresh, renderAgents, renderPane), $.clock.after, $.clock.every, $.clock.now, $.process.run (via loadJob, pollJobs, readCachedQuota, readGit, readSessionJobs, refreshQuota), $.session.cwd (via readGit, readSessionJobs), $.session.id (via readSessionJobs), $.session.surfaces (via isOnDesktop), $.session.turns (via refresh), $.session.usage, $.state.get, $.state.set, $.ui.notify (via warn), $.ui.open (via openPanel), $.ui.panes (via tick), $.ui.resolve, $.ui.toast (via warn), $.ui.view (via openRow)
+  > ./csa-status/register.tsx state writes: cli-subagents.allJobs, cli-subagents.compactions, cli-subagents.git, cli-subagents.jobDetail, cli-subagents.jobs, cli-subagents.lastTurn, cli-subagents.quota, cli-subagents.relays, cli-subagents.runTally, cli-subagents.sessionJobs, cli-subagents.showFinished, cli-subagents.snap, cli-subagents.viewDenied, cli-subagents.warned
+  > ./csa-status/register.tsx state reads: cli-subagents.allJobs, cli-subagents.compactions, cli-subagents.git, cli-subagents.jobDetail, cli-subagents.jobs, cli-subagents.lastTurn, cli-subagents.quota, cli-subagents.relays, cli-subagents.runTally, cli-subagents.sessionJobs, cli-subagents.showFinished, cli-subagents.snap, cli-subagents.viewDenied, cli-subagents.warned
+
+Provides:
+
+  > modules: hooks/csa-status/register.tsx
+  > hooks: PreToolUse Write command "csa hook relay-write; exit 0"
+  > hooks: PostToolUse mcp__plugin_cli-subagents_cli-subagents__subagent_start|mcp__cli-subagents__subagent_start command "csa hook await"
+  > hooks: PostToolUse mcp__plugin_cli-subagents_cli-subagents__subagent_message|mcp__cli-subagents__subagent_message command "csa hook await"
+  > hooks: SessionStart resume|compact command "csa hook pending"
+  > mcpServers: cli-subagents stdio csa ["mcp"]
+  > skills: cli-subagents:cli-subagents
+  > commands: cli-subagents:delegate
+  > agents: cli-subagents:cli-subagents-antigravity
+  > agents: cli-subagents:cli-subagents-claude
+  > agents: cli-subagents:cli-subagents-codex
+  > agents: cli-subagents:cli-subagents-opencode
+
+Hosts not read for: modules (1), hooks (3), mcpServers (1), skills (1), commands (1)
+Hosts not declared: list what these parts reach under "network.hosts" in plugin.json
+
+Plugin directory checks for C:\GitHub\.worktrees\CLI-Subagents-band-v3. The plugin directory is the catalog that plugins are submitted to; this is a subset of what it runs.
+
+‼ Found 1 plugin directory warning:
+
+  > .claude-plugin/plugin.json icon: No icon (ICON_MISSING). No icon found in the plugin. The validator looked for `icon` in plugin.json and for a file at .claude-plugin/icon.png or .svg, assets/icon.png or .svg, or a similar path.
+    Fix: Add a square PNG to the plugin folder at .claude-plugin/icon.png, or set `icon` in plugin.json to the path of a square PNG or JPEG in the plugin: 512 to 2048 px on each side, under 2 MB. SVG and WebP are not accepted. That file may become the listing icon only once: the first time the plugin is saved or submitted in the developer portal. Adding or changing it later does not change the icon.
+
+About these checks:
+
+  > This folder also holds a marketplace manifest. The plugin directory treats such a folder as a plugin, so these checks cover only the plugin in this folder. To check another plugin that the marketplace lists, run validate on that plugin's folder.
+  > hooks/hooks.json names a hooks module (a code file listed under `modules`). The plugin directory has rules of its own for such code, and these checks apply none of them, so passing here does not mean the directory accepts the plugin. The developer portal's own validation applies those rules.
+
+These plugin directory checks do not change the result below.
+
+The directory also runs a safety scan and a policy review that this command does not.
+
+√ Validation passed
+
+> tsc --project work/band-polish/tsconfig.json --noEmit --pretty false
+Exit 0. No diagnostics.

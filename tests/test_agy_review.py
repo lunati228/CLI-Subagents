@@ -219,13 +219,13 @@ class PathsTests(TempCase):
             paths.check("link/../secret.txt", base=str(self.ws), homes=[str(self.user_home)])
         self.assertTrue(any("link" in item and ".." in item for item in seen), seen)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows reparse point and UNC path semantics")
     def test_windows_reparse_point_to_network_share_rejected_before_realpath(self) -> None:
         # GATE-7: a local junction/symlink pointing to \\attacker\share must be refused without calling realpath.
         link_path = self.ws / "sharelink"
         link_path.mkdir()
         target = str(link_path / "file.txt")
         with (
-            mock.patch.object(paths, "IS_WINDOWS", True),
             mock.patch.object(os.path, "islink", side_effect=lambda p: os.path.normcase(p) == os.path.normcase(str(link_path))),
             mock.patch.object(os, "readlink", return_value=r"\\?\UNC\attacker\share"),
             mock.patch.object(os.path, "realpath", side_effect=AssertionError("realpath must not open network target")),

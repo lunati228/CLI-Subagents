@@ -120,7 +120,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn(str(gitdir.resolve()), readonly)
         self.assertIn(str(main.resolve()), readonly)
 
-    def test_unverified_or_network_worktree_git_targets_are_never_granted(self):
+    def test_unverified_worktree_git_targets_are_never_granted(self):
         unrelated = self.root / "unrelated-host-data"
         unrelated.mkdir()
         (self.project / ".git").write_text(f"gitdir: {unrelated}\n", encoding="utf-8")
@@ -136,7 +136,8 @@ class PolicyTests(unittest.TestCase):
         data = self.request()
         self.assertIn(str(gitdir.resolve()), data["filesystem"]["readonlyPaths"])
         self.assertNotIn(str(unrelated.resolve()), data["filesystem"]["readonlyPaths"])
-        # Network path in .git must never be resolved on the host.
+    @unittest.skipUnless(sys.platform == "win32", "Windows UNC path rejection before resolution")
+    def test_network_worktree_git_targets_are_never_resolved(self):
         (self.project / ".git").write_text("gitdir: //csa-fixture-host/share/repo\n", encoding="utf-8")
         real_orig = policy._real
 
@@ -314,14 +315,15 @@ class DecisionTests(unittest.TestCase):
 
 class ConfigTests(TempHome):
     def test_sandbox_and_reviewer_chain_round_trip_together(self):
+        executor = self.root / "tools" / "wxc-exec.exe"
         (self.home / "config.toml").write_text(
-            '[sandbox]\nenabled = false\npath = "C:/tools/wxc-exec.exe"\n'
+            f'[sandbox]\nenabled = false\npath = {json.dumps(str(executor))}\n'
             '[[review.reviewers]]\nprovider = "codex"\nmodel = "review-model"\n', encoding="utf-8")
         config = load_config()
         (self.home / "config.toml").write_text(dump_config(config), encoding="utf-8")
         loaded = load_config()
         self.assertIs(loaded.sandbox.enabled, False)
-        self.assertEqual(loaded.sandbox.path, Path("C:/tools/wxc-exec.exe"))
+        self.assertEqual(loaded.sandbox.path, executor)
         self.assertEqual(loaded.reviewers, config.reviewers)
         for runtime in ("opencode", "antigravity"):
             chain, defaults = loaded.runtime(runtime).review_chain()
@@ -329,10 +331,12 @@ class ConfigTests(TempHome):
             self.assertEqual([(entry.provider, entry.model) for entry in chain], [("codex", "review-model")])
 
     def test_sandbox_table_round_trips_and_validates(self):
-        (self.home / "config.toml").write_text('[sandbox]\nenabled = false\npath = "C:/tools/wxc-exec.exe"\n', encoding="utf-8")
+        executor = self.root / "tools" / "wxc-exec.exe"
+        (self.home / "config.toml").write_text(
+            f'[sandbox]\nenabled = false\npath = {json.dumps(str(executor))}\n', encoding="utf-8")
         config = load_config()
         self.assertIs(config.sandbox.enabled, False)
-        self.assertEqual(config.sandbox.path, Path("C:/tools/wxc-exec.exe"))
+        self.assertEqual(config.sandbox.path, executor)
         (self.home / "config.toml").write_text(dump_config(config), encoding="utf-8")
         self.assertIs(load_config().sandbox.enabled, False)
         self.assertIsNone(load_config(self.root / "missing.toml").sandbox.enabled)

@@ -152,22 +152,34 @@ const finishedShown = atom({ plugin: 'cli-subagents', key: 'finishedShown' } as 
 const viewDenied = atom({ plugin: 'cli-subagents', key: 'viewDenied' } as const, null)
 const git = atom({ plugin: 'cli-subagents', key: 'git' } as const, null)
 
-const payload = async (command: () => Promise<ProcessRunResult>): Promise<unknown> => {
+// A command's result, or null when it could not start or ran past its timeout.
+const run = async (command: () => Promise<ProcessRunResult>) => {
   try {
-    const result = await command()
-    return result.exitCode === 0 && !result.isStdoutTruncated ? JSON.parse(result.stdout) : null
+    return await command()
   } catch {
     return null
   }
 }
 
-const output = async (run: Promise<ProcessRunResult>) => {
+const json = (result: ProcessRunResult | null): unknown => {
+  if (!result || result.exitCode !== 0 || result.isStdoutTruncated) return null
   try {
-    const ran = await run
-    return ran.exitCode === 0 ? ran.stdout.trim() : null
+    return JSON.parse(result.stdout)
   } catch {
     return null
   }
+}
+
+const payload = async (command: () => Promise<ProcessRunResult>) => json(await run(command))
+
+// What a read that failed leaves: the last good figures, marked, never null or empty in their place.
+const kept = <T,>(prev: Reading<T> | null, data: T | null, now: number): Reading<T> =>
+  data !== null || !prev?.data ? { at: now, data } : { ...prev, at: now, failed: true }
+
+// git's answer, null when it ran and failed (no repository), undefined when it never answered.
+const output = async (command: () => Promise<ProcessRunResult>) => {
+  const ran = await run(command)
+  return ran === null ? undefined : ran.exitCode === 0 ? ran.stdout.trim() : null
 }
 
 let panelsStarted = false
@@ -175,19 +187,22 @@ let pollingJobs = false
 let readingAll = false
 let refreshingQuota = false
 let peekRequest = 0
-// csa before `jobs --session` answers it with an error: then the plain feed, filtered here.
+// csa before `jobs --session` refuses the argument as argparse does (exit 2, "unrecognized
+// arguments"): then its whole recent feed, filtered here. Only that refusal turns the filter off;
+// a slow or failed read is a failed read.
 let hasSessionFilter = true
+const refusesArgument = (result: ProcessRunResult | null) =>
+  result?.exitCode === 2 && /unrecognized arguments/.test(result.stderr)
 
 const readSessionJobs = async ($: EngineInterface): Promise<Job[] | null> => {
   const [id, cwd] = await Promise.all([$.session.id(), $.session.cwd()])
   if (hasSessionFilter) {
-    const filtered = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all', '--session', id], { timeoutMs: COMMAND_TIMEOUT_MS })))
-    if (filtered !== null) return filtered
+    const result = await run(() => $.process.run(['csa', 'jobs', '--json', '--all', '--session', id], { timeoutMs: COMMAND_TIMEOUT_MS }))
+    if (!refusesArgument(result)) return parseJobs(json(result))
+    hasSessionFilter = false
   }
-  const plain = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json'], { timeoutMs: COMMAND_TIMEOUT_MS })))
-  if (plain === null) return null
-  hasSessionFilter = false
-  return sessionJobs(plain, id, cwd)
+  const all = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: COMMAND_TIMEOUT_MS })))
+  return all && sessionJobs(all, id, cwd)
 }
 
 // The pane switches to the job at once, with what its row already knew; the peek runs after the
@@ -221,8 +236,8 @@ const readAllJobs = async ($: EngineInterface, now: number) => {
   if (readingAll) return
   readingAll = true
   try {
-    const result = await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: COMMAND_TIMEOUT_MS }))
-    await update($, jobs, () => ({ at: now, data: parseJobs(result) }))
+    const data = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: COMMAND_TIMEOUT_MS })))
+    await update($, jobs, prev => kept(prev, data, now))
   } finally {
     readingAll = false
   }
@@ -240,7 +255,7 @@ const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, s
     const [own, all, showAll] = await Promise.all([read($, ownJobs), read($, jobs), read($, allJobs)])
     const reads: Promise<unknown>[] = []
     if (stale(own, now, agentsShown || spendShown ? JOBS_PANE_MS : BAND_MS)) {
-      reads.push(readSessionJobs($).then(data => update($, ownJobs, () => ({ at: now, data }))))
+      reads.push(readSessionJobs($).then(data => update($, ownJobs, prev => kept(prev, data, now))))
     }
     if (agentsShown && showAll && stale(all, now, JOBS_PANE_MS)) reads.push(readAllJobs($, now))
     await Promise.all(reads)
@@ -252,9 +267,11 @@ const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, s
 const readGit = async ($: EngineInterface, now: number) => {
   const cwd = await $.session.cwd()
   const [status, dirs] = await Promise.all([
-    output($.process.run(['git', 'status', '--porcelain=v2', '--branch'], { cwd, timeoutMs: 5000 })),
-    output($.process.run(['git', 'rev-parse', '--git-dir', '--git-common-dir'], { cwd, timeoutMs: 5000 })),
+    output(() => $.process.run(['git', 'status', '--porcelain=v2', '--branch'], { cwd, timeoutMs: 5000 })),
+    output(() => $.process.run(['git', 'rev-parse', '--git-dir', '--git-common-dir'], { cwd, timeoutMs: 5000 })),
   ])
+  // A git that never answered leaves the branch shown; one that answered "no repository" clears it.
+  if (status === undefined) return update($, git, prev => prev && { ...prev, at: now })
   if (status === null) return update($, git, () => ({ at: now, branch: null, isWorktree: false, ahead: 0, behind: 0, changed: 0 }))
   const lines = status.split('\n')
   const head = lines.find(l => l.startsWith('# branch.head '))?.slice(14)
@@ -408,8 +425,9 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
     finishedShown: more,
     notice: denied ? `Couldn't show that agent: ${denied.reason}` : null,
     csaState: reading === null ? 'reading' : reading.data === null ? 'missing' : 'ready',
-    // A list kept from an earlier look, while its fresh read runs; a regular poll never shows it.
-    isUpdating: reading !== null && now - reading.at >= 2 * JOBS_PANE_MS,
+    // A list kept from an earlier look while its fresh read runs, or from before a read that failed;
+    // a regular poll never shows it.
+    isUpdating: reading !== null && (reading.failed === true || now - reading.at >= 2 * JOBS_PANE_MS),
   }, {
     // The switch draws from the kept list at once; the fresh read runs after the press returns.
     scope: value => async () => {

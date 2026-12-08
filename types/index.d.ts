@@ -60,7 +60,8 @@ export type Spend = {
   source?: string
 }
 export type Usage = { accounts: Account[]; spend: Spend[] }
-export type Reading<T> = { at: number; data: T | null }
+// `failed`: the last read failed and `data` is the one before it.
+export type Reading<T> = { at: number; data: T | null; failed?: true }
 // `at`: the last read or refresh attempt; `generatedAt`: when csa made the figures (epoch seconds).
 export type QuotaReading = Reading<Usage> & { generatedAt: number | null; refreshing: boolean; refreshFailed?: boolean }
 

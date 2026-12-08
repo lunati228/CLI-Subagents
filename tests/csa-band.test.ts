@@ -9,6 +9,8 @@ type World = {
   isNotifySent: boolean; toasts: string[]; notes: string[]
   helpers?: Job[]
   activeJob?: Job
+  // How the next `csa jobs --session` read ends: past its timeout, or refused by a csa without the flag.
+  sessionRead?: 'timeout' | 'unrecognized'
 }
 
 // The engine beneath the plugin: a desktop session in a clean repo, its agents and limits from `w`.
@@ -464,6 +466,10 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,
   })
   on('process.run', async (_$, { argv }) => {
     calls.push(argv.join(' '))
+    if (argv.includes('--session') && w.sessionRead === 'timeout') throw new Error('csa jobs ran past its timeout')
+    if (argv.includes('--session') && w.sessionRead === 'unrecognized') {
+      return { value: { exitCode: 2, stdout: '', stderr: 'csa: error: unrecognized arguments: --session desktop-session\n' } } as never
+    }
     if (argv[1] === 'usage' && argv.includes('--refresh') && manualUsage) return { value: await manualUsage() } as never
     let jobs: Job[] = [
       { ...(w.activeJob ?? job), session_id: 'desktop-session' },
@@ -870,4 +876,46 @@ test('csa failures leave the native band and agents pane usable', async ($, on) 
   expect(await paneText(quota)).toContain('csa not available')
   expect(await paneText(quota)).toContain('This app')
   expect(await paneText(quota)).toContain('10% used')
+})
+
+// The owner's report of 2026-12-08: a press on Agents showed "No agents or jobs". A session read
+// that timed out fell back to the plain feed, which lists running jobs only, and kept using it.
+test('a session read that times out keeps the finished jobs and the session filter', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
+  const { calls, clock } = panelWorld(on, w)
+  await attachDesktop($)
+  await clock.advance(1)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  await clock.advance(1)
+  expect(await paneText(pane)).toContain('Finished 1')
+  w.sessionRead = 'timeout'
+  await clock.advance(10_000)
+  const kept = await paneText(pane)
+  expect(kept).toContain('Finished 1')
+  expect(kept).toContain('Fix the date parser')
+  expect(kept).not.toContain('No agents or jobs')
+  expect(kept).toContain('Updating…')
+  // Never the running-only feed, and the next read asks for the session again.
+  expect(calls).not.toContain('csa jobs --json')
+  w.sessionRead = undefined
+  const before = calls.length
+  await clock.advance(10_000)
+  expect(calls.slice(before)).toContain('csa jobs --json --all --session desktop-session')
+  expect(await paneText(pane)).not.toContain('Updating…')
+})
+
+test('a csa without `jobs --session` is read once through its whole feed, filtered here', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], sessionRead: 'unrecognized' }
+  const { calls, clock } = panelWorld(on, w)
+  await attachDesktop($)
+  await clock.advance(1)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  await clock.advance(10_000)
+  expect(calls.filter(call => call.includes('--session'))).toHaveLength(1)
+  expect(await paneText(pane)).toContain('Fix the date parser')
+  expect(await paneText(pane)).not.toContain('Other session job')
 })

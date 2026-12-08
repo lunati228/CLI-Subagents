@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 import time
 from unittest.mock import patch
 
@@ -10,7 +11,6 @@ from helpers import TempHome
 from cli_subagents import accounts, cli, jobs, mcp_server
 from cli_subagents.config import Account, load_config, save_config
 from cli_subagents.fsutil import write_json
-from cli_subagents.runtimes import get_runtime
 from cli_subagents.runner import Runner
 from cli_subagents.runtimes.base import AttemptResult, SUCCESS, USAGE_LIMIT
 
@@ -100,7 +100,8 @@ class SameAccountTests(TempHome):
             self.assertEqual(self.start("claude", account=account)["assigned_account"], account)
 
     def test_opencode_profile_is_allowed(self):
-        with patch.object(get_runtime("opencode"), "find_binary", return_value=["fake-opencode"]):
+        fake = [sys.executable, str(Path(__file__).with_name("fake_opencode.py"))]
+        with patch.dict(os.environ, {"CLI_SUBAGENTS_OPENCODE_COMMAND": json.dumps(fake)}):
             self.assertEqual(self.start("opencode")["assigned_account"], "primary")
 
     def test_claude_default_home_uses_current_login_metadata(self):

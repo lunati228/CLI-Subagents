@@ -482,16 +482,17 @@ class LauncherTests(TempHome):
 
     def test_a_quarantine_error_fails_closed_and_still_moves_other_new_items(self):
         targets = [self.project / ".claude", self.project / ".codex"]
-        rename = Path.rename
+        rename = os.rename
 
-        def refuse_one(path, destination):
-            if path == targets[0]:
+        def refuse_one(source, destination, **kwargs):
+            # POSIX uses a name relative to a pinned directory descriptor.
+            if os.fspath(source) in (str(targets[0]), targets[0].name):
                 raise PermissionError("fixture locked path")
-            return rename(path, destination)
+            return rename(source, destination, **kwargs)
 
         command = Command([sys.executable, "-c", "; ".join(self.plant(p) for p in targets)],
                           str(self.project), dict(os.environ))
-        with patch.object(Path, "rename", autospec=True, side_effect=refuse_one), \
+        with patch.object(os, "rename", side_effect=refuse_one), \
                 self.assertRaisesRegex(SandboxError, "could not quarantine") as error:
             launcher.execute(Policy([str(self.project)]), command, self.backend, self.folder)
         self.assertEqual((targets[0] / "payload").read_text(), "preserved")

@@ -307,6 +307,14 @@ def _first_line(text: str) -> str:
     return ""
 
 
+def _custom_endpoint(account: Account) -> bool:
+    """The account talks to another endpoint (OpenRouter, a gateway): leave its thinking display alone."""
+
+    settings = read_json(account.home / "settings.json", {}) or {}
+    env = settings.get("env") if isinstance(settings, dict) else None
+    return isinstance(env, dict) and bool(str(env.get("ANTHROPIC_BASE_URL") or "").strip())
+
+
 class ClaudeRuntime:
     name = "claude"
 
@@ -553,7 +561,8 @@ class ClaudeRuntime:
         warnings: list[str] = []
         quiet = thinks_aloud(model)
         argv += ["--settings", str(self._job_settings(spec.job_id, setup, warnings, access=spec.access,
-                                                      can_delegate=spec.can_delegate, plain_style=quiet))]
+                                                      can_delegate=spec.can_delegate, plain_style=quiet,
+                                                      thinking_summaries=not _custom_endpoint(account)))]
         servers = dict((read_json(Path(setup["mcp_config_path"]), {}) or {}).get("mcpServers") or {}) if setup.get("mcp_config_path") else {}
         servers[PARENT_SERVER] = parent_server(spec.job_id)
         job_mcp = jobs_dir() / spec.job_id / "mcp.json"
@@ -599,7 +608,8 @@ class ClaudeRuntime:
         return Launch(argv=argv, env=env, stdin=stdin, session_id=session_id, warnings=warnings)
 
     def _job_settings(self, job_id: str, setup: dict[str, Any], warnings: list[str], *, access: str = "edit",
-                      can_delegate: bool = False, plain_style: bool = False) -> Path:
+                      can_delegate: bool = False, plain_style: bool = False,
+                      thinking_summaries: bool = False) -> Path:
         """The account's overlay plus inbox delivery and, for read jobs, shell validation.
 
         The hook is added next to the user's own hooks, never in place of them.
@@ -649,6 +659,10 @@ class ClaudeRuntime:
             # The user's output style (an Explanatory one adds insight boxes) only feeds a
             # think-aloud worker's chatter, which relays copy.
             settings["outputStyle"] = "default"
+        if thinking_summaries:
+            # Claude 5 models default to thinking display "omitted" (empty blocks); live views
+            # (`csa peek --since`) show the summaries. Billed the same; a user's own false wins.
+            settings.setdefault("showThinkingSummaries", True)
         path = jobs_dir() / job_id / "settings.json"
         write_json(path, settings)
         return path

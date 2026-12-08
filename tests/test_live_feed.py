@@ -11,6 +11,7 @@ import json
 import os
 import time
 import unittest
+from pathlib import Path
 
 from helpers import TempHome
 from cli_subagents import cli, jobs, live, messages
@@ -287,6 +288,34 @@ class CommandLineTests(FeedBase):
         data = json.loads(text)
         self.assertNotIn("cursor", data)
         self.assertIn("verdict", data)
+
+
+
+class ClaudeThinkingSummaryTests(FeedBase):
+    """Claude 5 models default to thinking display "omitted": empty blocks. csa asks for summaries."""
+
+    def job_settings(self, model="claude-opus-5-5"):
+        job = jobs.create_job(runtime="claude", prompt="task", cwd=str(self.project), model=model)
+        status = jobs.wait_for(job["job_id"], 60)
+        self.assertEqual(status["state"], "done", status)
+        argv = self.records()[-1]["argv"]
+        return json.loads(Path(argv[argv.index("--settings") + 1]).read_text(encoding="utf-8"))
+
+    def test_claude_workers_ask_for_thinking_summaries(self):
+        self.assertIs(self.job_settings()["showThinkingSummaries"], True)
+
+    def test_the_users_own_choice_wins(self):
+        (self.primary / "settings.json").write_text(json.dumps({"showThinkingSummaries": False}), encoding="utf-8")
+        self.assertIs(self.job_settings()["showThinkingSummaries"], False)
+
+    def test_accounts_on_another_endpoint_are_left_alone(self):
+        # OpenRouter's DeepSeek already sends its full reasoning; a gateway may reject an unknown field.
+        for name in ("a1", "a2"):
+            home = self.root / "homes" / name
+            home.mkdir(parents=True, exist_ok=True)
+            (home / "settings.json").write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://openrouter.ai/api"}}),
+                                                encoding="utf-8")
+        self.assertNotIn("showThinkingSummaries", self.job_settings(DEEPSEEK))
 
 
 if __name__ == "__main__":

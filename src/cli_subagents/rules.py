@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
+import hashlib
 from html import escape
 from importlib.resources import files
 import os
 from pathlib import Path
 import re
+import time
 
-from cli_subagents.fsutil import write_private
+from cli_subagents.config import state_dir
+from cli_subagents.fsutil import file_lock, write_private
 
 START = "<!-- cli-subagents:rules:start -->"
 END = "<!-- cli-subagents:rules:end -->"
@@ -114,8 +118,17 @@ def _span(data: bytes, markers: tuple[str, str] = (START, END), label: str = "Ru
 def update_file(path: Path, block: str | None, dry_run: bool = False, *, markers: tuple[str, str] = (START, END),
                 label: str = "delegation rules", backup_suffix: str = ".csa-rules-backup") -> str:
     """Change only marker bytes. Preserve all existing bytes outside them."""
-    # A symlinked instruction file (a dotfiles repository, say) is written through, not replaced by a copy.
-    target = path.resolve() if path.is_symlink() else path
+    # Resolve symlinks before locking so both names use the same lock.
+    target = path.resolve()
+    if dry_run:
+        return _update_file(path, target, block, dry_run, markers, label, backup_suffix)
+    key = hashlib.sha256(os.path.normcase(str(target)).encode("utf-8")).hexdigest()
+    with file_lock(state_dir() / f"instruction-{key}.lock"):
+        return _update_file(path, target, block, dry_run, markers, label, backup_suffix)
+
+
+def _update_file(path: Path, target: Path, block: str | None, dry_run: bool, markers: tuple[str, str],
+                 label: str, backup_suffix: str) -> str:
     existed = target.exists()
     original = target.read_bytes() if existed else b""
     if original.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -143,18 +156,53 @@ def update_file(path: Path, block: str | None, dry_run: bool = False, *, markers
     if dry_run:
         verb = {"Installed": "install", "Replaced": "replace", "Removed": "remove"}[action]
         return f"Would {verb} {label} in {path}; no files written."
-    backup = target.with_name(f"{target.name}{backup_suffix}")
-    backup_created = False
-    if existed:
-        try:
-            with backup.open("xb") as handle:
-                handle.write(original)
-            backup_created = True
-        except FileExistsError:
-            pass
-    write_private(target, updated)
-    note = f" Backup: {backup}." if backup_created else ""
+    linked = existed and target.stat().st_nlink > 1
+    backup = _backup(target, backup_suffix, original, fresh=linked) if existed else None
+    if linked:
+        # A rename would strand every account's hard link on the old file. Readers can
+        # see an in-progress write, so keep a durable snapshot of the exact old bytes.
+        with target.open("r+b", buffering=0) as handle:
+            if handle.read() != original:
+                raise OSError(f"{target} changed during update; try again")
+            try:
+                _write_in_place(handle, updated)
+            except OSError:
+                with suppress(OSError):
+                    _write_in_place(handle, original)
+                raise
+    else:
+        write_private(target, updated)
+    note = f" Backup: {backup}." if backup else ""
     return f"{action} {label} in {path}.{note}"
+
+
+def _backup(target: Path, suffix: str, original: bytes, *, fresh: bool) -> Path | None:
+    backup = target.with_name(f"{target.name}{suffix}")
+    while True:
+        try:
+            descriptor = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        except FileExistsError:
+            if not fresh:
+                return None
+            backup = target.with_name(f"{target.name}{suffix}-{time.time_ns()}")
+            continue
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(original)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError:
+            backup.unlink(missing_ok=True)
+            raise
+        return backup
+
+
+def _write_in_place(handle, data: bytes) -> None:
+    handle.seek(0)
+    if handle.write(data) != len(data):
+        raise OSError("Short write while updating instruction file")
+    handle.truncate()
+    os.fsync(handle.fileno())
 
 
 def command(args: argparse.Namespace) -> int:

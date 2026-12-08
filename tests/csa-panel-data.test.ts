@@ -219,3 +219,17 @@ test('a csa job counts as active while queued, running or waiting on an answer, 
   for (const state of ['queued', 'running', 'waiting']) expect(activeJob({ ...job, state })).toBe(true)
   for (const state of ['done', 'failed', 'cancelled']) expect(activeJob({ ...job, state })).toBe(false)
 })
+
+// The owner's Agents pane of 2026-12-08 showed "Haiku 5.5 xhigh · ... · cli-subagents:cli-subagents-codex":
+// a relay for a Codex job of another session, absent from this session's feed.
+test('a relay whose job is not listed shows the model and runtime its description names, never its own', () => {
+  const relay = native('relay', { type: 'cli-subagents:cli-subagents-codex', model: 'claude-haiku-5-5',
+    description: 'Sol 6.2 xhigh · edit · logging core and DevTest' })
+  const { running } = agentRows([relay], [], { relay: '20261208-170518-df36f0' }, now * 1000)
+  expect(running).toHaveLength(1)
+  expect(running[0]!.meta).toBe('Sol 6.2 xhigh · Codex')
+  expect(running[0]!.title).toBe('Logging core and DevTest')
+  const plain = agentRows([{ ...relay, description: 'watch a job' }], [], {}, now * 1000).running[0]!
+  expect(plain.meta).toBe('Codex · Codex')
+  expect(plain.meta).not.toContain('Haiku')
+})

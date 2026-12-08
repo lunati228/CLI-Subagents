@@ -78,13 +78,14 @@ const warn = async ($: EngineInterface, limits: Limit[], now: number) => {
 const refresh = async ($: EngineInterface) => {
   if (!(await isOnDesktop($))) return
 
-  const [usage, now, agents, prompts, tracked] = await Promise.all([
+  const [usage, now, agents, prompts, tracked, spawned] = await Promise.all([
     // A local estimate (no API calls), asked for only its compaction window.
     $.session.usage({ breakdown: 'summary' }),
     $.clock.now(),
     $.agent.list(),
     $.session.turns(),
     read($, workflowRuns),
+    read($, relays),
   ])
   // `$.agent.list()` leaves a workflow's agents out, so runs are counted from their own spawn and
   // turn.complete events while any agent is active and the run is not stale.
@@ -121,6 +122,7 @@ const refresh = async ($: EngineInterface) => {
     // A viewer relay mirrors a csa job, which the csa feed counts already.
     nativeActive: active.filter(a => !relayRuntime(a)).length,
     relayActive: active.filter(a => relayRuntime(a)).length,
+    relayJobs: active.flatMap(a => relayRuntime(a) ? [spawned[a.id] ?? null] : []),
     runs,
   }
 
@@ -447,7 +449,12 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
   }
 
   const reading = showAll ? all : own
-  const { running, finished } = agentRows(native, reading?.data ?? [], spawned, now)
+  const listed = reading?.data ?? []
+  // A relay here may watch a job of another session: that job from every session's list, if read.
+  const ids = new Set(listed.map(job => job.job_id))
+  const watched = new Set(native.flatMap(agent => spawned[agent.id] ?? []))
+  const elsewhere = (all?.data ?? []).filter(job => !ids.has(job.job_id) && watched.has(job.job_id))
+  const { running, finished } = agentRows(native, [...listed, ...elsewhere], spawned, now)
   return agentsPane(ui, {
     showAll,
     running,
@@ -680,8 +687,11 @@ export const register: Register = (on, options) => {
     const idleMs = turnShown && !e.props.isWorking ? Math.max(0, snap.at - turn.at) : null
     const app = snap && appRow(snap.limits, snap.at)
     const csaJobs = own?.data ?? null
+    // A relay counts through its job, or alone when it watches a job of another session.
+    const watchedElsewhere = (snap?.relayJobs ?? []).filter(id => id !== null && !csaJobs?.some(job => job.job_id === id)).length
     const agents = snap
-      ? snap.nativeActive + (csaJobs?.filter(activeJob).length ?? snap.relayActive ?? 0) + workflowActive(snap.runs ?? [])
+      ? snap.nativeActive + (csaJobs ? csaJobs.filter(activeJob).length + watchedElsewhere : snap.relayActive ?? 0) +
+        workflowActive(snap.runs ?? [])
       : null
 
     return (

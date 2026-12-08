@@ -1082,3 +1082,22 @@ test('the band keeps counting a subagent waiting between turns and drops one tha
     expect(await viewText($, 'csa-agents')).toContain('Running 1')
   }
 })
+
+test('a relay watching a job of another session shows that job and counts once in the band', async ($, on) => {
+  const relay = agent('w1', 'running', { type: 'cli-subagents:cli-subagents-opencode', model: 'claude-haiku-5-5',
+    description: 'DeepSeek max · edit · other session work' })
+  const { clock } = panelWorld(on, { agents: [relay], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
+  // The world's `other` job runs in another session: only every session's list has it.
+  await $.agent.spawn({ prompt: 'view=other', description: relay.description, subagentType: relay.type } as never)
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  // This session's own running job, and the relay for the other one.
+  expect(await band.find({ key: 'csa-agents', text: '2 subagents running' })).toBeDefined()
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  await clock.advance(1)
+  const text = await paneText(pane)
+  expect(text).toContain('Running 2')
+  expect(text).toContain('DeepSeek V4.1 Flash (free) max  Other session job')
+  expect(text).not.toContain('Haiku')
+})

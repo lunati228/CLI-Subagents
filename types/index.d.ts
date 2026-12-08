@@ -102,6 +102,8 @@ export type Snapshot = {
   nativeActive: number
   // Viewer relays among the active native agents: counted only when csa itself can't be read.
   relayActive?: number
+  // Each active viewer relay's job, as its spawn named it (null: spawned before this mod loaded).
+  relayJobs?: (string | null)[]
   runs: WorkflowRun[]
 }
 

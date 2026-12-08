@@ -315,7 +315,12 @@ export const nativeRow = (agent: AgentInfo, now: number): AgentRow => {
   const label = tidyLine(firstLine(agent.label ?? ''))
   const routed = ROUTED.exec(agent.description ?? '')
   const effort = routed ? / (low|medium|high|xhigh|max)$/.exec(routed[1]!)?.[1] : undefined
-  const model = `${modelName(agent.model) ?? 'model unavailable'}${effort ? ` ${effort}` : ''}`
+  // A viewer relay whose job is not in the list runs on a small model of its own: the work's model
+  // and effort are the ones its description names, and it runs in the job's runtime.
+  const relay = relayRuntime(agent)
+  const model = relay ? routed?.[1] ?? runtimeName(relay)
+    : `${modelName(agent.model) ?? 'model unavailable'}${effort ? ` ${effort}` : ''}`
+  const where = relay ? runtimeName(relay) : agent.type === 'general-purpose' ? 'subagent' : agent.type
   // A killed agent was stopped, as a cancelled job was.
   const result: RowResult | undefined = active ? undefined
     : agent.status === 'completed' ? 'done' : agent.status === 'killed' ? 'cancelled' : 'failed'
@@ -324,7 +329,7 @@ export const nativeRow = (agent: AgentInfo, now: number): AgentRow => {
   return {
     key: `native-${agent.id}`,
     title: capital(routed?.[2] ?? (agent.description || agent.type)),
-    meta: `${model} · ${agent.type === 'general-purpose' ? 'subagent' : agent.type}`,
+    meta: `${model} · ${where}`,
     status,
     tone: agent.status === 'waiting' ? 'warning' : undefined,
     result,

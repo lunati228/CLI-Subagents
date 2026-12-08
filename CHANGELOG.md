@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A worker's MCP job tools can see and manage only the helpers it started and their descendants. Main sessions still see all jobs.
+
 ## 0.2.66
 
 - The Desktop status band keeps all three rows present while usage loads, gives labels and percentages more room, grows the meter tracks with the window, and highlights the active subagent count.

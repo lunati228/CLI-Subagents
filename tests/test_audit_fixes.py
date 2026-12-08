@@ -387,7 +387,11 @@ class HostLimitTests(TempHome):
 
     def test_codex_host_waits_at_most_240_seconds(self):
         seen = []
-        with patch.object(tools, "wait_any", side_effect=lambda ids, timeout, progress=None: seen.append(timeout) or {}):
+        def capture_wait(ids, timeout, progress=None, *, helper_root=None):
+            seen.append(timeout)
+            return {}
+
+        with patch.object(tools, "wait_any", side_effect=capture_wait):
             tools.call("subagent_wait", {"job_ids": ["x"], "timeout_seconds": 3600}, client="codex-mcp-client")
             tools.call("subagent_wait", {"job_ids": ["x"], "timeout_seconds": 3600}, client="claude-code")
         self.assertEqual(seen, [240, 3600])

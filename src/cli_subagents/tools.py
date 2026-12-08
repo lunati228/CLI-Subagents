@@ -280,7 +280,7 @@ def startup() -> None:
         pass
 
 
-def summarize(status: dict[str, Any]) -> dict[str, Any]:
+def summarize(status: dict[str, Any], *, helper_root: str | None = None) -> dict[str, Any]:
     """The parts of a job status a host needs, without internal noise."""
 
     keys = (
@@ -288,6 +288,8 @@ def summarize(status: dict[str, Any]) -> dict[str, Any]:
         "cwd", "progress", "cost_usd", "cost_note", "warnings", "override", "continues",
     )
     summary = {key: status.get(key) for key in keys if status.get(key) not in (None, [], {})}
+    if "continues" in summary and not jobs.job_visible(summary["continues"], helper_root):
+        del summary["continues"]
     if hint := resume_hint(status):
         summary["resume"] = hint
     notes = [*(status.get("warnings") or []), *(status.get("limit_notes") or [])]
@@ -333,11 +335,12 @@ def _wait(arguments: dict[str, Any], client: str | None = None) -> float:
     return float(min(limit, max(0, int(arguments.get("wait_seconds") or 0))))
 
 
-def call(name: str, arguments: dict[str, Any], progress=None, worker_job: str | None = None, client: str | None = None) -> Any:
+def call(name: str, arguments: dict[str, Any], progress=None, worker_job: str | None = None,
+         client: str | None = None, *, helper_root: str | None = None) -> Any:
     try:
         if worker_job:
             return _call_worker(worker_job, name, arguments, progress)
-        return _call(name, arguments, progress, client)
+        return _call(name, arguments, progress, client, helper_root=helper_root)
     except ToolError:
         raise
     except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
@@ -378,12 +381,15 @@ def progress_message(job_ids: list[str]) -> str:
     return "\n".join(lines) or f"waiting for {len(job_ids)} subagent job(s)"
 
 
-def wait_any(job_ids: list[str], timeout: float, progress=None) -> dict[str, Any]:
+def wait_any(job_ids: list[str], timeout: float, progress=None, *,
+             helper_root: str | None = None) -> dict[str, Any]:
     """Block until a job finishes or sends a message; report every job's state."""
 
     ids = [str(job_id) for job_id in job_ids if job_id]
     if not ids:
         raise ToolError("job_ids is empty")
+    for job_id in ids:
+        jobs.require_visible_job(job_id, helper_root)
     for job_id in ids:
         jobs.read_status(job_id)  # fail fast on unknown ids
     deadline = time.monotonic() + max(1.0, float(timeout))
@@ -402,9 +408,9 @@ def wait_any(job_ids: list[str], timeout: float, progress=None) -> dict[str, Any
     report: dict[str, Any] = {"finished": [], "updates": [], "still_running": []}
     for job_id in ids:
         if job_id in done:
-            report["finished"].append(_result(job_id, 20000))
+            report["finished"].append(_result(job_id, 20000, helper_root=helper_root))
         elif job_id in talking:
-            report["updates"].append(summarize(jobs.read_status(job_id)))
+            report["updates"].append(summarize(jobs.read_status(job_id), helper_root=helper_root))
         else:
             report["still_running"].append(job_id)
     if not done and not talking:
@@ -412,18 +418,22 @@ def wait_any(job_ids: list[str], timeout: float, progress=None) -> dict[str, Any
     return report
 
 
-def _call(name: str, arguments: dict[str, Any], progress=None, client: str | None = None) -> Any:
+def _call(name: str, arguments: dict[str, Any], progress=None, client: str | None = None, *,
+          helper_root: str | None = None) -> Any:
     if name == "subagent_wait":
         job_ids = arguments.get("job_ids") or ([arguments["job_id"]] if arguments.get("job_id") else [])
         limit = CODEX_MAX_WAIT_SECONDS if _is_codex(client) else MAX_LONG_WAIT_SECONDS
         timeout = min(limit, max(1, int(arguments.get("timeout_seconds") or 1800)))
-        return wait_any(list(job_ids), timeout, progress)
+        return wait_any(list(job_ids), timeout, progress, helper_root=helper_root)
     if name == "subagent_message":
         return continue_job(
             _job_id(arguments), str(arguments.get("text") or ""), reply_to=arguments.get("reply_to") or None,
-            override=arguments.get("override"), host=detect_host(client),
+            override=arguments.get("override"), host=detect_host(client), helper_root=helper_root,
         )
     if name == "subagent_start":
+        resume_job = arguments.get("resume_job")
+        if resume_job:
+            jobs.require_visible_job(resume_job, helper_root)
         status = jobs.create_job(
             runtime=str(arguments.get("runtime") or "claude"),
             prompt=str(arguments.get("prompt") or ""),
@@ -437,33 +447,36 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
             max_turns=arguments.get("max_turns"),
             timeout_seconds=int(arguments.get("timeout_seconds") or 1800),
             add_dirs=list(arguments.get("add_dirs") or []),
-            resume_job=arguments.get("resume_job"),
+            resume_job=resume_job,
             host=detect_host(client),
+            helper_root=helper_root,
         )
         wait = _wait(arguments, client)
         if wait:
             status = jobs.wait_for(status["job_id"], wait)
             if status.get("state") == "done":
-                return _result(status["job_id"], 20000)
-        started = summarize(jobs.read_status(status["job_id"]))
+                return _result(status["job_id"], 20000, helper_root=helper_root)
+        started = summarize(jobs.read_status(status["job_id"]), helper_root=helper_root)
         if room := room_note():
             started["room"] = room
         return started
     if name == "subagent_status":
-        return summarize(jobs.wait_for(_job_id(arguments), _wait(arguments, client)))
+        return summarize(jobs.wait_for(_job_id(arguments, helper_root), _wait(arguments, client)),
+                         helper_root=helper_root)
     if name == "subagent_result":
-        return _result(_job_id(arguments), int(arguments.get("max_chars") or 20000))
+        return _result(_job_id(arguments, helper_root), int(arguments.get("max_chars") or 20000),
+                       helper_root=helper_root)
     if name == "subagent_peek":
         from cli_subagents import peek
 
         include = arguments.get("include_text")
-        return peek.snapshot(_job_id(arguments), tool_calls=int(arguments.get("tool_calls") or 8),
-                             text=True if include is None else bool(include))
+        return peek.snapshot(_job_id(arguments, helper_root), tool_calls=int(arguments.get("tool_calls") or 8),
+                             text=True if include is None else bool(include), helper_root=helper_root)
     if name == "subagent_cancel":
-        return summarize(jobs.cancel(_job_id(arguments)))
+        return summarize(jobs.cancel(_job_id(arguments, helper_root)), helper_root=helper_root)
     if name == "subagent_list":
         return {"jobs": jobs.list_jobs(int(arguments.get("limit") or 20),
-                                       resumable_only=bool(arguments.get("resumable_only")))}
+                                       resumable_only=bool(arguments.get("resumable_only")), helper_root=helper_root)}
     if name == "subagent_accounts":
         selected = arguments.get("runtime")
         reports = {"runtimes": [account_report(runtime) for runtime in offered_runtimes() if not selected or runtime == selected]}
@@ -475,14 +488,14 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
 
 def continue_job(job_id: str, text: str, *, reply_to: str | None = None, override: str | None = None,
                  timeout_seconds: int | None = None, host: str | None = None,
-                 model: str | None = None) -> dict[str, Any]:
+                 model: str | None = None, helper_root: str | None = None) -> dict[str, Any]:
     """Deliver a message to a running job, or continue a stopped job's conversation as a new job.
 
     The continuation keeps everything the original job was started with (runtime, folder,
     account pin, model, effort, access) and its override. A stopped Antigravity job can take an explicit model.
     """
 
-    target = jobs.latest_continuation(job_id)
+    target = jobs.latest_continuation(job_id, helper_root=helper_root)
     status = jobs.read_status(target)
     if model is not None and (status.get("runtime") != "antigravity" or status.get("state") in jobs.ACTIVE_STATES):
         raise ValueError("a model change requires a stopped Antigravity job")
@@ -497,9 +510,10 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
         model=model if spec.runtime == "antigravity" else spec.model, effort=spec.effort,
         override=override, access=spec.access, max_turns=spec.max_turns,
         timeout_seconds=int(timeout_seconds or spec.timeout_seconds), add_dirs=spec.add_dirs, resume_job=target,
-        host=host,
+        host=host, helper_root=helper_root,
     )
-    return {"job_id": target, "delivered": "continued the stopped conversation as a new job", "new_job": summarize(follow_up)}
+    return {"job_id": target, "delivered": "continued the stopped conversation as a new job",
+            "new_job": summarize(follow_up, helper_root=helper_root)}
 
 
 def resume_hint(status: dict[str, Any]) -> str | None:
@@ -540,16 +554,17 @@ def _call_worker(job_id: str, name: str, arguments: dict[str, Any], progress=Non
     raise ToolError(f"unknown tool: {name}")
 
 
-def _job_id(arguments: dict[str, Any]) -> str:
+def _job_id(arguments: dict[str, Any], helper_root: str | None = None) -> str:
     job_id = str(arguments.get("job_id") or "")
     if not job_id:
         raise ToolError("job_id is required")
+    jobs.require_visible_job(job_id, helper_root)
     return job_id
 
 
-def _result(job_id: str, max_chars: int) -> dict[str, Any]:
+def _result(job_id: str, max_chars: int, *, helper_root: str | None = None) -> dict[str, Any]:
     data = jobs.read_result(job_id, max(500, min(MAX_RESULT_CHARS, max_chars)))
-    summary = summarize(data)
+    summary = summarize(data, helper_root=helper_root)
     if data.get("state") != "done":
         summary["note"] = "The job is still running; this is not a final result."
     else:

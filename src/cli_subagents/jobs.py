@@ -64,6 +64,31 @@ def job_dir(job_id: str) -> Path:
     return jobs_dir() / job_id
 
 
+def job_visible(job_id: str, helper_root: str | None) -> bool:
+    """Workers can see strict descendants linked by the recorded parent jobs."""
+    if helper_root is None:
+        return True
+    seen = {helper_root}
+    while isinstance(job_id, str) and job_id not in seen:
+        seen.add(job_id)
+        try:
+            spec = read_json(job_dir(job_id) / "spec.json")
+        except (ValueError, OSError):
+            return False
+        if not isinstance(spec, dict):
+            return False
+        parent = spec.get("parent_job")
+        if parent == helper_root:
+            return True
+        job_id = parent
+    return False
+
+
+def require_visible_job(job_id: str, helper_root: str | None) -> None:
+    if not job_visible(job_id, helper_root):
+        raise ValueError(f"Job {job_id!r} is not one of your helpers.")
+
+
 def new_job_id() -> str:
     return time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
 
@@ -147,6 +172,7 @@ def _create_job(
     resume_job: str | None = None,
     host: str | None = None,
     start: bool = True,
+    helper_root: str | None = None,
 ) -> dict[str, Any]:
     limits.validate_override(override)
     if allow_same_account is not None and (not isinstance(allow_same_account, str) or not allow_same_account.strip()):
@@ -218,7 +244,7 @@ def _create_job(
     resume_from_model = None
     title = _prompt_title(prompt)
     if resume_job:
-        resume_job = latest_continuation(resume_job)
+        resume_job = latest_continuation(resume_job, helper_root=helper_root)
         previous = read_status(resume_job)
         closed = read_json(job_dir(resume_job) / "inbox-closed.json", {}) or {}
         if previous.get("state") in ACTIVE_STATES:
@@ -402,9 +428,10 @@ def record_continuation(parent_job_id: str, child_job_id: str) -> None:
         pass
 
 
-def latest_continuation(job_id: str) -> str:
+def latest_continuation(job_id: str, *, helper_root: str | None = None) -> str:
     """Follow recorded continuations to the latest started or completed job for this conversation."""
 
+    require_visible_job(job_id, helper_root)
     current = job_id
     seen = {current}
     while True:
@@ -414,6 +441,8 @@ def latest_continuation(job_id: str) -> str:
             return current
         if not isinstance(nxt, str) or not nxt or nxt in seen:
             return current
+        if not job_visible(nxt, helper_root):
+            raise ValueError(f"Job {job_id!r} has a continuation that is not one of your helpers.")
         try:
             nxt_status = read_status(nxt)
         except ValueError:
@@ -768,7 +797,8 @@ def cancel(job_id: str) -> dict[str, Any]:
     return update_status(job_id, state="done", outcome=CANCELLED, message="cancelled", finished_at=time.time())
 
 
-def list_jobs(limit: int = 20, *, resumable_only: bool = False) -> list[dict[str, Any]]:
+def list_jobs(limit: int = 20, *, resumable_only: bool = False,
+              helper_root: str | None = None) -> list[dict[str, Any]]:
     """Recent jobs, newest first, with what a caller needs to continue one.
 
     `continues` names the job a continuation resumed and `continued_by` the newest job that
@@ -780,7 +810,9 @@ def list_jobs(limit: int = 20, *, resumable_only: bool = False) -> list[dict[str
     folder = jobs_dir()
     if not folder.is_dir():
         return []
-    every = sorted((path.name for path in folder.iterdir() if path.is_dir()), reverse=True)
+    every = sorted((path.name for path in folder.iterdir()
+                    if path.is_dir() and job_visible(path.name, helper_root)), reverse=True)
+    visible = set(every) if helper_root is not None else None
     continued_by: dict[str, str] = {}
     for job_id in reversed(every):  # oldest first, so the newest continuation wins
         status = read_json(folder / job_id / "status.json", {}) or {}
@@ -802,6 +834,9 @@ def list_jobs(limit: int = 20, *, resumable_only: bool = False) -> list[dict[str
         entry["task"] = " ".join(str(spec.get("prompt") or "").split())[:100]
         entry["resumable"] = point is not None
         entry["continued_by"] = continued_by.get(job_id)
+        previous = entry["continues"]
+        if visible is not None and (not isinstance(previous, str) or previous not in visible):
+            entry["continues"] = None
         if status.get("damaged"):
             entry["damaged"] = True
         if resumable_only and (not point or status.get("outcome") == SUCCESS or entry["continued_by"]):

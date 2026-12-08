@@ -6,7 +6,6 @@ import argparse
 from contextlib import suppress
 import hashlib
 from html import escape
-from importlib.resources import files
 import os
 from pathlib import Path
 import re
@@ -100,6 +99,8 @@ def render(args: argparse.Namespace) -> str:
     folders = "\n".join(f"- {_markdown(folder)}" for folder in args.work_folder)
     if not folders:
         folders = "- No work folders listed. Work code and data still stay with the home vendor."
+    from importlib.resources import files  # imported here: it costs ~40 ms at startup
+
     template = files("cli_subagents").joinpath("templates", "delegation_rules.md").read_text(encoding="utf-8")
     body = template.format(home_vendor=vendor, tier_rows="\n".join(rows), work_folders=folders,
                            main_limit=args.main_limit, helper_limit=args.helper_limit).strip()

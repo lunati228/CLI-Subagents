@@ -43,12 +43,11 @@ from typing import Any, Callable, TextIO
 
 from cli_subagents import identity, jobs, messages
 from cli_subagents.config import load_config
+from cli_subagents.constants import DEFAULT_MAX_WAIT
 from cli_subagents.fsutil import read_json, write_json
 from cli_subagents.runtimes.base import SUCCESS, thinks_aloud
 
 POLL_SECONDS = 0.5
-DEFAULT_MAX_WAIT = 540.0  # keeps one Bash call under Claude Code's 10-minute ceiling
-DEFAULT_WINDOW = 100  # a relay call returns earlier as soon as the worker has a new message
 # Claude Code moved a background relay's `csa follow` to the background after 180 s although it
 # asked for a 600 s timeout (2026-11-10), and the relay lost the call's status line. No relay
 # call waits longer than this, whatever --window says; the default stays under Bash's 120 s too.

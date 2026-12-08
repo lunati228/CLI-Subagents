@@ -13,11 +13,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from cli_subagents import accounts, claude_usage, openrouter, plans, quota, spend
+from cli_subagents import accounts, plans, quota, spend
 from cli_subagents.config import Account, Config, RuntimeConfig, state_dir
 from cli_subagents.fsutil import file_lock, read_json, try_lock, unlock, write_json
 from cli_subagents.limits import NAMES
-from cli_subagents.runtimes.antigravity import AntigravityRuntime
 
 STALE_AFTER_SECONDS = 1800
 MAX_ROLLOUTS_TRIED = 5
@@ -94,6 +93,8 @@ def refresh_antigravity(config: RuntimeConfig, *, account: Account | None = None
                         checked_since: float = 0, force: bool = False) -> None:
     """Refresh expired account observations, with a cross-process lock and a short timeout."""
 
+    from cli_subagents.runtimes.antigravity import AntigravityRuntime
+
     runtime = AntigravityRuntime()
     try:
         with file_lock(state_dir() / "agy-usage-refresh.lock", timeout=0):
@@ -165,6 +166,7 @@ def _spend_row(account: Account, period: str, used: float | None, cap: float | N
 def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> dict[str, Any]:
     """Local usage feed, with a bounded refresh of the account observations."""
 
+    from cli_subagents import claude_usage, openrouter
     from cli_subagents.limits import count_active
 
     claude = config.runtime("claude")
@@ -380,6 +382,7 @@ def _account_text(runtime: RuntimeConfig, account: Any, record: dict[str, Any], 
 def room_line(config: Config, runtimes: list[str] | None = None, now: float | None = None) -> str:
     """One line: the room each runtime's accounts have left, from what is known. Empty if nothing is."""
 
+    from cli_subagents import openrouter
     from cli_subagents.limits import _available_runtime, count_active
 
     now = now or time.time()

@@ -80,8 +80,8 @@ class AntigravityUsageTests(TempHome):
         groups = {"Gemini Models": {"seven_day": {"utilization": 0.1}}}
         accounts.update_usage("antigravity", "primary", checked_at=1000, observed_at=1000, groups=groups)
         with (patch("cli_subagents.usage_view.time.time", return_value=2000),
-              patch("cli_subagents.usage_view.AntigravityRuntime.usage_command", return_value=["agy"]),
-              patch("cli_subagents.usage_view.AntigravityRuntime.usage_windows", return_value={})):
+              patch("cli_subagents.runtimes.antigravity.AntigravityRuntime.usage_command", return_value=["agy"]),
+              patch("cli_subagents.runtimes.antigravity.AntigravityRuntime.usage_windows", return_value={})):
             usage_view.refresh_antigravity(runtime)
         record = accounts.load_usage("antigravity")["primary"]
         self.assertEqual(record["groups"], groups)

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import os
+import re
 from typing import Any, Protocol
 
 from cli_subagents.config import Account, RuntimeConfig
 
+# Antigravity model names end in their reasoning effort; peek and cost accounting strip it.
+EFFORT_SUFFIX_RE = re.compile(r"-(minimal|low|medium|high|xhigh|max)$")
 ACCESS_LEVELS = ("read", "edit", "full")
 
 # Outcomes a finished attempt can have.

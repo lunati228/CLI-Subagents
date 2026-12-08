@@ -15,7 +15,6 @@ already there when it is stale, and never adds one; `csa context` shows, install
 from __future__ import annotations
 
 import argparse
-from importlib.resources import files
 import json
 import os
 from pathlib import Path
@@ -106,6 +105,8 @@ def render_block(claude: Path) -> str:
         example = r"C:\Projects\app"
     else:
         example = "/home/me/projects/app"
+    from importlib.resources import files  # imported here: it costs ~40 ms at startup
+
     template = files("cli_subagents").joinpath("templates", "shared_context.md").read_text(encoding="utf-8")
     body = template.format(
         claude_md=claude / "CLAUDE.md",

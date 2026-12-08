@@ -26,7 +26,9 @@ class SetupBase(unittest.TestCase):
         self.agy_dir = self.root / "agy-main"
         for folder in (self.claude_dir, self.codex_dir, self.agy_dir):
             folder.mkdir()
-        self.csa = self.root / ("csa.exe" if os.name == "nt" else "csa")
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        self.csa = bin_dir / ("csa.exe" if os.name == "nt" else "csa")
         self.csa.touch()
         # The installed Windows console entry point removes the .exe suffix from argv[0].
         self.enterContext(patch.object(sys, "argv", [str(self.csa.with_suffix(""))]))

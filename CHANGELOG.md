@@ -14,6 +14,7 @@
 - Switching to All shows the list at once. The pane reads every session's jobs in the background when it opens, and a read of the session's own jobs no longer holds the All read back until the next poll.
 - The job detail puts the model and state under the title and shows each tool call's name ahead of its command, cut at the line's end.
 - Proof: `docs/research/2026-12-08-agents-pane/README.md`.
+- Close the OpenCode session database after reading model identity so the lookup releases the Windows file handle.
 
 ## 0.2.66
 

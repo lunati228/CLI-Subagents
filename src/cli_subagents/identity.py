@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -128,7 +129,7 @@ def opencode_settings(session: str) -> tuple[str, str | None] | None:
     if not path.is_file():
         return None
     try:
-        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1) as db:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)) as db:
             rows = db.execute("select data from session_message where session_id = ? order by seq desc limit 50",
                               (session,)).fetchall()
     except (sqlite3.Error, OSError, ValueError):

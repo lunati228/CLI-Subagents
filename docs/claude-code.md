@@ -90,7 +90,7 @@ Subagents and other hosts use the same commands, or the MCP tools below.
 
 ### Watching jobs in the Agents pane
 
-In the Claude desktop app, the plugin's Agents pane shows this session's jobs: model, state, heartbeat and cost. Opening a running job shows its live feed, the worker's thinking (where its CLI gives it), steps, messages and notes, read every few seconds with `csa peek <JOB> --json --since <cursor>`. The feed's JSON shape and which models give thinking are in [live-feed.md](live-feed.md). The manager starts nothing for it. Earlier versions had viewer agents for this, one per CLI; they are gone, and `csa update` removes their Codex and Antigravity copies.
+In the Claude desktop app, the plugin's Agents pane shows this session's jobs: model, state, heartbeat and cost. Opening a running job shows its live feed, the worker's thinking (where its CLI gives it), steps, messages and notes, read every few seconds with `csa peek <JOB> --json --since <cursor>`. When a job this session started ends, the pane's mod sends a notification (an in-app toast where no notification channel is on). The feed's JSON shape and which models give thinking are in [live-feed.md](live-feed.md). The manager starts nothing for it. Earlier versions had viewer agents for this, one per CLI; they are gone, and `csa update` removes their Codex and Antigravity copies.
 
 The commands need `csa` on PATH. In auto mode, Claude Code's safety check decides on each `csa` call; in the other modes Claude Code asks before the first one, and an allow rule such as `Bash(csa:*)` in your settings skips the prompts.
 

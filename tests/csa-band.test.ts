@@ -15,6 +15,8 @@ type World = {
   csaHangs?: boolean
   // `csa peek` fails from now on.
   peekFails?: boolean
+  // The live feed's answer to `csa peek <job> --json --since <cursor>`; by default nothing new.
+  feed?: (cursor: string, id: string) => object | 'unrecognized'
 }
 
 // The engine beneath the plugin: a desktop session in a clean repo, its agents and limits from `w`.
@@ -491,6 +493,14 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,
     }
     if (session !== -1) jobs = jobs.filter(row => row.chain_context || row.session_id === argv[session + 1] ||
       row.parent_job && jobs.some(parent => parent.job_id === row.parent_job && parent.session_id === argv[session + 1]))
+    const since = argv.indexOf('--since')
+    if (argv[1] === 'peek' && since !== -1) {
+      const state = [...jobs, ...(w.helpers ?? [])].find(row => row.job_id === argv[2])?.state ?? 'done'
+      const answer = w.feed?.(argv[since + 1]!, argv[2]!) ?? { job_id: argv[2], cursor: `${argv[since + 1]}+`, reset: false,
+        running: ['queued', 'running', 'waiting'].includes(state), state, heartbeat: null, items: [], skipped: 0, open_questions: [] }
+      if (answer === 'unrecognized') return { value: { exitCode: 2, stdout: '', stderr: 'csa: error: unrecognized arguments: --since 0\n' } } as never
+      return { value: { exitCode: 0, stdout: JSON.stringify(answer) } } as never
+    }
     // A peek answers for the job it names, in that job's state.
     const peeked = argv[1] === 'peek' && argv[2] !== peek.job_id
       ? { ...peek, job_id: argv[2], state: [...jobs, ...(w.helpers ?? [])].find(row => row.job_id === argv[2])?.state ?? 'done' }
@@ -610,25 +620,110 @@ test('the band counts csa jobs of this session and opens the agents pane with ru
   expect(sessionReads()).toBeGreaterThan(sessionBefore)
 })
 
-test('a viewer relay folds into its csa job: one row, the job model, and a press opens the transcript', async ($, on) => {
-  // The world's spawn answers agent id w1: the relay's id, recorded from its view=<job> prompt.
-  const relay = agent('w1', 'running', { type: 'cli-subagents:cli-subagents-opencode', model: 'claude-haiku-5-5', description: 'DeepSeek max · edit · fix the parser' })
-  const { calls, viewed, clock } = panelWorld(on, { agents: [relay], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
-  await $.agent.spawn({ prompt: `view=${job.job_id}`, description: relay.description, subagentType: 'cli-subagents:cli-subagents-opencode' } as never)
-  await attachDesktop($, clock)
+// The live feed (`csa peek <job> --json --since <cursor>`): a running job's thinking, steps and messages.
+const feedOf = (items: { kind: string; text: string }[], extra: object = {}) => (cursor: string, id: string) => ({
+  job_id: id, cursor: `${cursor}+`, reset: false, running: true, state: 'running', heartbeat: 'DeepSeek: thinking',
+  items: cursor === '0' ? items : [], skipped: 0, open_questions: [], ...extra,
+})
+const liveCalls = (calls: string[]) => calls.filter(call => call.includes('--since'))
+
+// Opens the Agents pane and the running job's details; the peek and the first live read have run.
+const openLiveJob = async ($: Engine, clock: { advance: (ms: number) => Promise<unknown> }) => {
   const band = await mountBand($)
-  expect(await band.find({ key: 'csa-agents', text: '1 subagent running' })).toBeDefined()
   await band.press({ key: 'csa-agents' })
   const pane = await mountPane($, 'csa-agents')
-  const text = await paneText(pane)
-  expect(text).toContain('Running 1')
-  expect(text).not.toContain('Haiku')
-  expect(text).toContain('Fix the date parser')
-  expect(await pane.find({ type: 'Button', key: `csa-open-job-${job.job_id}`, text: 'DeepSeek V4.1 Flash (free) max  Fix the date parser ›' })).toBeDefined()
+  await clock.advance(1)
   await pane.press({ key: `csa-open-job-${job.job_id}` })
-  expect(viewed).toEqual(['w1'])
-  expect(calls.some(call => call.startsWith('csa peek'))).toBe(false)
-  expect(await paneText(pane)).not.toContain('Couldn')
+  await clock.advance(1)
+  await clock.advance(1)
+  return { band, pane }
+}
+
+test('an open running job reads its live feed every 2.5 seconds and shows the newest first, thinking apart from steps', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], feed: feedOf([
+    { kind: 'thinking', text: 'The parser drops the timezone.' },
+    { kind: 'step', text: '$ pytest -q\n  exit 1' },
+    { kind: 'message', text: 'Two tests fail; fixing the parser next.' },
+  ]) }
+  const { calls, clock } = panelWorld(on, w)
+  await attachDesktop($, clock)
+  const { pane } = await openLiveJob($, clock)
+  expect(liveCalls(calls)).toEqual([`csa peek ${job.job_id} --json --since 0`])
+  const text = await paneText(pane)
+  expect(text).toContain('DeepSeek: thinking')
+  expect(text).toContain('Activity · newest first')
+  // Newest first: the message, the step (its exit on the same line), then the thinking.
+  const order = ['Two tests fail', '$ pytest -q · exit 1', 'The parser drops the timezone.'].map(part => text.indexOf(part))
+  expect(order.every(at => at !== -1)).toBe(true)
+  expect([...order].sort((a, b) => a - b)).toEqual(order)
+  expect(text).not.toContain('Recent tool calls')
+  // Thinking is italic and muted; a message is neither.
+  const thought = await pane.find({ type: 'Text', text: 'The parser drops the timezone.' })
+  expect(thought?.props).toMatchObject({ italic: true, dimColor: true })
+  const said = await pane.find({ type: 'Text', text: 'Two tests fail; fixing the parser next.' })
+  expect(said?.props.italic).toBe(undefined)
+  // Each read passes the last cursor back.
+  await clock.advance(2500)
+  await clock.advance(2500)
+  expect(liveCalls(calls)).toEqual([
+    `csa peek ${job.job_id} --json --since 0`, `csa peek ${job.job_id} --json --since 0+`, `csa peek ${job.job_id} --json --since 0++`,
+  ])
+  // The job stops: that read is the last, and the details are read once more.
+  w.feed = (cursor, id) => ({ ...feedOf([])(cursor, id), running: false, state: 'done', heartbeat: null,
+    items: [{ kind: 'message', text: 'All fixed.' }] })
+  const peeks = () => calls.filter(call => call === `csa peek ${job.job_id} --json`).length
+  const peeksBefore = peeks()
+  await clock.advance(2500)
+  await clock.advance(1)
+  await clock.advance(10_000)
+  expect(liveCalls(calls)).toHaveLength(4)
+  expect(peeks()).toBe(peeksBefore + 1)
+  expect(await paneText(pane)).toContain('All fixed.')
+})
+
+test('live reads stop when the view goes back or the pane closes, and a csa without the feed is asked once', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], feed: feedOf([{ kind: 'step', text: '$ ls' }]) }
+  const { calls, clock, hidePane } = panelWorld(on, w)
+  await attachDesktop($, clock)
+  const { band, pane } = await openLiveJob($, clock)
+  await clock.advance(2500)
+  expect(liveCalls(calls)).toHaveLength(2)
+  await pane.press({ key: 'csa-back' })
+  await clock.advance(10_000)
+  expect(liveCalls(calls)).toHaveLength(2)
+  await pane.press({ key: `csa-open-job-${job.job_id}` })
+  await clock.advance(1)
+  await clock.advance(1)
+  expect(liveCalls(calls)).toHaveLength(3)
+  // The person closes the pane (the test engine has no close of its own: the pane leaves the list).
+  hidePane()
+  await clock.advance(10_000)
+  expect(liveCalls(calls)).toHaveLength(3)
+  await pane.unmount()
+  // A csa older than the live feed refuses `--since`: the details stay, and no read repeats.
+  w.feed = () => 'unrecognized'
+  await band.press({ key: 'csa-agents' })
+  const again = await mountPane($, 'csa-agents')
+  await clock.advance(1)
+  await again.press({ key: `csa-open-job-${job.job_id}` })
+  await clock.advance(1)
+  await clock.advance(1)
+  await clock.advance(10_000)
+  expect(liveCalls(calls)).toHaveLength(4)
+  expect(await paneText(again)).toContain(peek.now)
+})
+
+test('a job this session started that ends raises one notification naming it and how it ended', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: true, toasts: [], notes: [] }
+  const { clock } = panelWorld(on, w)
+  await attachDesktop($, clock)
+  await clock.advance(60_000)
+  expect(w.notes).toEqual([])
+  w.activeJob = { ...job, state: 'done', outcome: 'success', duration_seconds: 300 }
+  await clock.advance(60_000)
+  expect(w.notes).toEqual(['Done · DeepSeek V4.1 Flash (free) max · OpenCode (free) · 5m'])
+  await clock.advance(120_000)
+  expect(w.notes).toHaveLength(1)
 })
 
 test('a press on an agent the app cannot show leaves a short note in the pane', async ($, on) => {
@@ -641,7 +736,7 @@ test('a press on an agent the app cannot show leaves a short note in the pane', 
   expect(await paneText(pane)).toContain("Couldn't show that agent: no agent holds the id")
 })
 
-test('clicking a csa job without a viewer reads one peek and allows refresh and return', async ($, on) => {
+test('clicking a csa job reads one peek and allows refresh and return', async ($, on) => {
   const { calls, clock } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
   await attachDesktop($, clock)
   const band = await mountBand($)
@@ -660,7 +755,8 @@ test('clicking a csa job without a viewer reads one peek and allows refresh and 
   expect(opening).toContain('DeepSeek V4.1 Flash (free) max')
   await clock.advance(1)
   const detail = await paneText(pane)
-  expect(jobCalls(calls).slice(before)).toEqual([command])
+  const details = () => jobCalls(calls).slice(before).filter(call => !call.includes('--since'))
+  expect(details()).toEqual([command])
   expect(detail).toContain('DeepSeek V4.1 Flash (free) max · running')
   expect(detail).not.toContain('Reading job details…')
   expect(detail).toContain(peek.now)
@@ -668,10 +764,10 @@ test('clicking a csa job without a viewer reads one peek and allows refresh and 
   expect(detail).toContain(peek.last_note)
   expect(detail).toContain('No further edits needed.')
   await clock.advance(10_000)
-  expect(jobCalls(calls).slice(before)).toEqual([command])
+  expect(details()).toEqual([command])
   await pane.press({ key: 'csa-refresh-job' })
   await clock.advance(1)
-  expect(jobCalls(calls).slice(before)).toEqual([command, command])
+  expect(details()).toEqual([command, command])
   await pane.press({ key: 'csa-back' })
   expect(await paneText(pane)).toContain('Fix the date parser')
   expect(await paneText(pane)).not.toContain('4 tests passed')
@@ -1083,25 +1179,6 @@ test('the band keeps counting a subagent waiting between turns and drops one tha
     expect(await bandText($)).toContain('1 subagent running')
     expect(await viewText($, 'csa-agents')).toContain('Running 1')
   }
-})
-
-test('a relay watching a job of another session shows that job and counts once in the band', async ($, on) => {
-  const relay = agent('w1', 'running', { type: 'cli-subagents:cli-subagents-opencode', model: 'claude-haiku-5-5',
-    description: 'DeepSeek max · edit · other session work' })
-  const { clock } = panelWorld(on, { agents: [relay], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
-  // The world's `other` job runs in another session: only every session's list has it.
-  await $.agent.spawn({ prompt: 'view=other', description: relay.description, subagentType: relay.type } as never)
-  await attachDesktop($, clock)
-  const band = await mountBand($)
-  // This session's own running job, and the relay for the other one.
-  expect(await band.find({ key: 'csa-agents', text: '2 subagents running' })).toBeDefined()
-  await band.press({ key: 'csa-agents' })
-  const pane = await mountPane($, 'csa-agents')
-  await clock.advance(1)
-  const text = await paneText(pane)
-  expect(text).toContain('Running 2')
-  expect(text).toContain('DeepSeek V4.1 Flash (free) max  Other session job')
-  expect(text).not.toContain('Haiku')
 })
 
 test('a press on the band opens its pane asking for the front, so it shows over the app’s own panel', async ($, on) => {

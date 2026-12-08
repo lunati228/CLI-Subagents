@@ -1,7 +1,7 @@
 import type { AgentInfo } from 'claude-code'
 
 import type {
-  Account, CostKind, Job, JobCost, Limit, Peek, QuotaWindow, Spend, Usage, WorkflowRun,
+  Account, CostKind, Job, JobCost, Limit, Live, LiveItem, LiveKind, LiveRead, Peek, QuotaWindow, Spend, Usage, WorkflowRun,
 } from '../../types'
 
 const STALE_AFTER_SECONDS = 1800 // Matches usage_view.py.
@@ -82,6 +82,39 @@ export const parsePeek = (payload: unknown, id: string): Peek | null => {
     lastNote: present(payload.last_note),
     lastMessage: present(payload.last_message),
   }
+}
+
+const LIVE_KINDS: readonly LiveKind[] = ['thinking', 'message', 'step', 'notice', 'note', 'question']
+// What the detail view keeps of a job's live feed: the newest items, enough for a few minutes.
+export const LIVE_KEPT = 200
+
+// One read of `csa peek <job> --json --since <cursor>` (docs/live-feed.md). A kind a newer csa
+// adds shows as a notice.
+export const parseFeed = (payload: unknown, id: string): LiveRead | null => {
+  if (!record(payload) || payload.job_id !== id || !text(payload.cursor) || !text(payload.state) ||
+    typeof payload.running !== 'boolean' || !Array.isArray(payload.items)) return null
+  return {
+    cursor: payload.cursor,
+    reset: payload.reset === true,
+    running: payload.running,
+    state: payload.state,
+    heartbeat: present(payload.heartbeat),
+    skipped: number(payload.skipped) ? payload.skipped : 0,
+    items: payload.items.flatMap((item): LiveItem[] => record(item) && present(item.text)
+      ? [{ kind: LIVE_KINDS.includes(item.kind as LiveKind) ? item.kind as LiveKind : 'notice', text: item.text as string }]
+      : []),
+  }
+}
+
+// A read added to what the view keeps: a reset starts over, and items `--limit` left out are named.
+export const appendLive = (live: Live | null, read: LiveRead): Live => {
+  const kept = read.reset || !live ? [] : live.items
+  let next = read.reset || !live ? 0 : live.next
+  const fresh: LiveItem[] = read.skipped > 0
+    ? [{ kind: 'notice', text: `${read.skipped} earlier item${read.skipped === 1 ? '' : 's'} not shown` }, ...read.items]
+    : read.items
+  const items = [...kept, ...fresh.map(item => ({ ...item, n: next++ }))].slice(-LIVE_KEPT)
+  return { cursor: read.cursor, running: read.running, state: read.state, heartbeat: read.heartbeat, items, next }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -194,8 +227,15 @@ export const sessionJobs = (jobs: Job[], sessionId: string, cwd: string) => {
 
 export const activeJob = (job: Job) => job.state === 'queued' || job.state === 'running' || job.state === 'waiting'
 
+// Jobs this session started (not a helper's, not a continuation's context) that were at work in
+// the earlier read and have stopped in this one. A first read names none.
+export const endedJobs = (before: Job[] | null, after: Job[]) => {
+  const active = new Set((before ?? []).filter(activeJob).map(job => job.job_id))
+  return after.filter(job => active.has(job.job_id) && !activeJob(job) && !job.parent_job && !job.chain_context)
+}
+
 // ---------------------------------------------------------------------------------------------
-// The Agents pane: one row per piece of work, a csa job and its viewer relay folded together.
+// The Agents pane: one row per piece of work, a native agent or a csa job (with its continuations).
 
 export type RowOpen = { kind: 'view'; agentId: string } | { kind: 'peek'; jobId: string } | null
 // Amber for running work that waits on the person; a finished row's colour comes from its result.
@@ -219,40 +259,10 @@ export type AgentRow = {
   sortAt: number
 }
 
-const RELAY_TYPE = /(?:^|:)cli-subagents-(claude|codex|antigravity|opencode)$/
 // A native agent still at work, for the band's count and the pane's Running alike: `idle` too, the
 // state of a subagent between turns until a message (a finished command, a timer) wakes it.
 const ACTIVE_NATIVE = ['pending', 'running', 'waiting', 'idle']
 export const activeAgent = (agent: Pick<AgentInfo, 'status'>) => ACTIVE_NATIVE.includes(agent.status)
-const MATCH_WINDOW_MS = 10 * 60_000
-
-export const relayRuntime = (agent: Pick<AgentInfo, 'type'>) => RELAY_TYPE.exec(agent.type)?.[1] ?? null
-export const relayJobId = (prompt: string) => /^view=([a-z0-9][a-z0-9-]{0,63})\s*$/m.exec(prompt.split('\n')[0] ?? '')?.[1] ?? null
-
-// A viewer relay's job: the one its spawn named (`view=<job>`), else the closest start of a job
-// in the same runtime, for relays spawned before this mod was loaded.
-export const matchRelays = (native: AgentInfo[], jobs: Job[], spawned: Record<string, string>) => {
-  const byJob = new Map<string, AgentInfo>()
-  const ids = new Set(jobs.map(job => job.job_id))
-  const relays = native.filter(agent => relayRuntime(agent))
-  for (const agent of relays) {
-    const id = spawned[agent.id]
-    if (id && ids.has(id) && !byJob.has(id)) byJob.set(id, agent)
-  }
-  for (const agent of relays) {
-    if ([...byJob.values()].includes(agent) || spawned[agent.id]) continue
-    const runtime = relayRuntime(agent)
-    let best: { job: Job; gap: number } | null = null
-    for (const job of jobs) {
-      if (job.runtime !== runtime || byJob.has(job.job_id) || job.started_at === null) continue
-      const gap = Math.abs(agent.startTime - job.started_at * 1000)
-      if (gap <= MATCH_WINDOW_MS && (!best || gap < best.gap)) best = { job, gap }
-    }
-    if (best) byJob.set(best.job.job_id, agent)
-  }
-  return byJob
-}
-
 const effortText = (effort: string | null | undefined) => effort && effort !== 'default' ? ` ${effort}` : ''
 
 // The feed names success, cancelled and usage_limit; every other ending reaches it as `failed`,
@@ -265,9 +275,6 @@ const jobOutcome = (job: Job): { status: string; result: RowResult } => {
   return { status: 'failed', result: 'failed' }
 }
 
-// The task part of a relay's description, "<model> · <access> · <task>".
-const relayTask = (agent: AgentInfo | undefined) => capital(agent?.description.split(' · ').slice(2).join(' · ').trim() ?? '') || null
-
 const continuationNote = (chain: Job[]) => {
   const times = chain.flatMap(job => job.duration_seconds == null ? [] : [job.duration_seconds])
   const total = combinedCost(null, chain)
@@ -279,7 +286,7 @@ const continuationNote = (chain: Job[]) => {
   ].filter(Boolean).join(' · ')
 }
 
-export const jobRow = (job: Job, now: number, relay?: AgentInfo, chain = [job]): AgentRow => {
+export const jobRow = (job: Job, now: number, chain = [job]): AgentRow => {
   const active = activeJob(job)
   const startedMs = job.started_at === null ? null : job.started_at * 1000
   const suffix = `-${job.effort}`
@@ -287,9 +294,9 @@ export const jobRow = (job: Job, now: number, relay?: AgentInfo, chain = [job]):
     ? job.model.slice(0, -suffix.length) : job.model
   const model = `${modelName(id) ?? runtimeName(job.runtime)}${effortText(job.effort)}`
   const where = job.account && job.account !== 'primary' ? `${runtimeName(job.runtime)} (${job.account})` : runtimeName(job.runtime)
-  const title = cleanTitle(job.title) ?? relayTask(relay) ?? `${runtimeName(job.runtime)} job`
+  const title = cleanTitle(job.title) ?? `${runtimeName(job.runtime)} job`
   const continuation = chain.length > 1 ? continuationNote(chain) : undefined
-  const open: RowOpen = relay && !continuation ? { kind: 'view', agentId: relay.id } : { kind: 'peek', jobId: job.job_id }
+  const open: RowOpen = { kind: 'peek', jobId: job.job_id }
   if (active) {
     const waiting = job.state === 'waiting'
     return {
@@ -316,12 +323,8 @@ export const nativeRow = (agent: AgentInfo, now: number): AgentRow => {
   const label = tidyLine(firstLine(agent.label ?? ''))
   const routed = ROUTED.exec(agent.description ?? '')
   const effort = routed ? / (low|medium|high|xhigh|max)$/.exec(routed[1]!)?.[1] : undefined
-  // A viewer relay whose job is not in the list runs on a small model of its own: the work's model
-  // and effort are the ones its description names, and it runs in the job's runtime.
-  const relay = relayRuntime(agent)
-  const model = relay ? routed?.[1] ?? runtimeName(relay)
-    : `${modelName(agent.model) ?? 'model unavailable'}${effort ? ` ${effort}` : ''}`
-  const where = relay ? runtimeName(relay) : agent.type === 'general-purpose' ? 'subagent' : agent.type
+  const model = `${modelName(agent.model) ?? 'model unavailable'}${effort ? ` ${effort}` : ''}`
+  const where = agent.type === 'general-purpose' ? 'subagent' : agent.type
   // A killed agent was stopped, as a cancelled job was.
   const result: RowResult | undefined = active ? undefined
     : agent.status === 'completed' ? 'done' : agent.status === 'killed' ? 'cancelled' : 'failed'
@@ -340,13 +343,10 @@ export const nativeRow = (agent: AgentInfo, now: number): AgentRow => {
   }
 }
 
-export const agentRows = (native: AgentInfo[], jobs: Job[], spawned: Record<string, string>, now: number) => {
-  const relays = matchRelays(native, jobs, spawned)
-  const folded = new Set([...relays.values()].map(agent => agent.id))
+export const agentRows = (native: AgentInfo[], jobs: Job[], now: number) => {
   const running: AgentRow[] = []
   const finished: AgentRow[] = []
   for (const agent of native) {
-    if (folded.has(agent.id)) continue
     const row = nativeRow(agent, now);
     (activeAgent(agent) ? running : finished).push(row)
   }
@@ -362,7 +362,7 @@ export const agentRows = (native: AgentInfo[], jobs: Job[], spawned: Record<stri
       (b.started_at ?? 0) - (a.started_at ?? 0) || b.job_id.localeCompare(a.job_id)
     const latest = chain.sort(newestFirst)[0]!
     const section = activeJob(latest) ? running : finished
-    section.push(jobRow(latest, now, relays.get(latest.job_id), chain))
+    section.push(jobRow(latest, now, chain))
   }
   running.sort((a, b) => b.sortAt - a.sortAt)
   finished.sort((a, b) => b.sortAt - a.sortAt)

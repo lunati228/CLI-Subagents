@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- After a restart, the `SessionStart` hook (now also on `startup`) lists this session's running jobs with the `csa watch <job>` command to re-attach each watcher, so the agent does it without being asked.
+- Faster start for the read commands (`jobs --json`, `peek`, `status`, `result`, `usage --json --cached`, `--version`): they no longer import setup, OpenRouter, the runtime adapters or `urllib`. Median `jobs --json --all` and `peek --json` on the owner's PC: see `docs/research/2026-12-08-csa-startup/README.md`.
 - Fix portable test fixtures for setup, sandboxing, and reviewer commands, and remove the test suite's dependency on a local OpenCode install.
 - Fix a timing flake in the worker MCP server test: a slow runner could end `serve()` before the `subagent_wait` reply.
 

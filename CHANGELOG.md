@@ -6,6 +6,8 @@
 - Antigravity setup and update install the local plugin and register the MCP server with the installed `csa` path. Desktop-only installs work without `agy`.
 - Codex loads a compatible hook configuration while Claude Code still loads the desktop status mod and lifecycle hooks.
 - A worker's MCP job tools can see and manage only the helpers it started and their descendants. Main sessions still see all jobs.
+- Retry short-lived Windows file locks when quarantining newly created protected paths.
+- Stabilize Windows live-event, shell relay, and sandbox rename tests. Test fixtures also keep Claude transcript paths short and reap detached runners before cleanup.
 
 ## 0.2.66
 

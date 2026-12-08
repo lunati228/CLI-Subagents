@@ -30,7 +30,7 @@ def main():
     if mode in ("stream", "tree_wait"):
         gate = Path(os.environ["FAKE_ROBUST_RELEASE"])
         deadline = time.monotonic() + 15
-        while not gate.exists() and time.monotonic() < deadline:
+        while not gate.exists() and (mode == "stream" or time.monotonic() < deadline):
             time.sleep(0.02)
     emit({"type": "item.completed", "item": {"type": "agent_message", "text": "done"}})
     emit({"type": "turn.completed", "usage": {}})

@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -46,9 +47,17 @@ class TempHome(unittest.TestCase):
     """Isolated CLI_SUBAGENTS_HOME, primary setup and fake claude binary."""
 
     def setUp(self):
-        # A job runner that is still finishing can hold its log open for a moment on Windows.
-        self._temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.root = Path(self._temp.name).resolve()
+        from cli_subagents import fsutil
+
+        temp_parent = tempfile.gettempdir()
+        repo_dir = str(Path(__file__).resolve().parents[1])
+        # The fake Claude transcript includes the temp path twice, once in the
+        # account home and again in the encoded project name.
+        if os.name == "nt" and len(temp_parent) > 80 and len(repo_dir) < len(temp_parent):
+            temp_parent = repo_dir
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=temp_parent))).resolve()
+        self._runners = []
+        self.enterContext(patch.object(fsutil, "_SPAWNED", self._runners))
         self.home = self.root / "csa"
         self.primary = self.root / "primary"
         self.project = self.root / "project"
@@ -56,7 +65,7 @@ class TempHome(unittest.TestCase):
         for folder in (self.home, self.primary, self.project, self.user_home):
             folder.mkdir()
         self.record = self.root / "record.jsonl"
-        self._env = patch.dict(
+        self.enterContext(patch.dict(
             os.environ,
             {
                 "CLI_SUBAGENTS_HOME": str(self.home),
@@ -70,8 +79,8 @@ class TempHome(unittest.TestCase):
                 "FAKE_CLAUDE_RECORD": str(self.record),
                 "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
             },
-        )
-        self._env.start()
+        ))
+        self.addCleanup(self._stop_runners)
         for key in ("CLI_SUBAGENTS_DEPTH", "CLI_SUBAGENTS_JOB_ID", "FAKE_CLAUDE_LIMITED", "FAKE_CLAUDE_SCENARIO"):
             os.environ.pop(key, None)
         # A developer running tests from a real agent shell is not the test's caller.
@@ -80,10 +89,18 @@ class TempHome(unittest.TestCase):
                     or key.startswith(("CODEX_THREAD", "CODEX_SANDBOX"))):
                 os.environ.pop(key)
 
-    def tearDown(self):
-        stop_job_runners(self.home)
-        self._env.stop()
-        self._temp.cleanup()
+    def _stop_runners(self):
+        try:
+            stop_job_runners(self.home)
+        finally:
+            # A terminal status can arrive before the runner exits. Reap only
+            # the processes this fixture started, before removing their logs.
+            for process in self._runners:
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
     def write_config(self, accounts=("a1", "a2"), failover="on-limit", extra=""):
         lines = [

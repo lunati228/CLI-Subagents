@@ -139,24 +139,6 @@ class RelayShellTests(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines()[0], "SHELL_RAN_AFTER_TERMINATOR")
         self.assertEqual(json.loads(result.stdout.splitlines()[1])["stdin"], "first\n")
 
-    def test_all_twelve_relays_are_viewers_that_pass_no_payload(self):
-        # 0.2.58: the manager starts and messages jobs itself; a relay only runs `csa follow --view`,
-        # so no payload ever reaches a relay's shell.
-        for runtime in ("claude", "codex", "antigravity", "opencode"):
-            for path in (ROOT / "agents" / f"cli-subagents-{runtime}.md",
-                         ROOT / "src/cli_subagents/templates/codex-agents" / f"cli-subagents-{runtime}.toml",
-                         ROOT / "src/cli_subagents/templates/antigravity-plugin/agents" / f"cli-subagents-{runtime}.md"):
-                with self.subTest(path=path):
-                    text = path.read_text(encoding="utf-8")
-                    self.assertIn("csa follow <JOB> --window 100 --view", text)
-                    for gone in ("csa run --follow", "--relay-file", "csa relay-path", "<<'", "$csaPayload", "apply_patch",
-                                 "write_to_file", "tools: Bash, Write"):
-                        self.assertNotIn(gone, text)
-                    if path.parent.name == "agents" and path.parent.parent == ROOT:
-                        self.assertIn("tools: Bash\n", text)
-                    self.assertIn("never answer a message yourself", text)
-                    self.assertIn("You pass nothing to the worker", text)
-
     def test_large_file_handoff_keeps_shell_commands_short_for_all_message_forms(self):
         payload = PAYLOAD * 180 + "no final newline"
         self.assertGreater(len(payload), 10_000)

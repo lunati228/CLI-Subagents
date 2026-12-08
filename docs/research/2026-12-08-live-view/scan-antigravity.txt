@@ -1,0 +1,8 @@
+Counter({'step_update': 16471, 'init': 25, 'result': 22, 'csa.resume_decision': 6})
+Counter({'agent_response': 12544, 'tool': 3833, 'system_message': 56, 'user_input': 25, 'error_message': 7, 'checkpoint': 6})
+user_input {'conversation_id:nonempty': 25, 'step_index': 25, 'state:nonempty': 25, 'step_type:nonempty': 25}
+agent_response {'conversation_id:nonempty': 12544, 'step_index': 12544, 'state:nonempty': 12544, 'step_type:nonempty': 12544, 'duration_seconds': 804, 'usage': 804, 'text_delta:nonempty': 11722, 'text_delta:empty': 50}
+tool {'conversation_id:nonempty': 3833, 'step_index': 3833, 'state:nonempty': 3833, 'step_type:nonempty': 3833, 'tool_name:nonempty': 3833, 'tool_info': 3833, 'duration_seconds': 1916}
+system_message {'conversation_id:nonempty': 56, 'step_index': 56, 'state:nonempty': 56, 'step_type:nonempty': 56, 'duration_seconds': 56}
+checkpoint {'conversation_id:nonempty': 6, 'step_index': 6, 'state:nonempty': 6, 'step_type:nonempty': 6, 'duration_seconds': 6, 'usage': 6}
+error_message {'conversation_id:nonempty': 7, 'step_index': 7, 'state:nonempty': 7, 'step_type:nonempty': 7}

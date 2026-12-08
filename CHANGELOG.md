@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- New live feed: `csa peek <job> --json --since <cursor>` returns only what is new since the last read: the worker's thinking, messages, steps, notes and questions, with state, heartbeat, step count and cost. It reads from the cursor's byte offset, so a poll costs about 1 ms of work at any log size (the full snapshot: 57 ms at 5,000 events, 190 ms at 20,000). Shape: `docs/live-feed.md`. Plain `peek --json` is unchanged. Proof: `docs/research/2026-12-08-live-view/README.md`.
+- Claude jobs on Anthropic accounts ask Claude Code for thinking summaries (`showThinkingSummaries`), which the API leaves empty on Claude 5 models by default (387 of 401 Opus 5.5 blocks were empty). Billing is the same. A `false` you set stays. Not yet checked on a real Opus job.
+- The Agents pane shows a running job's live feed in its details, newest first, with thinking set apart from steps, read every 2.5 s while the details are open. A job this session started sends a notification when it ends.
+- The viewer relay agents are retired: the four `cli-subagents-*` agents, their Codex roles and their Antigravity copies are gone, and `csa setup`/`update` remove the installed ones (a copy you edited is backed up first; a link is left with a note). `csa follow --view` is gone. Skills and docs no longer tell managers to start a viewer.
+
 ## 0.2.71
 
 - `csa message JOB --access read|edit|full --cwd PATH --add-dir PATH` (and `access`, `cwd`, `add_dirs` on `subagent_message`) continue a job with other access, folder or extra folders, up or down. A running job is paused first (cancelled with its conversation kept), then continued; the worker gets one line saying what changed. Same checks as a new job: a helper stays within its parent's access and folders, the folder must exist. OpenCode and Antigravity jobs keep their folder. Before, a continuation always kept the old job's access and folder. Codex continuations now pass `-C` (and, for edit, the writable roots) so a resumed thread works in the job's folder instead of the one it was saved with. Proof: `docs/research/2026-12-08-continue-access/README.md`.

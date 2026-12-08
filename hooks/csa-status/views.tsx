@@ -2,6 +2,7 @@
 // register.tsx gathers it and passes the presses in.
 import type { Color, Elements, RenderChildren } from 'claude-code'
 
+import type { LiveItem } from '../../types'
 import type { AgentRow, CostSummary, Gauge, QuotaRow, QuotaSection, RowResult, SpendRow, Tightest } from './data'
 import { bar, percentUsed, spendBar, usd, usedTone } from './data'
 
@@ -494,6 +495,37 @@ export type DetailModel = {
   // The last read failed; `data`, if any, is from before it.
   failed: boolean
   data: { model: string | null; state: string; now: string | null; message: string | null; tools: string[]; lastNote: string | null; lastMessage: string | null } | null
+  // The job's live feed, oldest first, while it runs and after; null before its first read.
+  live: { items: (LiveItem & { n: number })[]; heartbeat: string | null; state: string; running: boolean; failed: boolean } | null
+}
+
+// The newest live items the view draws; the rest stay kept for the next draw.
+const LIVE_SHOWN = 40
+
+// One live item. Thinking is the worker's own reasoning, set apart from what it does: italic and
+// muted in a tinted block. Steps read as tool calls, messages as the worker's words, a note or a
+// question to the manager leads with its kind, and run notices stay quiet.
+const liveItem = (ui: Ui, item: LiveItem & { n: number }) => {
+  const { Box, Text } = ui
+  const key = `live-${item.n}`
+  if (item.kind === 'thinking') {
+    return (
+      <Box key={key} flexDirection="column" paddingX="sm" paddingY="xs" backgroundColor={CARD} borderStyle="round" borderColor={CARD}>
+        <Text size="footnote" italic dimColor wrap="wrap" maxLines={8}>{item.text}</Text>
+      </Box>
+    )
+  }
+  if (item.kind === 'step') return toolLine(ui, item.text.split('\n').map(line => line.trim()).filter(Boolean).join(' · '), key)
+  if (item.kind === 'message') return <Text key={key} wrap="wrap" maxLines={10}>{item.text}</Text>
+  if (item.kind === 'note' || item.kind === 'question') {
+    return (
+      <Text key={key} wrap="wrap" maxLines={8}>
+        <Text color={item.kind === 'question' ? 'warning' : undefined} weight="semibold">{item.kind === 'question' ? 'Question  ' : 'Note  '}</Text>
+        {item.text}
+      </Text>
+    )
+  }
+  return <Text key={key} size="footnote" dimColor wrap="truncate-end">{item.text}</Text>
 }
 
 const block = (ui: Ui, label: string, body: (string | null)[], key: string) => {
@@ -508,11 +540,11 @@ const block = (ui: Ui, label: string, body: (string | null)[], key: string) => {
 
 // A tool call reads "<tool> · <what it did> · (<status>) · <result>": the tool leads, the rest is
 // quieter and cut at the line's end.
-const toolLine = (ui: Ui, line: string, i: number) => {
+const toolLine = (ui: Ui, line: string, key: string) => {
   const { Text } = ui
   const at = line.indexOf(' · ')
   return (
-    <Text key={`tool-${i}`} size="footnote" wrap="truncate-end">
+    <Text key={key} size="footnote" wrap="truncate-end">
       <Text weight="medium">{at === -1 ? line : line.slice(0, at)}</Text>
       {at !== -1 && <Text dimColor>{line.slice(at)}</Text>}
     </Text>
@@ -522,9 +554,12 @@ const toolLine = (ui: Ui, line: string, i: number) => {
 export const detailPane = (ui: Ui, m: DetailModel, press: { back: Press; refresh: Press }) => {
   const { Box, Button, Text } = ui
   const model = m.model ?? m.data?.model ?? null
-  const state = m.data?.state ?? null
+  // The live feed is the newer of the two reads while it runs.
+  const state = m.live?.state ?? m.data?.state ?? null
   const isLive = state === 'running' || state === 'waiting'
-  const now = m.data && [m.data.now, m.data.message !== m.data.now ? m.data.message : null].filter((line): line is string => Boolean(line))
+  const heartbeat = m.live?.running ? m.live.heartbeat ?? m.data?.now ?? null : m.data?.now ?? null
+  const now = m.data && [heartbeat, m.data.message !== heartbeat ? m.data.message : null].filter((line): line is string => Boolean(line))
+  const live = m.live && m.live.items.length > 0 ? m.live : null
   return (
     <Box flexDirection="column" rowGap="lg">
       <Box flexDirection="row" columnGap="xs" alignItems="center">
@@ -554,11 +589,18 @@ export const detailPane = (ui: Ui, m: DetailModel, press: { back: Press; refresh
           ))}
         </Box>
       )}
-      {m.data && (
+      {live && (
+        <Box key="detail-live" flexDirection="column" rowGap="sm">
+          <Text size="footnote" weight="semibold" dimColor>{'Activity · newest first'}</Text>
+          {m.live?.failed && <Text size="footnote" dimColor>{"Couldn't read the latest activity · trying again"}</Text>}
+          {live.items.slice(-LIVE_SHOWN).reverse().map(item => liveItem(ui, item))}
+        </Box>
+      )}
+      {m.data && !live && (
         <Box flexDirection="column" rowGap="xs">
           <Text size="footnote" weight="semibold" dimColor>{'Recent tool calls'}</Text>
           {m.data.tools.length === 0 && <Text size="footnote" dimColor>{'No tool calls yet'}</Text>}
-          {m.data.tools.map((line, i) => toolLine(ui, line, i))}
+          {m.data.tools.map((line, i) => toolLine(ui, line, `tool-${i}`))}
         </Box>
       )}
       {m.data?.lastNote && block(ui, 'Latest note', [m.data.lastNote], 'detail-note')}

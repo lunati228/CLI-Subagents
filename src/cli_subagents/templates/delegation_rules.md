@@ -38,9 +38,8 @@ as a background command, so you are told when it ends or asks something. Check o
 talk to it with `csa message <job> --watch`, and peek before you continue a stopped job.
 Take `--model`, `--effort` and `--access` from the chosen entry (`read` for research and reviews, `edit` for changes),
 and start the worker task with its depth line.
-Add a viewer agent (`cli-subagents:cli-subagents-<runtime>`, prompt `view=<job>`) only for jobs at effort high or above,
-never for DeepSeek; it only shows the job to the user. Without background shell commands, use the CLI Subagents MCP
-tools (start, wait, peek, message) with the same options.
+Start no agent to show a job: the user sees it in the Agents pane. Without background shell commands, use the
+CLI Subagents MCP tools (start, wait, peek, message) with the same options.
 OpenCode free models are for personal projects only. They share a daily IP allowance;
 on a free-limit result, use the home model or wait until UTC midnight. Extra accounts add no free quota.
 

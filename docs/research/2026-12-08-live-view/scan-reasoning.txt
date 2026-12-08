@@ -1,0 +1,30 @@
+('antigravity', 'claude-opus-5-5-medium', '-') {'jobs': 3}
+('antigravity', 'gemini-4-neon-high', '-') {'jobs': 18}
+('antigravity', 'gemini-4-neon-medium', '-') {'jobs': 1}
+('antigravity', 'gemini-4-neon-medium', 'medium') {'jobs': 2}
+('claude', 'claude-opus-5-5', 'high') {'jobs': 11, 'thinking_blocks': 401, 'thinking_empty': 387, 'thinking_nonempty': 14}
+('claude', 'claude-opus-5-5', 'xhigh') {'jobs': 1, 'thinking_blocks': 3, 'thinking_empty': 3}
+('claude', 'deepseek-v4.1-flash-1017', 'max') {'jobs': 28, 'thinking_blocks': 524, 'thinking_nonempty': 524}
+('claude', 'deepseek/deepseek-v4.1-flash-1017', 'max') {'jobs': 558, 'thinking_blocks': 10726, 'thinking_nonempty': 10726}
+('claude', 'default', '-') {'jobs': 2}
+('claude', 'default', 'max') {'jobs': 2, 'thinking_blocks': 15, 'thinking_nonempty': 15}
+('claude', 'haiku', 'max') {'jobs': 15}
+('claude', 'meta/muse-ember-1.1:free', 'max') {'jobs': 1, 'thinking_blocks': 3, 'thinking_empty': 3}
+('codex', 'gpt-6-luna', '-') {'jobs': 10, 'reasoning_item.completed': 25, 'reasoning_nonempty': 25}
+('codex', 'gpt-6-luna', 'high') {'jobs': 16, 'reasoning_item.completed': 762, 'reasoning_nonempty': 762}
+('codex', 'gpt-6-luna', 'medium') {'jobs': 4, 'reasoning_item.completed': 2, 'reasoning_nonempty': 2}
+('codex', 'gpt-6-luna', 'xhigh') {'jobs': 4, 'reasoning_item.completed': 551, 'reasoning_nonempty': 551}
+('codex', 'gpt-6.2-astra', 'high') {'jobs': 1}
+('codex', 'gpt-6.2-luna', 'medium') {'jobs': 3}
+('codex', 'gpt-6.2-sol', 'high') {'jobs': 61, 'reasoning_item.completed': 2671, 'reasoning_nonempty': 2671}
+('codex', 'gpt-6.2-sol', 'medium') {'jobs': 11, 'reasoning_item.completed': 354, 'reasoning_nonempty': 354}
+('codex', 'gpt-6.2-sol', 'xhigh') {'jobs': 28, 'reasoning_item.completed': 2304, 'reasoning_nonempty': 2304}
+('opencode', 'opencode/deepseek-v4.1-flash-free', '-') {'jobs': 1, 'reasoning_events': 1, 'reasoning_nonempty': 1, 'reasoning_tokens_steps': 1}
+('opencode', 'opencode/deepseek-v4.1-flash-free', 'high') {'jobs': 1, 'reasoning_events': 172, 'reasoning_nonempty': 172, 'reasoning_tokens_steps': 172}
+('opencode', 'opencode/deepseek-v4.1-flash-free', 'max') {'jobs': 26, 'reasoning_events': 669, 'reasoning_nonempty': 669, 'reasoning_tokens_steps': 669}
+('opencode', 'opencode/muse-ember-1.1-free', 'max') {'jobs': 1}
+
+codex ('item.completed', 'id', 'text', 'type')
+claude ('data', 'type', 'redacted_thinking')
+claude ('signature', 'thinking', 'type', 'thinking')
+opencode ('part', 'sessionID', 'timestamp', 'type', 'id', 'messageID', 'metadata', 'sessionID', 'text', 'time', 'type')

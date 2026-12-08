@@ -202,38 +202,45 @@ def _plugin_steps(host: str, state: dict[str, Any]) -> list[list[str]]:
     return steps + [["plugin", "add", PLUGIN_ID]]
 
 
-def _install_codex_agents(primary: Path, report: Report) -> None:
-    """Codex discovers personal TOML agents, but cannot register them from a plugin."""
+# Earlier versions installed viewer agents (relays) into each host. The live feed
+# (`csa peek --since`) and the Agents pane replaced them; setup and update remove the copies.
+VIEWER_MARKER = b"# Installed by csa setup/update"
 
-    templates = files("cli_subagents").joinpath("templates", "codex-agents")
+
+def _remove_viewers(label: str, folder: Path, suffix: str, report: Report) -> None:
+    """Remove earlier csa viewer agents from `folder`; anything else under their names is backed up first."""
+
     for runtime in WORKER_RUNTIMES:
-        name = f"cli-subagents-{runtime}.toml"
-        target = primary / "agents" / name
+        target = folder / f"cli-subagents-{runtime}{suffix}"
         try:
-            content = templates.joinpath(name).read_bytes()
-            if target.is_symlink():
-                report.failed.append(f"Codex: won't replace the relay agent symlink at {target}.")
+            if is_link(target):
+                report.unchanged.append(f"{label}: left the retired viewer agent link at {target}.")
+                report.add_todo(f"{label}: remove the link {target}; csa no longer uses viewer agents.")
                 continue
-            previous = target.read_bytes() if target.exists() else None
-            if previous == content:
-                report.unchanged.append(f"Codex: relay agent {target.stem} is already up to date.")
+            if not target.is_file():
                 continue
+            ours = VIEWER_MARKER in b"".join(target.read_bytes().splitlines()[:3])
             if report.dry_run:
-                report.done.append(f"Codex: would install relay agent {target.stem} at {target}")
-            else:
-                backup = None
-                # csa's own earlier version needs no backup; anything else might hold the user's edits.
-                ours = previous is not None and previous.startswith(content.split(b"\n", 1)[0])
-                if previous is not None and not ours:
-                    # The backup must not end in .toml: Codex discovers those recursively.
-                    backup = target.with_name(f"{name}.csa-backup-{time.time_ns()}")
-                    copy_exclusive(target, backup, private=True)
-                write_private(target, content)
-                note = f"; backup at {backup}" if backup else ""
-                report.done.append(f"Codex: installed relay agent {target.stem} at {target}{note}")
-            report.add_todo(RELOAD["codex"])
+                note = "" if ours else " (after a backup: it isn't csa's copy)"
+                report.done.append(f"{label}: would remove the retired viewer agent {target.stem} at {target}{note}")
+                continue
+            backup = None
+            if not ours:
+                # The backup must not keep the agent's extension: the host would still discover it.
+                backup = target.with_name(f"{target.name}.csa-backup-{time.time_ns()}")
+                copy_exclusive(target, backup, private=True)
+            target.unlink()
+            note = f"; backup at {backup}" if backup else ""
+            report.done.append(f"{label}: removed the retired viewer agent {target.stem} at {target}{note}")
+            report.add_todo(RELOAD["codex" if suffix == ".toml" else "antigravity"])
         except OSError as exc:
-            report.failed.append(f"Codex: couldn't install relay agent {target.stem}: {exc}")
+            report.failed.append(f"{label}: couldn't remove the retired viewer agent {target.stem}: {exc}")
+
+
+def _remove_codex_viewers(primary: Path, report: Report) -> None:
+    """Codex: remove the viewer roles earlier versions installed in CODEX_HOME/agents."""
+
+    _remove_viewers("Codex", primary / "agents", ".toml", report)
 
 
 def _antigravity_skill() -> Path:
@@ -252,7 +259,7 @@ def _antigravity_skill() -> Path:
 
 
 def _install_antigravity_plugin(config: Config, report: Report) -> None:
-    """Install the shared skill and native viewers via global plugin discovery."""
+    """Install the shared skill via global plugin discovery; remove the retired viewer agents."""
 
     root = gemini_root(config.runtime("antigravity"))
     plugin = root / "config" / "plugins" / ANTIGRAVITY_RELAYS
@@ -266,16 +273,13 @@ def _install_antigravity_plugin(config: Config, report: Report) -> None:
             if is_link(folder):
                 report.failed.append(f"Antigravity: won't install plugin files through the folder link at {folder}.")
                 return
-        assets = []
-        for runtime in WORKER_RUNTIMES:
-            relative = f"agents/cli-subagents-{runtime}.md"
-            assets.append((plugin / relative, templates.joinpath(*relative.split("/")), f"relay agent cli-subagents-{runtime}"))
-        assets += [
+        _remove_viewers("Antigravity", plugin / "agents", ".md", report)
+        assets = [
             (skill_target / path.relative_to(skill), path, f"skill file {path.name}")
             for path in (skill / "SKILL.md", *sorted((skill / "hosts").iterdir()))
             if path.suffix == ".md"
         ]
-        assets.append((plugin / "plugin.json", templates.joinpath("plugin.json"), "relay plugin manifest"))
+        assets.append((plugin / "plugin.json", templates.joinpath("plugin.json"), "plugin manifest"))
         for target, source, label in assets:
             if is_link(target):
                 report.failed.append(f"Antigravity: won't replace the plugin file link at {target}.")
@@ -289,11 +293,8 @@ def _install_antigravity_plugin(config: Config, report: Report) -> None:
                 report.done.append(f"Antigravity: would install {label} at {target}")
             else:
                 backup = None
-                # The relay Markdown has an identifying YAML comment.
-                ours = (previous is not None and target.parent == plugin / "agents"
-                        and previous.splitlines()[:2] == content.splitlines()[:2])
-                if target == plugin / "plugin.json" and previous is not None:
-                    ours = previous.splitlines()[:1] == content.splitlines()[:1]
+                ours = (target == plugin / "plugin.json" and previous is not None
+                        and previous.splitlines()[:1] == content.splitlines()[:1])
                 if previous is not None and not ours:
                     # Backups must not be Markdown files: the plugin scans those for agents.
                     backup = target.with_name(f"{target.name}.csa-backup-{time.time_ns()}")
@@ -326,7 +327,7 @@ def install_plugin(config: Config, host: str, report: Report, claude_route: str 
     if not steps:
         report.unchanged.append(f"{label}: plugin {PLUGIN_ID} is already installed and enabled.")
         if host == "codex":
-            _install_codex_agents(runtime_config.primary, report)
+            _remove_codex_viewers(runtime_config.primary, report)
         return
     for args in steps:
         shown = " ".join([SHORT[host], *args])
@@ -347,7 +348,7 @@ def install_plugin(config: Config, host: str, report: Report, claude_route: str 
         report.done.append(f"{label}: ran `{shown}`")
     if report.dry_run:
         if host == "codex":
-            _install_codex_agents(runtime_config.primary, report)
+            _remove_codex_viewers(runtime_config.primary, report)
         report.add_todo(RELOAD[host])
         return
     after = _plugin_state(command, env)
@@ -355,7 +356,7 @@ def install_plugin(config: Config, host: str, report: Report, claude_route: str 
         report.failed.append(f"{label}: the commands succeeded but `{SHORT[host]} plugin list` doesn't show {PLUGIN}.")
         return
     if host == "codex":
-        _install_codex_agents(runtime_config.primary, report)
+        _remove_codex_viewers(runtime_config.primary, report)
     report.add_todo(RELOAD[host])
 
 
@@ -1128,7 +1129,7 @@ def update_plugin(config: Config, host: str, report: Report) -> bool:
             return True
         report.done.append(f"{label}: ran `{shown}`")
     if host == "codex":
-        _install_codex_agents(runtime_config.primary, report)
+        _remove_codex_viewers(runtime_config.primary, report)
     report.add_todo(RELOAD[host])
     return True
 

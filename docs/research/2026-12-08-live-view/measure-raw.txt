@@ -1,0 +1,16 @@
+events.jsonl: 5000 events, 1574705 bytes, sha256 c57e63f20af7457bbe61d34d7744124fb5118361cb843c06d2d2db0bc1bcfc1a
+full peek --json:        median 269 ms, p90 315 ms (n=10)
+peek --json --since:     median 225 ms, p90 535 ms (n=10) (2 new items per read)
+first read --since 0:    returns 100 items (limit 100)
+events.jsonl: 5000 events, 1574705 bytes, sha256 c57e63f20af7457bbe61d34d7744124fb5118361cb843c06d2d2db0bc1bcfc1a
+full peek --json:        median 277 ms, p90 565 ms (n=10)
+peek --json --since:     median 220 ms, p90 565 ms (n=10) (2 new items per read)
+first read --since 0:    returns 100 items (limit 100)
+in-process full snapshot: median 57 ms, p90 71 ms (n=10)
+in-process feed --since:  median 1 ms, p90 1 ms (n=10)
+events.jsonl: 20000 events, 6332204 bytes, sha256 289a965d9a0049d9fbc922bc9c4e13e5d2927891ae1aff0c3e98b28df52f1dcb
+full peek --json:        median 380 ms, p90 415 ms (n=10)
+peek --json --since:     median 194 ms, p90 206 ms (n=10) (2 new items per read)
+first read --since 0:    returns 100 items (limit 100)
+in-process full snapshot: median 190 ms, p90 202 ms (n=10)
+in-process feed --since:  median 1 ms, p90 1 ms (n=10)

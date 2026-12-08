@@ -25,7 +25,7 @@ csa never lets a job fall back to another model. Left alone, OpenCode v2.1.4 rep
 
 `effort` selects the model's variant (`provider/model#variant` in OpenCode). csa passes the effort word unchanged: `effort=max` on the default model becomes `opencode/deepseek-v4.1-flash-free#max`. Variants depend on the model; OpenCode's catalog lists `low`, `high` and `max` for DeepSeek V4.1 Flash Free. An effort the model doesn't offer fails the job with a clear message. A `#variant` in `model` works too; `effort` wins when both are given. Effort applies to your configured model as well.
 
-From Claude Code, start `cli-subagents:cli-subagents-opencode` with the Agent tool in the background. Codex and Antigravity have matching native `cli-subagents-opencode` relays after `csa setup` for that host. The relay prompt uses the usual option lines:
+From Claude Code, start it with `csa run --watch --runtime opencode ... --prompt-file <file>` in the background, as the skill describes. A task file can start with the usual option lines:
 
 ```text
 access=read

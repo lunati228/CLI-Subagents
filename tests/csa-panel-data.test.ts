@@ -2,8 +2,8 @@ import { expect, test } from 'claude-code/testing'
 import type { AgentInfo } from 'claude-code'
 
 import {
-  activeJob, agentRows, ago, appRow, cleanTitle, costSummary, modelName, parseJobs, parsePeek, parseUsage,
-  relayJobId, sessionJobs, tidyLine, usageView,
+  activeJob, agentRows, ago, appendLive, appRow, cleanTitle, costSummary, endedJobs, modelName, parseFeed, parseJobs,
+  parsePeek, parseUsage, sessionJobs, tidyLine, usageView,
 } from '../hooks/csa-status/data'
 import { fullUsage, job, now, peek, usage } from './csa-panel-fixtures'
 
@@ -37,29 +37,23 @@ test('titles drop the routing header and heartbeats read as what a command does'
   expect(ago((3 * 1440 + 14 * 60) * 60_000)).toBe('3d 14h')
 })
 
-test('a viewer relay and its csa job are one row with the job model, title and heartbeat, opening the transcript', () => {
-  const relay = native('relay', { type: 'cli-subagents:cli-subagents-codex', description: 'Sol 6.2 high · edit · csa panel data logic', model: 'claude-haiku-5-5' })
+test('every csa job opens its details, and an agent of the retired viewers is a native row of its own', () => {
+  const left = native('relay', { type: 'cli-subagents:cli-subagents-codex', description: 'Sol 6.2 high · edit · csa panel data logic', model: 'claude-haiku-5-5' })
   const codex = { ...job, job_id: 'sol', runtime: 'codex', model: 'gpt-6.2-sol', effort: 'high', title: 'Fill the quota windows' }
-  const { running } = agentRows([relay], [codex, job], { relay: 'sol' }, now * 1000)
-  expect(running).toHaveLength(2)
+  const { running } = agentRows([left], [codex, job], now * 1000)
+  expect(running).toHaveLength(3)
   const row = running.find(r => r.key === 'job-sol')!
   expect(row.title).toBe('Fill the quota windows')
   expect(row.meta).toBe('Sol 6.2 high · Codex (free)')
   expect(row.line).toBe(job.heartbeat)
-  expect(row.open).toEqual({ kind: 'view', agentId: 'relay' })
-  // A job without a viewer opens its details.
-  expect(running.find(r => r.key === `job-${job.job_id}`)!.open).toEqual({ kind: 'peek', jobId: job.job_id })
-  // A relay spawned before the mod loaded matches by runtime and start time.
-  const unrecorded = agentRows([{ ...relay, startTime: 1764999000 * 1000 + 30_000 }], [{ ...codex, started_at: 1764999000 }], {}, now * 1000)
-  expect(unrecorded.running).toHaveLength(1)
-  expect(relayJobId('view=20261207-143210-sol001')).toBe('20261207-143210-sol001')
-  expect(relayJobId('do the task')).toBe(null)
+  expect(row.open).toEqual({ kind: 'peek', jobId: 'sol' })
+  expect(running.find(r => r.key === 'native-relay')!.open).toEqual({ kind: 'view', agentId: 'relay' })
 })
 
 test('finished rows carry outcome and duration, never a heartbeat', () => {
   const done = { ...job, job_id: 'done', state: 'done', outcome: 'success', duration_seconds: 2520, heartbeat: 'Codex: running "C:\\\\x.exe"' }
   const limited = { ...job, job_id: 'limit', state: 'failed', outcome: 'usage_limit', duration_seconds: 240 }
-  const { finished } = agentRows([native('n1', { status: 'completed' })], [done, limited], {}, now * 1000)
+  const { finished } = agentRows([native('n1', { status: 'completed' })], [done, limited], now * 1000)
   const row = finished.find(r => r.key === 'job-done')!
   expect(row.status).toBe('done')
   expect(row.line).toBe(null)
@@ -75,12 +69,11 @@ test('continuations use the newest run and total the chain duration and cost', (
   const latest = { ...job, job_id: 'latest', continues: 'middle', session_id: 'me', started_at: now - 60,
     duration_seconds: 60, cost: { usd: 0.25, kind: 'billed' } as const, runtime: 'antigravity',
     model: 'claude-opus-5-5-medium', effort: 'medium' }
-  const relay = native('viewer', { type: 'cli-subagents:cli-subagents-opencode' })
   const feed = parseJobs({ jobs: [middle, origin, latest] })!
   const session = sessionJobs(feed, 'me', '/repo')
   expect(session.map(row => row.job_id)).toEqual(['middle', 'origin', 'latest'])
   expect(session.filter(row => row.chain_context).map(row => row.job_id)).toEqual(['middle', 'origin'])
-  const { running, finished } = agentRows([relay], feed, { viewer: 'origin' }, now * 1000)
+  const { running, finished } = agentRows([], feed, now * 1000)
   expect(running).toHaveLength(1)
   expect(finished).toHaveLength(0)
   expect(running[0]).toMatchObject({
@@ -88,7 +81,7 @@ test('continuations use the newest run and total the chain duration and cost', (
     status: '1m', line: latest.heartbeat, open: { kind: 'peek', jobId: 'latest' },
   })
   const done = { ...latest, state: 'done', outcome: 'success', model: 'gemini-4-neon-high', effort: 'high' }
-  const completed = agentRows([], [origin, done, middle], {}, now * 1000).finished
+  const completed = agentRows([], [origin, done, middle], now * 1000).finished
   expect(completed).toHaveLength(1)
   expect(completed[0]).toMatchObject({
     meta: 'Gemini 4 Neon high · Antigravity (free)', continuation: 'continued ×2 · 8m · $1.50',
@@ -199,7 +192,7 @@ test('each finished outcome reads as done, failed, a usage limit or a cancel', (
   const outcomes = ['success', 'usage_limit', 'cancelled', 'failed']
   const { finished } = agentRows([
     native('ok', { status: 'completed' }), native('broke', { status: 'failed' }), native('stopped', { status: 'killed' }),
-  ], outcomes.map(ended), {}, now * 1000)
+  ], outcomes.map(ended), now * 1000)
   const by = (key: string) => finished.find(row => row.key === key)!
   const seen = (key: string) => [by(key).status, by(key).result]
   expect(seen('job-o-success')).toEqual(['done', 'done'])
@@ -210,7 +203,7 @@ test('each finished outcome reads as done, failed, a usage limit or a cancel', (
   expect(seen('native-broke')).toEqual(['failed', 'failed'])
   expect(seen('native-stopped')).toEqual(['stopped', 'cancelled'])
   // A running row has no result: its status stays the default colour.
-  expect(agentRows([native('live')], [job], {}, now * 1000).running.every(row => row.result === undefined)).toBe(true)
+  expect(agentRows([native('live')], [job], now * 1000).running.every(row => row.result === undefined)).toBe(true)
 })
 
 test('a csa job counts as active while queued, running or waiting on an answer, never once ended', () => {
@@ -220,16 +213,66 @@ test('a csa job counts as active while queued, running or waiting on an answer, 
   for (const state of ['done', 'failed', 'cancelled']) expect(activeJob({ ...job, state })).toBe(false)
 })
 
-// The owner's Agents pane of 2026-12-08 showed "Haiku 5.5 xhigh · ... · cli-subagents:cli-subagents-codex":
-// a relay for a Codex job of another session, absent from this session's feed.
-test('a relay whose job is not listed shows the model and runtime its description names, never its own', () => {
-  const relay = native('relay', { type: 'cli-subagents:cli-subagents-codex', model: 'claude-haiku-5-5',
-    description: 'Sol 6.2 xhigh · edit · logging core and DevTest' })
-  const { running } = agentRows([relay], [], { relay: '20261208-170518-df36f0' }, now * 1000)
-  expect(running).toHaveLength(1)
-  expect(running[0]!.meta).toBe('Sol 6.2 xhigh · Codex')
-  expect(running[0]!.title).toBe('Logging core and DevTest')
-  const plain = agentRows([{ ...relay, description: 'watch a job' }], [], {}, now * 1000).running[0]!
-  expect(plain.meta).toBe('Codex · Codex')
-  expect(plain.meta).not.toContain('Haiku')
+const feed = {
+  job_id: job.job_id, cursor: 'c2', reset: false, running: true, state: 'running', outcome: null,
+  heartbeat: 'DeepSeek: thinking', heartbeat_at: now, steps: 3, elapsed_seconds: 40,
+  items: [
+    { kind: 'thinking', text: 'The parser drops the timezone.', offset: 10 },
+    { kind: 'step', text: 'tool: Bash · python -m pytest -q', offset: 90 },
+    { kind: 'message', text: 'Two tests fail; fixing the parser next.', offset: 160 },
+    { kind: 'note', text: 'Halfway: parser fixed.', id: 'a1b2' },
+  ],
+  skipped: 0, open_questions: [],
+}
+
+test('the live feed reads each item and the cursor, and rejects another job or a malformed read', () => {
+  expect(parseFeed(feed, job.job_id)).toEqual({
+    cursor: 'c2', reset: false, running: true, state: 'running', heartbeat: 'DeepSeek: thinking', skipped: 0,
+    items: [
+      { kind: 'thinking', text: 'The parser drops the timezone.' },
+      { kind: 'step', text: 'tool: Bash · python -m pytest -q' },
+      { kind: 'message', text: 'Two tests fail; fixing the parser next.' },
+      { kind: 'note', text: 'Halfway: parser fixed.' },
+    ],
+  })
+  expect(parseFeed(feed, 'other')).toBe(null)
+  expect(parseFeed({ ...feed, cursor: 7 }, job.job_id)).toBe(null)
+  expect(parseFeed({ ...feed, items: null }, job.job_id)).toBe(null)
+  // A kind a newer csa adds reads as a notice; an item without text is left out.
+  expect(parseFeed({ ...feed, items: [{ kind: 'plan', text: 'step 1' }, { kind: 'step' }] }, job.job_id)!.items)
+    .toEqual([{ kind: 'notice', text: 'step 1' }])
+})
+
+test('live reads append in order, a reset starts over, items left out are named, and the newest 200 stay', () => {
+  const first = appendLive(null, parseFeed(feed, job.job_id)!)
+  expect(first.items.map(item => [item.n, item.kind])).toEqual([[0, 'thinking'], [1, 'step'], [2, 'message'], [3, 'note']])
+  expect(first).toMatchObject({ cursor: 'c2', running: true, heartbeat: 'DeepSeek: thinking', next: 4 })
+  const quiet = appendLive(first, { ...parseFeed(feed, job.job_id)!, cursor: 'c3', items: [], heartbeat: null })
+  expect(quiet.items).toHaveLength(4)
+  expect(quiet.heartbeat).toBe(null)
+  const later = appendLive(first, { ...parseFeed(feed, job.job_id)!, cursor: 'c3', skipped: 5,
+    items: [{ kind: 'message', text: 'Done.' }], running: false, state: 'done' })
+  expect(later.items.slice(4).map(item => [item.n, item.text])).toEqual([[4, '5 earlier items not shown'], [5, 'Done.']])
+  expect(later).toMatchObject({ cursor: 'c3', running: false, state: 'done' })
+  const reset = appendLive(later, { ...parseFeed(feed, job.job_id)!, reset: true, items: [{ kind: 'step', text: '$ ls' }] })
+  expect(reset.items.map(item => item.text)).toEqual(['$ ls'])
+  const many = Array.from({ length: 250 }, (_, i) => ({ kind: 'step' as const, text: `step ${i}` }))
+  const kept = appendLive(first, { ...parseFeed(feed, job.job_id)!, items: many })
+  expect(kept.items).toHaveLength(200)
+  expect(kept.items.at(-1)!.text).toBe('step 249')
+  expect(kept.failed).toBe(undefined)
+})
+
+test('a job this session started that stopped is named once; helpers, context and jobs already ended are not', () => {
+  const running = { ...job, job_id: 'mine', session_id: 'me' }
+  const helper = { ...job, job_id: 'helper', parent_job: 'mine' }
+  const context = { ...job, job_id: 'context', chain_context: true }
+  const before = [running, helper, context, { ...job, job_id: 'old', state: 'done' }]
+  const after = [{ ...running, state: 'done', outcome: 'success' }, { ...helper, state: 'done' }, { ...context, state: 'done' },
+    { ...job, job_id: 'old', state: 'done' }]
+  expect(endedJobs(before, after).map(row => row.job_id)).toEqual(['mine'])
+  expect(endedJobs(null, after)).toEqual([])
+  expect(endedJobs(before, before)).toEqual([])
+  // Waiting on an answer is no end.
+  expect(endedJobs(before, [{ ...running, state: 'waiting' }])).toEqual([])
 })

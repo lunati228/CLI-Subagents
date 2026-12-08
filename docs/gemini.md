@@ -17,18 +17,9 @@ There is nothing else to configure. Jobs run on the account you signed in with i
 Run `csa setup --host antigravity` and start a new session. The main agent
 runs jobs with the `subagent_*` MCP tools: start, short waits, `subagent_peek`
 to look without disturbing a job, `subagent_message` to answer or continue it.
-Setup also installs a companion plugin with `cli-subagents-claude`,
-`cli-subagents-codex`, `cli-subagents-antigravity` and `cli-subagents-opencode`
-native viewer agents. Invoked with `invoke_subagent` and the prompt
-`view=<JOB>`, a viewer runs `csa follow <JOB> --window 100 --view` in a
-conversation you can open in the app or the CLI's `/agents` panel, and copies
-the worker's messages. It never starts, messages or answers the job. Use one
-only for jobs at effort high or above.
-
-The viewer uses Antigravity's `flash` tier and only `run_command` and
-`command_status`. Native definitions cannot pin an exact model ID, so check the
-resolved viewer model in the app. See [host setup](hosts.md#antigravity) and the
-[research and app checks](research/antigravity-native-agents.md).
+Setup also installs a companion plugin (`cli-subagents-relays`) that carries
+the shared skill. Earlier versions put four viewer agents in it; setup and
+`csa update` remove them. See [host setup](hosts.md#antigravity).
 
 ## Using it
 

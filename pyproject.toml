@@ -30,7 +30,7 @@ cli-subagents-mcp = "cli_subagents.mcp_server:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"cli_subagents" = ["templates/*.md", "templates/codex-agents/*.toml", "templates/antigravity-plugin/plugin.json", "templates/antigravity-plugin/agents/*.md"]
+"cli_subagents" = ["templates/*.md", "templates/antigravity-plugin/plugin.json"]
 "cli_subagents.agy_review" = ["policy.md"]
 
 [tool.setuptools.data-files]

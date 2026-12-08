@@ -238,6 +238,11 @@ class Describer:
     def __init__(self) -> None:
         self.tool_calls = 0
         self.pending_offset: int | None = None
+        # Codex and OpenCode reasoning: one summary line for follow, the whole summary for the live feed.
+        self.full_thinking = False
+
+    def thinking(self, text: str) -> list[str]:
+        return block("thinking: ", text) if self.full_thinking else ["thinking: " + reasoning_line(text)]
 
     def describe(self, event: dict[str, Any], offset: int = 0) -> list[str]:
         return []
@@ -414,7 +419,7 @@ class CodexDescriber(Describer):
                 return [f"  exit {code}"]
             return []
         if item_type == "reasoning" and str(item.get("text") or "").strip():
-            return ["thinking: " + reasoning_line(str(item["text"]))]
+            return self.thinking(str(item["text"]))
         if item_type == "agent_message" and str(item.get("text") or "").strip():
             return block("says: ", item["text"])
         if item_type == "file_change":
@@ -563,7 +568,7 @@ class OpenCodeDescriber(Describer):
             return []
         if kind in ("text", "reasoning") and str(part.get("text") or "").strip():
             if kind == "reasoning":
-                return ["thinking: " + reasoning_line(str(part["text"]))]
+                return self.thinking(str(part["text"]))
             return block("says: ", part["text"])
         if kind == "tool_use":
             state = part.get("state")
@@ -958,14 +963,10 @@ def decode(raw: bytes) -> dict[str, Any] | None:
 
 class Follower:
     def __init__(self, job_id: str, start: int | None, max_wait: float, out: TextIO | None = None,
-                 window: int | None = None, marker: str | None = None, view: bool = False) -> None:
+                 window: int | None = None, marker: str | None = None) -> None:
         if window is not None and (type(window) is not int or window < 1):
             raise ValueError("--window must be a positive integer")
         self.job_id = job_id
-        # A viewer relay mirrors the job for the user and takes no part in it: questions and notes
-        # stay for the manager (its own cursor, nothing marked delivered), no question ends the
-        # call, and the result is left for the manager to collect (not claimed, not printed).
-        self.view = view
         self.spec = jobs.read_spec(job_id)
         self.folder = jobs.job_dir(job_id)
         self.events = self.folder / "events.jsonl"
@@ -1310,8 +1311,6 @@ class Follower:
         records = messages.outbox(self.job_id)
         if not records:
             return None
-        if self.view:
-            return self.viewed_messages(records)
         already = messages.followed(self.job_id)
         open_ids = {item["id"] for item in messages.open_questions(self.job_id)}
         replies = messages.answers(self.job_id) if any(item.get("kind") == "question" for item in records) else {}
@@ -1340,28 +1339,6 @@ class Follower:
         messages.mark_followed(self.job_id, printed - already)  # a question is marked when it is shown
         self.replay = False  # history is printed once; later polls show only new entries
         return stop
-
-    def viewed_messages(self, records: list[dict[str, Any]]) -> None:
-        """Viewer relay: show the worker's notes and questions once each, as messages; never stop on them."""
-
-        already = messages.viewed(self.job_id)
-        shown: set[str] = set()
-        for record in records:
-            record_id = str(record.get("id") or "")
-            if not record_id or record_id in already:
-                continue
-            text = str(record.get("text") or "")
-            if not self.relay:
-                prefix = "asked the main session: " if record.get("kind") == "question" else "note for the main session: "
-                self.emit_worker(*block(prefix, text))
-            elif record.get("kind") == "question":
-                self.add_news([f"{self.name} asked the manager a question." if self.neutral
-                               else f"{self.name} asked the manager:\n{text}"], True)
-            else:
-                self.add_news([f"{self.name} sent the manager a note." if self.neutral else text], True)
-            shown.add(record_id)
-        messages.mark_viewed(self.job_id, shown)
-        return None
 
     def review_lines(self) -> None:
         """Print the review gate's decisions (Antigravity jobs), each once. Routine approvals stay quiet."""
@@ -1427,15 +1404,6 @@ class Follower:
                 # Relays copy blocks only on STILL RUNNING and hand back only the status and result, so
                 # the last messages of a fast or ending job come first; the next call reports the end.
                 return self.still_running()
-        if self.view:
-            self.emit(RESULT_RULE)
-            self.emit_worker(f"{self.name} finished ({outcome}). The manager collects the result.")
-            self.emit(RESULT_END_RULE)
-            if outcome == SUCCESS:
-                self.control(f"DONE · success · {duration(self.elapsed())} · {plural(self.describer.tool_calls, 'tool call')}")
-                return 0
-            self.control(f"FAILED · {outcome}")
-            return 1
         jobs.claim_delivery(self.job_id)  # the forwarder hands the result on: no wake-up or pending notice
         hint = None
         if outcome != SUCCESS:
@@ -1483,7 +1451,7 @@ class Follower:
 
     def follow_command(self) -> str:
         command = f"csa follow {self.job_id} --from {self.resume_offset()}"
-        return command + (f" --window {self.window}" if self.window is not None else "") + (" --view" if self.view else "")
+        return command + (f" --window {self.window}" if self.window is not None else "")
 
     def question(self, record: dict[str, Any]) -> int:
         if self.relay and (self.news or self.identity_line):
@@ -1560,11 +1528,11 @@ def failed_start(message: str, out: TextIO | None = None) -> int:
 
 
 def follow(job_id: str, start: int | None = None, max_wait: float = DEFAULT_MAX_WAIT, out: TextIO | None = None,
-           window: int | None = None, marker: str | None = None, view: bool = False) -> int:
+           window: int | None = None, marker: str | None = None) -> int:
     """Print a job's events from byte `start` until it ends, asks a question, or `max_wait` passes.
 
     With `window`, print only the worker's messages and return once a new one is
     complete; `marker` (the relay's inbox file name) helps find the relay's transcript.
     """
 
-    return Follower(job_id, start, max_wait, out, window, marker, view).run()
+    return Follower(job_id, start, max_wait, out, window, marker).run()

@@ -537,7 +537,7 @@ def cmd_follow(args: argparse.Namespace) -> int:
 
     if args.from_offset is not None and args.from_offset < 0:
         raise ValueError("--from must be 0 or more")
-    return follow(args.job_id, args.from_offset, _follow_wait(args), window=args.window, view=args.view)
+    return follow(args.job_id, args.from_offset, _follow_wait(args), window=args.window)
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
@@ -547,6 +547,13 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
 
 def cmd_peek(args: argparse.Namespace) -> int:
+    if args.since is not None:
+        if not args.json:
+            raise ValueError("--since needs --json")
+        from cli_subagents import live
+
+        _print(live.feed(args.job_id, args.since, limit=args.limit))
+        return 0
     from cli_subagents import peek
 
     data = peek.snapshot(args.job_id, tool_calls=args.tools, text=not args.no_text)
@@ -859,10 +866,6 @@ def build_parser() -> argparse.ArgumentParser:
     follow_parser.add_argument("--from", dest="from_offset", type=int, metavar="OFFSET",
                                help="Continue at this byte offset, as printed by an earlier follow (default: from the start).")
     follow_parser.add_argument("--max-wait", type=float, help="Stop watching after this many seconds (default 540).")
-    follow_parser.add_argument(
-        "--view", action="store_true",
-        help="Viewer relay: show the job without taking part. Questions and notes stay for the manager (nothing is "
-        "marked delivered), the result is not claimed, and a question doesn't end the call.")
 
     status = sub.add_parser("status", help="Show a job's state.")
     status.add_argument("job_id")
@@ -932,6 +935,11 @@ def build_parser() -> argparse.ArgumentParser:
     peek_parser.add_argument("--tools", type=int, default=8, help="How many recent tool calls to show (default 8).")
     peek_parser.add_argument("--no-text", action="store_true", help="Leave out the worker's own words (messages, notes).")
     peek_parser.add_argument("--json", action="store_true", help="Print the snapshot as JSON.")
+    peek_parser.add_argument(
+        "--since", metavar="CURSOR",
+        help="With --json: only what is new since CURSOR (0 for the first read), for live views that poll. "
+        "See docs/live-feed.md.")
+    peek_parser.add_argument("--limit", type=int, default=100, help="With --since: at most this many items (default 100).")
     for parser_with_watch in (run_parser, message, watch_parser):
         if parser_with_watch is not watch_parser:
             parser_with_watch.add_argument(

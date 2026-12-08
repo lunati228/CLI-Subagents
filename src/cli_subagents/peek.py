@@ -335,21 +335,25 @@ def job_feed(limit: int | None, *, include_finished: bool = False, session_id: s
     return {"generated_at": int(now), "jobs": rows}
 
 
+def pane_state(job_id: str, status: dict, state: str) -> tuple[str, str | None]:
+    """The pane's state words: running, waiting, queued; done, failed, cancelled with an outcome."""
+
+    if state in jobs.ACTIVE_STATES:
+        if messages.open_questions(job_id):
+            return "waiting", None
+        return ("running" if state == "starting" else state), None
+    outcome = status.get("outcome")
+    state = "cancelled" if outcome == CANCELLED else "done" if outcome == SUCCESS else "failed"
+    if outcome not in (CANCELLED, SUCCESS, USAGE_LIMIT):
+        outcome = "failed"
+    return state, outcome
+
+
 def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | None,
              config: RuntimeConfig | None, now: float) -> dict[str, Any]:
     job_id = folder.name
     active = state in jobs.ACTIVE_STATES
-    outcome = None
-    if active:
-        if messages.open_questions(job_id):
-            state = "waiting"
-        elif state == "starting":
-            state = "running"
-    else:
-        outcome = status.get("outcome")
-        state = "cancelled" if outcome == CANCELLED else "done" if outcome == SUCCESS else "failed"
-        if outcome not in (CANCELLED, SUCCESS, USAGE_LIMIT):
-            outcome = "failed"
+    state, outcome = pane_state(job_id, status, state)
 
     heartbeat = heartbeat_at = None
     events = folder / "events.jsonl"

@@ -13,7 +13,7 @@ If Codex exits with `Selected model is at capacity`, csa retries on the same acc
 
 With no extra Codex accounts configured, workers run on your normal Codex login (`~/.codex`, or `CODEX_HOME`).
 
-When Codex is the host, it runs jobs with the MCP tools (`subagent_start`, `subagent_wait`, `subagent_peek`, `subagent_message`), and `csa setup --host codex` installs four native viewer agents (Claude, Codex, Antigravity and OpenCode) that show a running job in a subagent thread when started with the message `view=<JOB>`. Viewers only run `csa follow <JOB> --window 100 --view`; they never start, message or answer a job. See [host setup](hosts.md#codex).
+When Codex is the host, it runs jobs with the MCP tools (`subagent_start`, `subagent_wait`, `subagent_peek`, `subagent_message`). Earlier versions installed four viewer agents in `CODEX_HOME/agents`; `csa setup --host codex` and `csa update` remove them. See [host setup](hosts.md#codex).
 
 ## Extra accounts
 
@@ -102,7 +102,7 @@ reasoning_summary = "detailed"  # "concise", "auto", "none" or "off" also accept
 
 `"none"` requests no summaries; `"off"` adds no override and leaves Codex's defaults alone. These are the summary levels in the [official OpenAI configuration reference](https://developers.openai.com/codex/config-reference/), plus csa's `"off"` switch. Summaries depend on the model and account: on 2026-10-19, `gpt-6.1-sol` emitted one with `"detailed"` but none with its default or `"auto"`; `gpt-6-luna` on a free account emitted none even with `"detailed"`. A quiet reasoning stream does not mean the worker has stopped.
 
-Reasoning summaries are not copied by the viewers; they show the worker's messages (`agent_message` items), the same text the Codex app shows between steps. A terminal follow still prints every event; see [follow windows](configuration.md#follow-windows).
+The live feed (`csa peek --json --since`, [live-feed.md](live-feed.md)) shows each reasoning summary in full as a `thinking` item. A terminal follow prints its title and first sentence.
 
 ## Using it
 

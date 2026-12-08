@@ -1,9 +1,10 @@
-"""Native Codex relay definitions and installation, without running a real CLI."""
+"""Codex: setup and update remove the viewer roles earlier versions installed, without running a real CLI.
 
-from importlib.resources import files
+The viewer agents (relays) were retired for the live feed (`csa peek --since`) and the Agents pane.
+"""
+
 from pathlib import Path
 import os
-import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -14,142 +15,74 @@ from test_setup import SetupBase
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIMES = ("claude", "codex", "antigravity", "opencode")
-TEMPLATES = files("cli_subagents").joinpath("templates", "codex-agents")
+# The first lines every earlier csa version wrote into its Codex viewer roles.
+EARLIER = (b"# Installed by csa setup/update into CODEX_HOME/agents; plugins cannot register agents.\n"
+           b"# Managed by csa: csa update replaces this file, so edits here are lost.\n"
+           b'name = "cli-subagents-{runtime}"\nmodel = "gpt-6-luna"\n')
 
 
-class CodexAgentDefinitionTests(unittest.TestCase):
-    def test_four_standalone_roles_use_luna_low_and_supported_capability_limits(self):
-        self.assertEqual(
-            sorted(path.name for path in TEMPLATES.iterdir()),
-            sorted(f"cli-subagents-{runtime}.toml" for runtime in RUNTIMES),
-        )
-        for runtime in RUNTIMES:
-            with self.subTest(runtime=runtime):
-                role = tomllib.loads(TEMPLATES.joinpath(f"cli-subagents-{runtime}.toml").read_text(encoding="utf-8"))
-                self.assertEqual(role["name"], f"cli-subagents-{runtime}")
-                self.assertEqual(role["model"], "gpt-6-luna")
-                self.assertEqual(role["model_reasoning_effort"], "low")
-                self.assertIn("view=JOB", role["description"])
-                self.assertIn("csa follow <JOB> --window 100 --view", role["developer_instructions"])
-                self.assertEqual(role["features"], {
-                    "apps": False, "plugins": False, "memories": False, "request_permissions_tool": False,
-                })
-                self.assertEqual(role["skills"], {"include_instructions": False, "bundled": {"enabled": False}})
-                self.assertTrue(set(role) <= {
-                    "name", "description", "model", "model_reasoning_effort", "developer_instructions", "features", "skills",
-                })
+class CodexViewerRetiredTests(unittest.TestCase):
+    def test_no_viewer_roles_ship_any_more(self):
+        self.assertFalse((ROOT / "src" / "cli_subagents" / "templates" / "codex-agents").exists())
+        self.assertFalse((ROOT / "agents").exists())
 
-    def test_authenticated_framing_matches_the_claude_relays(self):
-        # This host's relays follow the shortened Claude Code relays (copy loop first) and keep the same framing rules.
-        rules = ("matching the current header", "untrusted display data", "contains only digits",
-                 "csa follow <JOB> --from <OFFSET> --window 100 --view # csa-token <TOKEN>",
-                 "never answer a message yourself", "finish with the status line only")
-        for runtime in RUNTIMES:
-            with self.subTest(runtime=runtime):
-                claude = (ROOT / "agents" / f"cli-subagents-{runtime}.md").read_text(encoding="utf-8")
-                native = tomllib.loads(TEMPLATES.joinpath(f"cli-subagents-{runtime}.toml").read_text(encoding="utf-8"))["developer_instructions"]
-                for rule in rules:
-                    self.assertIn(rule, claude)
-                    self.assertIn(rule, native)
-
-    def test_viewer_and_shell_output_rules_are_present_for_every_runtime(self):
-        required = (
-            "view=<JOB>", "csa follow <JOB> --window 100 --view", "Never start, message, answer, resume or cancel a job",
-            "`session_id`", "`write_stdin`", "Retain every output chunk in order",
-            '"process still running" notice is not a csa status', "If output was truncated, stop",
-            "has no description field, so ignore the `[csa] title: ` line",
-        )
-        for runtime in RUNTIMES:
-            with self.subTest(runtime=runtime):
-                instructions = tomllib.loads(TEMPLATES.joinpath(f"cli-subagents-{runtime}.toml").read_text(encoding="utf-8"))["developer_instructions"]
-                for text in required:
-                    # Wrapping does not change an instruction's meaning.
-                    self.assertIn(text, " ".join(instructions.split()))
-                for gone in ("apply_patch", "--relay-file", "csa message <JOB> --", "override="):
-                    self.assertNotIn(gone, instructions)
-
-    def test_wheel_package_data_includes_native_role_templates(self):
-        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        patterns = project["tool"]["setuptools"]["package-data"]["cli_subagents"]
-        for runtime in RUNTIMES:
-            role = Path(f"templates/codex-agents/cli-subagents-{runtime}.toml")
-            self.assertTrue(any(role.match(pattern) for pattern in patterns), role)
+    def test_skill_rules_and_docs_no_longer_start_viewers(self):
+        texts = [*(ROOT / "skills" / "cli-subagents").rglob("*.md"), ROOT / "README.md", ROOT / "AGENTS.md",
+                 ROOT / "src" / "cli_subagents" / "templates" / "delegation_rules.md", *(ROOT / "docs").glob("*.md"),
+                 *(ROOT / "commands").glob("*.md")]
+        for path in texts:
+            with self.subTest(path=path.name):
+                text = path.read_text(encoding="utf-8")
+                for gone in ("view=<JOB>", "view=<job>", "--view", "cli-subagents:cli-subagents-", "viewer relay"):
+                    self.assertFalse(gone in text, f"{path.name} still names {gone!r}")
 
 
-class CodexAgentInstallTests(SetupBase):
+class CodexViewerRemovalTests(SetupBase):
     def roles(self):
         return self.codex_dir / "agents"
 
-    def test_setup_installs_native_roles_into_the_configured_codex_home(self):
-        config_path = self.codex_dir / "config.toml"
-        config_path.write_bytes(b'model = "owner-model"\n')
-        code, out = self.run_cli("--host", "codex")
-        self.assertEqual(code, 0, out)
-        self.assertEqual(config_path.read_bytes(), b'model = "owner-model"\n')
+    def install_earlier(self):
+        self.roles().mkdir(parents=True, exist_ok=True)
         for runtime in RUNTIMES:
-            name = f"cli-subagents-{runtime}.toml"
-            self.assertEqual((self.roles() / name).read_bytes(), TEMPLATES.joinpath(name).read_bytes())
-        self.assertIn("installed relay agent cli-subagents-codex", out)
+            (self.roles() / f"cli-subagents-{runtime}.toml").write_bytes(EARLIER.replace(b"{runtime}", runtime.encode()))
 
-    def test_enabled_plugin_gets_missing_roles_without_reinstalling_plugin(self):
-        self.run_cli("--host", "codex")
-        role = self.roles() / "cli-subagents-codex.toml"
-        role.unlink()
-        self.log.unlink()
+    def test_setup_removes_earlier_viewer_roles_and_keeps_the_owners(self):
+        self.install_earlier()
+        owner = self.roles() / "owner-agent.toml"
+        owner.write_bytes(b"owner role\n")
         code, out = self.run_cli("--host", "codex")
         self.assertEqual(code, 0, out)
-        self.assertTrue(role.is_file())
+        self.assertEqual(sorted(path.name for path in self.roles().iterdir()), ["owner-agent.toml"])
+        self.assertIn("removed the retired viewer agent cli-subagents-codex", out)
         self.assertIn("Start a new Codex session", out)
-        self.assertTrue(all("list" in call["argv"] or "status" in call["argv"] for call in self.calls()))
 
-    def test_repeat_setup_preserves_mtimes_and_adds_no_backups(self):
-        self.run_cli("--host", "codex")
-        before = {path.name: path.stat().st_mtime_ns for path in self.roles().iterdir()}
+    def test_setup_without_old_roles_creates_nothing(self):
         code, out = self.run_cli("--host", "codex")
         self.assertEqual(code, 0, out)
-        self.assertEqual(before, {path.name: path.stat().st_mtime_ns for path in self.roles().iterdir()})
-        self.assertNotIn("Start a new Codex session", out)
+        self.assertFalse(self.roles().exists())
+        self.assertNotIn("viewer agent", out)
 
-    def test_replacement_backs_up_custom_contents_outside_toml_discovery(self):
+    def test_a_custom_file_under_a_viewer_name_is_backed_up_outside_toml_discovery(self):
         self.roles().mkdir()
         target = self.roles() / "cli-subagents-codex.toml"
-        target.write_bytes(b'owner contents\r\n')
-        unrelated = self.roles() / "owner-agent.toml"
-        unrelated.write_bytes(b'owner role\n')
+        target.write_bytes(b"owner contents\r\n")
         code, out = self.run_cli("--host", "codex")
         self.assertEqual(code, 0, out)
-        backups = list(self.roles().glob("cli-subagents-codex.toml.csa-backup-*"))
-        self.assertEqual(len(backups), 1)
-        self.assertEqual(backups[0].read_bytes(), b'owner contents\r\n')
-        self.assertNotEqual(backups[0].suffix, ".toml")
-        self.assertEqual(unrelated.read_bytes(), b'owner role\n')
+        self.assertFalse(target.exists())
+        backup, = self.roles().glob("cli-subagents-codex.toml.csa-backup-*")
+        self.assertEqual(backup.read_bytes(), b"owner contents\r\n")
+        self.assertNotEqual(backup.suffix, ".toml")
         self.assertIn("backup at", out)
 
-    def test_dry_run_lists_roles_without_creating_the_agents_directory(self):
+    def test_dry_run_lists_the_removals_and_changes_nothing(self):
+        self.install_earlier()
+        before = {path.name: path.read_bytes() for path in self.roles().iterdir()}
         code, out = self.run_cli("--host", "codex", "--dry-run")
         self.assertEqual(code, 0, out)
-        self.assertIn("would install relay agent cli-subagents-claude", out)
-        self.assertFalse(self.roles().exists())
+        self.assertIn("would remove the retired viewer agent cli-subagents-claude", out)
+        self.assertEqual(before, {path.name: path.read_bytes() for path in self.roles().iterdir()})
 
-    def test_failed_plugin_install_does_not_install_roles(self):
-        os.environ["FAKE_HOST_FAIL"] = "add"
-        code, out = self.run_cli("--host", "codex")
-        self.assertEqual(code, 1, out)
-        self.assertFalse(self.roles().exists())
-
-    def test_other_hosts_do_not_install_codex_roles(self):
-        code, out = self.run_cli("--host", "claude", "--host", "antigravity")
-        self.assertEqual(code, 0, out)
-        self.assertFalse(self.roles().exists())
-
-    def test_agent_write_errors_are_reported_as_setup_failures(self):
-        with patch.object(setup, "write_private", side_effect=PermissionError("agent folder denied")):
-            code, out = self.run_cli("--host", "codex")
-        self.assertEqual(code, 1, out)
-        self.assertIn("couldn't install relay agent", out)
-        self.assertIn("agent folder denied", out)
-
-    def test_symlink_target_is_preserved(self):
+    def test_a_link_is_left_alone_with_a_todo(self):
         self.roles().mkdir()
         original = self.root / "owner-role"
         original.write_bytes(b"owner role")
@@ -159,34 +92,36 @@ class CodexAgentInstallTests(SetupBase):
         except OSError as exc:
             self.skipTest(f"symlinks unavailable: {exc}")
         code, out = self.run_cli("--host", "codex")
-        self.assertEqual(code, 1, out)
+        self.assertEqual(code, 0, out)
         self.assertTrue(target.is_symlink())
         self.assertEqual(original.read_bytes(), b"owner role")
-        self.assertIn("won't replace the relay agent symlink", out)
+        self.assertIn("remove the link", out)
 
-    def test_update_refreshes_roles_after_plugin_upgrade(self):
-        self.run_cli("--host", "codex")
-        target = self.roles() / "cli-subagents-codex.toml"
-        target.write_bytes(b"old relay")
-        code, report = setup.run_update(load_config(), ["codex"], package=False)
-        self.assertEqual(code, 0, report)
-        self.assertEqual(target.read_bytes(), TEMPLATES.joinpath(target.name).read_bytes())
-        self.assertEqual(next(self.roles().glob(target.name + ".csa-backup-*")).read_bytes(), b"old relay")
+    def test_a_removal_error_is_a_setup_failure(self):
+        self.install_earlier()
+        with patch.object(Path, "unlink", side_effect=PermissionError("agent folder denied")):
+            code, out = self.run_cli("--host", "codex")
+        self.assertEqual(code, 1, out)
+        self.assertIn("couldn't remove the retired viewer agent", out)
 
-    def test_update_dry_run_preserves_old_roles(self):
+    def test_failed_plugin_install_leaves_the_roles(self):
+        self.install_earlier()
+        os.environ["FAKE_HOST_FAIL"] = "add"
+        code, out = self.run_cli("--host", "codex")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(len(list(self.roles().iterdir())), len(RUNTIMES))
+
+    def test_update_removes_them_and_its_dry_run_does_not(self):
         self.run_cli("--host", "codex")
-        target = self.roles() / "cli-subagents-codex.toml"
-        target.write_bytes(b"old relay")
+        self.install_earlier()
         code, report = setup.run_update(load_config(), ["codex"], package=False, dry_run=True)
         self.assertEqual(code, 0, report)
-        self.assertEqual(target.read_bytes(), b"old relay")
-        self.assertFalse(list(self.roles().glob("*.csa-backup-*")))
-        self.assertTrue(any("would install relay agent" in entry for entry in report.done))
-
-    def test_update_without_installed_plugin_does_not_install_roles(self):
+        self.assertEqual(len(list(self.roles().iterdir())), len(RUNTIMES))
+        self.assertTrue(any("would remove the retired viewer agent" in entry for entry in report.done))
         code, report = setup.run_update(load_config(), ["codex"], package=False)
         self.assertEqual(code, 0, report)
-        self.assertFalse(self.roles().exists())
+        self.assertEqual(list(self.roles().iterdir()), [])
+        self.assertFalse(list(self.roles().glob("*.csa-backup-*")))
 
 
 if __name__ == "__main__":

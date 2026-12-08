@@ -13,40 +13,12 @@ still runs is waited on or messaged, never resumed. If your shell can run a
 command in the background and tell you when it exits, `csa run --watch`,
 `csa peek` and `csa message --watch` work as in the main skill.
 
-## Native viewer agents
+## Watching a job
 
-`csa setup --host codex` installs four native agents in the main Codex home's
-`agents/` directory (`csa update` refreshes them; start a new Codex session
-after installing). Each one only shows a running job in a native subagent
-thread the user can inspect: it copies the worker's progress and never starts,
-messages, answers or cancels a job. Use one only for jobs at reasoning effort
-high or above, never for DeepSeek or medium and low jobs.
-
-| Job runs in | Native `agent_type` |
-|---|---|
-| Claude Code | `cli-subagents-claude` |
-| Codex | `cli-subagents-codex` |
-| Antigravity / Gemini | `cli-subagents-antigravity` |
-| OpenCode v2 | `cli-subagents-opencode` |
-
-Start the job first, then spawn the viewer with its job id as the whole
-message. For the default v1 tool schema:
-
-```json
-{
-  "agent_type": "cli-subagents-codex",
-  "message": "view=20261201-101500-a1b2c3",
-  "fork_context": false
-}
-```
-
-Use the fields in the actual tool schema if the client exposes another version
-(v2 also requires `task_name` and uses `fork_turns="none"` for a fresh context).
-The viewers select `gpt-6-luna` at low reasoning themselves. A viewer finishes
-with the authenticated status line only; the result reaches you from
-`subagent_wait` or `subagent_result`. Never send it follow-ups or answers: use
-`subagent_message`. If it fails or is closed, nothing is lost. Use `/subagents`
-in the CLI to inspect threads.
+`subagent_peek` shows what a job is doing. Earlier csa versions installed four
+viewer agents (`cli-subagents-claude`, `-codex`, `-antigravity`, `-opencode`) in
+the Codex home's `agents/` directory; `csa setup` and `csa update` now remove
+them. Don't start agents to show a job.
 
 ## MCP tools
 

@@ -75,9 +75,37 @@ export type Peek = {
   lastMessage: string | null
 }
 
+// One item of the live feed (`csa peek <job> --json --since <cursor>`, docs/live-feed.md).
+export type LiveKind = 'thinking' | 'message' | 'step' | 'notice' | 'note' | 'question'
+export type LiveItem = { kind: LiveKind; text: string }
+// One read of the live feed, as parsed.
+export type LiveRead = {
+  cursor: string
+  reset: boolean
+  running: boolean
+  state: string
+  heartbeat: string | null
+  items: LiveItem[]
+  skipped: number
+}
+// What the detail view keeps of a job's live feed: its items oldest first, each with a number for
+// its key. `failed`: the last read failed and the items are from before it.
+export type Live = {
+  cursor: string
+  running: boolean
+  state: string
+  heartbeat: string | null
+  items: (LiveItem & { n: number })[]
+  next: number
+  failed?: true
+}
+
 // `model`: the row's model and effort, shown before the peek arrives. `failed`: the last read
-// failed and `data`, if any, is from before it.
-export type JobDetail = { request: number; id: string; title: string; model?: string | null; loading: boolean; data: Peek | null; failed?: true }
+// failed and `data`, if any, is from before it. `live`: the job's live feed, read while it runs.
+export type JobDetail = {
+  request: number; id: string; title: string; model?: string | null; loading: boolean; data: Peek | null; failed?: true
+  live?: Live | null
+}
 
 export type Limit = { kind: string; percent: number; resetsAt: string | null }
 
@@ -100,10 +128,6 @@ export type Snapshot = {
   costUsd: number | null
   limits: Limit[]
   nativeActive: number
-  // Viewer relays among the active native agents: counted only when csa itself can't be read.
-  relayActive?: number
-  // Each active viewer relay's job, as its spawn named it (null: spawned before this mod loaded).
-  relayJobs?: (string | null)[]
   runs: WorkflowRun[]
 }
 
@@ -135,8 +159,6 @@ declare module 'claude-code' {
       jobDetail: JobDetail | null
       // The session's jobs, read for the band even while the pane shows every job.
       sessionJobs: Reading<Job[]> | null
-      // csa jobs shown by a viewer relay agent: the relay's agent id to its job id (`view=<job>`).
-      relays: Record<string, string>
       // Finished rows the Agents pane shows: 0 folds them into one line.
       finishedShown: number
       // Why the last press on a row could not show its agent's transcript.

@@ -29,7 +29,7 @@ flowchart LR
 
 ## What you get
 
-- Subagents that feel built in. Start one, keep working, and get the result back when it's done. In Claude Code one background command per job does it: `csa run --watch` starts the job and waits without model calls, then exits with a short summary when the job finishes or asks you something. `csa peek` shows what a job is doing without disturbing it, and `csa message` talks to it directly. For long, high-effort jobs you can add a viewer agent that mirrors the worker's progress in the agent list, colored by CLI; `csa setup --host codex` installs the same viewers as native Codex agents. See [Claude Code](docs/claude-code.md#running-jobs-one-background-command-per-job). Claude Code's hooks also wake an idle session when an MCP-started subagent finishes or asks a question, and list any uncollected results after you resume.
+- Subagents that feel built in. Start one, keep working, and get the result back when it's done. In Claude Code one background command per job does it: `csa run --watch` starts the job and waits without model calls, then exits with a short summary when the job finishes or asks you something. `csa peek` shows what a job is doing without disturbing it, and `csa message` talks to it directly. In the Claude desktop app, the Agents pane shows each job, and opening one shows its live feed: the worker's thinking, steps and messages as they happen, for every CLI and model that streams them. See [Claude Code](docs/claude-code.md#running-jobs-one-background-command-per-job). Claude Code's hooks also wake an idle session when an MCP-started subagent finishes or asks a question, and list any uncollected results after you resume.
 - Two-way messages. A subagent can send progress notes or ask a question and wait for the answer; you can send it follow-ups while it works, and each message is delivered once.
 - Jobs you can always continue. A job that stopped (usage limit, cancel, timeout, or the PC switched off) keeps its worker conversation and continues where it stopped, with its override, waiting for a free slot when a cap is full. `csa message JOB --watch "<follow-up>"` continues it; `csa peek JOB` first shows whether it, or the newest job of its chain, still runs, and csa refuses to resume a job that does. `csa jobs --resumable` lists those jobs. `csa message JOB --access edit --cwd <worktree> "<next phase>"` switches a job's access (up or down), folder or extra folders as it continues; a running job is paused first and keeps its conversation.
 - One setup for every account. Your MCP servers, skills, plugins, agents, `CLAUDE.md`, project memory and settings are shared from your normal config folder through links and launch flags, not copied. Only the login differs per account.
@@ -56,7 +56,7 @@ flowchart LR
    | Host | Command |
    |---|---|
    | Claude Code | `/plugin install cli-subagents --marketplace lunati228/CLI-Subagents` in a session, or `claude plugin install cli-subagents --marketplace lunati228/CLI-Subagents` in a terminal |
-   | Codex | `csa setup --host codex` installs the plugin and native viewer agents |
+   | Codex | `csa setup --host codex` installs the plugin |
    | Antigravity | `csa setup --host antigravity` installs the plugin and registers the MCP server for the app and CLI |
    | Any MCP client | Server command `csa` with argument `mcp` |
 
@@ -199,8 +199,6 @@ src/cli_subagents/      Core: jobs, account pool, shared setup, messages, MCP se
   agy_review/           The review gate reused by Antigravity and OpenCode workers
   sandbox/              The MXC sandbox for workers on Windows: install, policy, launcher
 .claude-plugin/         Claude Code and Codex plugin manifest and marketplace
-agents/                 Viewer agents that show running jobs in Claude Code's agent list
-src/cli_subagents/templates/codex-agents/   Native Codex viewer definitions installed by setup/update
 plugin.json, mcp_config.json   Antigravity plugin
 skills/cli-subagents/   The skill that teaches the host agent how to use subagents
 commands/               /cli-subagents:delegate

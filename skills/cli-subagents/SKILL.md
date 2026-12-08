@@ -26,30 +26,13 @@ In Claude Code, or any host whose shell runs commands in the background:
 3. Talk to it directly, in the background: `csa message <JOB> --watch "<text>"` sends a follow-up and waits again; add `--reply-to <ID>` to answer a question. Long text goes in a file: `--text-file PATH`. `csa cancel <JOB>` stops it, `csa result <JOB>` prints the whole result.
 4. Check the work before relying on it: read the diff, run the tests, confirm the files exist.
 
-Options: `--runtime` (`claude` by default, `codex`, `antigravity`, `opencode`), `--model`, `--effort`, `--access read|edit` (`full` only when the user asked), `--account NAME` only when needed, `--timeout SECONDS` (default 1800), `--override "<user's words>"` under the Limits rule below. In a `-p` run, background commands stop after 30 minutes: add `--max-wait 1700` and run `csa watch <JOB>` again after its STILL RUNNING line. Don't run `csa follow` yourself; it is for viewers.
+Options: `--runtime` (`claude` by default, `codex`, `antigravity`, `opencode`), `--model`, `--effort`, `--access read|edit` (`full` only when the user asked), `--account NAME` only when needed, `--timeout SECONDS` (default 1800), `--override "<user's words>"` under the Limits rule below. In a `-p` run, background commands stop after 30 minutes: add `--max-wait 1700` and run `csa watch <JOB>` again after its STILL RUNNING line.
 
 If the user explicitly asks for a csa job on the current account, pass their own words with `--allow-same-account "<user's words>"` on `csa run` or `csa start`, or in the `allow_same_account` field on `subagent_start`. Job and quota limits still apply.
 
-## Viewer relays, for the user only
+## What the user sees
 
-The four agent types are viewers: each mirrors one running job's progress in the app's agent list, so the user can open it and read along. Start one only for jobs at reasoning effort high or above (Opus, Sol, Neon or Fable at high, xhigh or max), never for DeepSeek and never for medium or low jobs: those get only the heartbeat. Start it after the job, in the background:
-
-```text
-Agent tool:
-  subagent_type: cli-subagents:cli-subagents-codex
-  description: Sol 6.2 high · edit · fix the login test
-  run_in_background: true
-  prompt: view=20261201-101500-a1b2c3
-```
-
-| Job runs in | `subagent_type` |
-|---|---|
-| Codex | `cli-subagents:cli-subagents-codex` |
-| Antigravity (Gemini) | `cli-subagents:cli-subagents-antigravity` |
-| OpenCode v2 | `cli-subagents:cli-subagents-opencode` |
-| Claude Code on another account | `cli-subagents:cli-subagents-claude` |
-
-A viewer never starts, messages, answers or cancels a job, and you never route anything through it: questions and the result reach you from your heartbeat, and the viewer finishes with the status line only. If it dies, nothing is lost; start another one if the user wants it.
+The user watches jobs in the Agents pane: one card per job with its model, state, heartbeat and cost. Opening a running job shows its live feed: the worker's thinking (where its CLI gives it), steps, messages and notes, read with `csa peek <JOB> --json --since <cursor>` (shape in [docs/live-feed.md](https://github.com/lunati228/CLI-Subagents/blob/main/docs/live-feed.md)). You start nothing extra for it, at any effort or model. Never start an agent just to show a job.
 
 ## Continuing a stopped job
 
@@ -64,8 +47,6 @@ A continuation keeps the original job's override, so work the user already autho
 ## Switching a job's access or folder
 
 Move a job between `read`, `edit` and `full`, or to another folder, without losing its conversation: `csa message <JOB> --watch --access edit --cwd <worktree> "<next phase>"` (`--add-dir PATH` replaces its extra folders, `--no-add-dir` drops them; `access`, `cwd` and `add_dirs` on `subagent_message`). A stopped job continues with the new values. A running job is paused first (its worker stops, its conversation is kept), then continues with them; the reply says it paused. Up and down both work. The worker gets one line saying what changed. The same rules as a new job apply: `full` only when the user asked, a helper never above its parent's access or outside its folders, the folder must exist. A job that hasn't reported a session yet can't be paused; wait or cancel it. Claude Code and Codex jobs can change folder; OpenCode and Antigravity jobs keep theirs (access and extra folders still switch).
-
-In Codex and Antigravity, `csa setup` installs the same viewers as native agents; see [the Codex note](hosts/codex.md) and [the Antigravity note](hosts/antigravity.md).
 
 ## The loop with the MCP tools
 

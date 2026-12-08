@@ -282,10 +282,11 @@ const readLive = async ($: EngineInterface, id: string) => {
   try {
     const argv = ['csa', 'peek', id, '--json', '--since', detail.live?.cursor ?? '0']
     const result = await run(() => $.process.run(argv, { timeoutMs: COMMAND_TIMEOUT_MS }))
+    // Another job opened while this read ran: its answer is not wanted.
+    if (liveId !== id) return
     // A csa older than the live feed: the details read before stay, and nothing is asked again.
     if (refusesArgument(result)) return stopLive()
     const data = parseFeed(json(result), id)
-    if (liveId !== id) return
     const updated = await update($, jobDetail, current => {
       if (current?.id !== id) return current
       if (data === null) return current.live ? { ...current, live: { ...current.live, failed: true as const } } : current
@@ -473,7 +474,8 @@ const openPanel = async ($: EngineInterface, id: keyof typeof PANEL_TITLES) => {
   await startPanelPolling($)
 }
 
-// A row's press: a native agent's transcript in the main view, else the csa job's details here. `$.ui.view` works only while answering the press itself.
+// A row's press: a native agent's transcript in the main view, else the csa job's details here.
+// `$.ui.view` works only while answering the press itself.
 const openRow = ($: EngineInterface, row: AgentRow) => async () => {
   if (row.open?.kind === 'view') {
     const shown = await $.ui.view({ agentId: row.open.agentId })

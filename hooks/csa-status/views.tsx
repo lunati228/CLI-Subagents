@@ -27,39 +27,59 @@ export type BandModel = {
   csaMissing: boolean
 }
 
-// The live band's cells are about 7.5 CSS px. Keep a budget for each half's label,
-// longest value, and gaps before sizing the tracks. See the band-polish comparison.
+// The band is a quiet strip under the prompt, so it holds three type tiers mostly by weight and
+// colour: value (semibold, primary, tabular), label (regular, dimmed) and meta (footnote, dimmed).
+// Every meter row shares one grid of label, track, value and meta columns. Where resets show,
+// both halves of the quota row repeat it from the 50% line, where the session figures above
+// also start; narrower (but not compact), "Week" starts in the meta column, under the token count. The live
+// band's cells are about 7.5 CSS px; see the band-polish and band-final comparisons.
 const BAND_CELL_PX = 7.5
-const BAND_TRACK_HEIGHT = 8
-const BAND_COLUMNS = { resets: 97, title: 65, used: 54, prompts: 62, turn: 60, idle: 52, age: 44 }
+const BAND_TRACK_HEIGHT = 10
+const BAND_COLUMNS = { resets: 97, used: 54, prompts: 62, turn: 60, idle: 52, age: 44 }
+// Grid columns in cells: the longest label ("Context") and value ("100% used").
+const BAND_LABEL_CELLS = 7
+const BAND_VALUE_CELLS = 10
+// What else a half holds, in CSS px: three `xs` gaps inside a meter, an `md` gutter before the
+// next half and, where resets show, the longest meta text ("resets in 6d 23h").
+const BAND_GAPS_PX = 3 * 8 + 16
+const BAND_META_PX = 104
+const BAND_TRACK_MAX_PX = 320
 
 export const band = (ui: Ui, columns: number, m: BandModel, press: { agents: Press; usage: Press; cost: Press }) => {
   const { Box, Button, Svg, Text } = ui
   const compact = columns < BAND_COLUMNS.used
   const showResets = columns >= BAND_COLUMNS.resets
-  const valueSize = columns >= BAND_COLUMNS.title ? 'title' : compact ? 'body' : 'heading'
+  const valueSize = compact ? 'body' : 'heading'
   const halfPx = Math.floor(columns * BAND_CELL_PX / 2)
-  const quotaTextPx = compact ? 116 : 167
-  const barPx = Math.max(12, Math.min(showResets ? 320 : 112, halfPx - quotaTextPx - (showResets ? 84 : 0)))
+  const fixedPx = compact ? 116 : (BAND_LABEL_CELLS + BAND_VALUE_CELLS) * BAND_CELL_PX + BAND_GAPS_PX +
+    (showResets ? BAND_META_PX : 0)
+  const barPx = Math.max(12, Math.min(BAND_TRACK_MAX_PX, Math.floor(halfPx - fixedPx)))
   const quotaLoading = m.five === null && m.week === null
-  const meter = (label: string, used: number | null, detail: string | null, loading: boolean, quota = false) => (
-    <Box key={`csa-band-${label}`} flexDirection="row" alignItems="center" columnGap="xs" flexShrink={0}>
-      <Box minWidth={compact ? undefined : 7} flexShrink={0}>
-        <Text key={`csa-band-label-${label}`} size={compact ? 'footnote' : 'body'} weight="medium" dimColor>{label}</Text>
-      </Box>
-      <Svg source={bar(used, barPx, false, BAND_TRACK_HEIGHT)}
-        alt={used === null ? `${label} ${loading ? 'loading' : 'unavailable'}` : `${label} ${used}% used`}
-        width={barPx} height={BAND_TRACK_HEIGHT} />
-      <Text size={valueSize} weight="semibold" tabular dimColor={used === null} color={usedTone(used)}>
-        {used === null ? loading ? '…' : '—' : `${used}%`}
-        {used !== null && quota && !compact && <Text size="footnote" weight="regular" dimColor>{' used'}</Text>}
-      </Text>
-      {detail && <Text size="footnote" dimColor tabular>{detail}</Text>}
+  // Between the compact and resets widths, "Week" follows "5h" straight after its value column.
+  const weekInMeta = !compact && !showResets
+  const label = (text: string) => (
+    <Box minWidth={compact ? undefined : BAND_LABEL_CELLS} flexShrink={0}>
+      <Text key={`csa-band-label-${text}`} size={compact ? 'footnote' : 'body'} weight="regular" dimColor>{text}</Text>
     </Box>
   )
-  const quotaMeter = (label: string, gauge: Gauge | null) => (
-    <Box width="50%" flexShrink={0}>
-      {meter(label, percentUsed(gauge?.left ?? null),
+  const meter = (name: string, used: number | null, detail: string | null, loading: boolean, quota = false) => (
+    <Box key={`csa-band-${name}`} flexDirection="row" alignItems="center" columnGap="xs" flexShrink={0}>
+      {label(name)}
+      <Svg source={bar(used, barPx, false, BAND_TRACK_HEIGHT)}
+        alt={used === null ? `${name} ${loading ? 'loading' : 'unavailable'}` : `${name} ${used}% used`}
+        width={barPx} height={BAND_TRACK_HEIGHT} />
+      <Box minWidth={compact ? undefined : BAND_VALUE_CELLS} flexShrink={0}>
+        <Text key={`csa-band-value-${name}`} size={valueSize} weight="semibold" tabular dimColor={used === null} color={usedTone(used)}>
+          {used === null ? loading ? '…' : '—' : `${used}%`}
+          {used !== null && quota && !compact && <Text size="footnote" weight="regular" dimColor>{' used'}</Text>}
+        </Text>
+      </Box>
+      {detail && <Text size="footnote" weight="regular" dimColor tabular>{detail}</Text>}
+    </Box>
+  )
+  const quotaMeter = (name: string, gauge: Gauge | null) => (
+    <Box width={weekInMeta ? undefined : '50%'} flexShrink={0}>
+      {meter(name, percentUsed(gauge?.left ?? null),
         showResets && gauge?.reset ? gauge.reset === 'refreshing' ? gauge.reset : `resets in ${gauge.reset}` : null,
         quotaLoading, true)}
     </Box>
@@ -70,13 +90,18 @@ export const band = (ui: Ui, columns: number, m: BandModel, press: { agents: Pre
   ].filter(Boolean).join(' · ')
   const hit = m.cache?.hit ?? null
   const cold = m.cache?.isCold ?? false
+  // The cache has no track: its figures start where the tracks start, on one baseline.
   const cache = (
     <Box key="csa-band-cache" flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
-      <Text size={compact ? 'footnote' : 'body'} weight="medium" dimColor>{'Cache'}</Text>
-      {hit !== null && <Text size="footnote" weight="semibold" tabular color={hit < 50 ? 'warning' : undefined}>{`${hit}% hit`}</Text>}
-      {cold && <Text size="footnote" color="warning">{'cold'}</Text>}
-      {cacheDetails && <Text size="footnote" dimColor tabular wrap="truncate-end">{hit === null && !cold ? cacheDetails : `· ${cacheDetails}`}</Text>}
-      {hit === null && !cold && !cacheDetails && <Text size="footnote" dimColor>{'—'}</Text>}
+      {label('Cache')}
+      <Text size={compact ? 'footnote' : undefined} tabular wrap="truncate-end">
+        {hit !== null && <Text weight="semibold" color={hit < 50 ? 'warning' : undefined}>{`${hit}% hit`}</Text>}
+        {hit !== null && (cold || cacheDetails) && ' '}
+        {cold && <Text size="footnote" weight="regular" color="warning">{'cold'}</Text>}
+        {cold && cacheDetails && ' '}
+        {cacheDetails && <Text size="footnote" weight="regular" dimColor>{hit === null && !cold ? cacheDetails : `· ${cacheDetails}`}</Text>}
+        {hit === null && !cold && !cacheDetails && <Text size="footnote" weight="regular" dimColor>{'—'}</Text>}
+      </Text>
     </Box>
   )
   const agentCount = m.agents ? (
@@ -94,22 +119,31 @@ export const band = (ui: Ui, columns: number, m: BandModel, press: { agents: Pre
       {m.csaMissing && columns >= BAND_COLUMNS.resets && <Text size="footnote" dimColor>{'csa not available'}</Text>}
     </Box>
   )
+  // Where both halves fit their meta column, the session figures start on the 50% line above
+  // "Week" and the cost button keeps the right edge with the buttons below.
+  const sessionText = m.session && columns >= BAND_COLUMNS.age
+    ? columns >= BAND_COLUMNS.prompts ? `${m.session.age} · ${m.session.prompts} prompt${m.session.prompts === 1 ? '' : 's'}` : m.session.age
+    : null
   const session = (
-    <Box key="csa-band-session" flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
-      {m.session && columns >= BAND_COLUMNS.age && <Text size="footnote" dimColor tabular wrap="truncate-end">
-        {columns >= BAND_COLUMNS.prompts ? `${m.session.age} · ${m.session.prompts} prompt${m.session.prompts === 1 ? '' : 's'}` : m.session.age}
-      </Text>}
+    <Box key="csa-band-session" flexDirection="row" alignItems="center" justifyContent={sessionText ? 'space-between' : 'flex-end'}
+      columnGap="xs" flexShrink={1} minWidth={0} width={showResets ? '50%' : undefined}>
+      {sessionText && <Text size="footnote" weight="regular" dimColor tabular wrap="truncate-end">{sessionText}</Text>}
       <Button key="csa-cost" label={m.cost === null ? 'Spend' : usd(m.cost)} onPress={press.cost} />
     </Box>
   )
+  // The host card leaves about 9 px (125%) more below the band than above it, so the band's own
+  // padding goes on top to centre the rows in the card.
   return (
-    <Box key="csa-band" flexDirection="column" width="100%" rowGap="sm" paddingY="xs">
-      <Box key="csa-band-context-row" flexDirection="row" width="100%" alignItems="center" justifyContent="space-between" columnGap="xs">
-        {meter('Context', m.context.percent,
-          compact ? m.context.tokens?.replace(' / ', '/') ?? null : m.context.tokens, m.session === null)}
+    <Box key="csa-band" flexDirection="column" width="100%" rowGap="sm" paddingTop="sm">
+      <Box key="csa-band-context-row" flexDirection="row" width="100%" alignItems="center" justifyContent="space-between"
+        columnGap={showResets ? undefined : 'xs'}>
+        <Box flexShrink={0} width={showResets ? '50%' : undefined}>
+          {meter('Context', m.context.percent,
+            compact ? m.context.tokens?.replace(' / ', '/') ?? null : m.context.tokens, m.session === null)}
+        </Box>
         {session}
       </Box>
-      <Box key="csa-band-quota-row" flexDirection="row" width="100%" alignItems="center">
+      <Box key="csa-band-quota-row" flexDirection="row" width="100%" alignItems="center" columnGap={weekInMeta ? 'xs' : undefined}>
         {quotaMeter('5h', m.five)}
         {quotaMeter('Week', m.week)}
       </Box>

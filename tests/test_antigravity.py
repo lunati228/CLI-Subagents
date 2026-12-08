@@ -176,7 +176,10 @@ class SharedSetupTests(AgyHome):
         (g / "antigravity-cli" / "settings.json").write_text(json.dumps({"modelProvider": "vertex"}), encoding="utf-8")
         for plugin in ("p1", "cli-subagents"):
             (g / "antigravity-cli" / "plugins" / plugin).mkdir(parents=True)
-        servers = {"tool": {"command": "node", "args": ["tool.js"]}, "cli-subagents": {"command": "csa", "args": ["mcp"]}}
+        servers = {
+            "tool": {"command": "node", "args": ["tool.js"]},
+            "cli-subagents": {"command": str(self.root / "csa.exe"), "args": ["mcp", "--host", "antigravity", "--neutral"]},
+        }
         (g / "config" / "mcp_config.json").write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
         self.write_agy_config()
 
@@ -219,6 +222,7 @@ class SharedSetupTests(AgyHome):
         # The primary file stays as the user wrote it.
         primary = json.loads((self.gemini / "config" / "mcp_config.json").read_text(encoding="utf-8"))
         self.assertNotIn("csa-parent", primary["mcpServers"])
+        self.assertEqual(primary["mcpServers"]["cli-subagents"]["args"], ["mcp", "--host", "antigravity", "--neutral"])
 
     def test_existing_mcp_config_is_kept_once(self):
         path = self.homes / "a1" / ".gemini" / "config" / "mcp_config.json"

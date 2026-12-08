@@ -2,7 +2,6 @@
 
 from importlib.resources import files
 import json
-import os
 from pathlib import Path
 import tomllib
 import unittest
@@ -93,34 +92,36 @@ class AntigravityAgentInstallTests(SetupBase):
     def roles(self):
         return self.plugin() / "agents"
 
-    def test_setup_installs_the_companion_and_keeps_main_plugin_commands(self):
+    def test_setup_installs_the_plugin_with_the_shared_skill_and_native_viewers(self):
         code, out = self.run_cli("--host", "antigravity")
         self.assertEqual(code, 0, out)
-        self.assertIn("agy plugin install https://github.com/lunati228/CLI-Subagents", out)
         self.assertEqual((self.plugin() / "plugin.json").read_bytes(), TEMPLATES.joinpath("plugin.json").read_bytes())
         for runtime in RUNTIMES:
             name = f"cli-subagents-{runtime}.md"
             self.assertEqual((self.roles() / name).read_bytes(), TEMPLATES.joinpath("agents", name).read_bytes())
+        for name in ("SKILL.md", "hosts/antigravity.md", "hosts/claude-code.md", "hosts/codex.md"):
+            self.assertEqual((self.plugin() / "skills" / "cli-subagents" / name).read_bytes(),
+                             (ROOT / "skills" / "cli-subagents" / name).read_bytes())
+        self.assertEqual(self.calls(), [])
         self.assertIn("Start a new Antigravity session", out)
 
     def test_default_primary_cli_directory_uses_its_gemini_parent(self):
         config = load_config()
         config.runtime("antigravity").primary = self.agy_dir / "antigravity-cli"
         report = setup.Report()
-        setup._install_antigravity_agents(config, report)
+        setup._install_antigravity_plugin(config, report)
         self.assertFalse(report.failed, report)
         self.assertTrue((self.plugin() / "plugin.json").is_file())
         self.assertFalse((self.agy_dir / "antigravity-cli" / "config").exists())
 
-    def test_enabled_main_plugin_gets_missing_agents_without_reinstall(self):
+    def test_setup_repairs_a_missing_viewer(self):
         self.run_cli("--host", "antigravity")
         target = self.roles() / "cli-subagents-codex.md"
         target.unlink()
-        self.log.unlink()
         code, out = self.run_cli("--host", "antigravity")
         self.assertEqual(code, 0, out)
         self.assertTrue(target.is_file())
-        self.assertTrue(all("list" in call["argv"] for call in self.calls()))
+        self.assertEqual(self.calls(), [])
 
     def test_repeat_setup_preserves_mtimes_and_creates_no_backups(self):
         self.run_cli("--host", "antigravity")
@@ -156,25 +157,13 @@ class AntigravityAgentInstallTests(SetupBase):
         self.assertIn("would install relay agent cli-subagents-claude", out)
         self.assertFalse(self.plugin().exists())
 
-    def test_failed_main_plugin_install_does_not_install_companion(self):
-        os.environ["FAKE_HOST_FAIL"] = "install"
-        code, out = self.run_cli("--host", "antigravity")
-        self.assertEqual(code, 1, out)
-        self.assertFalse(self.plugin().exists())
-
-    def test_only_the_companion_does_not_count_as_the_main_plugin(self):
-        data = [{"name": "cli-subagents-relays", "enabled": True}]
-        self.assertIsNone(setup._find_plugin(data, "antigravity"))
-        main = {"name": "cli-subagents", "enabled": True}
-        self.assertIs(setup._find_plugin([*data, main], "antigravity"), main)
-
     def test_linked_file_and_plugin_directory_are_left_untouched(self):
         for relative in (Path("agents/cli-subagents-claude.md"), Path(".")):
             with self.subTest(relative=relative):
                 target = self.plugin() / relative
                 report = setup.Report()
                 with patch.object(setup, "is_link", side_effect=lambda path: path == target):
-                    setup._install_antigravity_agents(load_config(), report)
+                    setup._install_antigravity_plugin(load_config(), report)
                 self.assertTrue(report.failed, report)
                 self.assertFalse(self.plugin().exists())
 
@@ -182,7 +171,7 @@ class AntigravityAgentInstallTests(SetupBase):
         with patch.object(setup, "write_private", side_effect=PermissionError("agent folder denied")):
             code, out = self.run_cli("--host", "antigravity")
         self.assertEqual(code, 1, out)
-        self.assertIn("couldn't install relay agents", out)
+        self.assertIn("couldn't install the local plugin", out)
         self.assertIn("agent folder denied", out)
         self.assertFalse((self.plugin() / "plugin.json").exists())
 
@@ -199,8 +188,9 @@ class AntigravityAgentInstallTests(SetupBase):
         self.assertEqual(target.read_bytes(), TEMPLATES.joinpath("agents", target.name).read_bytes())
         self.assertEqual(next(self.roles().glob(target.name + ".csa-backup-*")).read_bytes(), b"owner version")
 
-    def test_update_without_main_plugin_does_not_install_companion(self):
-        code, report = setup.run_update(load_config(), ["antigravity"], package=False)
+    def test_update_without_an_antigravity_install_does_not_create_config(self):
+        with patch.object(setup, "_antigravity_installed", return_value=False):
+            code, report = setup.run_update(load_config(), ["antigravity"], package=False)
         self.assertEqual(code, 0, report)
         self.assertFalse(self.plugin().exists())
 

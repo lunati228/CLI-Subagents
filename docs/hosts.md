@@ -69,17 +69,18 @@ Codex ends a single MCP call after a few minutes (300 seconds in the 0.162.1 sou
 ## Antigravity
 
 ```bash
-agy plugin install https://github.com/lunati228/CLI-Subagents
+csa setup --host antigravity
 agy plugin list
+agy mcp list
 ```
 
-Run `csa setup --host antigravity` to get the main plugin and four native viewer
-agents. Setup and `csa update` install a companion plugin,
-`cli-subagents-relays`, in `~/.gemini/config/plugins/`. Its `agents/` files use
-Antigravity's format; the repository's root `agents/` files belong to Claude
-Code and Antigravity skips them. Repeat setup leaves matching files untouched,
-refuses links and backs up custom contents. If you installed only with
-`agy plugin install`, run setup once to add the viewers. Start a new session.
+Setup and `csa update` copy the shared skill and four native viewers into the
+`cli-subagents-relays` plugin in `~/.gemini/config/plugins/`. They also register
+the MCP server in `~/.gemini/config/mcp_config.json` with the full path to
+`csa` and the arguments `mcp --host antigravity --neutral`. Repeat setup leaves
+matching files untouched, backs up edited files, and preserves other MCP
+servers. Desktop-only users can check both in Customizations. Start a new
+session after setup.
 
 In Antigravity the main session runs jobs with the `subagent_*` MCP tools
 (start, short waits, peek, message), as with Codex. See the

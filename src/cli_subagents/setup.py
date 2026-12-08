@@ -1,24 +1,26 @@
 """`csa setup`: install the plugin into the host CLIs and register existing account folders.
 
-Plugins use each host's own terminal commands (`claude plugin ...`,
-`codex plugin ...`, `agy plugin ...`), so an agent can do the whole install
-without slash commands. Codex native agents are installed separately in its
-personal agents folder. Antigravity relays use a companion plugin in its global
-customizations folder. When the `claude` binary can't be found, the Claude Code
+Claude Code and Codex use their own plugin commands. Codex native agents are
+installed in its personal agents folder. Antigravity uses a packaged plugin
+and its global MCP config, which the app and CLI read. When the `claude`
+binary can't be found, the Claude Code
 plugin is declared in the primary `settings.json` instead; Claude Code installs
 it on its next start. Logins are never run and credential files are never read.
 """
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import hashlib
+from importlib.metadata import PackageNotFoundError, distribution
 from importlib.resources import files
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import sysconfig
 import time
 from typing import Any, Callable
@@ -28,7 +30,8 @@ from cli_subagents.config import NAME_RE, Account, Config, config_lock, load_con
 from cli_subagents.fsutil import (copy_exclusive, file_lock, find_program, is_link, no_window_kwargs, same_path,
                                   write_json, write_private)
 from cli_subagents.runtimes import get_runtime
-from cli_subagents.runtimes.base import JobSpec, clean_environment
+from cli_subagents.runtimes.antigravity import gemini_root
+from cli_subagents.runtimes.base import JobSpec
 
 REPO = "lunati228/CLI-Subagents"
 REPO_URL = f"https://github.com/{REPO}"
@@ -48,7 +51,6 @@ RELOAD = {
 FALLBACK = {
     "claude": "claude mcp add --scope user cli-subagents -- csa mcp",
     "codex": "codex mcp add cli-subagents -- csa mcp",
-    "antigravity": 'add {"mcpServers": {"cli-subagents": {"command": "csa", "args": ["mcp"]}}} to ~/.gemini/config/mcp_config.json',
 }
 # Files that mark a folder as one CLI's config folder. Only their existence is checked.
 MARKERS = {
@@ -115,15 +117,9 @@ def _items(data: Any) -> list[dict[str, Any]]:
     return found
 
 
-def _find_plugin(data: Any, host: str) -> dict[str, Any] | None:
+def _find_plugin(data: Any) -> dict[str, Any] | None:
     for item in _items(data):
-        if host == "antigravity":
-            if str(item.get("name", "")).lower() == ANTIGRAVITY_RELAYS:
-                continue  # The companion registers agents, not the main plugin's MCP server.
-            names = [str(item.get(key) or "") for key in ("name", "id", "pluginId", "source", "url", "path", "installPath")]
-            if any(PLUGIN in name.lower() for name in names) and ("name" in item or "id" in item):
-                return item
-        elif item.get("id") == PLUGIN_ID or item.get("pluginId") == PLUGIN_ID:
+        if item.get("id") == PLUGIN_ID or item.get("pluginId") == PLUGIN_ID:
             return item
     return None
 
@@ -135,12 +131,36 @@ def _has_marketplace(data: Any) -> bool:
 # Hosts -----------------------------------------------------------------------
 
 
+def _antigravity_installed(config: Config) -> bool:
+    runtime = config.runtime("antigravity")
+    root = gemini_root(runtime)
+    if get_runtime("antigravity").find_binary(runtime):
+        return True
+    settings = root / "config"
+    if any((settings / name).is_file() for name in ("config.json", "mcp_config.json")):
+        return True
+    if (root / "antigravity-cli").is_dir() or find_program("antigravity"):
+        return True
+    if sys.platform == "darwin":
+        return any((base / "Antigravity.app").is_dir() for base in (Path("/Applications"), Path.home() / "Applications"))
+    if os.name == "nt":
+        locations = (
+            ("LOCALAPPDATA", "Programs/antigravity/Antigravity.exe"),
+            ("ProgramFiles", "Antigravity/Antigravity.exe"),
+        )
+        return any((Path(value) / name).is_file() for key, name in locations if (value := os.environ.get(key)))
+    return False
+
+
 def detect_hosts(config: Config) -> list[str]:
-    """Hosts whose CLI is installed (Claude Code also counts when only its config folder exists)."""
+    """Find installed CLIs and desktop-only Claude Code or Antigravity setups."""
 
     found = []
     for host in HOSTS:
-        if get_runtime(host).find_binary(config.runtime(host)):
+        if host == "antigravity":
+            if _antigravity_installed(config):
+                found.append(host)
+        elif get_runtime(host).find_binary(config.runtime(host)):
             found.append(host)
         elif host == "claude" and config.runtime("claude").primary.is_dir():
             found.append(host)
@@ -149,23 +169,20 @@ def detect_hosts(config: Config) -> list[str]:
 
 def _host_env(config: Config, host: str) -> dict[str, str]:
     runtime_config = config.runtime(host)
-    if host == "antigravity":
-        return clean_environment()
     return get_runtime(host).account_env(runtime_config, runtime_config.primary_account())
 
 
-def _plugin_state(host: str, command: list[str], env: dict[str, str]) -> dict[str, Any]:
+def _plugin_state(command: list[str], env: dict[str, str]) -> dict[str, Any]:
     """What the host already has: installed (True/False/None if unknown), enabled, marketplace."""
 
     code, stdout, _ = run_command([*command, "plugin", "list", "--json"], env, timeout=120)
     data = _json(stdout) if code == 0 else None
-    state: dict[str, Any] = {"installed": None, "enabled": None, "marketplace": None, "name": None}
+    state: dict[str, Any] = {"installed": None, "enabled": None, "marketplace": None}
     if data is not None:
-        item = _find_plugin(data, host)
+        item = _find_plugin(data)
         state["installed"] = bool(item and item.get("installed", True))
         state["enabled"] = bool(item and item.get("enabled", True))
-        state["name"] = item.get("name") if item else None
-    if host in ("claude", "codex") and not state["installed"]:
+    if not state["installed"]:
         code, stdout, _ = run_command([*command, "plugin", "marketplace", "list", "--json"], env, timeout=120)
         data = _json(stdout) if code == 0 else None
         state["marketplace"] = _has_marketplace(data) if data is not None else None
@@ -180,13 +197,9 @@ def _plugin_steps(host: str, state: dict[str, Any]) -> list[list[str]]:
             return [["plugin", "enable", PLUGIN_ID]]
         steps = [] if state["marketplace"] else [["plugin", "marketplace", "add", REPO]]
         return steps + [["plugin", "install", PLUGIN_ID]]
-    if host == "codex":
-        # `codex plugin add` also re-enables a disabled plugin.
-        steps = [] if state["marketplace"] or state["installed"] else [["plugin", "marketplace", "add", REPO]]
-        return steps + [["plugin", "add", PLUGIN_ID]]
-    if state["installed"]:
-        return [["plugin", "enable", str(state["name"] or PLUGIN)]]
-    return [["plugin", "install", REPO_URL]]
+    # `codex plugin add` also re-enables a disabled plugin.
+    steps = [] if state["marketplace"] or state["installed"] else [["plugin", "marketplace", "add", REPO]]
+    return steps + [["plugin", "add", PLUGIN_ID]]
 
 
 def _install_codex_agents(primary: Path, report: Report) -> None:
@@ -223,29 +236,52 @@ def _install_codex_agents(primary: Path, report: Report) -> None:
             report.failed.append(f"Codex: couldn't install relay agent {target.stem}: {exc}")
 
 
-def _install_antigravity_agents(config: Config, report: Report) -> None:
-    """Use Antigravity's manual global plugin discovery, separate from Claude's agents."""
+def _antigravity_skill() -> Path:
+    """Find the shared skill in the checkout or the installed wheel's data files."""
 
-    from cli_subagents.runtimes.antigravity import gemini_root
+    root = Path(__file__).resolve().parents[2]
+    checkout = root / "skills" / PLUGIN
+    if (root / "pyproject.toml").is_file() and (checkout / "SKILL.md").is_file():
+        return checkout
+    dist = distribution("cli-subagents")
+    suffix = ("share", "cli-subagents", "skills", PLUGIN, "SKILL.md")
+    for path in dist.files or []:
+        if path.parts[-len(suffix):] == suffix:
+            return Path(dist.locate_file(path)).parent
+    raise OSError("the installed csa package is missing the CLI Subagents skill")
+
+
+def _install_antigravity_plugin(config: Config, report: Report) -> None:
+    """Install the shared skill and native viewers via global plugin discovery."""
 
     root = gemini_root(config.runtime("antigravity"))
     plugin = root / "config" / "plugins" / ANTIGRAVITY_RELAYS
     templates = files("cli_subagents").joinpath("templates", "antigravity-plugin")
     # Publish the manifest last so a new plugin never registers an incomplete set.
-    names = [f"agents/cli-subagents-{runtime}.md" for runtime in WORKER_RUNTIMES] + ["plugin.json"]
     try:
-        for folder in (root / "config", plugin.parent, plugin, plugin / "agents"):
+        skill = _antigravity_skill()
+        skill_target = plugin / "skills" / PLUGIN
+        for folder in (root / "config", plugin.parent, plugin, plugin / "agents",
+                       skill_target.parent, skill_target, skill_target / "hosts"):
             if is_link(folder):
-                report.failed.append(f"Antigravity: won't install relay agents through the folder link at {folder}.")
+                report.failed.append(f"Antigravity: won't install plugin files through the folder link at {folder}.")
                 return
-        for name in names:
-            target = plugin / name
-            content = templates.joinpath(*name.split("/")).read_bytes()
+        assets = []
+        for runtime in WORKER_RUNTIMES:
+            relative = f"agents/cli-subagents-{runtime}.md"
+            assets.append((plugin / relative, templates.joinpath(*relative.split("/")), f"relay agent cli-subagents-{runtime}"))
+        assets += [
+            (skill_target / path.relative_to(skill), path, f"skill file {path.name}")
+            for path in (skill / "SKILL.md", *sorted((skill / "hosts").iterdir()))
+            if path.suffix == ".md"
+        ]
+        assets.append((plugin / "plugin.json", templates.joinpath("plugin.json"), "relay plugin manifest"))
+        for target, source, label in assets:
             if is_link(target):
-                report.failed.append(f"Antigravity: won't replace the relay agent link at {target}.")
+                report.failed.append(f"Antigravity: won't replace the plugin file link at {target}.")
                 return
+            content = source.read_bytes()
             previous = target.read_bytes() if target.exists() else None
-            label = f"relay agent {target.stem}" if name.endswith(".md") else "relay plugin manifest"
             if previous == content:
                 report.unchanged.append(f"Antigravity: {label} is already up to date.")
                 continue
@@ -253,9 +289,11 @@ def _install_antigravity_agents(config: Config, report: Report) -> None:
                 report.done.append(f"Antigravity: would install {label} at {target}")
             else:
                 backup = None
-                # Markdown starts with ---, so include its identifying YAML comment.
-                lines = 2 if name.endswith(".md") else 1
-                ours = previous is not None and previous.splitlines()[:lines] == content.splitlines()[:lines]
+                # The relay Markdown has an identifying YAML comment.
+                ours = (previous is not None and target.parent == plugin / "agents"
+                        and previous.splitlines()[:2] == content.splitlines()[:2])
+                if target == plugin / "plugin.json" and previous is not None:
+                    ours = previous.splitlines()[:1] == content.splitlines()[:1]
                 if previous is not None and not ours:
                     # Backups must not be Markdown files: the plugin scans those for agents.
                     backup = target.with_name(f"{target.name}.csa-backup-{time.time_ns()}")
@@ -264,11 +302,15 @@ def _install_antigravity_agents(config: Config, report: Report) -> None:
                 note = f"; backup at {backup}" if backup else ""
                 report.done.append(f"Antigravity: installed {label} at {target}{note}")
             report.add_todo(RELOAD["antigravity"])
-    except OSError as exc:
-        report.failed.append(f"Antigravity: couldn't install relay agents at {plugin}: {exc}")
+    except (OSError, PackageNotFoundError) as exc:
+        report.failed.append(f"Antigravity: couldn't install the local plugin at {plugin}: {exc}")
 
 
 def install_plugin(config: Config, host: str, report: Report, claude_route: str = "auto") -> None:
+    if host == "antigravity":
+        _install_antigravity_plugin(config, report)
+        _register_antigravity_mcp(config, report)
+        return
     label = LABELS[host]
     runtime_config = config.runtime(host)
     command = get_runtime(host).find_binary(runtime_config)
@@ -279,14 +321,12 @@ def install_plugin(config: Config, host: str, report: Report, claude_route: str 
         report.failed.append(f"{label}: the {SHORT[host]} command wasn't found, so the plugin wasn't installed.")
         return
     env = _host_env(config, host)
-    state = _plugin_state(host, command, env)
+    state = _plugin_state(command, env)
     steps = _plugin_steps(host, state)
     if not steps:
         report.unchanged.append(f"{label}: plugin {PLUGIN_ID} is already installed and enabled.")
         if host == "codex":
             _install_codex_agents(runtime_config.primary, report)
-        elif host == "antigravity":
-            _install_antigravity_agents(config, report)
         return
     for args in steps:
         shown = " ".join([SHORT[host], *args])
@@ -308,26 +348,22 @@ def install_plugin(config: Config, host: str, report: Report, claude_route: str 
     if report.dry_run:
         if host == "codex":
             _install_codex_agents(runtime_config.primary, report)
-        elif host == "antigravity":
-            _install_antigravity_agents(config, report)
         report.add_todo(RELOAD[host])
         return
-    after = _plugin_state(host, command, env)
+    after = _plugin_state(command, env)
     if after["installed"] is False:
         report.failed.append(f"{label}: the commands succeeded but `{SHORT[host]} plugin list` doesn't show {PLUGIN}.")
         return
     if host == "codex":
         _install_codex_agents(runtime_config.primary, report)
-    elif host == "antigravity":
-        _install_antigravity_agents(config, report)
     report.add_todo(RELOAD[host])
 
 
-def _read_claude_settings_raw(target: Path) -> tuple[bytes | None, dict[str, Any]]:
+def _read_json_object(target: Path) -> tuple[bytes | None, dict[str, Any]]:
     if not target.exists():
         return None, {}
     raw = target.read_bytes()
-    text = raw.decode("utf-8-sig")
+    text = raw.decode("utf-8-sig").strip()
     data = json.loads(text or "{}")
     if not isinstance(data, dict):
         raise ValueError(f"{target} isn't a JSON object")
@@ -337,7 +373,7 @@ def _read_claude_settings_raw(target: Path) -> tuple[bytes | None, dict[str, Any
 def _read_claude_settings(primary: Path) -> dict[str, Any]:
     path = primary / "settings.json"
     target = path.resolve() if path.is_symlink() else path
-    _, data = _read_claude_settings_raw(target)
+    _, data = _read_json_object(target)
     return data
 
 
@@ -372,14 +408,23 @@ def _merge_claude_settings(
     *,
     dry_run: bool = False,
 ) -> tuple[bool, Path | None]:
-    """Serialize CSA writers on `settings.json`, detect external writes and reapply `merge`."""
+    return _merge_json_file(primary / "settings.json", merge, dry_run=dry_run)
 
-    path = primary / "settings.json"
-    target = path.resolve() if path.is_symlink() else path
-    lock_key = hashlib.sha256(str(target.resolve()).encode("utf-8")).hexdigest()[:16]
-    with file_lock(state_dir() / f"claude-settings-{lock_key}.lock", timeout=30):
+
+def _merge_json_file(
+    path: Path,
+    merge: Callable[[dict[str, Any]], dict[str, Any] | None],
+    *,
+    dry_run: bool,
+) -> tuple[bool, Path | None]:
+    """Serialize CSA writers, detect external writes and reapply the merge."""
+
+    target = path.resolve()
+    lock_key = hashlib.sha256(os.path.normcase(str(target)).encode("utf-8")).hexdigest()[:16]
+    lock = nullcontext() if dry_run else file_lock(state_dir() / f"settings-{lock_key}.lock", timeout=30)
+    with lock:
         for _ in range(5):
-            before_raw, data = _read_claude_settings_raw(target)
+            before_raw, data = _read_json_object(target)
             merged = merge(data)
             if merged is None:
                 return False, None
@@ -397,6 +442,49 @@ def _merge_claude_settings(
             write_json(target, merged)
             return True, backup
     raise OSError(f"{path} changed repeatedly during update; try again")
+
+
+def _csa_launcher() -> Path | None:
+    invoked = Path(sys.argv[0])
+    if invoked.name.lower() in ("csa", "csa.exe"):
+        # Windows console entry points can pass argv[0] with the .exe suffix stripped.
+        candidate = invoked.with_suffix(".exe") if os.name == "nt" else invoked
+        if candidate.is_file():
+            return candidate.resolve()
+    found = find_program("csa")
+    return Path(found).resolve() if found else None
+
+
+def _register_antigravity_mcp(config: Config, report: Report) -> None:
+    path = gemini_root(config.runtime("antigravity")) / "config" / "mcp_config.json"
+    launcher = _csa_launcher()
+    if launcher is None:
+        report.failed.append(f"Antigravity: couldn't find the installed csa launcher for {path}.")
+        return
+    entry = {"command": str(launcher), "args": ["mcp", "--host", "antigravity", "--neutral"]}
+
+    def merge(data: dict[str, Any]) -> dict[str, Any] | None:
+        servers = data.get("mcpServers", {})
+        if not isinstance(servers, dict):
+            raise ValueError("mcpServers must be a JSON object")
+        if servers.get(PLUGIN) == entry:
+            return None
+        return {**data, "mcpServers": {**servers, PLUGIN: entry}}
+
+    try:
+        if is_link(path.parent) or is_link(path):
+            raise OSError("the config folder or file is a link")
+        changed, backup = _merge_json_file(path, merge, dry_run=report.dry_run)
+    except (OSError, ValueError) as exc:
+        report.failed.append(f"Antigravity: couldn't register the MCP server in {path}: {exc}")
+        return
+    if not changed:
+        report.unchanged.append(f"Antigravity: MCP server is already registered in {path}.")
+        return
+    action = "would register" if report.dry_run else "registered"
+    note = f". Backup: {backup}" if backup else ""
+    report.done.append(f"Antigravity: {action} the MCP server in {path}{note}.")
+    report.add_todo(RELOAD["antigravity"])
 
 
 def _declare_in_settings(primary: Path, report: Report, why: str | None) -> None:
@@ -869,7 +957,7 @@ def run_setup(config: Config, hosts: list[str], accounts: list[str], dry_run: bo
     ensure_sandbox(config, report, sandbox)
     _check_csa_on_path(report)
     if "antigravity" in hosts:
-        report.add_todo("If you haven't signed in to Antigravity yet, run `agy` once and sign in.")
+        report.add_todo("If you haven't signed in to Antigravity yet, open the app or run `agy` and sign in.")
     return (1 if report.failed else 0), report
 
 
@@ -989,13 +1077,10 @@ def update_package(report: Report) -> None:
     report.done.append(f"csa: reinstalled from GitHub with `{shown}`")
 
 
-def _update_steps(host: str, state: dict[str, Any]) -> list[list[str]]:
+def _update_steps(host: str) -> list[list[str]]:
     if host == "claude":
         return [["plugin", "marketplace", "update", MARKETPLACE], ["plugin", "update", PLUGIN_ID]]
-    if host == "codex":
-        return [["plugin", "marketplace", "upgrade", MARKETPLACE], ["plugin", "add", PLUGIN_ID]]
-    # agy has no update command; installing from the URL again replaces the plugin.
-    return [["plugin", "install", REPO_URL]]
+    return [["plugin", "marketplace", "upgrade", MARKETPLACE], ["plugin", "add", PLUGIN_ID]]
 
 
 def _settings_declare_plugin(primary: Path) -> bool:
@@ -1009,6 +1094,11 @@ def _settings_declare_plugin(primary: Path) -> bool:
 def update_plugin(config: Config, host: str, report: Report) -> bool:
     """Update the plugin in one host. Returns True when the host has it."""
 
+    if host == "antigravity":
+        if not _antigravity_installed(config):
+            return False
+        install_plugin(config, host, report)
+        return True
     label = LABELS[host]
     runtime_config = config.runtime(host)
     command = get_runtime(host).find_binary(runtime_config)
@@ -1019,14 +1109,14 @@ def update_plugin(config: Config, host: str, report: Report) -> bool:
             return True
         return False
     env = _host_env(config, host)
-    state = _plugin_state(host, command, env)
+    state = _plugin_state(command, env)
     if not state["installed"]:
         if host == "claude" and _settings_declare_plugin(runtime_config.primary):
             report.unchanged.append(f"{label}: the plugin is declared in settings.json but not installed yet; a restart installs it.")
             report.add_todo("Restart Claude Code so it installs the cli-subagents plugin.")
             return True
         return False
-    for args in _update_steps(host, state):
+    for args in _update_steps(host):
         shown = " ".join([SHORT[host], *args])
         if report.dry_run:
             report.done.append(f"{label}: would run `{shown}`")
@@ -1039,8 +1129,6 @@ def update_plugin(config: Config, host: str, report: Report) -> bool:
         report.done.append(f"{label}: ran `{shown}`")
     if host == "codex":
         _install_codex_agents(runtime_config.primary, report)
-    elif host == "antigravity":
-        _install_antigravity_agents(config, report)
     report.add_todo(RELOAD[host])
     return True
 

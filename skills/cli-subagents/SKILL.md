@@ -61,6 +61,10 @@ A job that stopped before it finished (usage limit, cancel, timeout, error, or `
 
 A continuation keeps the original job's override, so work the user already authorized beyond the caps goes on without asking again. A follow-up can carry a new one under the Limits rule: `override` on `subagent_message` or `--override` on `csa message`. Without an override, a continuation that only meets a full cap waits for a free slot instead of being refused. A cooldown, the usage ceiling or a budget can still refuse it; then continue it later the same way. Only a job that never started its worker has nothing to continue; start that one again.
 
+## Switching a job's access or folder
+
+Move a job between `read`, `edit` and `full`, or to another folder, without losing its conversation: `csa message <JOB> --watch --access edit --cwd <worktree> "<next phase>"` (`--add-dir PATH` replaces its extra folders, `--no-add-dir` drops them; `access`, `cwd` and `add_dirs` on `subagent_message`). A stopped job continues with the new values. A running job is paused first (its worker stops, its conversation is kept), then continues with them; the reply says it paused. Up and down both work. The worker gets one line saying what changed. The same rules as a new job apply: `full` only when the user asked, a helper never above its parent's access or outside its folders, the folder must exist. A job that hasn't reported a session yet can't be paused; wait or cancel it. Claude Code and Codex jobs can change folder; OpenCode and Antigravity jobs keep theirs (access and extra folders still switch).
+
 In Codex and Antigravity, `csa setup` installs the same viewers as native agents; see [the Codex note](hosts/codex.md) and [the Antigravity note](hosts/antigravity.md).
 
 ## The loop with the MCP tools

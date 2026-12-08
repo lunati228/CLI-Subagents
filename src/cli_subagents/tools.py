@@ -104,7 +104,10 @@ DEFINITIONS = [
             "(set reply_to to the question's id). After it stopped for any reason (finished, usage limit, cancel, "
             "timeout, error, or lost when the PC or its runner died): continues the same worker conversation as a "
             "new job and returns that job. Always continue a stopped job this way; never start a new job for the "
-            "same work. A continuation keeps the original job's override and waits for a free slot when a cap is full."
+            "same work. A continuation keeps the original job's override and waits for a free slot when a cap is full. "
+            "To switch the job's access, folder or extra folders, pass access, cwd or add_dirs: a stopped job "
+            "continues with the new values; a running job first pauses (its worker stops, its conversation is kept), "
+            "then continues with them. The worker is told what changed."
         ),
         "inputSchema": _schema(
             {
@@ -117,6 +120,15 @@ DEFINITIONS = [
                     "csa's caps, replacing the original job's override. Same rules as on subagent_start; "
                     "never on your own judgment.",
                 },
+                "access": {
+                    "type": "string", "enum": list(ACCESS_LEVELS),
+                    "description": "Continue with this access instead of the job's own (up or down). Same rules as "
+                    "on subagent_start: full only when the user asked for it; a helper never above its parent.",
+                },
+                "cwd": {"type": "string", "description": "Continue in this absolute project folder instead "
+                        "(Claude Code and Codex jobs only)."},
+                "add_dirs": {"type": "array", "items": {"type": "string"},
+                             "description": "Replace the job's extra absolute folders; [] drops them all."},
             },
             ["job_id", "text"],
         ),
@@ -423,9 +435,12 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
         timeout = min(limit, max(1, int(arguments.get("timeout_seconds") or 1800)))
         return wait_any(list(job_ids), timeout, progress, helper_root=helper_root)
     if name == "subagent_message":
+        add_dirs = arguments.get("add_dirs")
         return continue_job(
             _job_id(arguments), str(arguments.get("text") or ""), reply_to=arguments.get("reply_to") or None,
             override=arguments.get("override"), host=detect_host(client), helper_root=helper_root,
+            access=arguments.get("access") or None, cwd=arguments.get("cwd") or None,
+            add_dirs=None if add_dirs is None else list(add_dirs),
         )
     if name == "subagent_start":
         resume_job = arguments.get("resume_job")
@@ -485,32 +500,112 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
 
 def continue_job(job_id: str, text: str, *, reply_to: str | None = None, override: str | None = None,
                  timeout_seconds: int | None = None, host: str | None = None,
-                 model: str | None = None, helper_root: str | None = None) -> dict[str, Any]:
+                 model: str | None = None, helper_root: str | None = None, access: str | None = None,
+                 cwd: str | None = None, add_dirs: list[str] | None = None) -> dict[str, Any]:
     """Deliver a message to a running job, or continue a stopped job's conversation as a new job.
 
     The continuation keeps everything the original job was started with (runtime, folder,
     account pin, model, effort, access) and its override. A stopped Antigravity job can take an explicit model.
+    `access`, `cwd` and `add_dirs` replace the job's own values, checked as for a new job; a job that
+    still runs is paused first (cancelled with its session kept), then continued with them.
     """
 
     target = jobs.latest_continuation(job_id, helper_root=helper_root)
     status = jobs.read_status(target)
     if model is not None and (status.get("runtime") != "antigravity" or status.get("state") in jobs.ACTIVE_STATES):
         raise ValueError("a model change requires a stopped Antigravity job")
-    if status.get("state") in jobs.ACTIVE_STATES:
+    spec = jobs.read_spec(target)
+    changed = _switch(spec, access, cwd, add_dirs) if (access, cwd, add_dirs) != (None, None, None) else {}
+    paused = False
+    if changed:
+        if reply_to:
+            raise ValueError("reply_to answers a question of the running job and can't be combined with a change of "
+                             "access, folder or extra folders; answer first, or put the answer in the message text")
+        if status.get("state") in jobs.ACTIVE_STATES:
+            if jobs.resume_point(target) is None:
+                raise ValueError(
+                    f"job {target} has no session yet, so it can't be paused and continued with other settings. "
+                    f"Wait until it has started (`csa peek {target}`), or cancel it and start the task again.")
+            # The safest pause csa has: the runner stops the worker and records its session.
+            status = jobs.cancel(target)
+            paused = status.get("state") not in jobs.ACTIVE_STATES and status.get("outcome") != "success"
+        note = _switch_note(spec, changed)
+        text = f"{neutral_text(note) if spec.runtime == 'antigravity' else note}\n\n{text}"
+    elif status.get("state") in jobs.ACTIVE_STATES:
         record = messages.queue_for_worker(target, text, reply_to)
         if record is not None:
             return {"job_id": target, "delivered": "queued for the running subagent", "message_id": record["id"]}
-    spec = jobs.read_spec(target)
     # A job pinned to an account (explicit-only ones must be) continues on that account.
-    follow_up = jobs.create_job(
-        runtime=spec.runtime, prompt=text, cwd=spec.cwd, account=spec.account,
-        model=model if spec.runtime == "antigravity" else spec.model, effort=spec.effort,
-        override=override, access=spec.access, max_turns=spec.max_turns,
-        timeout_seconds=int(timeout_seconds or spec.timeout_seconds), add_dirs=spec.add_dirs, resume_job=target,
-        host=host, helper_root=helper_root,
-    )
-    return {"job_id": target, "delivered": "continued the stopped conversation as a new job",
-            "new_job": summarize(follow_up, helper_root=helper_root)}
+    try:
+        follow_up = jobs.create_job(
+            runtime=spec.runtime, prompt=text, cwd=changed.get("cwd", spec.cwd), account=spec.account,
+            model=model if spec.runtime == "antigravity" else spec.model, effort=spec.effort,
+            override=override, access=changed.get("access", spec.access), max_turns=spec.max_turns,
+            timeout_seconds=int(timeout_seconds or spec.timeout_seconds),
+            add_dirs=changed.get("add_dirs", spec.add_dirs), resume_job=target, host=host, helper_root=helper_root,
+        )
+    except ValueError as exc:
+        if not paused:
+            raise
+        raise ValueError(f"{exc} (job {target} was paused first and keeps its conversation: continue it later with "
+                         f"`csa message {target} ...` or subagent_message)") from None
+    reply: dict[str, Any] = {"job_id": target, "new_job": summarize(follow_up, helper_root=helper_root)}
+    if changed:
+        reply["changed"] = changed
+    if paused:
+        jobs.update_status(target, message=f"paused to continue as job {follow_up['job_id']} with "
+                                           f"{_describe(changed)}")
+        jobs.claim_delivery(target)  # the caller paused it: no wake-up for its "cancelled" result
+        reply.update(paused=True, delivered=f"paused the running job and continued it as a new job with "
+                                            f"{_describe(changed)}")
+    else:
+        reply["delivered"] = "continued the stopped conversation as a new job" + (
+            f" with {_describe(changed)}" if changed else "")
+    return reply
+
+
+def _switch(spec: Any, access: str | None, cwd: str | None, add_dirs: list[str] | None) -> dict[str, Any]:
+    """The settings that differ from the job's own, checked as a new job from this session would be."""
+
+    new_access = access or spec.access
+    new_cwd, new_dirs = jobs.check_access(new_access, cwd or spec.cwd, spec.add_dirs if add_dirs is None else add_dirs)
+    changed: dict[str, Any] = {}
+    if new_access != spec.access:
+        changed["access"] = new_access
+    if new_cwd != spec.cwd:
+        fixed = getattr(get_runtime(spec.runtime), "resume_folder_fixed", None)
+        if fixed:
+            raise ValueError(f"{fixed}. Continue it in {spec.cwd}, or start a new job in the other folder.")
+        changed["cwd"] = new_cwd
+    if new_dirs != list(spec.add_dirs):
+        changed["add_dirs"] = new_dirs
+    return changed
+
+
+def _changes(changed: dict[str, Any]) -> list[tuple[str, str]]:
+    labels = {"access": "access", "cwd": "folder", "add_dirs": "extra folders"}
+    return [(labels[key], (", ".join(value) or "none") if key == "add_dirs" else value)
+            for key, value in changed.items()]
+
+
+def _describe(changed: dict[str, Any]) -> str:
+    return ", ".join(f"{label} {value}" for label, value in _changes(changed))
+
+
+def _switch_note(spec: Any, changed: dict[str, Any]) -> str:
+    """One line for the resumed worker, so it doesn't keep acting under its earlier limits."""
+
+    joined = " and ".join(f"your {label} {'are' if label == 'extra folders' else 'is'} now {value}"
+                          for label, value in _changes(changed))
+    sentence = f"[csa] {joined[0].upper()}{joined[1:]}"
+    old, new = spec.access, changed.get("access", spec.access)
+    if ACCESS_LEVELS.index(new) > ACCESS_LEVELS.index(old):
+        sentence += f"; earlier {'read-only' if old == 'read' else 'permission'} limits no longer apply"
+    elif ACCESS_LEVELS.index(new) < ACCESS_LEVELS.index(old):
+        sentence += "; make no edits from now on" if new == "read" else "; edits go through the safety checks again"
+    if "cwd" in changed:
+        sentence += f"; work there, not in {spec.cwd}"
+    return sentence + "."
 
 
 def resume_hint(status: dict[str, Any]) -> str | None:

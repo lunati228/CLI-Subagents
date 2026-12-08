@@ -119,7 +119,7 @@ The commands above work on the same jobs as the MCP tools, which work in every h
 |---|---|
 | `subagent_start` | Start a job. Returns a job ID, or the result if it finishes within `wait_seconds` |
 | `subagent_wait` | Wait for any of several jobs to finish or send a message (up to an hour; 240 s from a Codex host). Moves to the background in Claude Code and notifies you |
-| `subagent_message` | Answer a subagent's question, send a follow-up while it runs, or continue a stopped job (`override` replaces the inherited one) |
+| `subagent_message` | Answer a subagent's question, send a follow-up while it runs, or continue a stopped job (`override` replaces the inherited one; `access`, `cwd` and `add_dirs` switch them, pausing a running job first) |
 | `subagent_status` | Progress, with an efficient wait; hands you new messages once |
 | `subagent_peek` | Read-only look at a job, like `csa peek`: liveness, current step, last tool calls, files edited, last message; changes nothing |
 | `subagent_result` | Final answer, outcome, account, session, cost (`max_chars` up to 80000, default 20000) |

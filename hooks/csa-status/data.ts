@@ -254,18 +254,14 @@ export const matchRelays = (native: AgentInfo[], jobs: Job[], spawned: Record<st
 
 const effortText = (effort: string | null | undefined) => effort && effort !== 'default' ? ` ${effort}` : ''
 
-// A failure the feed's outcome names (runtimes/base.py), in the words the status shows.
-const FAILURES: Record<string, string> = {
-  timeout: 'timed out', auth: 'sign-in failed', max_turns: 'hit turn limit', budget: 'over budget',
-  no_account: 'no free account', lost: 'runner lost',
-}
-
+// The feed names success, cancelled and usage_limit; every other ending reaches it as `failed`,
+// without its reason (peek.py `_job_row`), which `csa peek` keeps.
 const jobOutcome = (job: Job): { status: string; result: RowResult } => {
   const outcome = job.outcome ?? (job.state === 'done' ? 'success' : job.state)
   if (outcome === 'success' || outcome === 'done') return { status: 'done', result: 'done' }
   if (outcome === 'cancelled') return { status: 'cancelled', result: 'cancelled' }
   if (outcome === 'usage_limit') return { status: 'hit usage limit', result: 'limit' }
-  return { status: FAILURES[outcome] ?? 'failed', result: 'failed' }
+  return { status: 'failed', result: 'failed' }
 }
 
 // The task part of a relay's description, "<model> · <access> · <task>".

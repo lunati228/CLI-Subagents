@@ -939,7 +939,7 @@ test('finished statuses read at a glance: done green, failures and usage limits 
     ...job, job_id: `end-${i}`, title: `Ended ${outcome}`, state: 'done', outcome, session_id: 'desktop-session',
     started_at: job.started_at! - 100 * (i + 1), duration_seconds: 60,
   })
-  const helpers = ['usage_limit', 'cancelled', 'timeout', 'error'].map(ended)
+  const helpers = ['usage_limit', 'cancelled', 'failed', 'failed'].map(ended)
   const { clock } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], helpers })
   await attachDesktop($, clock)
   await clock.advance(1)
@@ -956,7 +956,6 @@ test('finished statuses read at a glance: done green, failures and usage limits 
   expect(await colour('done')).toBe('success')
   expect(await colour('hit usage limit')).toBe('error')
   expect(await colour('cancelled')).toBe('suggestion')
-  expect(await colour('timed out')).toBe('error')
   expect(await colour('failed')).toBe('error')
   // Colour sits on the status word alone: the title and the model keep theirs.
   expect(await colour('  Ended cancelled')).toBeUndefined()

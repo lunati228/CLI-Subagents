@@ -194,9 +194,9 @@ test('peek projects the selected job details and rejects unrelated or malformed 
   expect(parsePeek({ ...peek, tool_calls: null }, job.job_id)).toBe(null)
 })
 
-test('each finished outcome reads as done, a failure with its reason, a usage limit or a cancel', () => {
+test('each finished outcome reads as done, failed, a usage limit or a cancel', () => {
   const ended = (outcome: string) => ({ ...job, job_id: `o-${outcome.replace(/_/g, '-')}`, state: 'done', outcome, duration_seconds: 60 })
-  const outcomes = ['success', 'usage_limit', 'cancelled', 'error', 'timeout', 'auth', 'max_turns', 'budget', 'no_account', 'lost']
+  const outcomes = ['success', 'usage_limit', 'cancelled', 'failed']
   const { finished } = agentRows([
     native('ok', { status: 'completed' }), native('broke', { status: 'failed' }), native('stopped', { status: 'killed' }),
   ], outcomes.map(ended), {}, now * 1000)
@@ -205,13 +205,7 @@ test('each finished outcome reads as done, a failure with its reason, a usage li
   expect(seen('job-o-success')).toEqual(['done', 'done'])
   expect(seen('job-o-usage-limit')).toEqual(['hit usage limit', 'limit'])
   expect(seen('job-o-cancelled')).toEqual(['cancelled', 'cancelled'])
-  expect(seen('job-o-error')).toEqual(['failed', 'failed'])
-  expect(seen('job-o-timeout')).toEqual(['timed out', 'failed'])
-  expect(seen('job-o-auth')).toEqual(['sign-in failed', 'failed'])
-  expect(seen('job-o-max-turns')).toEqual(['hit turn limit', 'failed'])
-  expect(seen('job-o-budget')).toEqual(['over budget', 'failed'])
-  expect(seen('job-o-no-account')).toEqual(['no free account', 'failed'])
-  expect(seen('job-o-lost')).toEqual(['runner lost', 'failed'])
+  expect(seen('job-o-failed')).toEqual(['failed', 'failed'])
   expect(seen('native-ok')).toEqual(['done', 'done'])
   expect(seen('native-broke')).toEqual(['failed', 'failed'])
   expect(seen('native-stopped')).toEqual(['stopped', 'cancelled'])

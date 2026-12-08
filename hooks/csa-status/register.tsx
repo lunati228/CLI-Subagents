@@ -447,7 +447,7 @@ const renderPane = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>)
     const model = snap && turn && turn.at >= snap.startedAt
       ? turn.costModel === undefined ? turn.model : turn.costModel
       : null
-    const cost = costSummary(snap?.costUsd ?? null, model, agents, own?.data ?? [])
+    const cost = costSummary(snap?.costUsd ?? null, model, agents, own?.data?.filter(job => !job.chain_context) ?? [])
     return spendPane($.ui.resolve(e), cost, own === null ? 'reading' : own.data === null ? 'missing' : 'ready')
   }
   const now = await $.clock.now()
@@ -637,7 +637,7 @@ export const register: Register = (on, options) => {
           week: app?.week ?? null,
           agents,
           session: snap && { age: ago(snap.at - snap.startedAt), prompts: snap.prompts },
-          cost: combinedCost(snap?.costUsd ?? null, csaJobs ?? []),
+          cost: combinedCost(snap?.costUsd ?? null, csaJobs?.filter(job => !job.chain_context) ?? []),
           csaMissing: own !== null && own.data === null,
         }, {
           agents: () => openPanel($, AGENTS_PANE),

@@ -78,13 +78,14 @@ shows it once it is complete.
 
 ## Which runtimes give thinking
 
-Checked on 815 job logs on the owner's PC, 2026-12-08 (`docs/research/2026-12-08-live-view/README.md`):
+Checked on the 822 job logs on the owner's PC, 2026-12-08 (`docs/research/2026-12-08-live-view/README.md`):
 
 | Runtime and model | Thinking in the feed |
 |---|---|
 | Claude Code: DeepSeek through OpenRouter | Yes, the full reasoning (10,726 of 10,726 blocks had text). |
 | Claude Code: Opus, Sonnet, Fable, Haiku 5.5 (Anthropic accounts) | Summaries: csa asks Claude Code for them (`showThinkingSummaries` in the job's settings). Without it, these models' default `display: "omitted"` leaves the blocks empty (387 of 401 Opus 5.5 blocks were empty). Anthropic bills thinking the same either way. |
-| Claude Code: Haiku 4.5 | None recorded (no thinking blocks in 15 jobs). Steps, messages and the heartbeat show. |
+| Claude Code: the `haiku` alias | None recorded (no thinking blocks in 15 jobs). Steps, messages and the heartbeat show. |
+| Claude Code: Muse Ember 1.1 through OpenRouter | None readable: its 3 thinking blocks (1 job) were empty. |
 | Codex (Sol, Luna) | Yes: reasoning summaries (csa sets `model_reasoning_summary`), at every effort seen (medium to xhigh). |
 | OpenCode | Yes: reasoning parts (`--thinking`). |
-| Antigravity | None: `agy --output-format stream-json` has no thinking events (0 in 19,084 step events). Steps, finished replies and the heartbeat show. |
+| Antigravity | None: `agy --output-format stream-json` has no thinking events (none among 16,471 step events in 25 runs). Steps, finished replies and the heartbeat show. |

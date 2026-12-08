@@ -1,6 +1,6 @@
 // What the band and the panes draw, from view models built in data.ts. No state is read here:
 // register.tsx gathers it and passes the presses in.
-import type { Elements } from 'claude-code'
+import type { Elements, RenderChildren } from 'claude-code'
 
 import type { AgentRow, CostSummary, Gauge, QuotaRow, QuotaSection, SpendRow, Tightest } from './data'
 import { bar, percentUsed, spendBar, usd, usedTone } from './data'
@@ -11,7 +11,6 @@ type Press = () => void | Promise<unknown>
 // One spacing scale for every view: `xs` inside a cluster, `sm` between lines of one row, `md`
 // between rows, `lg` between sections. The Usage pane keeps its bars aligned by column.
 const PANE_GAUGE_PX = 56
-const ROW_LIMIT = 3
 
 // ---------------------------------------------------------------------------------------------
 // The band: context and session, quota windows, then activity and actions.
@@ -285,29 +284,102 @@ export const usagePane = (ui: Ui, m: {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The Agents pane.
+// The Agents pane: one card per piece of work, as the app's own background-task list draws them.
+//
+// Tiers, by weight and colour more than size: the model and effort lead in the band's amber
+// (`warning`, the running count's colour), the title is medium and primary, the live line is
+// primary footnote after a status dot, and runtime, account, age and outcome are muted footnote.
+// A card is one step lighter than the pane and lifts one more step, with the selection outline,
+// under the pointer. The theme has no surface token, so the steps are a neutral grey at low
+// alpha: a few percent lighter on the dark theme and a few percent darker on the light one.
+const CARD = 'rgba(128,128,128,0.10)'
+const CARD_HOVER = 'rgba(128,128,128,0.18)'
+const CARD_OUTLINE = 'suggestion'
+const FINISHED_PAGE = 10
 
-export type WorkflowGroup = { runId: string; active: { id: string; name: string; meta: string }[]; summary: string }
+export type WorkflowGroup = { runId: string; active: { id: string; name: string; model: string; age: string }[]; summary: string }
 
-const agentRow = (ui: Ui, row: AgentRow, open: (row: AgentRow) => Press) => {
-  const { Box, Button, Text } = ui
-  const title = <Text weight="medium" wrap="wrap" maxLines={2}>{row.title}</Text>
+// A row's meta reads "<model and effort> · <where>[ · <took>]": the model is the part before
+// the first separator, which no model name contains.
+export const splitMeta = (meta: string) => {
+  const at = meta.indexOf(' · ')
+  return at === -1 ? { model: meta, rest: null } : { model: meta.slice(0, at), rest: meta.slice(at + 3) }
+}
+
+const card = (ui: Ui, key: string, children: RenderChildren[]) => {
+  const { Box } = ui
   return (
-    <Box key={row.key} flexDirection="column" width="100%" hover={{ backgroundColor: 'subtle' }}>
-      <Box flexDirection="row" justifyContent="space-between" alignItems="flex-start" columnGap="sm">
-        <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
-          {row.open ? (
-            <Button key={`csa-open-${row.key}`} plain onPress={open(row)}>{title}</Button>
-          ) : title}
-        </Box>
-        <Box flexShrink={0}>
-          <Text size="footnote" tabular color={row.tone} dimColor={!row.tone}>{row.status}</Text>
-        </Box>
-      </Box>
-      <Text size="footnote" dimColor wrap="truncate-end">{row.meta}</Text>
-      {row.line && <Text size="footnote" wrap="wrap" maxLines={2}>{row.line}</Text>}
+    <Box key={key} flexDirection="row" width="100%" alignItems="flex-start" columnGap="sm" paddingX="sm" paddingY="xs"
+      backgroundColor={CARD} borderStyle="round" borderColor={CARD}
+      hover={{ backgroundColor: CARD_HOVER, borderColor: CARD_OUTLINE }}>
+      {children}
     </Box>
   )
+}
+
+// Every line of a card opens it, so a press lands wherever the card is pressed; the first line
+// keeps the row's own key. A Button holds only Text, so each line is its own. Amber belongs to
+// the model here: of the outcomes only a failure keeps its colour, and of the running states
+// only the one that waits on the person.
+const agentCard = (ui: Ui, row: AgentRow, open: (row: AgentRow) => Press, isFinished = false) => {
+  const { Box, Button, Text } = ui
+  const { model, rest } = splitMeta(row.meta)
+  const press = row.open ? open(row) : null
+  const live = row.line !== null
+  const tone = row.tone === 'error' || (row.tone === 'warning' && !isFinished) ? row.tone : undefined
+  const line = (key: string, body: RenderChildren) => press
+    ? <Button key={key} plain onPress={press}>{body}</Button>
+    : body
+  const head = (
+    <Text wrap="wrap" maxLines={2}>
+      <Text color="warning" weight="semibold">{model}</Text>
+      <Text weight="medium">{`  ${row.title}`}</Text>
+      {press && <Text dimColor>{' ›'}</Text>}
+    </Text>
+  )
+  return card(ui, `csa-card-${row.key}`, [
+    <Box key="body" flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+      {line(`csa-open-${row.key}`, head)}
+      {rest && line(`csa-open-${row.key}-meta`, <Text size="footnote" dimColor wrap="truncate-end">{rest}</Text>)}
+      {live && line(`csa-open-${row.key}-now`, (
+        <Text size="footnote" wrap="wrap" maxLines={2}>
+          <Text color={row.tone === 'warning' ? 'warning' : 'success'}>{'● '}</Text>
+          {row.line}
+        </Text>
+      ))}
+    </Box>,
+    <Box key="status" flexShrink={0}>
+      <Text size="footnote" tabular color={tone} dimColor={!tone}>
+        {row.status}
+      </Text>
+    </Box>,
+  ])
+}
+
+const workflowCard = (ui: Ui, run: WorkflowGroup) => {
+  const { Box, Text } = ui
+  return card(ui, `csa-workflow-${run.runId}`, [
+    <Box key="body" flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0} rowGap="xs">
+      <Box flexDirection="row" justifyContent="space-between" columnGap="sm">
+        <Text weight="medium">{`Workflow · ${run.active.length} active`}</Text>
+        <Text size="footnote" dimColor tabular>{run.summary}</Text>
+      </Box>
+      {run.active.map(agent => (
+        <Box key={`workflow-agent-${agent.id}`} flexDirection="row" justifyContent="space-between" alignItems="flex-start" columnGap="sm">
+          <Text wrap="wrap" maxLines={2}>
+            <Text color="warning" weight="semibold">{agent.model}</Text>
+            {`  ${agent.name}`}
+          </Text>
+          <Box flexShrink={0}><Text size="footnote" dimColor tabular>{agent.age}</Text></Box>
+        </Box>
+      ))}
+    </Box>,
+  ])
+}
+
+const sectionTitle = (ui: Ui, title: string, count: number) => {
+  const { Text } = ui
+  return <Text size="footnote" weight="semibold" dimColor tabular>{`${title} ${count}`}</Text>
 }
 
 export const agentsPane = (ui: Ui, m: {
@@ -315,47 +387,52 @@ export const agentsPane = (ui: Ui, m: {
   running: AgentRow[]
   finished: AgentRow[]
   workflows: WorkflowGroup[]
-  showFinished: boolean
+  // 0: Finished is one line; else how many of its newest rows show.
+  finishedShown: number
   notice: string | null
   csaState: 'ready' | 'reading' | 'missing'
-}, press: { scope: (all: boolean) => Press; open: (row: AgentRow) => Press; finished: Press }) => {
+  // An older list is shown while a fresh read runs.
+  isUpdating: boolean
+}, press: { scope: (all: boolean) => Press; open: (row: AgentRow) => Press; finished: (shown: number) => Press }) => {
   const { Box, Button, Text } = ui
-  const finished = m.showFinished ? m.finished : m.finished.slice(0, ROW_LIMIT)
   const runningCount = m.running.length + m.workflows.reduce((n, run) => n + run.active.length, 0)
   const empty = runningCount === 0 && m.finished.length === 0
+  const failed = m.finished.filter(row => row.tone === 'error').length
+  const limited = m.finished.filter(row => row.tone === 'warning').length
+  const shown = m.finished.slice(0, m.finishedShown)
+  const more = Math.min(FINISHED_PAGE, m.finished.length - shown.length)
   return (
     <Box flexDirection="column" rowGap="lg">
       <Box flexDirection="row" columnGap="xs" alignItems="center">
         <Button key="csa-scope-session" label="This session" variant={m.showAll ? undefined : 'primary'} onPress={press.scope(false)} />
         <Button key="csa-scope-all" label="All" variant={m.showAll ? 'primary' : undefined} onPress={press.scope(true)} />
+        {m.isUpdating && m.csaState === 'ready' && <Text size="footnote" dimColor>{'Updating…'}</Text>}
       </Box>
       {m.notice && <Text color="warning" wrap="wrap">{m.notice}</Text>}
-      <Box flexDirection="column" rowGap="md">
-        <Text weight="semibold">{`Running · ${runningCount}`}</Text>
+      <Box flexDirection="column" rowGap="sm">
+        {sectionTitle(ui, 'Running', runningCount)}
         {runningCount === 0 && <Text dimColor>{m.showAll ? 'Nothing running' : 'Nothing running in this session'}</Text>}
-        {m.running.map(row => agentRow(ui, row, press.open))}
-        {m.workflows.map(run => (
-          <Box key={`workflow-${run.runId}`} flexDirection="column" rowGap="sm">
-            <Box flexDirection="row" columnGap="sm">
-              <Text weight="medium">{`Workflow · ${run.active.length} active`}</Text>
-              <Text size="footnote" dimColor>{run.summary}</Text>
-            </Box>
-            {run.active.map(agent => (
-              <Box key={`workflow-agent-${agent.id}`} flexDirection="column" paddingLeft="md">
-                <Text wrap="wrap" maxLines={2}>{agent.name}</Text>
-                <Text size="footnote" dimColor>{agent.meta}</Text>
-              </Box>
-            ))}
-          </Box>
-        ))}
+        {m.running.map(row => agentCard(ui, row, press.open))}
+        {m.workflows.map(run => workflowCard(ui, run))}
       </Box>
       {m.finished.length > 0 && (
-        <Box flexDirection="column" rowGap="md">
-          <Text weight="semibold">{`Finished · ${m.finished.length}`}</Text>
-          {finished.map(row => agentRow(ui, row, press.open))}
-          {m.finished.length > ROW_LIMIT && (
+        <Box flexDirection="column" rowGap="sm">
+          <Box flexDirection="row">
+            <Button key="csa-finished" plain onPress={press.finished(m.finishedShown ? 0 : FINISHED_PAGE)}>
+              <Text size="footnote" weight="semibold" dimColor tabular>
+                {`Finished ${m.finished.length}`}
+                {failed > 0 && <Text dimColor>{' · '}</Text>}
+                {failed > 0 && <Text color="error">{`${failed} failed`}</Text>}
+                {limited > 0 && <Text dimColor>{' · '}</Text>}
+                {limited > 0 && <Text dimColor>{`${limited} hit a usage limit`}</Text>}
+                <Text dimColor>{m.finishedShown ? ' ⌄' : ' ›'}</Text>
+              </Text>
+            </Button>
+          </Box>
+          {shown.map(row => agentCard(ui, row, press.open, true))}
+          {m.finishedShown > 0 && more > 0 && (
             <Box flexDirection="row">
-              <Button key="csa-finished" plain dimColor label={m.showFinished ? 'Show fewer' : `Show all ${m.finished.length}`} onPress={press.finished} />
+              <Button key="csa-finished-more" plain dimColor label={`Show ${more} more`} onPress={press.finished(m.finishedShown + FINISHED_PAGE)} />
             </Box>
           )}
         </Box>
@@ -368,39 +445,74 @@ export const agentsPane = (ui: Ui, m: {
 
 export type DetailModel = {
   title: string
+  // The row's model and effort, shown at once; the job's own report replaces it once read.
+  model: string | null
   loading: boolean
-  data: { meta: string; now: string | null; message: string | null; tools: string[]; lastNote: string | null; lastMessage: string | null } | null
+  data: { model: string | null; state: string; now: string | null; message: string | null; tools: string[]; lastNote: string | null; lastMessage: string | null } | null
 }
 
 const block = (ui: Ui, label: string, body: (string | null)[], key: string) => {
   const { Box, Text } = ui
   return (
     <Box key={key} flexDirection="column" rowGap="xs">
-      <Text size="footnote" dimColor>{label}</Text>
+      <Text size="footnote" weight="semibold" dimColor>{label}</Text>
       {body.filter((line): line is string => Boolean(line)).map((line, i) => <Text key={`${key}-${i}`} wrap="wrap" maxLines={12}>{line}</Text>)}
     </Box>
   )
 }
 
+// A tool call reads "<tool> · <what it did> · (<status>) · <result>": the tool leads, the rest is
+// quieter and cut at the line's end.
+const toolLine = (ui: Ui, line: string, i: number) => {
+  const { Text } = ui
+  const at = line.indexOf(' · ')
+  return (
+    <Text key={`tool-${i}`} size="footnote" wrap="truncate-end">
+      <Text weight="medium">{at === -1 ? line : line.slice(0, at)}</Text>
+      {at !== -1 && <Text dimColor>{line.slice(at)}</Text>}
+    </Text>
+  )
+}
+
 export const detailPane = (ui: Ui, m: DetailModel, press: { back: Press; refresh: Press }) => {
   const { Box, Button, Text } = ui
+  const model = m.model ?? m.data?.model ?? null
+  const state = m.data?.state ?? null
+  const isLive = state === 'running' || state === 'waiting'
+  const now = m.data && [m.data.now, m.data.message !== m.data.now ? m.data.message : null].filter((line): line is string => Boolean(line))
   return (
     <Box flexDirection="column" rowGap="lg">
-      <Box flexDirection="row" columnGap="sm" alignItems="center">
+      <Box flexDirection="row" columnGap="xs" alignItems="center">
         <Button key="csa-back" label="‹ Agents" onPress={press.back} />
-        {m.loading ? <Text dimColor>{'Reading job details…'}</Text> : <Button key="csa-refresh-job" dimColor label="Refresh" onPress={press.refresh} />}
+        {m.loading ? <Text size="footnote" dimColor>{'Reading job details…'}</Text> : <Button key="csa-refresh-job" dimColor label="Refresh" onPress={press.refresh} />}
       </Box>
       <Box flexDirection="column" rowGap="xs">
         <Text size="heading" weight="semibold" wrap="wrap" maxLines={2}>{m.title}</Text>
-        {m.data && <Text size="footnote" dimColor>{m.data.meta}</Text>}
+        {(model || state) && (
+          <Text>
+            {model && <Text color="warning" weight="semibold">{model}</Text>}
+            {model && state && <Text size="footnote" dimColor>{' · '}</Text>}
+            {state && <Text size="footnote" dimColor>{state}</Text>}
+          </Text>
+        )}
       </Box>
       {!m.loading && m.data === null && <Text dimColor>{'Job details unavailable'}</Text>}
-      {m.data && block(ui, 'Now', [m.data.now, m.data.message !== m.data.now ? m.data.message : null], 'detail-now')}
+      {now && now.length > 0 && (
+        <Box key="detail-now" flexDirection="column" rowGap="xs">
+          <Text size="footnote" weight="semibold" dimColor>{'Now'}</Text>
+          {now.map((line, i) => (
+            <Text key={`detail-now-${i}`} wrap="wrap" maxLines={12}>
+              {i === 0 && isLive && <Text color={state === 'waiting' ? 'warning' : 'success'}>{'● '}</Text>}
+              {line}
+            </Text>
+          ))}
+        </Box>
+      )}
       {m.data && (
         <Box flexDirection="column" rowGap="xs">
-          <Text size="footnote" dimColor>{'Recent tool calls'}</Text>
-          {m.data.tools.length === 0 && <Text dimColor>{'No tool calls yet'}</Text>}
-          {m.data.tools.map((line, i) => <Text key={`tool-${i}`} wrap="truncate-end">{line}</Text>)}
+          <Text size="footnote" weight="semibold" dimColor>{'Recent tool calls'}</Text>
+          {m.data.tools.length === 0 && <Text size="footnote" dimColor>{'No tool calls yet'}</Text>}
+          {m.data.tools.map((line, i) => toolLine(ui, line, i))}
         </Box>
       )}
       {m.data?.lastNote && block(ui, 'Latest note', [m.data.lastNote], 'detail-note')}

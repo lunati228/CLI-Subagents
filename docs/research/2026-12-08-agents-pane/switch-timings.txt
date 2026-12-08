@@ -1,0 +1,12 @@
+before-js {"scenario":"all-first","delayMs":280,"pressReturnsMs":293,"resultShownMs":293,"csaCalls":1}
+before-js {"scenario":"all-during-session-poll","delayMs":280,"pressReturnsMs":0,"resultShownMs":null,"csaCalls":0}
+before-js {"scenario":"row-press","delayMs":280,"pressReturnsMs":295,"resultShownMs":15,"csaCalls":1}
+js {"scenario":"all-first","delayMs":280,"pressReturnsMs":0,"resultShownMs":1,"csaCalls":0}
+js {"scenario":"all-during-session-poll","delayMs":280,"pressReturnsMs":0,"resultShownMs":0,"csaCalls":0}
+js {"scenario":"row-press","delayMs":280,"pressReturnsMs":2,"resultShownMs":15,"csaCalls":1}
+before-js {"scenario":"all-first","delayMs":800,"pressReturnsMs":809,"resultShownMs":822,"csaCalls":1}
+before-js {"scenario":"all-during-session-poll","delayMs":800,"pressReturnsMs":0,"resultShownMs":null,"csaCalls":0}
+before-js {"scenario":"row-press","delayMs":800,"pressReturnsMs":811,"resultShownMs":16,"csaCalls":1}
+js {"scenario":"all-first","delayMs":800,"pressReturnsMs":0,"resultShownMs":1,"csaCalls":0}
+js {"scenario":"all-during-session-poll","delayMs":800,"pressReturnsMs":0,"resultShownMs":0,"csaCalls":0}
+js {"scenario":"row-press","delayMs":800,"pressReturnsMs":3,"resultShownMs":16,"csaCalls":1}

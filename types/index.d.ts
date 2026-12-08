@@ -71,7 +71,8 @@ export type Peek = {
   lastMessage: string | null
 }
 
-export type JobDetail = { request: number; id: string; title: string; loading: boolean; data: Peek | null }
+// `model`: the row's model and effort, shown before the peek arrives.
+export type JobDetail = { request: number; id: string; title: string; model?: string | null; loading: boolean; data: Peek | null }
 
 export type Limit = { kind: string; percent: number; resetsAt: string | null }
 
@@ -129,7 +130,8 @@ declare module 'claude-code' {
       sessionJobs: Reading<Job[]> | null
       // csa jobs shown by a viewer relay agent: the relay's agent id to its job id (`view=<job>`).
       relays: Record<string, string>
-      showFinished: boolean
+      // Finished rows the Agents pane shows: 0 folds them into one line.
+      finishedShown: number
       // Why the last press on a row could not show its agent's transcript.
       viewDenied: { id: string; reason: string } | null
       git: GitState | null

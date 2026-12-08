@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The Desktop status band reads calmer: percentages are smaller and lead by weight, labels and details drop to plain dimmed text, and every row shares one column grid, so token counts, reset times and the Week meter line up. Tracks are a little thicker and the band sits centred in its card. Proof: `docs/research/2026-12-08-band-final/README.md`.
+
 ## 0.2.66
 
 - The Desktop status band keeps all three rows present while usage loads, gives labels and percentages more room, grows the meter tracks with the window, and highlights the active subagent count.

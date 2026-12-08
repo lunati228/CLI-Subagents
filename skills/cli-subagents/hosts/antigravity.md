@@ -14,28 +14,13 @@ worker can keep running after a restart of the PC or the app, and peek shows
 it. For a stopped Antigravity worker, `subagent_message` keeps its model; ask
 the user before changing models in the same conversation.
 
-## Native viewer agents
+## Watching a job
 
 `csa setup --host antigravity` installs the main MCP/skill plugin and a
-companion `cli-subagents-relays` plugin in `~/.gemini/config/plugins/` (start a
-new session afterwards). Its four native agents only show a running job in a
-conversation the user can open (the app's subagent panel, or Enter on its row
-in the CLI's `/agents` panel). They copy the worker's progress and never start,
-message, answer or cancel a job. Use one only for jobs at reasoning effort high
-or above, never for DeepSeek or medium and low jobs.
-
-- `cli-subagents-claude`: Claude Code workers.
-- `cli-subagents-codex`: OpenAI Codex workers.
-- `cli-subagents-antigravity`: Antigravity/Gemini workers.
-- `cli-subagents-opencode`: OpenCode v2 workers.
-
-Start the job first, then use native `invoke_subagent` with the matching agent
-and the prompt `view=<JOB>`, in the current workspace so it can find `csa`.
-The viewer uses Antigravity's `flash` tier and only `run_command` and
-`command_status`. It finishes with the authenticated status line only; the
-result reaches you from `subagent_wait` or `subagent_result`. Never send it
-follow-ups or answers: use `subagent_message`. If it fails or is stopped,
-nothing is lost.
+companion `cli-subagents-relays` plugin in `~/.gemini/config/plugins/` that
+carries this skill (start a new session afterwards). Earlier versions also put
+four viewer agents in it; `csa setup` and `csa update` now remove them.
+`subagent_peek` shows what a job is doing. Don't start agents to show a job.
 
 ## MCP tools
 

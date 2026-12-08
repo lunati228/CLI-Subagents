@@ -88,26 +88,13 @@ Peek before you continue a stopped job. A job whose runner or worker still runs 
 
 Subagents and other hosts use the same commands, or the MCP tools below.
 
-### Viewer relays in the agent list
+### Watching jobs in the Agents pane
 
-A job started this way doesn't appear in Claude Code's agent list. When you want to watch one there, start a viewer relay for it: the Agent tool, in the background, with one of the four agent types and the prompt `view=<JOB>`. Use one only for jobs at reasoning effort high or above (Opus, Sol, Neon, Fable), never for DeepSeek, and never for medium or low jobs: those get only the heartbeat.
-
-| Agent type | Shows a job that runs in | Color |
-|---|---|---|
-| `cli-subagents:cli-subagents-claude` | Claude Code (`claude -p`) on one of your Claude accounts | orange |
-| `cli-subagents:cli-subagents-codex` | Codex (`codex exec`) on one of your ChatGPT accounts | green |
-| `cli-subagents:cli-subagents-antigravity` | Antigravity (`agy`) on your Google account | blue |
-| `cli-subagents:cli-subagents-opencode` | OpenCode v2 (`opencode run`) with your OpenCode configuration | purple |
-
-A viewer is a small Haiku agent that loops on `csa follow <JOB> --window 100 --view` and copies the worker's messages into its view, in the third person, the way the Codex app shows progress. It never starts, messages, answers or cancels a job, and the manager never routes anything through it: questions and notes stay for the manager (`--view` keeps its own cursor and marks nothing delivered), no question ends its call, and it finishes with the status line only, so the result reaches the manager once, from the heartbeat. If it dies, nothing is lost; start another one.
-
-Each `--view` call returns as soon as a new message is complete, or after 100 seconds without one. Its first message names the relay's model and the worker's, read from their logs, and says when the worker runs another model or effort than the one asked for. Messages arrive in a `===== MESSAGES =====` block whose lines keep the `| ` worker prefix; csa removes terminal escapes and invisible controls, caps a message at 4,000 characters and a block at 12,000, and re-asks a block the relay's transcript shows it skipped. Each STILL RUNNING output has a `[csa] title:` line the relay uses as its next Bash description, so the rows of its view read as the worker's progress. See the [design and measurements](research/relay-live-messages.md).
-
-A viewer uses the main session's account: about one Haiku turn per worker message. The heartbeat uses none. Measured for 0.2.58: [unified jobs](research/2026-12-01-unified-jobs/README.md).
+In the Claude desktop app, the plugin's Agents pane shows this session's jobs: model, state, heartbeat and cost. Opening a running job shows its live feed, the worker's thinking (where its CLI gives it), steps, messages and notes, read every few seconds with `csa peek <JOB> --json --since <cursor>`. The feed's JSON shape and which models give thinking are in [live-feed.md](live-feed.md). The manager starts nothing for it. Earlier versions had viewer agents for this, one per CLI; they are gone, and `csa update` removes their Codex and Antigravity copies.
 
 The commands need `csa` on PATH. In auto mode, Claude Code's safety check decides on each `csa` call; in the other modes Claude Code asks before the first one, and an allow rule such as `Bash(csa:*)` in your settings skips the prompts.
 
-From a terminal, `csa follow <job>` streams a job's history and new events until it finishes or nine minutes pass (`--max-wait` changes that). Add `--window` to see what a relay sees.
+From a terminal, `csa follow <job>` streams a job's history and new events until it finishes or nine minutes pass (`--max-wait` changes that).
 
 Relays before 0.2.58 started jobs themselves from an inbox file (`csa relay-path`, then `csa run --follow --window 100 --relay-file <path>`). csa still accepts those commands, the `resume=JOB` option and the plugin's `relay-write` hook, so an older installed relay keeps working until the plugin updates.
 

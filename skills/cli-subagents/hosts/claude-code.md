@@ -6,7 +6,7 @@ The plugin is installed from a terminal with `csa setup`, or with `claude plugin
 
 Run jobs with `csa` in the Bash tool: `csa run --watch ... --prompt-file <file>` with `run_in_background: true` starts a job and its heartbeat, `csa peek <JOB>` looks at it, `csa message <JOB> --watch` talks to it (see the main skill). They need `csa` on PATH. In auto mode, Claude Code's safety check decides on each `csa` call; in other modes the user approves `csa` Bash calls (an allow rule such as `Bash(csa:*)` saves the prompts).
 
-The plugin also adds four viewer agent types for your Agent tool: `cli-subagents:cli-subagents-claude` (orange), `cli-subagents:cli-subagents-codex` (green), `cli-subagents:cli-subagents-antigravity` (blue) and `cli-subagents:cli-subagents-opencode` (purple). Each is a small Haiku agent that mirrors one running job in the agent list for the user (prompt `view=<JOB>`), for jobs at effort high or above only.
+The plugin's Agents pane in the Claude desktop app shows every job of this session, and a job's live feed (thinking, steps, messages) when the user opens it. It needs nothing from you.
 
 The plugin's MCP tools appear as `mcp__plugin_cli-subagents_cli-subagents__subagent_start` and so on (or `mcp__cli-subagents__...` if the server was added by hand). `/cli-subagents:delegate <task>` runs the whole loop.
 
@@ -18,7 +18,7 @@ For jobs started with `subagent_start`, a plugin hook wakes an idle session when
 
 ## Stopping a job
 
-csa starts the worker detached, so it survives a restart of Claude Code. Stopping the background watch (or a viewer agent) doesn't stop the job: run `csa cancel <JOB>`. If you lost the job id, find it with `csa jobs` by its runtime, `cwd`, task and start time. The list holds every session's jobs, so don't take the first running one. In auto mode, Claude Code's safety check may refuse a cancel the user didn't clearly ask for, for example when they asked you to redo the work another way. Don't look for another route around the refusal: give the user the job ID and `csa cancel <ID>`, or ask them to confirm the cancel.
+csa starts the worker detached, so it survives a restart of Claude Code. Stopping the background watch doesn't stop the job: run `csa cancel <JOB>`. If you lost the job id, find it with `csa jobs` by its runtime, `cwd`, task and start time. The list holds every session's jobs, so don't take the first running one. In auto mode, Claude Code's safety check may refuse a cancel the user didn't clearly ask for, for example when they asked you to redo the work another way. Don't look for another route around the refusal: give the user the job ID and `csa cancel <ID>`, or ask them to confirm the cancel.
 
 ## Continuing a job after a restart
 

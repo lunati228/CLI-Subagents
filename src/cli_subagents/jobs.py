@@ -816,14 +816,41 @@ def wait_for(job_id: str, seconds: float) -> dict[str, Any]:
     return status
 
 
-def read_result(job_id: str, max_chars: int = 20000) -> dict[str, Any]:
+def _read_prefix(path: Path, max_chars: int | None) -> str:
+    """At most `max_chars + 1` characters of a file (all of it when `max_chars` is None).
+
+    The extra character is how truncation is detected without reading the rest.
+    """
+
+    if not path.exists():
+        return ""
+    if max_chars is None:
+        return read_text(path)
+    attempt = 0
+    while True:
+        try:
+            with path.open(encoding="utf-8") as handle:
+                return handle.read(max_chars + 1)
+        except PermissionError:
+            # Windows refuses to open a file for a moment while os.replace swaps it.
+            attempt += 1
+            if os.name != "nt" or attempt == 20:
+                raise
+            time.sleep(0.05)
+
+
+def read_result(job_id: str, max_chars: int | None = 20000) -> dict[str, Any]:
+    if max_chars is not None:
+        max_chars = max(0, max_chars)  # a negative limit is an empty preview, never "read all"
     status = read_status(job_id)
     path = job_dir(job_id) / "result.md"
-    text = read_text(path) if path.exists() else ""
-    truncated = len(text) > max_chars
+    text = _read_prefix(path, max_chars)
+    truncated = max_chars is not None and len(text) > max_chars
+    if truncated:
+        text = text[:max_chars]
     return {
         **status,
-        "result": text[:max_chars],
+        "result": text,
         "result_truncated": truncated,
         "result_path": str(path) if path.exists() else None,
         "events_path": str(job_dir(job_id) / "events.jsonl"),

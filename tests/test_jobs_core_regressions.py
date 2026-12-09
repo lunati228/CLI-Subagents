@@ -1,4 +1,4 @@
-"""Issue-2 core/cli regressions for jobs.py: CORE-9, CORE-11, CORE-12, CORE-13."""
+"""Issue-2 core/cli regressions for jobs.py: CORE-9, CORE-11, CORE-12, CORE-13, CORE-28."""
 
 import json
 import os
@@ -134,6 +134,47 @@ class NeverRanTests(TempHome):
         message = str(caught.exception)
         self.assertNotIn("nothing ran", message)
         self.assertIn("no session to continue", message)
+
+
+class ReadResultBoundedTests(TempHome):
+    """CORE-28 (jobs half): previews read a bounded prefix, with exact truncation flags."""
+
+    def job_with_long_result(self):
+        job = bare_job(self)
+        content = "".join(str(i % 10) for i in range(100_000))
+        write_text(jobs.job_dir(job) / "result.md", content)
+        return job, content
+
+    def test_preview_is_exact_prefix_and_flagged_truncated(self):
+        job, content = self.job_with_long_result()
+        result = jobs.read_result(job, 100)
+        self.assertEqual(result["result"], content[:100])
+        self.assertTrue(result["result_truncated"])
+
+    def test_full_read_when_limit_exceeds_content(self):
+        job, content = self.job_with_long_result()
+        result = jobs.read_result(job, 200_000)
+        self.assertEqual(result["result"], content)
+        self.assertFalse(result["result_truncated"])
+
+    def test_none_limit_reads_everything_untruncated(self):
+        job, content = self.job_with_long_result()
+        result = jobs.read_result(job, None)
+        self.assertEqual(result["result"], content)
+        self.assertFalse(result["result_truncated"])
+
+    def test_negative_max_chars_is_empty_truncated_preview(self):
+        job, _content = self.job_with_long_result()
+        result = jobs.read_result(job, -5)
+        self.assertEqual(result["result"], "")
+        self.assertTrue(result["result_truncated"])
+
+    def test_exact_limit_is_not_truncated(self):
+        job = bare_job(self)
+        write_text(jobs.job_dir(job) / "result.md", "ab" * 50)
+        result = jobs.read_result(job, 100)
+        self.assertEqual(result["result"], "ab" * 50)
+        self.assertFalse(result["result_truncated"])
 
 
 if __name__ == "__main__":

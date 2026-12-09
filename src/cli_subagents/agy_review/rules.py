@@ -294,13 +294,14 @@ def _command(args: dict[str, Any], scope: Scope) -> Verdict:
     reason = commands.denial(line)
     if reason:
         return deny(f"this command is not allowed: {reason}")
-    named = commands.path_words(line)
+    tagged = commands.path_candidates(line)
+    named = [word for word, _git_revision in tagged]
     # A word that starts like a network or device path (\\server\share, \\?\...) is never opened.
     # Separators alone (`//`, `'\\'`) name nothing; any share-like or regex text outside trusted
     # folders goes to the reviewer instead of hard-denying.
     share_like = False
     short_name = scope.short_name(cwd_value)
-    for word in named:
+    for word, git_revision in tagged:
         kind = paths.network_kind(word)
         if kind in ("share", "odd"):
             if not paths.inside_any(word, [*scope.workspaces, *scope.artifacts, *scope.read_paths]):
@@ -311,17 +312,34 @@ def _command(args: dict[str, Any], scope: Scope) -> Verdict:
         _resolved, secret = scope.check(word, base=cwd)
         if secret:
             return deny(f"the command names a path that is off limits: {secret}")
-        short_name = short_name or scope.short_name(word, base=cwd)
-    # A wildcard that matches a secret file (cat .en*) is not plainly safe: the reviewer decides.
-    wildcard_secret = any(scope.check(match, base=cwd)[1] for match in commands.path_words(line, cwd)
-                          if match not in named and paths.network_kind(match) is None)
+        # GATE-29: a Git ancestry/range operand (HEAD~1, HEAD^) in a git statement is revision
+        # syntax, not a DOS short filename (tagged per-statement by path_candidates); the secret
+        # check above still applies to every word, including the path part of rev:path, and
+        # literal paths after `--` or in other statements are not exempt.
+        if not git_revision:
+            short_name = short_name or scope.short_name(word, base=cwd)
+    sandboxed = scope.sandbox and not _bypass(args)
+    # GATE-28: classify broad/recursive reads before expanding any wildcard, so a huge tree
+    # reaches the reviewer instead of burning the hook's time in glob expansion. The hard
+    # delete denial above expansion order is preserved: it is checked first.
+    broad_read = commands.content_read_review(line, cwd)
     hard_del = commands.hard_delete_denial(line, cwd=cwd, homes=scope.homes)
     if hard_del:
         return deny(f"this command is not allowed: {hard_del}")
+    if broad_read and (scope.access == "read" or not sandboxed):
+        return review(broad_read)
+    # A wildcard that matches a secret file (cat .en*) is not plainly safe: the reviewer decides.
+    # Expansion itself is bounded (visited entries and seconds); a truncated expansion proves
+    # nothing about the files it never reached, so it is suspicious too.
+    expanded, truncated = commands.path_words_ex(line, cwd)
+    wildcard_secret = any(scope.check(match, base=cwd)[1] for match in expanded
+                          if match not in named and paths.network_kind(match) is None)
+    wildcard_reason = ("a wildcard expansion was too large to check fully" if truncated else
+                       "a wildcard in it matches a key or secrets file" if wildcard_secret else None)
     suspicious = (commands.review_reason(line)
                   or commands.delete_review(line, cwd=cwd, inside_workspace=scope.deletable)
                   or commands.suspicious(line)
-                  or ("a wildcard in it matches a key or secrets file" if wildcard_secret else None)
+                  or wildcard_reason
                   or ("it contains text that looks like a Windows network path or device path (\\\\server\\share)" if share_like else None)
                   or short_name)
 
@@ -336,15 +354,10 @@ def _command(args: dict[str, Any], scope: Scope) -> Verdict:
         return review("the command runs outside the workspace")
     if share_like:
         return review(f"the command looks risky: {suspicious}")
-    sandboxed = scope.sandbox and not _bypass(args)
     if _bypass(args) and scope.sandbox:
         return review("the agent asks to run this command outside the sandbox")
-    # Outside agy's sandbox (OpenCode's gate, or sandbox = false) nothing else would stop a
-    # recursive search from printing the secrets files the rules refuse to show one by one.
-    if scope.access == "read" or not sandboxed:
-        broad_read = commands.content_read_review(line, cwd)
-        if broad_read:
-            return review(broad_read)
+    # Broad reads were already classified above (GATE-28), before any expansion: outside agy's
+    # sandbox nothing else would stop a recursive search from printing secret files.
     if not suspicious and commands.read_only(line, cwd=cwd, path_ok=path_ok, workspaces=scope.workspaces):
         return approve("read-only command")
     # A sandbox may allow writes to the workspace, including .git/hooks and
@@ -385,6 +398,48 @@ def _bypass(args: dict[str, Any]) -> bool:
     return _truthy(args.get("BypassSandbox"))
 
 
+_SENSITIVE_NAME_PARTS = {
+    "sig", "signature", "token", "key", "secret", "password", "passwd", "pwd", "auth",
+    "credential", "credentials", "session", "jwt",
+}
+_URL_USERINFO_RE = re.compile(r"(://)[^/@\s\"']+@")
+_URL_PARAM_RE = re.compile(r"([?&])([^=&\s\"']+)=([^&\s\"']*)")
+_SENSITIVE_ASSIGN_RE = re.compile(
+    r"(?i)\b(password|passwd|pwd|secret|token|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token"
+    r"|auth(?:orization)?|credential|credentials|client[-_]?secret|private[-_]?key|session|cookie)\b"
+    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
+)
+_SENSITIVE_FLAG_RE = re.compile(
+    r"(?i)(-{1,2}[\w-]*(?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?token|refresh[-_]?token"
+    r"|auth|credential|client[-_]?secret|private[-_]?key)[\w-]*\s+)([^\s\"',;&\]]+)"
+)
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]+")
+
+
+def _sensitive_param(name: str) -> bool:
+    parts = {part for part in re.split(r"[^a-z0-9]+", name.lower()) if part}
+    if parts & _SENSITIVE_NAME_PARTS:
+        return True
+    return name.lower().replace("-", "_") in {
+        "x_amz_signature", "x_amz_credential", "x_goog_signature", "x_goog_credential",
+    }
+
+
+def _redact(text: str) -> str:
+    """Credentials out of a summary string before it reaches the log or the live view (GATE-21)."""
+
+    text = _URL_USERINFO_RE.sub(r"\1***@", text)
+
+    def query_param(match: re.Match[str]) -> str:
+        return f"{match[1]}{match[2]}=***" if _sensitive_param(match[2]) else match.group(0)
+
+    text = _URL_PARAM_RE.sub(query_param, text)
+    text = _AUTH_SCHEME_RE.sub(r"\1 ***", text)  # before assignments, which would eat only the scheme word
+    text = _SENSITIVE_ASSIGN_RE.sub(lambda m: f"{m[1]}{m[2]}***", text)
+    text = _SENSITIVE_FLAG_RE.sub(r"\1***", text)
+    return text
+
+
 def summarize(tool_call: dict[str, Any], limit: int = 160) -> str:
     """A short one-line description of the call for the log and the live view."""
 
@@ -392,7 +447,7 @@ def summarize(tool_call: dict[str, Any], limit: int = 160) -> str:
     for key in ("CommandLine", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "SearchDirectory", "Url", "URL"):
         value = args.get(key)
         if isinstance(value, str) and value.strip():
-            text = " ".join(value.split())
+            text = _redact(" ".join(value.split()))
             return text if len(text) <= limit else text[: limit - 3] + "..."
     if tool_call.get("name") == "call_mcp_tool":
         return f"{args.get('ServerName')}/{args.get('ToolName')}"

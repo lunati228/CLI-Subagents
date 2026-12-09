@@ -102,9 +102,23 @@ def load_context(path: Path) -> dict[str, Any]:
 
 
 def write_context(path: Path, data: dict[str, Any]) -> Path:
-    """Validate and write a context file (the caller picks a private folder)."""
+    """Validate and write a context file (the caller picks a private folder).
+
+    The serialized size is enforced here, at launch time (GATE-25): the reader
+    refuses files over MAX_BYTES, so writing one would only fail later inside
+    every hook call. An oversized context (for example a job whose embedded
+    sandbox policy pushes it over) fails the launch with this error instead of
+    silently dropping entries to fit.
+    """
 
     validate(data)
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    size = len(text.encode("utf-8"))
+    if size > MAX_BYTES:
+        raise ContextError(
+            f"the review context would be {size} bytes, over the {MAX_BYTES}-byte limit the gate "
+            "reads; refusing to write a context file every hook would reject"
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    path.write_text(text, encoding="utf-8")
     return path

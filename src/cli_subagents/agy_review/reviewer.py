@@ -206,23 +206,45 @@ def _no_window() -> dict[str, Any]:
     return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
+# After a timeout the kill is confirmed with a bounded wait, never an unbounded communicate (GATE-24).
+KILL_WAIT_SECONDS = 10
+
+
 def _own_session() -> dict[str, Any]:
-    """Popen arguments that give the reviewer its own process group, so a timeout stops its children too."""
+    """No new session for the reviewer: it stays in the hook check's process group.
 
-    return {} if os.name == "nt" else {"start_new_session": True}
+    The OpenCode plugin spawns the hook detached (its own group) and tree-kills
+    that group on timeout (opencode_review plugin_source); a reviewer in a
+    session of its own would sit outside that group and survive the kill
+    (GATE-24). The reviewer's own timeout below kills the reviewer process
+    itself; exact tree parity inside the hook is not attempted.
+    """
+
+    return {}
 
 
-def _kill(process: subprocess.Popen) -> None:
+def _kill(process: subprocess.Popen) -> bool:
+    """Kill the reviewer (its tree on Windows). True only when the kill itself succeeded."""
+
     if os.name == "nt":
         # Never a bare name: worker PATH folders can hold a planted taskkill.
         taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
-        subprocess.run([taskkill, "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False, timeout=30,
-                       **_no_window())
-    else:
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except OSError:
-            process.kill()
+            result = subprocess.run([taskkill, "/PID", str(process.pid), "/T", "/F"], capture_output=True,
+                                    check=False, timeout=KILL_WAIT_SECONDS, **_no_window())
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+        return True
+    except OSError:
+        pass
+    try:
+        process.kill()
+        return True
+    except OSError:
+        return False
 
 
 def _run(argv: list[str], *, env: dict[str, str], cwd: str, stdin: str, timeout: float) -> str:
@@ -236,8 +258,13 @@ def _run(argv: list[str], *, env: dict[str, str], cwd: str, stdin: str, timeout:
     try:
         out, err = process.communicate(stdin.encode("utf-8"), timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        _kill(process)
-        process.communicate()
+        killed = _kill(process)
+        try:
+            process.communicate(timeout=KILL_WAIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            killed = False
+        if not killed:
+            raise ReviewError("the reviewer timed out and could not be stopped cleanly") from exc
         raise ReviewError(f"the reviewer gave no answer within {int(timeout)} seconds") from exc
     text = out.decode("utf-8", errors="replace")
     if process.returncode not in (0, None):

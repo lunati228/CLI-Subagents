@@ -8,9 +8,11 @@ read-only goes to the reviewer; the hard-deny list ends some commands at once.
 
 from __future__ import annotations
 
+import fnmatch
 import os
 from pathlib import Path
 import re
+import time
 from typing import Callable, Iterable, NamedTuple
 
 from . import paths
@@ -223,24 +225,77 @@ def unquoted(command: str) -> str:
     return "".join(out)
 
 
-def _match(text: str, patterns: list[tuple[re.Pattern[str], str]] = DENY_RES) -> str | None:
-    text = " " + text.lower().replace("\\", "/") + " "
+_SEPARATOR_RE = re.compile(r"&&|\|\||[|;&\n\r()`]")
+_WRAPPER_WORDS = {"sudo", "doas", "env", "time", "nice", "nohup", "xargs", "command", "builtin", "exec", "setsid"}
+_ASSIGNMENT_RE = re.compile(r"[a-z_][a-z0-9_]*=")
+
+
+def _program_basename(word: str) -> str:
+    name = word.rsplit("/", 1)[-1]
+    for suffix in (".exe", ".cmd", ".bat", ".com"):
+        if name.endswith(suffix) and len(name) > len(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def _command_starts(text: str) -> set[int]:
+    """Offsets in `text` (already padded/lowered) where a command's executable word starts.
+
+    A statement start, the word after leading env assignments or wrappers
+    (``sudo``, ``env``, ...), and the basename of a path-qualified executable
+    (``/usr/bin/shutdown``) count; plain arguments never do (GATE-30).
+    """
+
+    starts: set[int] = set()
+    segments: list[tuple[int, int]] = []
+    start = 0
+    for match in _SEPARATOR_RE.finditer(text):
+        segments.append((start, match.start()))
+        start = match.end()
+    segments.append((start, len(text)))
+    for seg_start, seg_end in segments:
+        pos = seg_start
+        while pos < seg_end and text[pos].isspace():
+            pos += 1
+        # Skip env assignments and wrappers; the word after them runs as the command.
+        while pos < seg_end:
+            starts.add(pos)
+            word_end = pos
+            while word_end < seg_end and not text[word_end].isspace():
+                word_end += 1
+            slash = text.rfind("/", pos, word_end)
+            word = text[pos:word_end]
+            if slash >= pos:
+                starts.add(slash + 1)  # basename of a path-qualified executable
+            if _ASSIGNMENT_RE.match(word) or _program_basename(word) in _WRAPPER_WORDS:
+                pos = word_end
+                while pos < seg_end and text[pos].isspace():
+                    pos += 1
+                continue
+            break
+    return starts
+
+
+def _match(text: str, patterns: list[tuple[re.Pattern[str], str]] = DENY_RES, *, positioned: bool = False) -> str | None:
+    padded = " " + text.lower().replace("\\", "/") + " "
+    starts = _command_starts(padded) if positioned else None
     for pattern, reason in patterns:
-        if pattern.search(text):
-            return reason
+        for match in pattern.finditer(padded):
+            if starts is None or match.start() in starts:
+                return reason
     return None
 
 
 def denial(command: str) -> str | None:
     """A reason this command must never run (unambiguous credential extraction), or None."""
 
-    return _match(unquoted(command), DENY_RES)
+    return _match(unquoted(command), DENY_RES, positioned=True)
 
 
 def review_reason(command: str) -> str | None:
     """A reason this command must go to the reviewer rather than be auto-approved, or None."""
 
-    return _match(unquoted(command), REVIEW_RES)
+    return _match(unquoted(command), REVIEW_RES, positioned=True)
 
 
 INTERPRETER_RE = re.compile(
@@ -459,45 +514,261 @@ def path_words(command: str, cwd: str | None = None) -> list[str]:
     `rev:path` (git show HEAD:.env) adds the path part; with `cwd`, wildcards add what they match there.
     """
 
-    segments = tokenize(command) or [command.split()]
-    found = []
-    for words in segments:
-        for word in words:
-            for piece in re.split(r"[;,|&<>()]", word):
-                value = _option_value(piece) if piece.startswith("-") else piece
-                value = value.strip("'\"")
-                if not value:
-                    continue
-                candidates = [value]
-                # `rev:path` adds the path part. A web URL's part after the colon is `//host/...`,
-                # which reads as a Windows share (\\host\share) and would be refused, so an http(s)
-                # URL written with forward slashes stays whole, also inside a longer quoted script
-                # (powershell -Command "... -Uri 'https://...'"). smb://, file:// and backslash
-                # spellings still add it, and those stay refused.
-                if ":" in value and not re.match(r"^[a-zA-Z]:[\\/]", value):
-                    before, after = value.split(":", 1)
-                    web_url = after.startswith("//") and not after.startswith(("///", "//\\"))
-                    if not (web_url and WEB_SCHEME_END_RE.search(before)):
-                        candidates.append(after)
-                for candidate in candidates:
-                    if candidate:
-                        found.append(candidate)
-                    if cwd and candidate and GLOB_CHARS & set(candidate) and not paths.network_path(candidate):
-                        found += expand(candidate, cwd)
+    return path_words_ex(command, cwd)[0]
+
+
+_PIECE_CHUNK_RE = re.compile(r"[;,|&<>()`]+|[^;,|&<>()`]+")
+
+
+def path_candidates(command: str) -> list[tuple[str, bool]]:
+    """Literal path candidates of `path_words` (no expansion), each tagged per statement.
+
+    The tag is True only for a whole word in a `git` statement, before any `--`,
+    that is a Git revision operand (or the whole `rev:path` word) — the GATE-29
+    DOS short-name exemption. It is per-statement: separators (`;`, `&`, `&&`,
+    `|`, `<`, `>`, commas) start a fresh statement, so a word earned by a git
+    statement never exempts the same word in a following `cat`. Raw line breaks
+    (`\n`, `\r`, `\r\n`) are statement separators too: the command is tokenized
+    line by line, because `tokenize` splits on all whitespace and would
+    otherwise carry the git program across lines. Substitution/grouping —
+    backticks and parentheses (`$(...)`, process substitution, subshells) —
+    saves the outer statement context on a push stack on entry, starts a fresh
+    one inside, and restores the outer only when it pops; nested backticks
+    (escaped backticks inside an outer substitution) push/pop their own stack
+    stages. A standalone `{`, `}`, `!`, `time` or `coproc` likewise ends the
+    current context for what follows.
+    """
+
+    found: list[tuple[str, bool]] = []
+    for raw_line in re.split(r"\r\n|\r|\n", command):
+        segments = tokenize(raw_line) or [raw_line.split()]
+        for words in segments:
+            program: str | None = None
+            at_start = True
+            after_dashdash = False
+            paren_stack: list[tuple[str | None, bool, bool]] = []
+            # Each entry is (saved context, opened by an escaped backtick). Nested \`...\`
+            # inside an outer substitution push/pop stages of this stack, never overwrite.
+            backtick_stack: list[tuple[tuple[str | None, bool, bool], bool]] = []
+            for word in words:
+                prev_odd_backslash = False
+                for chunk in _PIECE_CHUNK_RE.finditer(word):
+                    piece = chunk.group(0)
+                    if piece[0] in ";,|&<>()`":
+                        for index, char in enumerate(piece):
+                            if char == "(":
+                                paren_stack.append((program, at_start, after_dashdash))
+                                program, at_start, after_dashdash = None, True, False
+                            elif char == ")":
+                                if paren_stack:
+                                    program, at_start, after_dashdash = paren_stack.pop()
+                                else:
+                                    program, at_start, after_dashdash = None, True, False
+                            elif char == "`":
+                                escaped = index == 0 and prev_odd_backslash
+                                if escaped and backtick_stack and backtick_stack[-1][1]:
+                                    program, at_start, after_dashdash = backtick_stack.pop()[0]
+                                elif escaped and backtick_stack:
+                                    backtick_stack.append(((program, at_start, after_dashdash), True))
+                                    program, at_start, after_dashdash = None, True, False
+                                elif escaped:
+                                    program, at_start, after_dashdash = None, True, False
+                                elif backtick_stack and not backtick_stack[-1][1]:
+                                    program, at_start, after_dashdash = backtick_stack.pop()[0]
+                                else:
+                                    backtick_stack.append(((program, at_start, after_dashdash), False))
+                                    program, at_start, after_dashdash = None, True, False
+                            else:
+                                program, at_start, after_dashdash = None, True, False
+                        prev_odd_backslash = False
+                        continue
+                    prev_odd_backslash = (len(piece) - len(piece.rstrip("\\"))) % 2 == 1
+                    is_program = at_start
+                    at_start = False
+                    if is_program:
+                        program = program_name(piece.strip("\"'"))
+                    if piece == "--":
+                        after_dashdash = True
+                    value = _option_value(piece) if piece.startswith("-") else piece
+                    value = value.strip("\"'")
+                    if not value:
+                        continue
+                    candidates = [value]
+                    # `rev:path` adds the path part. A web URL's part after the colon is `//host/...`,
+                    # which reads as a Windows share (\\host\share) and would be refused, so an http(s)
+                    # URL written with forward slashes stays whole, also inside a longer quoted script
+                    # (powershell -Command "... -Uri 'https://...'"). smb://, file:// and backslash
+                    # spellings still add it, and those stay refused.
+                    if ":" in value and not re.match(r"^[a-zA-Z]:[\\/]", value):
+                        before, after = value.split(":", 1)
+                        web_url = after.startswith("//") and not after.startswith(("///", "//\\"))
+                        if not (web_url and WEB_SCHEME_END_RE.search(before)):
+                            candidates.append(after)
+                    for index, candidate in enumerate(candidates):
+                        if not candidate:
+                            continue
+                        exempt = (
+                            program == "git" and not is_program and not after_dashdash and index == 0
+                            and (is_git_revision_operand(candidate)
+                                 or (":" in candidate and is_git_revision_operand(candidate.split(":", 1)[0])))
+                        )
+                        found.append((candidate, exempt))
+                    if piece in ("{", "}", "!", "time", "coproc"):
+                        program, at_start, after_dashdash = None, True, False
     return found
 
 
+def path_words_ex(command: str, cwd: str | None = None) -> tuple[list[str], bool]:
+    """`path_words`, plus whether any wildcard expansion hit its bounds (GATE-28).
+
+    A bounded-out expansion checked only part of what the shell would expand,
+    so the caller must not treat the matches as proof of safety.
+    """
+
+    found = []
+    truncated = False
+    for candidate, _git_revision in path_candidates(command):
+        found.append(candidate)
+        if cwd and GLOB_CHARS & set(candidate) and not paths.network_path(candidate):
+            matches, hit_bound = expand_bounded(candidate, cwd)
+            found += matches
+            truncated = truncated or hit_bound
+    return found, truncated
+
+
+MAX_GLOB_VISITED = 2000
+MAX_GLOB_SECONDS = 2.0
+
+
+def _join_display(prefix: str, name: str) -> str:
+    if not prefix:
+        return name
+    return prefix + name if prefix.endswith(("/", "\\")) else prefix + os.sep + name
+
+
 def expand(pattern: str, cwd: str) -> list[str]:
-    """What a wildcard matches, relative to `cwd` (capped), hidden files included."""
+    """What a wildcard matches, relative to `cwd` (bounded), hidden files included."""
 
-    import glob
-    import itertools
+    return expand_bounded(pattern, cwd)[0]
 
-    try:
-        matches = glob.iglob(pattern, root_dir=cwd, recursive="**" in pattern, include_hidden=True)
-        return list(itertools.islice(matches, MAX_GLOB_MATCHES))
-    except (OSError, ValueError, TypeError):
-        return []
+
+def expand_bounded(pattern: str, cwd: str) -> tuple[list[str], bool]:
+    """Matches for `pattern` under `cwd`, with visited-entry and elapsed bounds (GATE-28).
+
+    Returns (matches, truncated). Truncated means the walk stopped at a bound
+    (matches, visited entries or seconds) or hit an unreadable folder, so the
+    match list is not proof that no secret matched.
+    """
+
+    text = str(pattern).strip().strip("\"'")
+    if not text or paths.network_path(text):
+        return [], False
+    dir_only = len(text) > 1 and text.endswith(("/", "\\"))
+    drive, rest = os.path.splitdrive(text)
+    rooted = rest.startswith(("/", "\\"))
+    if drive and rooted:
+        start, display = drive + "/", drive + "/"
+    elif drive:
+        start, display = os.path.join(cwd, drive), drive
+    elif rooted:
+        anchor = (os.path.splitdrive(cwd)[0] + "/") if os.path.splitdrive(cwd)[0] else "/"
+        start, display = anchor, anchor
+    else:
+        start, display = cwd, ""
+    components = [part for part in re.split(r"[\\/]+", rest) if part]
+    # Literal leading components are joined directly; only the first wildcard
+    # component onward needs a directory walk.
+    index = 0
+    while index < len(components):
+        component = components[index]
+        if component != "**" and not (GLOB_CHARS & set(component)):
+            candidate = os.path.join(start, component)
+            if not os.path.lexists(candidate):
+                return [], False
+            start, display = candidate, _join_display(display, component)
+            index += 1
+            continue
+        break
+    remaining = components[index:]
+    if not remaining:
+        if dir_only and not os.path.isdir(start):
+            return [], False
+        return [display], False
+
+    deadline = time.monotonic() + MAX_GLOB_SECONDS
+    visited = 0
+    truncated = False
+    matches: list[str] = []
+    seen: set[str] = set()
+
+    def scan(folder: str) -> list[tuple[str, str, bool]]:
+        nonlocal visited, truncated
+        entries: list[tuple[str, str, bool]] = []
+        try:
+            with os.scandir(folder) as iterator:
+                for entry in iterator:
+                    visited += 1
+                    try:
+                        is_dir = entry.is_dir()
+                    except OSError:
+                        is_dir = False
+                    entries.append((entry.name, entry.path, is_dir))
+                    if visited > MAX_GLOB_VISITED or (visited % 128 == 0 and time.monotonic() > deadline):
+                        truncated = True
+                        break
+        except OSError:
+            truncated = True
+        return entries
+
+    def add(name: str, is_dir: bool) -> None:
+        nonlocal truncated
+        if not name or (dir_only and not is_dir):
+            return
+        if name not in seen:
+            seen.add(name)
+            matches.append(name)
+        if len(matches) >= MAX_GLOB_MATCHES:
+            truncated = True
+
+    def real(folder: str) -> str:
+        return paths.resolve(folder)
+
+    # (actual folder, display folder, component index, real paths on the ** descent)
+    stack: list[tuple[str, str, int, tuple[str, ...]]] = [(start, display, 0, (real(start),))]
+    while stack and not truncated:
+        folder, shown, at, ancestors = stack.pop()
+        if at >= len(remaining):
+            add(shown, os.path.isdir(folder))
+            continue
+        component = remaining[at]
+        if component == ".":
+            stack.append((folder, shown, at + 1, ancestors))
+            continue
+        if component == "**":
+            if at + 1 == len(remaining):
+                add(shown, True)
+            else:
+                stack.append((folder, shown, at + 1, ancestors))
+            for name, path, is_dir in scan(folder):
+                if not is_dir:
+                    if at + 1 == len(remaining):
+                        add(_join_display(shown, name), False)
+                    continue
+                target = real(path)
+                if target not in ancestors:
+                    stack.append((path, _join_display(shown, name), at, (*ancestors, target)))
+                if at + 1 == len(remaining):
+                    add(_join_display(shown, name), True)
+            continue
+        for name, path, is_dir in scan(folder):
+            if not fnmatch.fnmatch(name, component):
+                continue
+            child = _join_display(shown, name)
+            if at + 1 == len(remaining):
+                add(child, is_dir)
+            elif is_dir:
+                stack.append((path, child, at + 1, ancestors))
+    return matches, truncated
 
 
 class _Arguments(NamedTuple):
@@ -675,6 +946,33 @@ def _git_config_safe(config_files: list[str]) -> bool:
     return True
 
 
+_GIT_REV_ATOM_RE = re.compile(r"^(?:HEAD|[A-Za-z0-9][A-Za-z0-9._\-]*?)(?:~\d*|\^\d*|\^[@!])+$")
+_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]*$")
+
+
+def is_git_revision_operand(value: str) -> bool:
+    """True for a Git ancestry/range operand (`HEAD~1`, `HEAD^`, `main~2..HEAD`), never for a path.
+
+    Git itself forbids `~` and `^` in ref names, so a word carrying them in a
+    git command is revision syntax, not a filename (GATE-29). Literal paths
+    (after `--`, or the part after `rev:`) are not this and stay path-checked.
+    """
+
+    text = str(value).strip().strip("\"'")
+    if not text or "/" in text or "\\" in text or ":" in text:
+        return False
+    for separator in ("...", ".."):
+        if separator in text:
+            sides = text.split(separator)
+            if len(sides) != 2:
+                return False
+            return (
+                all(side == "HEAD" or _GIT_REV_ATOM_RE.match(side) or _GIT_REF_RE.match(side) for side in sides)
+                and any(side == "HEAD" or "~" in side or "^" in side for side in sides)
+            )
+    return bool(_GIT_REV_ATOM_RE.match(text))
+
+
 def _git_ok(words: list[str], cwd: str, path_ok: Callable[[str], bool]) -> bool:
     if len(words) == 2 and words[1] in ("--version", "version"):
         return True
@@ -729,7 +1027,7 @@ def _git_ok(words: list[str], cwd: str, path_ok: Callable[[str], bool]) -> bool:
         return False
     for value in operands.values:
         if sub in ("log", "diff", "show", "blame"):
-            if re.fullmatch(r"HEAD(?:~\d+)+", value):
+            if is_git_revision_operand(value):
                 continue
             if ":" in value and not re.match(r"^[a-zA-Z]:[\\/]", value):
                 value = value.split(":", 1)[1]

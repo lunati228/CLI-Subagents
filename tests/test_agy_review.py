@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -417,6 +418,20 @@ class CommandsTests(TempCase):
         self.assertIsNone(commands.review_reason('git commit -m "explain npm publish"'))
         self.assertIsNone(commands.denial("git status"))
 
+    def test_denial_patterns_match_only_in_command_position(self) -> None:
+        # GATE-30: the same words as plain arguments are search text, not commands.
+        for command in ("rg shutdown README.md", "rg -n shutdown README.md", "echo shutdown",
+                        "rg cmdkey README.md", "echo gh auth token"):
+            with self.subTest(command=command):
+                self.assertIsNone(commands.denial(command))
+                self.assertIsNone(commands.review_reason(command))
+        for command in ("shutdown", "shutdown /s", "echo hi; shutdown", "FOO=1 cmdkey /list",
+                        "sudo shutdown", "/usr/sbin/shutdown"):
+            with self.subTest(command=command):
+                self.assertTrue(commands.denial(command) or commands.review_reason(command))
+        # Nested command text for an interpreter stays inspected as suspicious.
+        self.assertTrue(commands.suspicious('bash -c "shutdown"'))
+
     def test_suspicious(self) -> None:
         self.assertTrue(commands.suspicious('bash -c "git push --force"'))
         self.assertIsNone(commands.suspicious('git commit -m "npm publish"'))
@@ -710,6 +725,69 @@ class GapTests(TempCase):
         verdict = self.run_cmd("git show HEAD:.env")
         self.assertEqual(verdict.action, "deny")
         self.assertEqual(self.run_cmd("git show HEAD:src/app.py", sandbox=False, access="read").action, "approve")
+
+    def test_git_ancestry_operands_are_not_dos_short_names(self) -> None:
+        # GATE-29: HEAD~1 / HEAD^ are revision syntax, not DOS short filenames.
+        (self.ws / "README.md").write_text("public", encoding="utf-8")
+        for line in ("git diff HEAD~1", "git log HEAD~2..HEAD",
+                     "git show HEAD~1:README.md", "git diff main...HEAD"):
+            with self.subTest(line=line):
+                self.assertEqual(self.run_cmd(line, access="read", sandbox=False).action, "approve")
+        # HEAD^ is exempt from the DOS scan too, but `^` is a shell escape character in the
+        # shared read-only grammar, so a read job still sends it to the reviewer on that
+        # unrelated ground (never with the DOS reason).
+        head_caret = self.run_cmd("git diff HEAD^", access="read", sandbox=False)
+        self.assertEqual(head_caret.action, "review")
+        self.assertNotIn("DOS", head_caret.why + head_caret.reason)
+        # Literal path arguments keep their short-name and secret checks.
+        self.assertEqual(self.run_cmd("cat HEAD~1", access="read", sandbox=False).action, "review")
+        # GATE-29 (reviewer): the exemption is per-statement — a HEAD~1 earned by a git
+        # statement does not exempt the same word in a following cat statement.
+        self.assertEqual(self.run_cmd("cat HEAD~1", access="edit", sandbox=True).action, "review")
+        self.assertEqual(self.run_cmd("git diff HEAD~1 && cat HEAD~1", access="edit", sandbox=True).action, "review")
+        self.assertEqual(self.run_cmd("cat HEAD~1 && git diff HEAD~1", access="edit", sandbox=True).action, "review")
+        self.assertEqual(self.run_cmd("git diff HEAD~1", access="edit", sandbox=True).action, "approve")
+        # Round 3: a newline is a statement separator too — the git exemption must not
+        # carry across raw lines (\n, \r, \r\n) in either statement order.
+        for line in ("git diff HEAD~1\ncat HEAD~1", "git diff HEAD~1\r\ncat HEAD~1",
+                     "git diff HEAD~1\rcat HEAD~1", "cat HEAD~1\ngit diff HEAD~1",
+                     "cat HEAD~1\r\ngit diff HEAD~1"):
+            with self.subTest(line=line):
+                self.assertEqual(self.run_cmd(line, access="edit", sandbox=True).action, "review")
+        # Round 4: command substitution is a fresh statement context — a git exemption
+        # must not leak into (or be earned inside) backtick / $(...) substitution.
+        for line in ("git diff HEAD~1 `cat HEAD~1`", "`cat HEAD~1` git diff HEAD~1",
+                     "git diff HEAD~1 && `cat HEAD~1`",
+                     "git diff HEAD~1 $(cat HEAD~1)", "$(cat HEAD~1) git diff HEAD~1",
+                     "git diff $(cat HEAD~1) HEAD~1"):
+            with self.subTest(line=line):
+                self.assertEqual(self.run_cmd(line, access="edit", sandbox=True).action, "review")
+        # Round 5: nested (escaped) backticks must not overwrite the outer saved
+        # context — `echo \`cat HEAD~1 \`` runs cat inside the outer substitution.
+        for line in ("git diff `echo \\`cat HEAD~1 \\``", "`echo \\`cat HEAD~1 \\`` git diff HEAD~1"):
+            with self.subTest(line=line):
+                self.assertEqual(self.run_cmd(line, access="edit", sandbox=True).action, "review")
+        self.assertEqual(self.run_cmd("git diff -- HEAD~1", access="read", sandbox=False).action, "review")
+        self.assertEqual(self.run_cmd("git show HEAD~1:.env", access="read", sandbox=False).action, "deny")
+
+    def test_search_term_shutdown_is_a_plain_read(self) -> None:
+        # GATE-30 at the decide() level: `shutdown` as a search term approves as a read.
+        (self.ws / "README.md").write_text("shutdown happens\n", encoding="utf-8")
+        self.assertEqual(self.run_cmd("rg -n shutdown README.md", access="read", sandbox=False).action, "approve")
+        self.assertEqual(self.run_cmd("shutdown", access="read", sandbox=False).action, "review")
+
+    def test_glob_expansion_is_bounded(self) -> None:
+        # GATE-28: expansion stops at the visited bound and says so.
+        for name in ("a.py", "b.py", "c.py", "d.py"):
+            (self.ws / name).write_text("x", encoding="utf-8")
+        with mock.patch.object(commands, "MAX_GLOB_VISITED", 2):
+            _matches, truncated = commands.expand_bounded("*.py", str(self.ws))
+        self.assertTrue(truncated)
+        # A truncated expansion proves nothing, so even a sandboxed edit job goes to review.
+        (self.ws / "README.md").write_text("public", encoding="utf-8")
+        with mock.patch.object(commands, "MAX_GLOB_VISITED", 2):
+            self.assertEqual(self.run_cmd("cat *.py", access="edit", sandbox=True).action, "review")
+        self.assertEqual(self.run_cmd("cat *.py", access="edit", sandbox=True).action, "approve")
 
     def test_git_repo_config_and_bare_repo_require_review(self) -> None:
         # GATE-2: git status/diff in a repo with executable config (fsmonitor/diff.external/include)
@@ -1109,7 +1187,9 @@ class ReviewerKillTests(TempCase):
                 mock.patch.object(reviewer.subprocess, "Popen", return_value=process) as popen:
             with self.assertRaises(ReviewError):
                 reviewer._run(["reviewer"], env={}, cwd=str(self.root), stdin="", timeout=1)
-        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        # GATE-24: the reviewer stays in the hook check's process group (no new session),
+        # so the plugin's group tree-kill reaches it; the kill itself is still attempted.
+        self.assertFalse(popen.call_args.kwargs.get("start_new_session"))
         killpg.assert_called_once_with(4321, sigkill)
 
     def test_posix_kill_falls_back_to_the_direct_child(self) -> None:
@@ -1131,6 +1211,39 @@ class ReviewerKillTests(TempCase):
         self.assertEqual(argv[0], os.path.join(r"C:\Windows", "System32", "taskkill.exe"))
         self.assertEqual(argv[1:], ["/PID", "99", "/T", "/F"])
 
+    def test_windows_kill_failure_is_reported(self) -> None:
+        # GATE-24: a failed taskkill is a reviewer failure, not a silent pass.
+        process = mock.Mock(pid=99)
+        for outcome, expected in ((0, True), (1, False)):
+            with self.subTest(outcome=outcome), \
+                    mock.patch.object(reviewer.os, "name", "nt"), \
+                    mock.patch.object(reviewer, "_no_window", return_value={}), \
+                    mock.patch.dict(os.environ, {"SystemRoot": r"C:\Windows"}), \
+                    mock.patch.object(reviewer.subprocess, "run") as run:
+                run.return_value.returncode = outcome
+                self.assertEqual(reviewer._kill(process), expected)
+        with mock.patch.object(reviewer.os, "name", "nt"), \
+                mock.patch.object(reviewer, "_no_window", return_value={}), \
+                mock.patch.object(reviewer.subprocess, "run", side_effect=subprocess.TimeoutExpired(["taskkill"], 1)):
+            self.assertFalse(reviewer._kill(process))
+
+    def test_timeout_kill_wait_is_bounded_and_failure_fails_closed(self) -> None:
+        process = mock.Mock(pid=4321, returncode=0)
+        process.communicate.side_effect = [subprocess.TimeoutExpired(["reviewer"], 1), (b"out", b"")]
+        with mock.patch.object(reviewer, "_kill", return_value=False), \
+                mock.patch.object(reviewer.subprocess, "Popen", return_value=process):
+            with self.assertRaises(ReviewError):
+                reviewer._run(["reviewer"], env={}, cwd=str(self.root), stdin="", timeout=1)
+        self.assertEqual(process.communicate.call_args.kwargs.get("timeout"), reviewer.KILL_WAIT_SECONDS)
+        # A second communicate that also times out is a reviewer failure, never a hang.
+        process = mock.Mock(pid=4321, returncode=0)
+        process.communicate.side_effect = [subprocess.TimeoutExpired(["reviewer"], 1),
+                                           subprocess.TimeoutExpired(["reviewer"], 1)]
+        with mock.patch.object(reviewer, "_kill", return_value=True), \
+                mock.patch.object(reviewer.subprocess, "Popen", return_value=process):
+            with self.assertRaises(ReviewError):
+                reviewer._run(["reviewer"], env={}, cwd=str(self.root), stdin="", timeout=1)
+
 
 class StoreTests(TempCase):
     def test_action_key_ignores_ui_args(self) -> None:
@@ -1139,6 +1252,26 @@ class StoreTests(TempCase):
         self.assertEqual(plain, labelled)
         self.assertNotEqual(plain, store.action_key("run_command", {"CommandLine": "dir"}))
         self.assertNotEqual(plain, store.action_key("other_tool", {"CommandLine": "ls"}))
+
+    def test_key_lock_excludes_other_threads_until_released(self) -> None:
+        path = self.root / "cache.json"
+        outcomes: list[str] = []
+
+        def waiter() -> None:
+            try:
+                with store.key_lock(path, "k", timeout=0.3):
+                    outcomes.append("acquired")
+            except TimeoutError:
+                outcomes.append("timeout")
+
+        with store.key_lock(path, "k", timeout=2):
+            thread = threading.Thread(target=waiter)
+            thread.start()
+            thread.join(timeout=10)
+        self.assertEqual(outcomes, ["timeout"])
+        with store.key_lock(path, "k", timeout=2):
+            outcomes.append("again")
+        self.assertEqual(outcomes, ["timeout", "again"])
 
     def test_cache_round_trip(self) -> None:
         path = self.root / "cache.json"
@@ -1274,6 +1407,36 @@ class HookTests(TempCase):
         self.assertEqual(count.read_text(), "x")  # the fake ran once
         sources = [item["source"] for item in store.read_log(self.log)]
         self.assertEqual(sources, ["reviewer", "cache"])
+
+    def test_concurrent_identical_calls_share_one_reviewer_call(self) -> None:
+        # GATE-26: two identical calls in flight at once ask the reviewer once;
+        # the waiter rechecks the cache after acquiring the per-key lock.
+        count = self.root / "count.txt"
+        ctx = self.ctx(log=str(self.log), cache=str(self.cache),
+                       reviewers=[self.fake_reviewer(FAKE_COUNT=str(count), FAKE_SLEEP=1)])
+        barrier = threading.Barrier(2)
+        results: list[tuple[str, str]] = []
+        errors: list[BaseException] = []
+
+        def call() -> None:
+            try:
+                payload = {"toolCall": {"name": "view_file", "args": {"AbsolutePath": str(self.other / "x.txt")}},
+                           **self.payload()}
+                barrier.wait(timeout=10)
+                answer, record = hook.evaluate(payload, ctx)
+                results.append((answer["decision"], record["source"]))
+            except BaseException as exc:  # surfaced by the assertions below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=call) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(decision for decision, _source in results), ["auto_approve", "auto_approve"])
+        self.assertEqual(sorted(source for _decision, source in results), ["cache", "reviewer"])
+        self.assertEqual(count.read_text(), "x")  # the fake reviewer ran exactly once
 
     def test_cache_does_not_reuse_approval_when_resolved_target_changes(self) -> None:
         # GATE-18: changing a symlink's target must invalidate the cache key and pass resolved target to reviewer.
@@ -1457,6 +1620,57 @@ class ContextTests(TempCase):
         with self.assertRaises(context.ContextError):
             context.write_context(self.root / "never.json", {"version": 1})
         self.assertFalse((self.root / "never.json").exists())
+
+    def test_write_context_rejects_oversized_before_writing(self) -> None:
+        # GATE-25: enforced at write (launch), with nothing left on disk to fail later.
+        target = self.root / "big" / "context.json"
+        with self.assertRaisesRegex(context.ContextError, "byte limit"):
+            context.write_context(target, self.ctx(task="x" * (context.MAX_BYTES + 1)))
+        self.assertFalse(target.exists())
+
+
+class SummarizeRedactionTests(unittest.TestCase):
+    """GATE-21: credentials never reach the log/live summary; ordinary text is unchanged."""
+
+    @staticmethod
+    def summary(text: str, key: str = "CommandLine") -> str:
+        return rules.summarize({"name": "run_command", "args": {key: text}})
+
+    def test_url_credentials_and_signed_query_params_redacted(self) -> None:
+        text = self.summary('curl "https://user:hunter2@example.com/x?token=abc123&ok=1&X-Amz-Signature=zzz"')
+        for secret in ("hunter2", "abc123", "zzz"):
+            self.assertNotIn(secret, text)
+        self.assertIn("https://***@example.com/x", text)
+        self.assertIn("token=***", text)
+        self.assertIn("ok=1", text)
+
+    def test_signed_url_key_param_redacted_via_url_key(self) -> None:
+        text = self.summary("https://example.com/?key=sekrit&page=2", key="Url")
+        self.assertNotIn("sekrit", text)
+        self.assertIn("page=2", text)
+
+    def test_basic_auth_credential_redacted(self) -> None:
+        # GATE-21 (reviewer): the base64 token after Basic must not survive, with or without a header name.
+        for line in ('curl -H "Authorization: Basic dXNlcjpoaW50ZXIy" https://example.com',
+                     "fetch Basic dXNlcjpoaW50ZXIy"):
+            with self.subTest(line=line):
+                self.assertNotIn("dXNlcjpoaW50ZXIy", self.summary(line))
+
+    def test_sensitive_flag_assignment_and_bearer_values_redacted(self) -> None:
+        text = self.summary("deploy --password hunter2 --api-key=sekrit TOKEN=abc123")
+        for secret in ("hunter2", "sekrit", "abc123"):
+            self.assertNotIn(secret, text)
+        self.assertTrue(text.startswith("deploy"))
+        text = self.summary('curl -H "Authorization: Bearer tok123" https://example.com')
+        self.assertNotIn("tok123", text)
+
+    def test_ordinary_text_and_length_behaviour_unchanged(self) -> None:
+        self.assertEqual(self.summary("cat README.md"), "cat README.md")
+        self.assertEqual(self.summary("https://example.com/?monkey=banana", key="Url"),
+                         "https://example.com/?monkey=banana")
+        long_summary = self.summary("cat " + "x" * 500)
+        self.assertEqual(len(long_summary), 160)
+        self.assertTrue(long_summary.endswith("..."))
 
 
 if __name__ == "__main__":

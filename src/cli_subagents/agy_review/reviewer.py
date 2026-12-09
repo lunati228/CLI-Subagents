@@ -161,6 +161,22 @@ def build_prompt(request: dict[str, Any], policy: str | None = None) -> str:
     return "\n\n".join(parts)
 
 
+def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """object_pairs_hook for parse_answer: a repeated key makes the answer unusable (GATE-22).
+
+    Plain json.loads collapses duplicate keys (last wins), so a deny-then-allow answer
+    would be read as allow. Raising here routes through the same ReviewError path as
+    malformed JSON.
+    """
+
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
 def parse_answer(text: str) -> dict[str, str]:
     """Strict parse: one JSON object with exactly decision, risk and reason. Raises ReviewError otherwise."""
 
@@ -172,7 +188,7 @@ def parse_answer(text: str) -> dict[str, str]:
             if body.lower().startswith("json"):
                 body = body[4:].strip()
     try:
-        value = json.loads(body)
+        value = json.loads(body, object_pairs_hook=_object_without_duplicates)
     except ValueError as exc:
         raise ReviewError("the reviewer did not answer with JSON") from exc
     if not isinstance(value, dict) or set(value) != {"decision", "risk", "reason"}:

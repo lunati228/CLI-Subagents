@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import secrets
 import time
 from typing import Any, Callable
 
@@ -219,10 +220,41 @@ def run(raw: bytes, context_path: Path, *, on_record: Callable[[dict[str, Any]],
             raise ValueError("hook input must be an object")
         context = load_context(context_path)
         answer: dict[str, Any] = {"decision": "deny", "reason": "CLI Subagents review: denied, nothing to check."}
+
+        # GATE-27: every decision in a valid job context goes through the same record+log
+        # path as an evaluated call (docs promise every decision is logged) — translation
+        # denials and the write preflight below included, not just hook.evaluate results.
+        def _emit(record: dict[str, Any]) -> None:
+            if on_record is not None:
+                on_record(record)
+            if context.get("log"):
+                store.log_append(Path(context["log"]), record)
+
+        def _event_summary() -> str:
+            args = event.get("input") if isinstance(event.get("input"), dict) else {}
+            mapped: dict[str, Any] = {}
+            if isinstance(args.get("command"), str):
+                mapped["CommandLine"] = args["command"]
+            for key in ("path", "filePath"):
+                if isinstance(args.get(key), str):
+                    mapped["AbsolutePath"] = args[key]
+                    break
+            if isinstance(args.get("url"), str):
+                mapped["Url"] = args["url"]
+            return rules.summarize({"name": str(event.get("tool") or "?"), "args": mapped})
+
+        def _recorded_deny(tool: str, summary: str, reason: str, answer_reason: str) -> dict[str, Any]:
+            _emit({"id": secrets.token_hex(4), "time": time.time(), "tool": tool, "summary": summary,
+                   "step": event.get("stepIdx"), "decision": "deny", "source": "rule", "reason": reason})
+            return {"decision": "deny", "reason": answer_reason}
+
         try:
             payloads = translate(event, context)
         except Denied as exc:
-            return {"decision": "deny", "reason": str(exc)}
+            return _recorded_deny(str(event.get("tool") or "?"), _event_summary(), str(exc), str(exc))
+        except ValueError as exc:
+            reason = f"CLI Subagents review failed closed ({type(exc).__name__})"
+            return _recorded_deny(str(event.get("tool") or "?"), _event_summary(), reason, reason)
         base = Path(str((context.get("workspaces") or [os.getcwd()])[0]))
         for payload in payloads:
             call = payload["toolCall"]
@@ -233,21 +265,21 @@ def run(raw: bytes, context_path: Path, *, on_record: Callable[[dict[str, Any]],
                 try:
                     _refuse_network(written, context, str(target))
                 except Denied:
-                    return {"decision": "deny", "reason": "CLI Subagents review: writes outside the workspaces are denied."}
+                    reason = "CLI Subagents review: writes outside the workspaces are denied."
+                    return _recorded_deny(call["name"], rules.summarize(call), reason, reason)
                 target = target.resolve()
                 if not any(target == Path(root).resolve() or Path(root).resolve() in target.parents
                            for root in context["workspaces"]):
-                    return {"decision": "deny", "reason": "CLI Subagents review: writes outside the workspaces are denied."}
+                    reason = "CLI Subagents review: writes outside the workspaces are denied."
+                    return _recorded_deny(call["name"], rules.summarize(call), reason, reason)
                 if target == IMPORT_ROOT or IMPORT_ROOT in target.parents:
-                    return {"decision": "deny", "reason": "CLI Subagents review: edits to csa's own package are not allowed."}
+                    reason = "CLI Subagents review: edits to csa's own package are not allowed."
+                    return _recorded_deny(call["name"], rules.summarize(call), reason, reason)
         # One time budget for every reviewer call of this tool call (a patch can need several).
         context["_deadline"] = time.monotonic() + float(context.get("review_budget") or hook.DEFAULT_BUDGET)
         for payload in payloads:
             answer, record = hook.evaluate(payload, context, decide=decide)
-            if on_record is not None:
-                on_record(record)
-            if context.get("log"):
-                store.log_append(Path(context["log"]), record)
+            _emit(record)
             if answer.get("decision") != "auto_approve":
                 return answer
         approved = _approved_command(payloads)

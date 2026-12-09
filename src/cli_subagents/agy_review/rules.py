@@ -273,7 +273,9 @@ def _write(name: str, args: dict[str, Any], scope: Scope) -> Verdict:
         if not scope.writable(resolved):
             needs_review = "it writes outside the workspace"
             continue
-        note = paths.needs_review_for_write(resolved)
+        # GATE-20: check the requested form too, so a link named AGENTS.md that resolves to an
+        # ordinarily named document still goes to the reviewer (and vice versa).
+        note = paths.needs_review_for_write(resolved) or paths.needs_review_for_write(normal)
         if note and not needs_review:
             needs_review = note
     if needs_review:

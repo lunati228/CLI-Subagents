@@ -15,6 +15,8 @@ HOOK_TIMEOUT = 90  # seconds; agy's default of 30 is too short for a cold review
 # load leaves agy's headless default in place (commands, MCP calls and outside reads are
 # refused), never "run everything" as "always-proceed" or "proceed-in-sandbox" would.
 TOOL_PERMISSION = "request-review"
+# Characters a shell reads as operators/expansion even unquoted (GATE-31); see hook_command.
+SHELL_SIGNIFICANT = set('"&<>^%`$;,|')
 
 
 def entry_script() -> Path:
@@ -42,8 +44,16 @@ def hook_command(python: str | None = None) -> str:
 
     parts = [_short_path(str(Path(python or sys.executable))), "-I", _short_path(str(entry_script()))]
     for part in parts:
-        if any(char.isspace() for char in part) or '"' in part:
-            raise ValueError(f"the hook command would need quotes ({part}); agy can't run such a hook")
+        # GATE-31: list2cmdline leaves these bare, so the shell agy runs the hook through
+        # would split (& | ;) or expand (%var%, ^, <, >, `, $) the command instead of
+        # running this hook. Whitespace (incl. CR/LF) and quotes need quoting agy can't do.
+        bad = sorted({char for char in part if char.isspace() or char in SHELL_SIGNIFICANT})
+        if bad:
+            shown = ", ".join(repr(char) for char in bad)
+            raise ValueError(
+                f"the hook command path {part!r} contains shell-significant character(s) {shown}; "
+                "agy runs the hook through a shell without quoting, so move Python/CLI Subagents "
+                "to a path without them")
     return subprocess.list2cmdline(parts)
 
 

@@ -173,9 +173,32 @@ class PathsTests(TempCase):
 
     def test_needs_review_for_write(self) -> None:
         self.assertTrue(paths.needs_review_for_write(str(self.ws / "AGENTS.md")))
+        # GATE-20: Codex/OpenCode hosts read AGENTS.override.md as instructions too.
+        self.assertTrue(paths.needs_review_for_write(str(self.ws / "AGENTS.override.md")))
         self.assertTrue(paths.needs_review_for_write(str(self.ws / ".vscode" / "tasks.json")))
         self.assertTrue(paths.needs_review_for_write(str(self.ws / ".github" / "workflows" / "ci.yml")))
         self.assertIsNone(paths.needs_review_for_write(str(self.ws / "src" / "a.py")))
+
+    def test_write_to_override_instructions_needs_review(self) -> None:
+        # GATE-20: the override name must reach the reviewer like AGENTS.md.
+        target = str(self.ws / "AGENTS.override.md")
+        self.assertEqual(self.decide("write_to_file", {"TargetFile": target, "CodeContent": "x"}).action, "review")
+
+    def test_write_requested_as_instructions_but_resolving_elsewhere_needs_review(self) -> None:
+        # GATE-20: the requested (normalized) form is checked as well as the resolved one, so a
+        # link named AGENTS.md pointing at an ordinarily named document still goes to the reviewer.
+        requested = self.ws / "AGENTS.md"
+        resolved = self.ws / "ordinary.md"
+        real_resolve = paths.resolve
+
+        def fake_resolve(value):
+            if os.path.normpath(str(value)) == os.path.normpath(str(requested)):
+                return str(resolved)
+            return real_resolve(value)
+
+        with mock.patch.object(paths, "resolve", side_effect=fake_resolve):
+            verdict = self.decide("write_to_file", {"TargetFile": str(requested), "CodeContent": "x"})
+        self.assertEqual(verdict.action, "review")
 
     def test_project_mcp_config_needs_review(self) -> None:
         # Claude Code trusts .mcp.json servers by name: a changed command for an approved name runs next session.
@@ -823,6 +846,16 @@ class ParseAnswerTests(unittest.TestCase):
                 with self.assertRaises(ReviewError):
                     reviewer.parse_answer(text)
 
+    def test_rejects_duplicate_keys(self) -> None:
+        # GATE-22: duplicate keys collapse in plain json.loads, so a deny-then-allow answer
+        # would read as allow. Any duplicate key makes the answer unusable (fail-closed).
+        for text in ('{"decision": "deny", "decision": "allow", "risk": "low", "reason": "x"}',
+                     '{"decision": "allow", "risk": "low", "reason": "x", "reason": "y"}',
+                     '{"decision": "allow", "decision": "allow", "risk": "low", "reason": "x"}'):
+            with self.subTest(text=text[:40]):
+                with self.assertRaises(ReviewError):
+                    reviewer.parse_answer(text)
+
     def test_allow_with_high_risk_becomes_deny(self) -> None:
         for risk in ("high", "critical"):
             answer = reviewer.parse_answer(json.dumps({"decision": "allow", "risk": risk, "reason": "meh"}))
@@ -1343,6 +1376,17 @@ class InstallTests(unittest.TestCase):
         self.assertIn("run_hook.py", command)
         self.assertNotIn('"', command)
         self.assertTrue(install.entry_script().is_file())
+
+    def test_hook_command_rejects_shell_significant_paths(self) -> None:
+        # GATE-31: list2cmdline leaves these bare, so the shell agy runs the hook through
+        # would split or expand the command. Each must be refused with a diagnostic naming it.
+        for char in ("&", "|", "^", "%", "<", ">", "`", "$", ";", ",", "\n", "\r"):
+            with self.subTest(char=repr(char)):
+                with self.assertRaises(ValueError) as caught:
+                    install.hook_command(f"C:\\tools{char}evil\\python.exe")
+                self.assertIn("shell", str(caught.exception).lower())
+                self.assertTrue(char in str(caught.exception) or repr(char) in str(caught.exception),
+                                str(caught.exception))
 
     def test_merged_hooks_keeps_user_sets_and_replaces_old_copy(self) -> None:
         user = {"mine": {"PreToolUse": [{"matcher": "x", "hooks": []}]},

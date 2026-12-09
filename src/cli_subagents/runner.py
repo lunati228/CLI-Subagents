@@ -253,6 +253,8 @@ class Runner:
                     return self.finish(last.outcome, last.message, last)
                 return self.finish(NO_ACCOUNT, self._no_account_message(excluded))
             try:
+                if self.cancelled():
+                    return self.finish(CANCELLED, "cancelled", last)
                 if (not cache_owner and session and owner and lease.account.name != owner
                         and self.spec.runtime == "antigravity"):
                     reason = "account selected"
@@ -447,6 +449,8 @@ class Runner:
         last_wait: tuple[str, float] | None = None
         selection = dict(model=self.spec.model, job_id=self.job_id, override=self.spec.override)
         while True:
+            if self.cancelled():
+                return None
             slots = limits.acquire_execution_slots(self.config, self.spec.runtime, self.spec.model,
                                                    override=self.spec.override, pinned=self.spec.account,
                                                    exclude=self.spec.excluded_accounts)
@@ -478,7 +482,7 @@ class Runner:
                 for handle, _path in slots or []:
                     unlock(handle)
             if lease is not None:
-                if time.time() >= self.deadline:
+                if self.cancelled() or time.time() >= self.deadline:
                     lease.release()
                     return None
                 if cache_owner:
@@ -635,6 +639,12 @@ class Runner:
         exit_code: int | None = None
         sandbox_failure: str | None = None
         with open_private(events_path) as events, open_private(stderr_path, append=False) as stderr:
+            if self.cancelled():
+                # Cancelled during prep/launch construction: abort before spawning the
+                # worker. The caller releases the lease (run()'s finally).
+                result = AttemptResult(CANCELLED, message="cancelled", session_id=session, before_start=True)
+                attempt.update(ended_at=time.time(), outcome=result.outcome, message=result.message)
+                return result
             try:
                 with worker_process(
                     argv, cwd=self.spec.cwd, env=env, stdin=subprocess.PIPE,

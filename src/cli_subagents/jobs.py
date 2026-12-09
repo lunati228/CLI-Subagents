@@ -380,7 +380,7 @@ def _checked_access(access: str, cwd: str, add_dirs: list[str] | None, depth: in
     if not path.is_absolute() or not path.is_dir():
         raise ValueError("cwd must be an existing absolute directory")
     resolved_cwd = path.resolve()
-    if resolved_cwd == Path(path.anchor).resolve() or resolved_cwd == Path.home().resolve():
+    if resolved_cwd == Path(resolved_cwd.anchor).resolve() or resolved_cwd == Path.home().resolve():
         raise ValueError("cwd cannot be a drive root or your home folder; use a project folder")
     directories = []
     resolved_dirs: list[Path] = []
@@ -496,21 +496,54 @@ def resume_point(job_id: str) -> tuple[str, str | None] | None:
     folder = job_dir(job_id)
     status = load_status(folder) or {}
     closed = read_json(folder / "inbox-closed.json", {}) or {}
+    spec = read_json(folder / "spec.json", {}) or {}
+    inherited = spec.get("resume_session")
     attempts = [item for item in status.get("attempts") or [] if isinstance(item, dict)]
+
+    def usable(item: dict[str, Any]) -> bool:
+        # A worker that never started may carry an id allocated for it before launch
+        # (Claude allocates one before Popen); that conversation was never created.
+        # An id inherited from this job's own spec is genuine and stays usable.
+        session_id = item.get("session_id")
+        return bool(session_id) and not (item.get("before_start") is True and session_id != inherited)
+
+    phantom = {item["session_id"] for item in attempts
+               if item.get("before_start") is True and item.get("session_id") and item.get("session_id") != inherited}
     last_account = next((item.get("account") for item in reversed(attempts) if item.get("account")), None)
     account = closed.get("account") or status.get("account") or last_account
-    session = closed.get("session_id") or status.get("session_id")
+    closed_session = closed.get("session_id")
+    session = closed_session or status.get("session_id")
+    if session in phantom:
+        session = None
     if not session:
         for item in reversed(attempts):
-            if item.get("session_id"):
+            if usable(item):
                 session, account = item["session_id"], item.get("account") or account
                 break
+    if not closed_session or closed_session in phantom:
+        # No final inbox-closed record: the runner may have died after the latest
+        # worker announced its session but before the next heartbeat persisted it.
+        # Prefer that announcement over an older attempt's stored session. A closed
+        # record stays authoritative (it also preserves a resume point on purpose).
+        event_session = _session_from_events(folder, str(status.get("runtime") or ""))
+        if event_session and event_session != session:
+            stored = {item["session_id"] for item in attempts if usable(item)}
+            if event_session not in stored:
+                session = event_session
+                account = last_account or account
+            else:
+                latest_usable = max((i for i, item in enumerate(attempts) if usable(item)), default=None)
+                event_attempt = max((i for i, item in enumerate(attempts)
+                                       if usable(item) and item.get("session_id") == event_session), default=None)
+                current_attempt = max((i for i, item in enumerate(attempts)
+                                         if usable(item) and item.get("session_id") == session), default=-1)
+                if (event_attempt is not None and event_attempt >= (latest_usable or 0)
+                        and event_attempt > current_attempt):
+                    session = event_session
+                    account = attempts[event_attempt].get("account") or account
     if not session:
-        session = _session_from_events(folder, str(status.get("runtime") or ""))
-    if not session:
-        spec = read_json(folder / "spec.json", {}) or {}
-        if spec.get("resume_session"):
-            return str(spec["resume_session"]), spec.get("resume_account") or account
+        if inherited:
+            return str(inherited), spec.get("resume_account") or account
         return None
     return str(session), account
 
@@ -553,7 +586,12 @@ def _never_ran(status: dict[str, Any]) -> bool:
     """No attempt ever started a worker process (queued, cancelled or refused before it ran)."""
 
     attempts = [item for item in status.get("attempts") or [] if isinstance(item, dict)]
-    return all(item.get("before_start", True) for item in attempts)
+    for item in attempts:
+        if item.get("exit_code") is not None or item.get("before_start") is False or item.get("started_at"):
+            return False  # a worker process ran: it exited, started, or is marked started
+        if "before_start" not in item:
+            return False  # legacy record without explicit evidence: stay neutral, claim nothing
+    return True
 
 
 def read_spec(job_id: str) -> JobSpec:

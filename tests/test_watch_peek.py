@@ -128,6 +128,27 @@ class WatchTests(JobFiles):
         self.assertIn(f"csa message {job} --watch", text)
         self.assertIn(f"csa peek {job}", text)
 
+    def test_failed_legacy_job_without_session_does_not_claim_nothing_ran(self):
+        # CORE-13 in the watch frame: a legacy attempt with a recorded exit ran,
+        # so the final frame must stay neutral instead of saying nothing ran.
+        job = self.make_job()
+        self.finish(job, "", outcome="error", message="worker exited",
+                    attempts=[{"account": "a1", "exit_code": 1, "outcome": "error"}])
+        out = io.StringIO()
+        self.assertEqual(watch_module.watch(job, every=0, out=out), 1)
+        text = out.getvalue()
+        self.assertNotIn("nothing ran", text)
+        self.assertIn("work may already have happened", text)
+        self.assertIn(f"csa peek {job}", text)
+
+    def test_failed_never_started_job_says_nothing_ran(self):
+        job = self.make_job()
+        self.finish(job, "", outcome="error", message="refused before launch",
+                    attempts=[{"account": "a1", "before_start": True, "outcome": "error"}])
+        out = io.StringIO()
+        self.assertEqual(watch_module.watch(job, every=0, out=out), 1)
+        self.assertIn("nothing ran", out.getvalue())
+
     def test_cancelled(self):
         job = self.make_job()
         thread, out, box = self.watch_in_thread(job, every=0)

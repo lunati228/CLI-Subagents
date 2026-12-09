@@ -891,7 +891,8 @@ REVIEW_FOLLOWED = "review-followed.json"
 
 def _review_records(path: Path) -> list[dict[str, Any]]:
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        # Physical lines only: U+2028/U+2029/U+0085 inside a record must not split it.
+        lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
     except OSError:
         return []
     records = []
@@ -1381,6 +1382,7 @@ class Follower:
             return 0.0
 
     def finish(self) -> int:
+        news_before = len(self.news)
         self.read_events(final=True)
         lines = self.describer.flush()
         if self.relay:
@@ -1390,6 +1392,9 @@ class Follower:
             lines += self.attempt_lines()
             if lines:
                 self.emit_worker(*lines)
+        # Terminal assistant text added by this call, identified before review lines and outbox
+        # notes below can displace it from the end of `news`.
+        terminal = list(self.news[news_before:]) if self.relay and not self.neutral else []
         self.review_lines()
         self.worker_messages(done=True)
         status = self.status
@@ -1397,14 +1402,20 @@ class Follower:
         text = str(result.get("result") or "")
         outcome = status.get("outcome") or "error"
         if self.relay:
-            if self.news and " ".join(self.news[-1].split()) == " ".join(display_text(text).split()):
-                self.news.pop()  # the final message is the result, shown once below
+            # The final message is the result, shown once below: drop its progress echo. Quiet mode
+            # shortened it (status_text cap), so compare against that form too, and match the entry
+            # identified above rather than news[-1], which a review line or outbox note may displace.
+            expected = [display_text(text)]
+            if self.quiet:
+                expected.append(status_text(display_text(text)))
+            for entry in terminal:
+                if entry in self.news and any(" ".join(entry.split()) == " ".join(item.split()) for item in expected):
+                    self.news.remove(entry)
             self.check_identity(final=True)
             if self.news or self.identity_line:
                 # Relays copy blocks only on STILL RUNNING and hand back only the status and result, so
                 # the last messages of a fast or ending job come first; the next call reports the end.
                 return self.still_running()
-        jobs.claim_delivery(self.job_id)  # the forwarder hands the result on: no wake-up or pending notice
         hint = None
         if outcome != SUCCESS:
             from cli_subagents.tools import resume_hint
@@ -1429,10 +1440,15 @@ class Follower:
                 f"DONE · success · {duration(self.elapsed())} · {plural(self.describer.tool_calls, 'tool call')} "
                 f"· account {account}"
             )
-            return 0
-        message = first_line(status.get("message") or "", 500)
-        self.control(f"FAILED · {outcome}" + (f" · {message}" if message else ""))
-        return 1
+            code = 0
+        else:
+            message = first_line(status.get("message") or "", 500)
+            self.control(f"FAILED · {outcome}" + (f" · {message}" if message else ""))
+            code = 1
+        # Claim only now that the whole frame is written and flushed: a failed write above leaves
+        # the result unclaimed, so a retry or the hook can still deliver it.
+        jobs.claim_delivery(self.job_id)  # the forwarder hands the result on: no wake-up or pending notice
+        return code
 
     def still_running(self) -> int:
         if self.neutral and self.activity.steps:
@@ -1457,7 +1473,6 @@ class Follower:
         if self.relay and (self.news or self.identity_line):
             # Show the messages before the question first; the question stays open for the next call.
             return self.still_running()
-        messages.mark_followed(self.job_id, {str(record["id"])})
         question_id = str(record["id"])
         if not re.fullmatch(r"[0-9a-f]{8}", question_id):
             # A malformed outbox record must not inject lines or shell syntax.
@@ -1465,18 +1480,25 @@ class Follower:
             self.emit_worker("Cannot relay a worker question with an invalid id.", str(record.get("text") or ""))
             self.emit(RESULT_END_RULE)
             self.control("FAILED · invalid worker question id")
+            messages.mark_followed(self.job_id, {question_id})  # after the frame is written+flushed
             return 1
+        # --follow: if the job stopped meanwhile, the answer continues it as a new job and `csa message`
+        # follows that new job (discarding --from), instead of the keep-watching line following this one.
+        answer = f"csa message {self.job_id} --reply-to {question_id} - --follow --from {self.resume_offset()}"
+        if self.window is not None:
+            answer += f" --window {self.window}"
         self.emit(QUESTION_RULE)
         self.emit_worker(str(record.get("text") or ""))
         self.emit(
             QUESTION_END_RULE,
             "Answer with:",
-            self.command(f"csa message {self.job_id} --reply-to {question_id} -"),
+            self.command(answer),
             "(the answer text goes on stdin)",
             "Then keep watching with:",
             self.command(self.follow_command()),
         )
         self.control(f"QUESTION from the worker (id {question_id})")
+        messages.mark_followed(self.job_id, {question_id})  # after the frame is written+flushed
         return 0
 
     # Main loop
@@ -1514,11 +1536,21 @@ class Follower:
             time.sleep(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
 
 
-def failed_start(message: str, out: TextIO | None = None) -> int:
-    """Frame a rejected relay request without creating or starting a job."""
+def failed_start(message: str, out: TextIO | None = None, job_id: str | None = None) -> int:
+    """Frame a rejected relay request without creating or starting a job.
+
+    `job_id` names the existing job a rejected message was about, so the relay retains that
+    job's id after FAILED instead of adopting a minted one; an invalid id is never framed.
+    """
 
     stream = out or sys.stdout
-    suffix = f" · job {jobs.new_job_id()} · token {secrets.token_hex(16)}"
+    shown = job_id
+    if shown is not None:
+        try:
+            jobs.job_dir(shown)  # validates characters and length only
+        except ValueError:
+            shown = None
+    suffix = f" · job {shown or jobs.new_job_id()} · token {secrets.token_hex(16)}"
     lines = ["[csa] CLI Subagents · rejected request" + suffix, RESULT_RULE]
     lines.extend(WORKER_PREFIX + line.translate(_DISPLAY_ESCAPES) for line in message.split("\n"))
     lines.extend((RESULT_END_RULE, "[csa] FAILED · request rejected" + suffix))

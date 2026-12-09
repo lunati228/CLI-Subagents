@@ -438,16 +438,18 @@ class FollowTests(TempHome):
         marker = lines.index("===== QUESTION =====")
         self.assertEqual(lines[marker + 1 : marker + 4], ["| Tabs or spaces?", "===== END QUESTION =====", "Answer with:"])
         token = FRAME_RE.search(lines[0]).group(2)
-        self.assertIn(f"csa message {job_id} --reply-to {question['id']} - # csa-token {token}", lines)
+        offset = int(FOLLOW_RE.search(text).group(2))
+        # CORE-22: the answer command follows, so a late answer adopts the new continuation job.
+        self.assertIn(f"csa message {job_id} --reply-to {question['id']} - --follow --from {offset} # csa-token {token}", lines)
         self.assertTrue(lines[-1].startswith(f"[csa] QUESTION from the worker (id {question['id']}) · job {job_id}"))
         self.assertEqual(lines[-3], "Then keep watching with:")
-        offset = int(FOLLOW_RE.search(text).group(2))
         # The note after the question waits for the next follow.
         self.assertNotIn("| note for the main session: halfway there", lines)
 
         code, reply = self.csa("message", job_id, "--reply-to", question["id"], "-", stdin="Spaces, four of them.\n")
         self.assertEqual(code, 0, reply)
-        self.assertEqual(messages.answers(job_id)[question["id"]], "Spaces, four of them.")
+        # CORE-21: the accepted payload is preserved exactly, trailing newline included.
+        self.assertEqual(messages.answers(job_id)[question["id"]], "Spaces, four of them.\n")
         messages.take_for_worker(job_id)  # the worker's ask_parent picks the answer up
 
         code, text = self.csa("follow", job_id, "--from", str(offset))

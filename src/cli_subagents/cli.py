@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -512,7 +513,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         return follow(status["job_id"], None, _follow_wait(args), window=args.window, marker=_relay_marker(args))
     print(f"Started {status['job_id']}", file=sys.stderr)
-    status = jobs.wait_for(status["job_id"], args.timeout + 960)
+    status = jobs.wait_for(status["job_id"], _sync_wait_seconds(status["job_id"]))
     result = jobs.read_result(status["job_id"], 1_000_000)
     if result.get("state") == "done":
         jobs.claim_delivery(status["job_id"])
@@ -524,6 +525,43 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def _follow_wait(args: argparse.Namespace) -> float:
     return DEFAULT_MAX_WAIT if args.max_wait is None else args.max_wait
+
+
+def _runner_deadline(spec: Any) -> float:
+    """The runner's effective deadline for a job: created + timeout + queue wait (runner.Runner)."""
+
+    from cli_subagents.runner import CONTINUATION_QUEUE_SECONDS, QUEUE_TIMEOUT_SECONDS
+
+    queue = CONTINUATION_QUEUE_SECONDS if getattr(spec, "resume_session", None) else QUEUE_TIMEOUT_SECONDS
+    deadline = spec.created + spec.timeout_seconds + queue
+    # An Antigravity continuation may wait to the end of its resume cache window (runner).
+    if (getattr(spec, "runtime", None) == "antigravity" and getattr(spec, "resume_session", None)
+            and getattr(spec, "resume_account", None) and not getattr(spec, "account", None)
+            and getattr(spec, "resume_activity_at", None) is not None
+            and getattr(spec, "resume_from_model", None) is None):
+        try:
+            config = load_config().runtime(spec.runtime)
+            if config.failover == "on-limit":
+                model = (getattr(spec, "model", None) or config.default_model or "").lower()
+                minutes = (config.opus_resume_cache_minutes if model.startswith("claude-opus-")
+                           else config.resume_cache_minutes)
+                # Mirror runner.Runner: the cache window extends the queue wait itself, so the
+                # deadline is created + timeout + max(queue, ceil(cache_until - created)).
+                cache_until = spec.resume_activity_at + minutes * 60
+                queue = max(queue, math.ceil(cache_until - spec.created))
+                deadline = spec.created + spec.timeout_seconds + queue
+        except Exception:
+            pass  # a config problem keeps the plain queue bound
+    return deadline
+
+
+def _sync_wait_seconds(job_id: str) -> float:
+    """How long a synchronous `csa run` waits: to the runner's deadline, plus a grace minute for
+    the final status write. The old timeout+960 cut a queued continuation (45 min queue) short."""
+
+    from cli_subagents import jobs
+
+    return max(0.0, _runner_deadline(jobs.read_spec(job_id)) - time.time()) + 60
 
 
 def _relay_marker(args: argparse.Namespace) -> str | None:
@@ -569,7 +607,7 @@ def cmd_message(args: argparse.Namespace) -> int:
             raise
         from cli_subagents.follow import failed_start
 
-        return failed_start(str(exc))
+        return failed_start(str(exc), job_id=args.job_id)
 
 
 def _message(args: argparse.Namespace) -> int:

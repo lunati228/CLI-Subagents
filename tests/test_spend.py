@@ -194,6 +194,12 @@ class SpendAccountingTests(SpendHome):
         self.history(cost=9)
         self.assertEqual(spend.reserve("claude", self.account, "minimum", 0), 1)
 
+    def test_float_remainder_of_one_dollar_is_not_refused(self):
+        # ACCT-15: 2.30 - 1.30 is 0.9999999999999998 in binary floats.
+        self.account.spend_cap_usd = 2.30
+        self.history(cost=1.30)
+        self.assertEqual(spend.reserve("claude", self.account, "float-minimum", 0), 1.0)
+
     def test_cleaning_job_folders_does_not_reset_account_spend(self):
         job_id = self.history(at=time.time() - 3 * 86400, cost=4)
         self.account.spend_period = "total"

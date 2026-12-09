@@ -507,6 +507,30 @@ class CooldownTests(unittest.TestCase):
         self.assertIsNone(accounts.stated_reset("try again later", now))
         self.assertIsNone(accounts.stated_reset("try again at 13:00 PM", now))
 
+    def test_retry_after_zero_is_immediate_and_http_date_is_parsed(self):
+        # ACCT-25
+        from email.utils import formatdate
+
+        end = lambda text, resets=None: accounts.cooldown_end(text, resets, 60, now=self.NOW) - self.NOW  # noqa: E731
+        self.assertEqual(end("Retry-After: 0", self.NOW + 9999), 0)
+        self.assertEqual(end(f"Retry-After: {formatdate(self.NOW + 120, usegmt=True)}", self.NOW + 9999), 120)
+        self.assertEqual(accounts.retry_after_seconds("Retry-After: 0"), 0)
+
+    def test_stated_reset_duration_and_clock_wordings(self):
+        # X-2 residual
+        from datetime import datetime
+
+        now = datetime(2026, 11, 4, 17, 31, 47).timestamp()
+        self.assertEqual(accounts.stated_reset("Quota will reset in 5h", now), now + 5 * 3600)
+        self.assertEqual(accounts.stated_reset("resets in 4 hours 12 minutes", now), now + 4 * 3600 + 12 * 60)
+        self.assertEqual(accounts.stated_reset("reset in 90 minutes", now), now + 90 * 60)
+        # Month words must not parse as minutes ("2 months" is not now+120s).
+        for text in ("resets in 2 months", "resets in 1 month", "will reset in 2 months", "resets in 2 mo"):
+            with self.subTest(text=text):
+                self.assertIsNone(accounts.stated_reset(text, now))
+        self.assertEqual(accounts.stated_reset("Quota will reset at 5:34 PM", now), datetime(2026, 11, 4, 17, 34).timestamp())
+        self.assertEqual(accounts.stated_reset("resets at 18:00", now), datetime(2026, 11, 4, 18, 0).timestamp())
+
     def test_a_long_cooldown_lets_a_start_try_again_after_the_probe_time(self):
         record = {"cooldown_until": self.NOW + 3 * 86400, "cooldown_probe_at": self.NOW + 3600}
         self.assertEqual(accounts.cooldown_until(record, now=self.NOW + 60), self.NOW + 3 * 86400)
@@ -556,6 +580,40 @@ class CooldownRunnerTests(TempHome):
         self.assertGreater(record["cooldown_probe_at"], now)
         with self.assertRaises(limits.LimitError):
             limits.admit(config, "claude", account="a1")
+
+    def test_partial_rate_limit_events_merge_windows(self):
+        # ACCT-17: a five_hour-only event must not erase seven_day.
+        self.write_config(accounts=("a1",))
+        accounts.record_rate_limit_event("claude", "a1", {
+            "rateLimitType": "seven_day", "utilization": 0.9, "resetsAt": time.time() + 1000})
+        accounts.record_rate_limit_event("claude", "a1", {
+            "rateLimitType": "five_hour", "utilization": 0.1, "resetsAt": time.time() + 1000})
+        windows = accounts.load_usage("claude")["a1"]["windows"]
+        self.assertEqual(windows["seven_day"]["utilization"], 0.9)
+        self.assertEqual(windows["five_hour"]["utilization"], 0.1)
+
+    def test_fresh_usage_after_probe_time_clears_the_probe(self):
+        # ACCT-7: a fresh observation at/after the probe time satisfies the probe;
+        # a newer (future) probe is preserved.
+        from cli_subagents import limits
+
+        self.write_config(accounts=("a1", "a2"))
+        now = time.time()
+        accounts.update_usage("claude", "a1", windows={"five_hour": {
+            "utilization": 1.0, "resets_at": now + 3 * 86400}})
+        accounts.set_cooldown("claude", "a1", now + 3 * 86400, "limited", probe_at=now - 10)
+        accounts.set_pool_cooldown("claude", "a1", "mypool", now + 3 * 86400, "limited", probe_at=now - 10)
+        accounts.set_cooldown("claude", "a2", now + 3 * 86400, "limited", probe_at=now + 3600)
+        accounts.record_rate_limit_event("claude", "a1", {
+            "rateLimitType": "five_hour", "utilization": 0.1, "resetsAt": now + 1000})
+        accounts.record_rate_limit_event("claude", "a2", {
+            "rateLimitType": "five_hour", "utilization": 0.1, "resetsAt": now + 1000})
+        record = accounts.load_usage("claude")["a1"]
+        self.assertNotIn("cooldown_probe_at", record)
+        self.assertIsNone(accounts.cooldown_until(record, now))
+        self.assertNotIn("cooldown_probe_at", record["pools"]["mypool"])
+        self.assertEqual(limits.utilization(record, now), 0.1)
+        self.assertIn("cooldown_probe_at", accounts.load_usage("claude")["a2"])
 
     def test_runner_uses_the_reset_time_of_the_event(self):
         self.write_config(accounts=("a1", "a2"))

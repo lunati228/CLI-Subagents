@@ -51,6 +51,16 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(result.outcome, "usage_limit")
         self.assertEqual(result.resets_at, 1_795_900_000 + 147 * 3600 + 42 * 60)
 
+    def test_relative_reset_wordings(self):
+        # X-2 residual: "will reset in 5h" and word units.
+        for message, delta in (("Resource exhausted. Will reset in 5h", 5 * 3600),
+                               ("Resource exhausted. Resets in 4 hours 12 minutes", 4 * 3600 + 12 * 60)):
+            with self.subTest(message=message):
+                parser = AntigravityParser()
+                parser.feed({"event": "result", "result": {"status": "ERROR", "error": message}})
+                with patch("time.time", return_value=1_795_900_000):
+                    self.assertEqual(parser.finish(1, "").resets_at, 1_795_900_000 + delta)
+
     def test_partial_model_output_about_quota_is_not_a_quota_signal(self):
         parser = AntigravityParser()
         parser.feed({"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response",

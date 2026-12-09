@@ -97,6 +97,20 @@ class OpenRouterCapTests(SpendHome):
             openrouter.weekly_usage(self.account, now=1000 + openrouter.CACHE_SECONDS)
             self.assertEqual(len(self.calls), 2)
 
+    def test_cache_is_refreshed_when_the_api_key_changes(self):
+        # ACCT-21: a cached figure for the old key must not be served for the new one.
+        def fetch(key):
+            self.calls.append(key)
+            return {"usage_weekly": 5 if key == "sk-or-test" else 7}
+
+        with patch.object(openrouter, "_fetch", fetch):
+            self.assertEqual(openrouter.weekly_usage(self.account, now=1000), 5)
+            self.assertEqual(openrouter.weekly_usage(self.account, now=1001), 5)
+            (self.account.home / "settings.json").write_text(json.dumps({"env": {
+                "ANTHROPIC_BASE_URL": "https://openrouter.ai/api", "ANTHROPIC_AUTH_TOKEN": "sk-or-other"}}), encoding="utf-8")
+            self.assertEqual(openrouter.weekly_usage(self.account, now=1002), 7)
+        self.assertEqual(self.calls, ["sk-or-test", "sk-or-other"])
+
     def test_month_and_week_share_one_read_and_keep_their_own_periods(self):
         sunday = datetime(2026, 12, 6, 23, 59, 50, tzinfo=timezone.utc).timestamp()
         with (patch.object(openrouter.time, "time", return_value=sunday) as clock,

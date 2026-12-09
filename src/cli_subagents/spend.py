@@ -290,7 +290,7 @@ def _window_snapshot(ledger: dict[str, Any], account: Account, cap: float | None
             if (begin <= when <= now and (end is None or when < end)
                     and (rolling_begin is None or when > rolling_begin)):
                 spent += _amount(entry, account)
-    remaining = max(0.0, cap - spent - reserved) if cap is not None else None
+    remaining = max(0.0, round(cap - spent - reserved, 6)) if cap is not None else None
     if remaining is not None and begin > now:
         remaining = 0.0  # a future reset must not make today's attempts unaccounted and unlimited
     return {
@@ -387,13 +387,13 @@ def reserve(runtime: RuntimeConfig | str, account: Account, job_id: str, attempt
         if key in ledger["attempts"]:
             raise SpendLimitError(f"Attempt {key} already has a spend record")
         budget = summary["remaining_usd"]
-        if budget is not None and math.floor(budget * 1_000_000) / 1_000_000 < MIN_BUDGET_USD:
+        if budget is not None and round(budget, 6) < MIN_BUDGET_USD:
             raise SpendLimitError(refusal(account, summary))
         if account.job_budget_usd is not None:
             budget = account.job_budget_usd if budget is None else min(budget, account.job_budget_usd)
         if budget is not None:
             # Round down so formatting for the CLI cannot grant more than the remainder.
-            budget = math.floor(budget * 1_000_000) / 1_000_000
+            budget = math.floor(round(budget, 6) * 1_000_000) / 1_000_000
             if budget <= 0:
                 raise SpendLimitError(f"Account '{account.name}' job_budget_usd is below the CLI's $0.000001 precision")
         ledger["attempts"][key] = {

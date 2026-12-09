@@ -323,9 +323,9 @@ def _quota_pools(name: str, value: Any) -> list[QuotaPool]:
         if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not NAME_RE.fullmatch(item["name"]):
             raise ValueError(f"[{name}] pool entries need a simple name")
         pool_name = item["name"]
-        if pool_name in names:
-            raise ValueError(f"[{name}] duplicate pool name '{pool_name}'")
-        names.add(pool_name)
+        if pool_name.casefold() in names:
+            raise ValueError(f"[{name}] duplicate pool name '{pool_name}' (pool names must not collide under casefold)")
+        names.add(pool_name.casefold())
         models = item.get("models")
         if not isinstance(models, list) or not models or any(not isinstance(m, str) or not m.strip() for m in models):
             raise ValueError(f"[{name}] pool '{pool_name}' needs a nonempty models glob list")

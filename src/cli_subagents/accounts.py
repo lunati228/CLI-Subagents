@@ -87,7 +87,30 @@ def update_usage(runtime: str, account: str, **fields: Any) -> dict[str, Any]:
     with file_lock(path.with_suffix(".lock")):
         data = load_usage(runtime)
         record = dict(data.get(account) or {})
-        record.update({key: value for key, value in fields.items() if value is not None})
+        updates = {key: value for key, value in fields.items() if value is not None}
+        # ACCT-17: a partial windows update merges by window name instead of
+        # erasing windows an event did not mention.
+        new_windows = updates.get("windows")
+        if isinstance(new_windows, dict) and isinstance(record.get("windows"), dict):
+            updates["windows"] = {**record["windows"], **new_windows}
+        record.update(updates)
+        # ACCT-7: fresh windows observed at or after a cooldown's probe time
+        # satisfy that probe (utilization applies again, the cooldown lifts).
+        # A newer probe recorded concurrently (probe_at after the observation)
+        # is preserved.
+        observed = fields.get("observed_at")
+        if isinstance(new_windows, dict) and new_windows and isinstance(observed, (int, float)):
+            def _satisfied(entry: dict[str, Any]) -> None:
+                probe = entry.get("cooldown_probe_at")
+                if isinstance(probe, (int, float)) and probe <= observed:
+                    entry.pop("cooldown_probe_at", None)
+                    entry.pop("cooldown_until", None)
+                    entry.pop("cooldown_reason", None)
+
+            _satisfied(record)
+            for entry in (record.get("pools") or {}).values():
+                if isinstance(entry, dict):
+                    _satisfied(entry)
         record["updated"] = time.time()
         data[account] = record
         write_json(path, data)
@@ -124,29 +147,49 @@ def record_rate_limit_event(runtime: str, account: str, info: dict[str, Any]) ->
                  observed_at=time.time() if windows else None)
 
 
-def retry_after_seconds(text: str) -> float | None:
-    """A Retry-After value in error text: "Retry-After: 120" or "retry after 5 minutes"."""
+RETRY_AFTER_DATE_RE = re.compile(r"retry[- ]after\b[\s:=]*([^\n;]+)", re.IGNORECASE)
+# X-2 residual wordings: "will reset in 5h", "resets in 4 hours 12 minutes".
+RESET_IN_RE = re.compile(
+    # (?![A-Za-z]) after the unit: "2 months" must not parse as "2 m" (minutes);
+    # month durations fall back to the configured cooldown instead of a wrong deadline.
+    r"\b(?:will\s+reset|resets?|resetting)\s+in\s+((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])(?![A-Za-z])\s*,?\s*)+)",
+    re.IGNORECASE,
+)
+RESET_AT_RE = re.compile(
+    r"\b(?:will\s+reset|resets?|resetting)\s+at\s+(?:(?P<month>[A-Za-z]{3,9})\.? (?P<day>\d{1,2})(?:st|nd|rd|th)?,? (?P<year>\d{4}),? (?:at )?)?"
+    r"(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*(?P<half>[AaPp])?\.?[Mm]?\.?", re.IGNORECASE
+)
+
+
+def retry_after_seconds(text: str, now: float | None = None) -> float | None:
+    """A Retry-After value in error text: "Retry-After: 120", "retry after 5 minutes",
+    or an HTTP-date ("Retry-After: Wed, 21 Oct 2015 07:28:00 GMT"). ACCT-25."""
 
     match = RETRY_AFTER_RE.search(text or "")
-    if not match:
-        return None
-    unit = (match.group(2) or "s").lower()
-    scale = 3600 if unit.startswith("h") else 60 if unit.startswith("m") else 1
-    return float(match.group(1)) * scale
+    if match:
+        unit = (match.group(2) or "s").lower()
+        scale = 3600 if unit.startswith("h") else 60 if unit.startswith("m") else 1
+        return float(match.group(1)) * scale
+    date_match = RETRY_AFTER_DATE_RE.search(text or "")
+    if date_match:
+        from datetime import timezone
+        from email.utils import parsedate_to_datetime
+
+        try:
+            moment = parsedate_to_datetime(date_match.group(1).strip())
+        except (TypeError, ValueError):
+            return None
+        if moment is None:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return max(0.0, moment.timestamp() - (now or time.time()))
+    return None
 
 
-def stated_reset(text: str, now: float | None = None) -> float | None:
-    """The local time a "try again at ..." message names, or None.
-
-    A bare clock time that has already passed means the same time tomorrow.
-    """
-
+def _clock_reset(match: Any, now: float) -> float | None:
     from datetime import datetime, timedelta
 
-    match = TRY_AGAIN_RE.search(text or "")
-    if not match:
-        return None
-    now = now or time.time()
     hour, minute = int(match["hour"]), int(match["minute"])
     if match["half"]:
         if not 1 <= hour <= 12:
@@ -164,6 +207,36 @@ def stated_reset(text: str, now: float | None = None) -> float | None:
     return moment.timestamp()
 
 
+def stated_reset(text: str, now: float | None = None) -> float | None:
+    """The local time a "try again at ..." message names, or None.
+
+    A bare clock time that has already passed means the same time tomorrow.
+    X-2 residual: also "will reset in 5h" / "resets in 4 hours 12 minutes"
+    durations and "will reset at 5:34 PM" clock times.
+    """
+
+    now = now or time.time()
+    match = TRY_AGAIN_RE.search(text or "")
+    if match:
+        return _clock_reset(match, now)
+    duration = RESET_IN_RE.search(text or "")
+    if duration:
+        unit_seconds = {"d": 86400, "day": 86400, "days": 86400, "h": 3600, "hr": 3600, "hrs": 3600,
+                        "hour": 3600, "hours": 3600, "m": 60, "min": 60, "mins": 60, "minute": 60,
+                        "minutes": 60, "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1}
+        seconds = 0
+        for amount, unit in re.findall(r"(\d+)\s*([A-Za-z]+)", duration.group(1)):
+            scale = unit_seconds.get(unit.lower())
+            if scale is None:  # e.g. a month word: never guess it as minutes
+                return None
+            seconds += int(amount) * scale
+        return now + seconds if seconds else None
+    clock = RESET_AT_RE.search(text or "")
+    if clock:
+        return _clock_reset(clock, now)
+    return None
+
+
 def cooldown_end(error_text: str, resets_at: float | None, cooldown_minutes: int, now: float | None = None) -> float:
     """When an account that hit its limit is usable again.
 
@@ -173,9 +246,9 @@ def cooldown_end(error_text: str, resets_at: float | None, cooldown_minutes: int
     """
 
     now = now or time.time()
-    retry = retry_after_seconds(error_text)
+    retry = retry_after_seconds(error_text, now)
     stated = stated_reset(error_text, now)
-    if retry is not None and retry > 0:
+    if retry is not None and retry >= 0:
         until = now + retry
     elif stated and stated > now:
         until = stated

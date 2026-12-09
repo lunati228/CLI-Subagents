@@ -23,8 +23,10 @@ def pool_for(runtime: RuntimeConfig, model: str | None) -> QuotaPool | None:
 
 
 def job_pool(runtime: RuntimeConfig, status: dict, spec: dict) -> str | None:
-    if status.get("pool"):
-        return str(status["pool"])
+    if "pool" in status:
+        return str(status["pool"]) if status.get("pool") else None
+    if not spec.get("model"):
+        return None  # never recompute a pool from the runtime's default model
     pool = pool_for(runtime, spec.get("model"))
     return pool.name if pool else None
 
@@ -59,6 +61,8 @@ def room_cap(runtime: RuntimeConfig, now: float, model: str | None = None,
         if accounts.cooldown_probe_due(record, now) or (pool and
                 accounts.cooldown_probe_due(((record or {}).get("pools") or {}).get(pool.name), now)):
             return int(runtime.max_jobs_by_room[0][1]), None  # probe the old full usage figures
+        if pool and accounts.pool_cooldown_until(record, pool.name, now):
+            continue  # ACCT-11: a pool-cooled account's room does not count for this pool
         used = utilization(record, now, windows=runtime.usage_ceiling_windows)
         if used is not None:
             remaining.append(round(max(0.0, min(100.0, (1 - used) * 100)), 10))
@@ -112,14 +116,18 @@ def pool_state(runtime: RuntimeConfig, counts: Any, now: float, exclude_job: str
         entries = status.get("attempts") or []
         if not entries and status.get("account") and status.get("state") in ("running", "done") and status.get("started_at"):
             entries = [status]
-        keys = set()
+        earliest: dict[tuple[str, str], float] = {}
         for attempt in entries:
             when = attempt.get("started_at")
             account = attempt.get("account")
             attempt_pool = attempt.get("pool") or pool
             if (not attempt.get("before_start") and account and attempt_pool and isinstance(when, (int, float))
-                    and now - WEEK < when <= now and attempt.get("outcome") not in ("refused", "limit")):
-                keys.add((str(account), str(attempt_pool)))
+                    and attempt.get("outcome") not in ("refused", "limit")):
+                key = (str(account), str(attempt_pool))
+                earliest[key] = min(earliest.get(key, when), when)
+        # ACCT-33: the week cutoff judges a job's first start on that account/pool,
+        # not a later follow-up attempt.
+        keys = {key for key, when in earliest.items() if now - WEEK < when <= now}
         started[path.name] = keys
         for key in keys:
             state.weekly[key] = state.weekly.get(key, 0) + 1

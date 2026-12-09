@@ -410,7 +410,10 @@ def _reset_time(result: dict[str, Any], error: Any, text: str) -> float | None:
         units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
         seconds = sum(int(amount) * units[unit] for amount, unit in re.findall(r"(\d+)\s*([dhms])", relative[1].lower()))
         return time.time() + seconds if seconds else None
-    return None
+    # X-2 residual: "will reset in 5h", word-unit durations, clock times.
+    from cli_subagents.accounts import stated_reset
+
+    return stated_reset(text or "")
 
 
 class AntigravityParser:

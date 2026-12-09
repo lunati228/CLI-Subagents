@@ -128,6 +128,32 @@ def refresh_antigravity(config: RuntimeConfig, *, account: Account | None = None
         pass  # a refresh must never prevent admission
 
 
+def refresh_claude(config: Config) -> None:
+    """X-1: merge the CLI seat's fresh /usage reading into the stored Claude record.
+
+    `claude_usage.observation(refresh=True)` is throttled (180s cache, 60s after a failed
+    check) and degrades to the last reading on any failure. The merge happens under
+    `update_usage`'s lock, which refuses to overwrite windows newer than this reading
+    (a runner rate-limit event may have landed while the CLI was being asked).
+    Admission then judges (and its Room line shows) fresh figures.
+    """
+
+    from cli_subagents import claude_usage
+
+    try:
+        runtime = config.runtime("claude")
+        observation = claude_usage.observation(runtime, refresh=True)
+        windows = observation.get("windows") if isinstance(observation, dict) else None
+        observed_at = observation.get("observed_at") if isinstance(observation, dict) else None
+        if not windows:
+            return
+        account = runtime.primary_account()
+        accounts.update_usage("claude", account.name, windows=windows,
+                              groups=observation.get("groups") or None, observed_at=observed_at)
+    except Exception:
+        pass  # a refresh must never prevent admission; the stored figure still applies
+
+
 def _age(record: dict[str, Any], now: float) -> float:
     return now - float(record.get("observed_at") or record.get("updated") or now)
 

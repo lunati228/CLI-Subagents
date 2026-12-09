@@ -361,6 +361,23 @@ class QuotaTests(TempHome):
         with self.assertRaisesRegex(limits.LimitError, "weekly_jobs in pool argon"):
             self.admit(account="a1")
 
+    def test_queued_job_reserves_its_weekly_start_on_the_assigned_account(self):
+        # ACCT-8: per_account=1 busy, weekly_jobs=2 with one started → queued job assigned + reserved.
+        config = self.configure(pools=True, accounts_list=("a1",))
+        item = config.runtime("antigravity")
+        item.when_full = "queue"
+        item.pools[0].weekly_jobs = 2
+        item.pools[0].total = None
+        save_config(config)
+        self.job_record(account="a1", active=True, started=self.now - 2)
+        admission = self.admit()
+        self.assertEqual(admission.account, "a1")
+        self.job_record(account=None, assigned=admission.account, active=True)
+        state = quota.pool_state(load_config().runtime("antigravity"), limits.count_active(self.now), self.now)
+        self.assertEqual(state.budget_used("a1", "argon"), 2)
+        with self.assertRaisesRegex(limits.LimitError, "weekly_jobs in pool argon"):
+            self.admit()
+
     def test_leases_enforce_per_account_and_total_caps(self):
         item = self.configure(pools=True, accounts_list=("a1", "a2", "a3")).runtime("antigravity")
         first, _, _ = accounts.acquire(item, model=ARGON, pinned="a1")

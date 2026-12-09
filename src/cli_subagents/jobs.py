@@ -276,8 +276,9 @@ def _create_job(
         if not resume_job:
             raise
         raise limits.LimitError(limits.continuation_refusal(str(exc), resume_job)) from None
-    if admission is not None:
-        effort = admission.effort
+    # ACCT-22: admission's capped effort is a prediction for one account; the runner
+    # re-derives the effective effort from the account it actually leases, so the spec
+    # keeps the requested effort (and its lowered-note is regenerated there).
 
     if not model and runtime_config.default_model:
         model, default_effort = plans.normalize_model(runtime, runtime_config.default_model, effort)
@@ -332,7 +333,8 @@ def _create_job(
         "attempts": [],
         "warnings": [],
         # The runner rewrites "warnings"; this key survives, and summarize() shows it with them.
-        "limit_notes": list(admission.warnings) if admission else [],
+        "limit_notes": [note for note in admission.warnings if not note.startswith("effort lowered from")]
+        if admission else [],
     }
     write_json(folder / "status.json", status)
     if start:

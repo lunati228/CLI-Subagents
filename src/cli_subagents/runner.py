@@ -566,13 +566,34 @@ class Runner:
                 session, prompt = None, fallback_prompt or prompt
         spec = dataclasses.replace(self.spec, resume_session=session, max_budget_usd=budget)
         limits = plans.account_limits(self.runtime_config, account)
-        capped = plans.cap_effort(spec.effort, limits)
-        if capped != spec.effort:
+        requested = spec.effort or (plans.effort_suffix(spec.model) if self.spec.runtime == "antigravity" else None)
+        capped = plans.cap_effort(requested, limits)
+        if capped != requested:
             # The account's effort cap holds on failover too, not only at admission.
-            note = f"effort lowered from {spec.effort} to {capped} ({account.name}: {limits.max_effort_source})"
+            note = f"effort lowered from {requested} to {capped} ({account.name}: {limits.max_effort_source})"
             if note not in self.warnings:
                 self.warnings.append(note)
+        if spec.effort is not None and capped != spec.effort:
             spec = dataclasses.replace(spec, effort=capped)
+        if self.spec.runtime == "antigravity" and capped:
+            # ACCT-6: agy takes no --effort beside a suffixed model id, so the cap
+            # must rewrite the suffix itself or the model still runs at the old level.
+            if plans.suffix_cap_problem(spec.model, capped):
+                # Admission refuses this; a failover account can still land here.
+                message = (f"model '{spec.model}' runs at fixed effort above this account's cap "
+                           f"({capped}, {account.name}) and cannot be rewritten to a safe model id")
+                attempt.update(ended_at=time.time(), outcome=ERROR, message=message)
+                return AttemptResult(ERROR, message=message, session_id=session, before_start=True)
+            rewritten = plans.replace_effort_suffix(spec.model, capped)
+            if rewritten != spec.model:
+                # Failover/queued leases never passed admission's check: re-verify the
+                # rewritten id against this account's allowed models before launch.
+                if not plans.model_allowed(self.runtime_config, limits, rewritten):
+                    message = (f"model '{rewritten}' (rewritten from '{spec.model}' for this account's "
+                               f"effort cap) is not allowed on account '{account.name}'")
+                    attempt.update(ended_at=time.time(), outcome=ERROR, message=message)
+                    return AttemptResult(ERROR, message=message, session_id=session, before_start=True)
+                spec = dataclasses.replace(spec, model=rewritten)
         preflight = getattr(self.runtime, "preflight", None)
         blocked = preflight(self.runtime_config, account) if preflight else None
         if blocked is not None:

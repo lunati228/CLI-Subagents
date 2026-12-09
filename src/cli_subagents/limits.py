@@ -15,8 +15,9 @@ import time
 from typing import Any
 
 from cli_subagents import accounts, quota, spend
-from cli_subagents.config import Config, RUNTIMES, jobs_dir, state_dir
+from cli_subagents.config import Config, RUNTIMES, RuntimeConfig, jobs_dir, state_dir
 from cli_subagents.fsutil import read_json, recorded_process_alive, unlock
+from cli_subagents import plans
 from cli_subagents.plans import Limits, account_limits, cap_effort, model_allowed
 
 ACTIVE_STATES = ("queued", "starting", "running")
@@ -180,6 +181,9 @@ class Room:
     pool_budget_hit: bool = False
     pool_budget_used: int = 0
     spend_blocked: list = field(default_factory=list)
+    spend_passing: int = 0  # accounts that passed the spend and soft-cap checks, busy ones included
+    queue_accounts: list = field(default_factory=list)  # eligible accounts whose slots are all busy (best first)
+    waitable: int = 0  # accounts passing spend, ceiling and pool checks (free or busy); can eventually serve
     soft_capped: list = field(default_factory=list)  # (account, usd) over openrouter_weekly_cap_usd
     notes: list[str] = field(default_factory=list)  # warnings for the admission
 
@@ -235,6 +239,14 @@ def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | Non
             elif used >= account.openrouter_weekly_cap_usd:
                 result.soft_capped.append((account, used))
                 continue
+        result.spend_passing += 1
+        used = utilization(usage.get(account.name), now, windows=runtime.usage_ceiling_windows)
+        record = usage.get(account.name) or {}
+        probe_due = (pool is not None and
+            accounts.cooldown_probe_due((record.get("pools") or {}).get(pool.name), now))
+        if not override and not probe_due and used is not None and used >= runtime.usage_ceiling:
+            result.ceiling_hit = max(result.ceiling_hit or 0.0, used)
+            continue
         if pool:
             if not override and pool.weekly_jobs is not None and state.budget_used(account.name, pool.name) >= pool.weekly_jobs:
                 continue
@@ -244,16 +256,10 @@ def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | Non
                 continue
             if not override and pool.per_account is not None and state.running.get((account.name, pool.name), 0) >= pool.per_account:
                 result.pool_full = True
+                result.queue_accounts.append(account)  # eligible once a slot frees (ACCT-8)
                 continue
             if result.pool_total_hit:
                 continue
-        used = utilization(usage.get(account.name), now, windows=runtime.usage_ceiling_windows)
-        record = usage.get(account.name) or {}
-        probe_due = (pool is not None and
-            accounts.cooldown_probe_due((record.get("pools") or {}).get(pool.name), now))
-        if not override and not probe_due and used is not None and used >= runtime.usage_ceiling:
-            result.ceiling_hit = max(result.ceiling_hit or 0.0, used)
-            continue
         running = counts.on_account(runtime_name, account.name)
         result.running += running
         result.cap += limits.max_jobs
@@ -266,6 +272,9 @@ def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | Non
         if free > 0:
             free_total += free
             result.accounts.append((account, limits))
+        else:
+            result.queue_accounts.append(account)  # spend-passing but busy; may wait (ACCT-9)
+    result.waitable = len(result.accounts) + len(result.queue_accounts)
     if not override and not pinned and result.accounts and free_total <= counts.unassigned.get(runtime_name, 0):
         result.accounts = []  # jobs that already wait for an account will take the free slots
     result.full = not result.accounts and result.cap > 0
@@ -334,6 +343,33 @@ class Admission:
     warnings: list[str] = field(default_factory=list)
 
 
+def _suffix_problem(runtime: RuntimeConfig, runtime_name: str, model: str | None,
+                    effort: str | None, limits: Limits) -> str | None:
+    """Refusal line when a suffixed Antigravity model cannot run within this account's cap.
+
+    The suffix is the model's real effort (agy takes no `--effort` beside it), so a cap
+    below it must rewrite the id to a plausible level the account also allows; a cap at
+    minimal/xhigh cannot be rewritten safely and refuses (ACCT-6 follow-up).
+    """
+
+    if runtime_name != "antigravity" or not model:
+        return None
+    suffix = plans.effort_suffix(model)
+    if not suffix:
+        return None
+    capped = cap_effort(effort, limits)
+    if plans.suffix_cap_problem(model, capped):
+        return (f"Model '{model}' runs at fixed effort '{suffix}'; lowering it to '{capped}' "
+                f"would need a rewritten model id that may not exist "
+                f"(account effort cap from {limits.max_effort_source}). Use a lower-effort model variant.")
+    if capped in plans.REWRITABLE_EFFORTS and plans.EFFORTS.index(suffix) > plans.EFFORTS.index(capped):
+        rewritten = plans.replace_effort_suffix(model, capped)
+        if not model_allowed(runtime, limits, rewritten):
+            return (f"Model '{model}' runs at fixed effort '{suffix}'; at this account's effort cap it would run "
+                    f"as '{rewritten}', which the account does not allow. Use a lower-effort model variant.")
+    return None
+
+
 def acquire_execution_slots(config: Config, runtime_name: str, model: str | None = None,
                             *, override: str | None = None, pinned: str | None = None,
                             exclude: Collection[str] = ()) -> list | None:
@@ -341,6 +377,9 @@ def acquire_execution_slots(config: Config, runtime_name: str, model: str | None
 
     These slots join the account lease, so its owner tracking and cleanup cover
     them too. Waiting jobs hold no slots and cannot keep each other queued forever.
+
+    A slot is taken even where no cap is enabled yet (ACCT-12): the lease's owner
+    record then shows a later-enabled cap that this worker is already running.
     """
 
     runtime = config.runtime(runtime_name)
@@ -350,9 +389,8 @@ def acquire_execution_slots(config: Config, runtime_name: str, model: str | None
     slots = []
     try:
         for name, cap in caps:
-            if cap is None:
-                continue
-            slot = accounts._take_capped_slot(state_dir() / "leases" / "execution" / name, cap, override=bool(override))
+            slot = accounts._take_capped_slot(state_dir() / "leases" / "execution" / name,
+                                              cap if cap is not None else 1 << 30, override=bool(override))
             if slot is None:
                 return None
             slots.append(slot)
@@ -387,10 +425,13 @@ def admit(
     validate_override(override)
     now = now or time.time()
     runtime = config.runtime(runtime_name)
+    model, effort = plans.normalize_model(runtime_name, model, effort)  # ACCT-6: suffix efforts count here too
     if runtime_name == "codex":
         usage_view.refresh_codex(config)  # reads local files only
     elif runtime_name == "antigravity":
         usage_view.refresh_antigravity(runtime)
+    elif runtime_name == "claude":
+        usage_view.refresh_claude(config)  # X-1: throttled (180s cache), merges into the stored record
     counts = count_active(now)
     queue = runtime.when_full == "queue" and not override
     continuing = bool(continuation) and not override
@@ -429,7 +470,14 @@ def admit(
     admission = Admission(effort=effort)
     admission.warnings += counts.notes()
     if current.accounts and not waits:
-        chosen, limits = current.accounts[0]
+        # ACCT-6 follow-up: skip accounts whose effort cap cannot serve a suffixed model.
+        compatible = [(cand, cand_limits) for cand, cand_limits in current.accounts
+                      if _suffix_problem(runtime, runtime_name, model, effort, cand_limits) is None]
+        if not compatible:
+            first, first_limits = current.accounts[0]
+            raise _refusal(config, _suffix_problem(runtime, runtime_name, model, effort, first_limits) or "",
+                           overridable=False)
+        chosen, limits = compatible[0]
         admission.account = chosen.name
         capped = cap_effort(effort, limits)
         if capped != effort:
@@ -447,10 +495,12 @@ def admit(
             f"(allowed: {listed}; from {current.models_source}). {_tail(found, 'use one of those models')}",
             overridable=False,
         )
-    if current.spend_blocked:
+    # ACCT-9: a spend refusal only when no candidate passes the spend checks; a
+    # spend-passing but busy account stays eligible to queue on.
+    if current.spend_blocked and not current.spend_passing:
         raise _refusal(config, " ".join(spend.refusal(account, summary)
                                        for account, summary in current.spend_blocked), overridable=False)
-    if current.soft_capped:
+    if current.soft_capped and not current.spend_passing:
         from cli_subagents import openrouter
 
         # Overridable, but with its own wording: the generic hint is about parallel jobs.
@@ -462,7 +512,36 @@ def admit(
         tail = "Use Opus instead." if "claude" in found else _tail(found, "try again after the weekly budget resets")
         where = f"account '{account}'" if account else "every account"
         raise _refusal(config, f"{pool.name.capitalize()} budget used up: {current.pool_budget_used} of {pool.weekly_jobs} jobs this week on {where} (weekly_jobs in pool {pool.name}). {tail}")
+    where = f"{name} account '{account}'" if account else name
+    found = [] if account else _alternatives(config, runtime_name, counts, now)
+    # ACCT-10: ceiling and cooldown refusals come before any capacity wait, so a pinned
+    # continuation never waits its way past a 99% window. Unpinned, they refuse only when
+    # no candidate can eventually serve (mirrors the ACCT-9 spend rule): another account
+    # over the ceiling or cooling does not block queueing on an eligible busy one.
+    if current.ceiling_hit is not None and (account or not current.waitable):
+        raise _refusal(config,
+            f"{where} is at {round(current.ceiling_hit * 100)}% of its usage window "
+            f"(usage_ceiling {round(runtime.usage_ceiling * 100)}%). {_tail(found, 'try again after the window resets')}"
+        )
+    if current.cooldown_end and (account or not current.waitable):
+        if continuation and runtime_name == "antigravity" and not account:
+            return admission  # the runner checks the conversation's cache before waiting for its owner
+        until = time.strftime("%H:%M", time.localtime(current.cooldown_end))
+        raise _refusal(config, f"{where} is at its usage limit until {until}. {_tail(found, f'try again after {until}')}",
+                       overridable=False)
     if queue:
+        # ACCT-8: assign the best pool-eligible account so the queued job's weekly
+        # start is reserved on it (persisted as assigned_account by jobs.py).
+        if current.pool is not None and current.pool.weekly_jobs is not None and current.queue_accounts:
+            assigned = next((cand for cand in current.queue_accounts
+                             if _suffix_problem(runtime, runtime_name, model, effort,
+                                                account_limits(runtime, cand)) is None), None)
+            if assigned is None:
+                first = current.queue_accounts[0]
+                raise _refusal(config, _suffix_problem(runtime, runtime_name, model, effort,
+                                                         account_limits(runtime, first)) or "",
+                               overridable=False)
+            admission.account = assigned.name
         return admission  # the runner waits for a free slot
     if continuing and (waits or current.pool_total_hit or current.pool_full or current.full):
         if current.pool_total_hit or current.pool_full:
@@ -471,8 +550,6 @@ def admit(
             waits.append(f"{current.running} of {current.cap} running ({current.source})")
         admission.warnings.append(CONTINUATION_WAITS.format(job=continuation, reason="; ".join(waits)))
         return admission  # the runner waits for a free slot
-    where = f"{name} account '{account}'" if account else name
-    found = [] if account else _alternatives(config, runtime_name, counts, now)
     if current.pool_total_hit or current.pool_full:
         pool = current.pool
         if current.pool_total_hit:
@@ -484,18 +561,7 @@ def admit(
         tail = _tail(found, WAIT)
         if account:
             tail = "Omit account to let csa pick another, or wait for one to finish."
-        raise _refusal(config, 
+        raise _refusal(config,
             f"{where} is at its limit: {current.running} of {current.cap} subagents running ({current.source}). {tail}"
         )
-    if current.ceiling_hit is not None:
-        raise _refusal(config, 
-            f"{where} is at {round(current.ceiling_hit * 100)}% of its usage window "
-            f"(usage_ceiling {round(runtime.usage_ceiling * 100)}%). {_tail(found, 'try again after the window resets')}"
-        )
-    if current.cooldown_end:
-        if continuation and runtime_name == "antigravity" and not account:
-            return admission  # the runner checks the conversation's cache before waiting for its owner
-        until = time.strftime("%H:%M", time.localtime(current.cooldown_end))
-        raise _refusal(config, f"{where} is at its usage limit until {until}. {_tail(found, f'try again after {until}')}",
-                       overridable=False)
     return admission  # no accounts at all: the runner reports that as before

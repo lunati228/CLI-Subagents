@@ -47,7 +47,7 @@ class TempHome(unittest.TestCase):
     """Isolated CLI_SUBAGENTS_HOME, primary setup and fake claude binary."""
 
     def setUp(self):
-        from cli_subagents import fsutil
+        from cli_subagents import fsutil, usage_view
 
         temp_parent = tempfile.gettempdir()
         repo_dir = str(Path(__file__).resolve().parents[1])
@@ -58,6 +58,10 @@ class TempHome(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=temp_parent))).resolve()
         self._runners = []
         self.enterContext(patch.object(fsutil, "_SPAWNED", self._runners))
+        # X-1: admission's Claude refresh must not spawn the (fake) CLI in unrelated tests;
+        # the test that covers it restores the real refresh and mocks the observation.
+        self._real_refresh_claude = usage_view.refresh_claude
+        self.enterContext(patch.object(usage_view, "refresh_claude", lambda config: None))
         self.home = self.root / "csa"
         self.primary = self.root / "primary"
         self.project = self.root / "project"

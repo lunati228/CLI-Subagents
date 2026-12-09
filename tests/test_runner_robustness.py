@@ -18,7 +18,7 @@ from cli_subagents import accounts, jobs, limits, messages, quota, tools
 from cli_subagents.config import Account, QuotaPool, load_config, save_config
 from cli_subagents.fsutil import kill_tree, process_start_time, same_process
 from cli_subagents.runner import Runner
-from cli_subagents.runtimes.base import AUTH, SUCCESS, USAGE_LIMIT, AttemptResult, JobSpec
+from cli_subagents.runtimes.base import AUTH, ERROR, SUCCESS, USAGE_LIMIT, AttemptResult, JobSpec
 from cli_subagents.runtimes.codex import CodexRuntime
 
 HERE = Path(__file__).resolve().parent
@@ -402,6 +402,43 @@ class ExecutionCapTests(RobustnessBase):
             other_lease.release()
         finally:
             lease.release()
+
+
+class SuffixRewriteAllowanceTests(RobustnessBase):
+    def test_rewritten_model_disallowed_on_leased_account_never_reaches_prepare(self):
+        # ACCT-6 follow-up: admission never saw this lease (failover/queued path), so the
+        # runner re-checks the rewritten model id before prepare()/launch().
+        config = load_config()
+        account = config.runtime("antigravity").find("a1")
+        account.models = ["gemini-4-hydrogen-high"]
+        account.max_effort = "low"
+        save_config(config)
+        runner = self.runner(runtime="antigravity", model="gemini-4-hydrogen-high")
+        prepared = []
+        launched = []
+
+        def fake_prepare(cfg, acct, spec):
+            prepared.append(spec.model)
+            return {}
+
+        def fake_launch(cfg, acct, spec, prompt, setup):
+            launched.append(spec.model)
+            raise AssertionError("launch must not be reached")
+
+        runner.runtime = type("StubRuntime", (), {"prepare": staticmethod(fake_prepare),
+                                                  "launch": staticmethod(fake_launch)})()
+        lease = runner._wait_for_account(set(), pinned="a1")
+        self.assertIsNotNone(lease)
+        try:
+            with contextlib.ExitStack() as resources:
+                result = runner._execute_attempt(resources, lease, "task", None, None, None)
+        finally:
+            lease.release()
+        self.assertEqual(prepared, [])
+        self.assertEqual(launched, [])
+        self.assertEqual(result.outcome, ERROR)
+        self.assertTrue(result.before_start)
+        self.assertIn("gemini-4-hydrogen-low", result.message)
 
 
 class StartedBudgetTests(RobustnessBase):

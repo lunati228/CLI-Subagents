@@ -88,6 +88,28 @@ def update_usage(runtime: str, account: str, **fields: Any) -> dict[str, Any]:
         data = load_usage(runtime)
         record = dict(data.get(account) or {})
         updates = {key: value for key, value in fields.items() if value is not None}
+        # X-1 race: a stale observation must not overwrite windows a newer event already
+        # stored. Judged here, under the lock, against the stored observed_at.
+        incoming = fields.get("observed_at")
+        stored_at = record.get("observed_at")
+        if (isinstance(updates.get("windows"), dict) and isinstance(incoming, (int, float))
+                and isinstance(stored_at, (int, float)) and stored_at > incoming):
+            for stale in ("windows", "groups", "observed_at"):
+                updates.pop(stale, None)
+        elif isinstance(updates.get("windows"), dict) and isinstance(stored_at, (int, float)):
+            # An unstamped incoming window cannot displace a stamped stored one.
+            stored_windows = record.get("windows") if isinstance(record.get("windows"), dict) else {}
+            kept = {}
+            for key, window in updates["windows"].items():
+                stamp = incoming if isinstance(incoming, (int, float)) else (
+                    window.get("observed_at") if isinstance(window, dict) else None)
+                if key in stored_windows and not isinstance(stamp, (int, float)):
+                    continue
+                kept[key] = window
+            if kept:
+                updates["windows"] = kept
+            else:
+                updates.pop("windows", None)
         # ACCT-17: a partial windows update merges by window name instead of
         # erasing windows an event did not mention.
         new_windows = updates.get("windows")
@@ -565,14 +587,15 @@ def ranked_accounts(
     def key(account: Account) -> tuple[bool, bool, bool, float, float]:
         record = usage.get(account.name) or {}
         unknown = 0.0
-        if runtime.runtime == "antigravity":
-            from cli_subagents.limits import utilization as open_utilization
+        from cli_subagents.limits import utilization as open_utilization
 
+        if runtime.runtime == "antigravity":
             windows = antigravity_group_windows(record, model or runtime.default_model)
             utilization = open_utilization({"windows": windows}, now, runtime.usage_ceiling_windows)
             unknown = runtime.usage_ceiling
         else:
-            utilization = max_utilization(record, windows=runtime.usage_ceiling_windows)
+            # ACCT-24: rank by the same expiry-aware figure admission uses, not raw stored values.
+            utilization = open_utilization(record, now, runtime.usage_ceiling_windows)
         nearly_full = utilization is not None and utilization >= runtime.usage_ceiling
         return (
             account.fallback,  # fallback accounts only after every regular one

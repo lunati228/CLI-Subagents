@@ -218,6 +218,39 @@ class ClaudeCommandSandboxTests(TempHome):
             self.assertEqual(hooks.main("claude-sandbox"), 0)
             self.assertEqual(json.loads(output.getvalue())["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_main_reads_hook_input_as_utf8_bytes(self):
+        # SBX-17: stdin is read as UTF-8 bytes, not locale text, so a non-ASCII
+        # command survives a non-UTF-8 console code page; the bound still holds.
+        event = {**self.event, "tool_input": {**self.event["tool_input"],
+                                              "command": "Write-Output 'café ☃'"}}
+        raw = json.dumps(event, ensure_ascii=False).encode("utf-8")
+
+        class FakeStdin:
+            def __init__(self, data):
+                self.buffer = io.BytesIO(data)
+
+            def read(self, *args):
+                return self.buffer.getvalue().decode("cp1252")  # what locale text read gives
+
+        seen = {}
+
+        def fake_handle(payload, action):
+            seen.update(payload)
+            return None
+
+        with patch.object(claude, "handle", side_effect=fake_handle), \
+                patch("sys.stdin", FakeStdin(raw)), \
+                patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(claude.main("claude-sandbox"), 0)
+        self.assertEqual(seen["tool_input"]["command"], "Write-Output 'café ☃'")
+        seen.clear()
+        with patch.object(claude, "handle", side_effect=fake_handle), \
+                patch("sys.stdin", FakeStdin(b"x" * (512 * 1024 + 1))), \
+                patch("sys.stdout", new_callable=io.StringIO), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(claude.main("claude-sandbox-start"), 2)
+        self.assertEqual(seen, {})
+
     def test_session_end_cleans_hard_killed_requests_even_after_quarantine(self):
         self.start()
         folder = claude._folder(self.event)

@@ -114,6 +114,11 @@ def main(args: list[str]) -> int:
     targets = [pid for pid in pids]
     targets += [pid for pid, _parent, name in table if any(fnmatch.fnmatch(name.lower(), image) for image in images)]
     code = 0
+    # SBX-26: an /IM pattern that matches nothing is "not found", not a success.
+    for image in images:
+        if not any(fnmatch.fnmatch(name.lower(), image) for _pid, _parent, name in table):
+            print(f'ERROR: The process "{image}" not found.', file=sys.stderr)
+            code = NOT_FOUND
     for target in targets:
         if target not in known:
             print(f'ERROR: The process "{target}" not found.', file=sys.stderr)
@@ -132,7 +137,9 @@ def main(args: list[str]) -> int:
         for pid in [*reversed(order), target]:
             if _terminate(pid):
                 print(f"SUCCESS: The process with PID {pid} has been terminated.")
-            elif pid == target:
+            else:
+                # SBX-26: a descendant that could not be terminated fails the
+                # whole /T call, not only a failed root.
                 print(f"ERROR: The process with PID {pid} could not be terminated.", file=sys.stderr)
                 code = code or 1
     return code

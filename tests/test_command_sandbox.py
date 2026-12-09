@@ -248,6 +248,51 @@ class LauncherTests(TempHome):
         self.assertEqual(replay.returncode, 125)
         self.assertIn("already consumed", replay.stderr)
 
+    def test_prepare_failure_leaves_no_recovery_record(self):
+        # SBX-14: a failure before any child starts must not leave a recovery
+        # record that later quarantines the host's own changes.
+        class BrokenBackend:
+            def prepare(self, filesystem, command, executable, policy_path):
+                raise RuntimeError("fixture prepare failure")
+
+        with patch.object(launcher, "get_backend", return_value=BrokenBackend()), \
+                self.assertRaisesRegex(RuntimeError, "prepare failure"):
+            launcher.execute(Policy([str(self.project)]),
+                             Command([sys.executable, "-c", "pass"], str(self.project), {}),
+                             {"name": "broken", "command": [sys.executable]}, self.folder,
+                             parent_pid=os.getpid())
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_posix_quarantine_failure_removes_the_reserved_dir(self):
+        # SBX-27: when the POSIX rename fails, the empty reserved quarantine
+        # directory is removed again (as the Windows branch already does).
+        from contextlib import contextmanager
+
+        target = self.project / ".claude"
+        target.mkdir()
+        created, removed = [], []
+
+        @contextmanager
+        def fake_pin(parent, root):
+            yield 0
+
+        def fake_mkdir(name, mode=0o777, *, dir_fd=None):
+            created.append(name)
+
+        def fake_rmdir(name, *, dir_fd=None):
+            removed.append(name)
+
+        with patch.object(launcher, "_pin_posix_parent", fake_pin), \
+                patch.object(launcher.os, "name", "posix"), \
+                patch.object(os, "lstat", return_value=object()), \
+                patch.object(os, "mkdir", fake_mkdir), \
+                patch.object(os, "rename", side_effect=PermissionError("fixture locked")), \
+                patch.object(os, "rmdir", fake_rmdir), \
+                self.assertRaisesRegex(launcher.QuarantineError, "could not quarantine"):
+            launcher._quarantine_new_paths([(target, self.project)])
+        self.assertEqual(removed, created)
+        self.assertTrue(created)  # the reserved dir really was made first
+
     def test_backend_failure_never_runs_the_command(self):
         marker = self.project / "ran"
         request = self.request(f'from pathlib import Path; Path({str(marker)!r}).touch()')
@@ -723,6 +768,24 @@ class IntegrationTests(GateBase):
                         {"decision": "approve", "reason": "old", "risk": "low"})
         self.issue("npm install")
         self.assertEqual(self.calls(), 1)
+
+    def test_posix_wrapper_retains_the_supervising_shell(self):
+        # SBX-25: the POSIX wrapper must not exec the launcher with
+        # --parent-pid $$ (that is the launcher's own PID after exec); the
+        # shell stays as the supervised parent and propagates the exit code.
+        import types
+
+        # A fake os module for this integration only: patching os.name itself
+        # would also flip pathlib to PosixPath, which Windows cannot instantiate.
+        fake_os = types.SimpleNamespace(name="posix", path=os.path, environ=os.environ)
+        with patch.object(opencode, "os", fake_os):
+            prepared = self.issue("npm test", shell=str(self.project / "fake-sh"))
+        self.assertEqual(prepared["shell"], "/bin/sh")
+        command = prepared["command"]
+        self.assertFalse(command.startswith("exec "), command)
+        self.assertIn("--parent-pid", command)
+        self.assertIn("$$", command)
+        self.assertIn("exit $?", command)
 
     def issue(self, command, **values):
         event = {"command": command, "cwd": str(self.project), "timeout": 1000, "shell": "/bin/sh",

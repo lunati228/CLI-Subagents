@@ -193,7 +193,10 @@ def probe_problems(data: dict[str, Any], *, deny: bool = True, enumerate: bool =
 
 _SIGNATURE_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
-$paths = [Console]::In.ReadToEnd() | ConvertFrom-Json
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+$paths = $reader.ReadToEnd() | ConvertFrom-Json
 $result = @()
 foreach ($path in $paths) {
   $signature = Get-AuthenticodeSignature -LiteralPath $path

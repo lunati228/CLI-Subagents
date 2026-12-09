@@ -84,6 +84,49 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(PolicyError):
             self.request(argv=["no-such-tool-anywhere"], env={"PATH": str(folder)})
 
+    def test_dirname_program_resolves_against_command_cwd_not_host_cwd(self):
+        # SBX-28: a program with a folder part ("bin/tool") is resolved from the
+        # command's cwd, never from this process's cwd (where a decoy sits).
+        folder = self.project / "bin"
+        folder.mkdir()
+        name = "tool.exe" if os.name == "nt" else "tool"
+        program = folder / name
+        program.write_text("fixture", encoding="utf-8")
+        program.chmod(0o755)
+        decoy = self.root / "decoy" / "bin" / name
+        decoy.parent.mkdir(parents=True)
+        decoy.write_text("decoy", encoding="utf-8")
+        decoy.chmod(0o755)
+        host_cwd = os.getcwd()
+        os.chdir(decoy.parent.parent)
+        try:
+            data = self.request(argv=[f"bin/{name}", "--x"])
+        finally:
+            os.chdir(host_cwd)
+        self.assertEqual(split_windows(data["process"]["commandLine"])[0].lower(), str(program).lower())
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell signature script is Windows-only")
+    def test_signature_script_round_trips_a_non_ascii_path_as_utf8(self):
+        # SBX-18: the script must set UTF-8 console output (and read UTF-8 input),
+        # or a signed file under a non-ASCII folder comes back mangled and the
+        # result defaults to "Unknown".
+        from cli_subagents.sandbox.integrations.command import powershell
+
+        self.assertIn("[Console]::OutputEncoding", mxc._SIGNATURE_SCRIPT)
+        target = self.root / "café-☃.exe"
+        target.write_bytes(Path(sys.executable).read_bytes())  # a real, unsigned PE
+        done = subprocess.run(
+            [powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-Command", mxc._SIGNATURE_SCRIPT],
+            input=json.dumps([str(target)], ensure_ascii=False).encode("utf-8"),
+            capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", errors="replace"))
+        items = json.loads(done.stdout.decode("utf-8"))
+        self.assertEqual(items[0]["path"], str(target))
+        # A real PE is Valid (signed interpreter) or NotSigned (unsigned one);
+        # either way the non-ASCII path reached Get-AuthenticodeSignature intact.
+        self.assertIn(items[0]["status"], ("Valid", "NotSigned"))
+
     def test_environment_entries(self):
         data = self.request(env={"PATH": "p", "TMPDIR": "/tmp", "=C:": "C:\\x", "GOOD": "a=b", "BAD\0": "x"})
         self.assertIn("PATH=p", data["process"]["env"])
@@ -385,6 +428,29 @@ class TaskkillTests(unittest.TestCase):
         self.assertIsInstance(taskkill._parse(["/S", "remote", "/PID", "1"]), str)
         self.assertIsInstance(taskkill._parse(["/PID", "x"]), str)
         self.assertIsInstance(taskkill._parse([]), str)
+
+    def test_unmatched_image_name_is_not_found(self):
+        # SBX-26: /IM matching nothing must fail like the real taskkill, not succeed.
+        from cli_subagents.sandbox import taskkill
+
+        with patch.object(taskkill, "_processes", return_value=[(100, 0, "other.exe")]), \
+                patch.object(taskkill, "_terminate", return_value=True) as terminate, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(taskkill.main(["/IM", "node.exe"]), taskkill.NOT_FOUND)
+        terminate.assert_not_called()
+        self.assertIn("not found", stderr.getvalue())
+
+    def test_failed_descendant_under_tree_is_reported(self):
+        # SBX-26: a descendant that can't be terminated fails the whole /T call.
+        from cli_subagents.sandbox import taskkill
+
+        table = [(100, 0, "root.exe"), (101, 100, "child.exe")]
+        with patch.object(taskkill, "_processes", return_value=table), \
+                patch.object(taskkill, "_terminate", side_effect=lambda pid: pid == 100), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(taskkill.main(["/PID", "100", "/T", "/F"]), 1)
+        self.assertIn("101", stderr.getvalue())
 
     @unittest.skipUnless(os.name == "nt", "Windows process API")
     def test_kills_a_process_tree(self):

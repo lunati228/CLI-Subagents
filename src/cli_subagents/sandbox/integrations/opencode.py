@@ -93,8 +93,11 @@ def prepare(event: dict[str, Any], context_path: Path) -> dict[str, str]:
                "'--parent-pid' $PID; exit $LASTEXITCODE")
     if os.name == "nt":
         return {"shell": powershell(), "command": wrapper}
-    wrapper = shlex.join(["exec", python_executable(), "-I", str(launcher), "--request", str(request), "--parent-pid"])
-    return {"shell": "/bin/sh", "command": wrapper + " $$"}
+    # Do not exec (SBX-25): after exec $$ would be the launcher's own PID, so it
+    # could never notice its supervising shell dying. The shell stays as the
+    # parent the launcher watches, and propagates its exit code.
+    wrapper = shlex.join([python_executable(), "-I", str(launcher), "--request", str(request), "--parent-pid"])
+    return {"shell": "/bin/sh", "command": wrapper + " $$; exit $?"}
 
 
 def hook_source() -> str:

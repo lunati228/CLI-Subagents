@@ -146,7 +146,7 @@ def _signature_check(paths: list[Path]) -> tuple[bool, list[str]]:
 # Checking an install -----------------------------------------------------------
 
 
-def check_install(folder: Path, signatures: bool = True) -> dict[str, Any]:
+def check_install(folder: Path, signatures: bool = True, arch: str | None = None) -> dict[str, Any]:
     """Whether `folder` holds exactly the files csa installed from the pinned release.
 
     Returns {"ok", "reason", "files", "signatures"}; "signatures" is
@@ -166,6 +166,12 @@ def check_install(folder: Path, signatures: bool = True) -> dict[str, Any]:
         return result
     if marker.get("version") != mxc.VERSION or marker.get("asset_sha256") != mxc.ASSET_SHA256:
         result["reason"] = f"installed from another release ({marker.get('version')})"
+        return result
+    # SBX-23: the marker records which architecture MXC was installed for; an
+    # install made for another architecture must never verify on this machine.
+    expected_arch = arch if arch is not None else mxc.arch()
+    if expected_arch is not None and marker.get("arch") != expected_arch:
+        result["reason"] = f"installed for another processor architecture ({marker.get('arch')})"
         return result
     entries = marker.get("files")
     if not isinstance(entries, list) or not all(
@@ -491,7 +497,11 @@ def _probe(executable: Path) -> tuple[dict[str, Any] | None, str | None]:
         return None, str(exc)
 
 
-def _report_probe(executable: Path, report: Any) -> None:
+def _report_probe(executable: Path, report: Any, dry_run: bool = False) -> None:
+    if dry_run:
+        # SBX-24: a dry run must not execute the native --probe; report it as planned.
+        report.notes.append(f"Sandbox: would run MXC's probe ({executable} --probe) to check this system supports csa's sandbox.")
+        return
     data, error = _probe(executable)
     if error is not None:
         report.failed.append(f"Sandbox: MXC is installed, but its probe failed: {error}")
@@ -524,7 +534,7 @@ def ensure(settings: SandboxSettings, report: Any, dry_run: bool = False) -> Non
                         "to run workers without csa's sandbox.")
         return
     if settings.path:
-        _check_configured(Path(settings.path), report)
+        _check_configured(Path(settings.path), report, dry_run=dry_run)
         return
     arch = mxc.arch()
     if arch is None:
@@ -538,7 +548,7 @@ def ensure(settings: SandboxSettings, report: Any, dry_run: bool = False) -> Non
         report.add_todo(f"Run `csa setup` again to retry the sandbox install, or {_off_hint()}.")
 
 
-def _check_configured(path: Path, report: Any) -> None:
+def _check_configured(path: Path, report: Any, dry_run: bool = False) -> None:
     if not path.is_absolute():
         report.failed.append(f"Sandbox: the configured [sandbox] path {path} must be an absolute path.")
         report.add_todo(f"Fix `path` under [sandbox] in {config_path()}, or remove it so csa installs MXC itself.")
@@ -560,7 +570,7 @@ def _check_configured(path: Path, report: Any) -> None:
                         "installs MXC itself.")
         return
     report.unchanged.append(f"Sandbox: uses the configured {canonical} (signature valid); csa doesn't install MXC itself.")
-    _report_probe(canonical, report)
+    _report_probe(canonical, report, dry_run=dry_run)
 
 
 def _install(report: Any, dry_run: bool, arch: str) -> None:
@@ -570,7 +580,7 @@ def _install(report: Any, dry_run: bool, arch: str) -> None:
         report.unchanged.append(f"Sandbox: MXC {mxc.VERSION} is installed at {target} "
                                 f"({len(check['files'])} files; hashes and signatures verified).")
         _cleanup(report, dry_run, protect=[target])
-        _report_probe(mxc.default_executable(mxc.VERSION), report)
+        _report_probe(mxc.default_executable(mxc.VERSION), report, dry_run=dry_run)
         return
     action = "replace" if os.path.lexists(target) else "install"
     if dry_run:

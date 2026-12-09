@@ -504,15 +504,19 @@ def opencode_db_paths(env: dict[str, str] | None = None, cwd: str | None = None)
     return _unique(result)
 
 
-def resolve_program(argv: list[str], env: dict[str, str]) -> list[str]:
-    """argv with an absolute program path: the container is started by path, not by PATH search."""
+def resolve_program(argv: list[str], env: dict[str, str], cwd: str | Path | None = None) -> list[str]:
+    """argv with an absolute program path: the container is started by path, not by PATH search.
+
+    A program with a folder part ("bin/tool") resolves against `cwd` (the
+    command's working directory), never this process's (SBX-28).
+    """
 
     if not argv:
         raise PolicyError("no command to run")
     program = argv[0]
     if not os.path.isabs(program):
         path = next((value for key, value in env.items() if key.upper() == "PATH"), None)
-        found = find_program(program, path)
+        found = find_program(program, path, cwd)
         if not found:
             raise PolicyError(f"could not find {program} for the sandbox")
         program = found

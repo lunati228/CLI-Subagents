@@ -145,9 +145,19 @@ def handle(event: dict[str, Any], action: str) -> dict[str, Any] | None:
 
 def main(action: str) -> int:
     try:
-        raw = sys.stdin.read(512 * 1024 + 1)
-        if len(raw) > 512 * 1024:
-            raise PolicyError("hook input too large")
+        # Read bytes and decode UTF-8 explicitly (SBX-17): sys.stdin as locale
+        # text mangles non-ASCII under a non-UTF-8 console code page.
+        limit = 512 * 1024
+        stream = getattr(sys.stdin, "buffer", None)
+        if stream is not None:
+            raw_bytes = stream.read(limit + 1)
+            if len(raw_bytes) > limit:
+                raise PolicyError("hook input too large")
+            raw = raw_bytes.decode("utf-8")
+        else:
+            raw = sys.stdin.read(limit + 1)
+            if len(raw) > limit:
+                raise PolicyError("hook input too large")
         event = json.loads(raw)
         if not isinstance(event, dict):
             raise PolicyError("expected a hook object")

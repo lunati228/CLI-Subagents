@@ -302,6 +302,35 @@ class InstallTests(SandboxBase):
         self.assertIn("would delete the downloaded", "\n".join(report.done))
         self.assertEqual(self.signed, [])
 
+    def test_marker_for_another_architecture_is_not_verified(self):
+        # SBX-23: check_install must compare the marker's arch with this machine's.
+        self.assert_ok(self.ensure())
+        folder = mxc.install_dir(mxc.VERSION)
+        marker_path = folder / install.MARKER
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        marker["arch"] = "arm64"
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        check = install.check_install(folder, signatures=False)
+        self.assertFalse(check["ok"], check)
+        self.assertIn("architecture", check["reason"].lower())
+
+    def test_dry_run_does_not_probe_installed_or_configured_mxc(self):
+        # SBX-24: a dry run reports the probe as planned; it never runs wxc-exec --probe.
+        self.assert_ok(self.ensure())
+        with patch.object(mxc, "probe", side_effect=AssertionError("dry run must not probe")):
+            report = self.ensure(dry_run=True)
+        self.assert_ok(report)
+        self.assertTrue(any("probe" in text and "would" in text
+                            for text in [*report.done, *report.notes, *report.unchanged]), report)
+        custom = self.root / "own" / "wxc-exec.exe"
+        custom.parent.mkdir()
+        custom.write_bytes(b"own build")
+        with patch.object(mxc, "probe", side_effect=AssertionError("dry run must not probe")):
+            report = self.ensure(SandboxSettings(path=custom), dry_run=True)
+        self.assert_ok(report)
+        self.assertTrue(any("probe" in text and "would" in text
+                            for text in [*report.done, *report.notes, *report.unchanged]), report)
+
     def test_probe_problems_are_reported_after_install(self):
         os.environ["FAKE_WXC_PROBE"] = json.dumps({"tier": "appcontainer", "needsDaclAugmentation": True, "probes": {}})
         report = self.ensure()

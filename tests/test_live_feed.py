@@ -9,9 +9,11 @@ import contextlib
 import io
 import json
 import os
+import sys
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from helpers import TempHome
 from cli_subagents import cli, jobs, live, messages
@@ -44,7 +46,10 @@ class FeedBase(TempHome):
         self.write_config()
 
     def make_job(self, runtime="claude", events=(), model="claude-opus-5-5", **status):
-        job = jobs.create_job(runtime=runtime, prompt="task", cwd=str(self.project), model=model, start=False)["job_id"]
+        # OpenCode jobs need its binary; CI runners have none, so a fake stands in.
+        fake = [sys.executable, str(Path(__file__).with_name("fake_opencode.py"))]
+        with patch.dict(os.environ, {"CLI_SUBAGENTS_OPENCODE_COMMAND": json.dumps(fake)}):
+            job = jobs.create_job(runtime=runtime, prompt="task", cwd=str(self.project), model=model, start=False)["job_id"]
         self.append(job, events)
         now = time.time()
         jobs.update_status(job, **{"state": "running", "account": "a1", "started_at": now - 75,

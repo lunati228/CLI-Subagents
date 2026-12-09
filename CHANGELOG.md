@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.72
 
 - New live feed: `csa peek <job> --json --since <cursor>` returns only what is new since the last read: the worker's thinking, messages, steps, notes and questions, with state, heartbeat, step count and cost. It reads from the cursor's byte offset, so a poll costs about 1 ms of work at any log size (the full snapshot: 57 ms at 5,000 events, 190 ms at 20,000). Shape: `docs/live-feed.md`. Plain `peek --json` is unchanged. Proof: `docs/research/2026-12-08-live-view/README.md`.
 - Claude jobs on Anthropic accounts ask Claude Code for thinking summaries (`showThinkingSummaries`), which the API leaves empty on Claude 5 models by default (387 of 401 Opus 5.5 blocks were empty). Billing is the same. A `false` you set stays. Not yet checked on a real Opus job.

@@ -246,6 +246,28 @@ class InstallTests(SandboxBase):
         report = self.ensure()
         self.assertIn("valid Microsoft signature", report.failed[0])
 
+    def test_verified_run_holds_the_install_lock_across_cleanup(self):
+        # SBX-15: the already-verified branch must hold the install lock while
+        # it cleans up, so it cannot delete a newer release another csa
+        # process is installing (or has just installed) under the same lock.
+        self.assert_ok(self.ensure())
+        ours = mxc.install_root() / "mxc-0.9.0" / "x64"
+        ours.mkdir(parents=True)
+        (ours / "wxc-exec.exe").write_bytes(b"old")
+        (ours / install.MARKER).write_text(json.dumps({"version": "0.9.0"}), encoding="utf-8")
+        lock = install.try_lock(mxc.install_root() / install.LOCK)
+        self.assertIsNotNone(lock)
+        try:
+            report = self.ensure()
+        finally:
+            install.unlock(lock)
+        self.assertTrue(report.failed, report)
+        self.assertIn("another csa is installing", report.failed[0])
+        self.assertTrue((ours / "wxc-exec.exe").is_file())
+        # With the lock free, the verified run cleans up older versions again.
+        self.assert_ok(self.ensure())
+        self.assertFalse(ours.exists())
+
     def test_other_csa_versions_are_removed_but_not_foreign_folders(self):
         ours = mxc.install_root() / "mxc-0.9.0" / "x64"
         ours.mkdir(parents=True)

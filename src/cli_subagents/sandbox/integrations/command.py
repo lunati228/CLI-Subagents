@@ -36,6 +36,24 @@ def literal(value: str) -> str:
     return "'" + escaped + "'"
 
 
+def host_discovery_env(env: dict[str, str]) -> dict[str, str]:
+    """Env for discovering read grants, before filtering drops the host dirs.
+
+    APPDATA/LOCALAPPDATA (Programs tool dirs, the Python folder) and
+    NUGET_PACKAGES are not passed into the sandbox, but a worker's commands
+    still need to read the tool folders they name on the host.
+    """
+
+    merged = dict(env)
+    present = {key.upper() for key in merged}
+    for name in ("APPDATA", "LOCALAPPDATA", "NUGET_PACKAGES"):
+        if name not in present:
+            value = next((item for key, item in os.environ.items() if key.upper() == name and item), None)
+            if value:
+                merged[name] = value
+    return merged
+
+
 def powershell_command(line: str, cwd: str, env: dict[str, str], network: Network, timeout: float) -> Command:
     preamble = (
         "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';"
@@ -46,9 +64,17 @@ def powershell_command(line: str, cwd: str, env: dict[str, str], network: Networ
         "$env:NUGET_USER_SETTINGS_DIRECTORY=Join-Path $csaToolHome 'nuget';"
         "$env:npm_config_cache=Join-Path $csaToolHome 'npm';"
         "$env:PIP_CACHE_DIR=Join-Path $csaToolHome 'pip';"
-        "$ErrorActionPreference='Continue';$global:LASTEXITCODE=0;\n& {\n"
+        "$ErrorActionPreference='Continue';$global:LASTEXITCODE=0;$csaErr0=$global:Error.Count;\n& {\n"
     )
-    script = preamble + line + "\n};$csaOk=$?;if($LASTEXITCODE -ne 0){exit $LASTEXITCODE};if(!$csaOk){exit 1}\n"
+    # SBX-16: capture the final statement's own status inside the block (the
+    # scriptblock invocation's $? is always success, and $LASTEXITCODE keeps
+    # an earlier handled native failure). A native code counts only when the
+    # final operation failed without writing a PowerShell error.
+    script = (preamble + line +
+              "\n$global:csaInnerOk=$?;$global:csaInnerCode=$LASTEXITCODE\n};"
+              "if($null -eq $global:csaInnerOk){exit 1};if($global:csaInnerOk){exit 0};"
+              "if(($global:Error.Count-$csaErr0) -gt 0){exit 1};"
+              "if($global:csaInnerCode){exit $global:csaInnerCode};exit 1\n")
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     command = Command([powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
                       cwd, env, network, timeout)

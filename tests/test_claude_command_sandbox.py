@@ -133,6 +133,40 @@ class ClaudeCommandSandboxTests(TempHome):
         with self.assertRaisesRegex(PolicyError, "outside"):
             claude.handle(self.event, "claude-sandbox")
 
+    def test_resume_revalidates_and_refreshes_the_backend_but_keeps_the_roots(self):
+        # SBX-21: a resumed session re-readies the backend and issues commands
+        # with the refreshed executable, while the stored roots stay fixed.
+        self.start()
+        refreshed = BackendInfo("mxc", [sys.executable, str(FAKE), "refreshed"], "fixture")
+        self.ready.return_value.ready.return_value = refreshed
+        self.event["cwd"] = str(self.root)
+        self.start()
+        self.assertEqual(self.ready.return_value.ready.call_count, 2)
+        self.event["cwd"] = str(self.project)
+        claude.handle(self.event, "claude-sandbox")
+        [request] = self.requests()
+        data = json.loads(request.read_text(encoding="utf-8"))
+        self.assertEqual(data["backend"]["command"], refreshed.command)
+        self.assertEqual(data["policy"]["workspaces"], [str(self.project)])
+
+    def test_programs_and_nuget_dirs_from_host_env_survive_env_filtering(self):
+        # SBX-22: Programs tool dirs and the effective NuGet cache are
+        # discovered from the trusted host env before filtering, so the
+        # per-command policy rebuild keeps those read grants.
+        local = self.root / "localappdata"
+        tool = local / "Programs" / "FixtureTool"
+        tool.mkdir(parents=True)
+        nuget = self.root / "nuget-cache"
+        nuget.mkdir()
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local), "NUGET_PACKAGES": str(nuget)}):
+            self.start()
+            claude.handle(self.event, "claude-sandbox")
+        [request] = self.requests()
+        data = json.loads(request.read_text(encoding="utf-8"))
+        self.assertIn(str(tool), data["policy"]["readonly"])
+        self.assertIn(str(nuget), data["policy"]["readonly"])
+        self.assertNotIn("LOCALAPPDATA", {key.upper() for key in data["command"]["env"]})
+
     def test_corrupt_resume_baseline_is_never_silently_replaced(self):
         self.start()
         path = claude._folder(self.event) / "session.json"

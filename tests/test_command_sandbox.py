@@ -45,6 +45,62 @@ class ModelAndBackendTests(TempHome):
         for target in (nested / ".git", linked / ".git", gitdir, common):
             self.assertIn(str(target), data["filesystem"]["readonlyPaths"])
 
+    @unittest.skipUnless(os.name == "nt", "PowerShell exit-code semantics are Windows-only here")
+    def test_wrapper_exit_code_follows_the_final_statement(self):
+        # SBX-16: the wrapper's exit code is the final statement's success,
+        # inside the block; a native exit code counts only when the final
+        # failed operation is that native command.
+        from cli_subagents.sandbox.integrations.command import powershell_command
+
+        def run(line):
+            command = powershell_command(line, str(self.project), {}, Network.LOOPBACK, 10)
+            done = subprocess.run(command.argv, capture_output=True, text=True, timeout=30)
+            return done.returncode
+
+        missing = self.project / "missing-xyz"
+        cases = (
+            ("Write-Output 'ok'", 0),
+            ("Write-Error 'fixture' -ErrorAction SilentlyContinue", 1),
+            ("cmd /c exit 3; Write-Output 'handled'", 0),
+            ("cmd /c exit 7", 7),
+            (f"cmd /c exit 3; Get-Item '{missing}' -ErrorAction SilentlyContinue", 1),
+        )
+        for line, expected in cases:
+            with self.subTest(line=line):
+                self.assertEqual(run(line), expected, line)
+
+    def test_enclosing_git_dir_starts_at_the_root_itself(self):
+        # SBX-20: a workspace root that is itself a repository checkout gets
+        # its own .git, not just subfolders of one.
+        repo = self.project / "repo"
+        (repo / ".git").mkdir(parents=True)
+        sub = repo / "a" / "b"
+        sub.mkdir(parents=True)
+        self.assertEqual(policy.enclosing_git_dir(str(repo)), [policy._real(repo / ".git")])
+        self.assertEqual(policy.enclosing_git_dir(str(sub)), [policy._real(repo / ".git")])
+
+    def test_each_root_gets_its_own_enclosing_git_dir(self):
+        # SBX-20: every root contributes its nearest enclosing .git; a nested
+        # independent checkout must not fall back to the outer repository.
+        outer = self.project / "outer"
+        (outer / ".git").mkdir(parents=True)
+        checkout = outer / "checkout"
+        (checkout / ".git").mkdir(parents=True)
+        checkout_sub = checkout / "src"
+        checkout_sub.mkdir(parents=True)
+        plain = self.project / "plain"
+        plain.mkdir()
+        self.assertEqual(policy.enclosing_git_dir(str(checkout_sub)), [policy._real(checkout / ".git")])
+        value = policy.command_policy([str(plain), str(checkout_sub)], {})
+        self.assertIn(policy._real(checkout / ".git"), value.readonly)
+        self.assertNotIn(policy._real(outer / ".git"), value.readonly)
+
+    def test_nuget_packages_dir_is_a_readonly_toolchain_dir(self):
+        # SBX-22: the effective NuGet cache folder is a read grant.
+        nuget = self.root / "nuget-cache"
+        nuget.mkdir()
+        self.assertIn(str(nuget), policy.toolchain_dirs({"NUGET_PACKAGES": str(nuget)}))
+
     def test_nested_agent_config_files_are_pinned_read_only(self):
         app = self.project / "packages" / "app"
         app.mkdir(parents=True)
@@ -862,6 +918,22 @@ class IntegrationTests(GateBase):
         self.write(secret_paths=[str(auth)])
         self.assertEqual(self.review("grep", {"path": str(folder), "pattern": "fixture"})["decision"], "deny")
         self.assertEqual(self.calls(), 0)
+
+    def test_host_programs_and_nuget_dirs_are_granted_despite_env_filtering(self):
+        # SBX-22: Programs tool dirs and the effective NuGet cache are
+        # discovered from the host env before env filtering drops
+        # APPDATA/LOCALAPPDATA.
+        local = self.root / "localappdata"
+        tool = local / "Programs" / "FixtureTool"
+        tool.mkdir(parents=True)
+        nuget = self.root / "nuget-cache"
+        nuget.mkdir()
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local), "NUGET_PACKAGES": str(nuget)}):
+            self.issue("npm test")
+        [request] = list((self.root / "sandbox").glob("command-*.json"))
+        issued_policy = json.loads(request.read_text(encoding="utf-8"))["policy"]
+        self.assertIn(str(tool), issued_policy["readonly"])
+        self.assertIn(str(nuget), issued_policy["readonly"])
 
     def test_opencode_refreshes_workspace_secrets_and_nested_git_before_launch(self):
         # Created after the job context was built, e.g. by an IDE or host edit.

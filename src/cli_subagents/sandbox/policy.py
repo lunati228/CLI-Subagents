@@ -39,7 +39,7 @@ TOOL_VARIABLES = (
     ("PSModulePath", True), ("VCPKG_ROOT", False), ("GOPATH", False), ("GOROOT", False), ("CARGO_HOME", False),
     ("RUSTUP_HOME", False), ("JAVA_HOME", False), ("NVM_HOME", False), ("NVM_SYMLINK", False),
     ("NODE_PATH", True), ("DOTNET_ROOT", False), ("CONDA_PREFIX", False), ("VIRTUAL_ENV", False),
-    ("PYENV_ROOT", False),
+    ("PYENV_ROOT", False), ("NUGET_PACKAGES", False),
 )
 # Default per-user tool folders that hold no credentials.
 HOME_TOOL_DIRS = (".rustup", "go", ".nuget/packages")
@@ -327,7 +327,10 @@ def enclosing_git_dir(cwd: str) -> list[str]:
     """When the job runs in a subfolder of a repository, that repository's git dir (read-only)."""
 
     start = Path(cwd)
-    for folder in start.parents:
+    # SBX-20: the root itself is the nearest candidate (its own checkout);
+    # stop at the first .git found, so a nested independent checkout never
+    # falls back to an outer repository's git dir.
+    for folder in (start, *start.parents):
         marker = folder / ".git"
         if marker.is_dir():
             return [_real(marker)]
@@ -573,7 +576,7 @@ def command_policy(workspaces: list[str], env: dict[str, str], *,
                         or secret_reason(folder, [str(Path.home())], trusted=root)):
                     denied.append(path)
     return Policy(roots, readonly=_unique([*toolchain_dirs(env), *python_dirs(), *git_config_paths(env),
-                                          *enclosing_git_dir(roots[0])]),
+                                          *(git_dir for root in roots for git_dir in enclosing_git_dir(root))]),
                   denied=_unique(denied), pinned=_unique([*host_paths([]), *git_paths]),
                   protected_names=list(PROTECTED_NAMES), workspace_ids=identities)
 

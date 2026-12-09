@@ -16,7 +16,7 @@ from cli_subagents.config import home, load_config
 from cli_subagents.fsutil import make_private_dir, python_executable, read_json, write_json
 from cli_subagents.sandbox import SHIMS, add_shims, policy
 from cli_subagents.sandbox.backends import get_backend
-from cli_subagents.sandbox.integrations.command import ENV_NAMES, literal, powershell_command
+from cli_subagents.sandbox.integrations.command import ENV_NAMES, host_discovery_env, literal, powershell_command
 from cli_subagents.sandbox.launcher import recover
 from cli_subagents.sandbox.model import Network, Policy, PolicyError
 
@@ -87,6 +87,11 @@ def handle(event: dict[str, Any], action: str) -> dict[str, Any] | None:
             # (.claude/settings.local.json, git init), so only a killed launcher's
             # own record says what a command may have planted.
             recover(folder)
+            # SBX-21: a resumed session re-readies the backend and refreshes
+            # its executable; the stored policy (the original roots) is kept.
+            backend = get_backend("mxc").ready(settings)
+            state["backend"] = {"name": backend.name, "command": backend.command}
+            write_json(state_path, state)
         return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext":
                 f"csa command sandbox ({config.mode}): PowerShell uses MXC with loopback-only networking. "
                 "Writable roots are the initial project cwd and [sandbox.claude] additional_dirs. "
@@ -128,7 +133,10 @@ def handle(event: dict[str, Any], action: str) -> dict[str, Any] | None:
     env.update(DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_GENERATE_ASPNET_CERTIFICATE="false",
                DOTNET_CLI_USE_MSBUILD_SERVER="0", MSBUILDDISABLENODEREUSE="1")
     env = add_shims(env, folder)
-    filesystem = policy.command_policy(filesystem.workspaces, env, expected_ids=filesystem.workspace_ids)
+    # SBX-22: discover tool-folder grants (Programs, NuGet) from the host env
+    # before filtering; the filtered env above is what the command runs with.
+    filesystem = policy.command_policy(filesystem.workspaces, host_discovery_env(env),
+                                       expected_ids=filesystem.workspace_ids)
     # A narrow read grant exposes only the tool stand-in, not session state.
     filesystem.readonly.append(str(folder / SHIMS))
     command = powershell_command(tool["command"], cwd, env, Network.LOOPBACK, timeout)

@@ -575,15 +575,15 @@ def _check_configured(path: Path, report: Any, dry_run: bool = False) -> None:
 
 def _install(report: Any, dry_run: bool, arch: str) -> None:
     target = mxc.install_dir(mxc.VERSION)
-    check = check_install(target)
-    if check["ok"]:
-        report.unchanged.append(f"Sandbox: MXC {mxc.VERSION} is installed at {target} "
-                                f"({len(check['files'])} files; hashes and signatures verified).")
-        _cleanup(report, dry_run, protect=[target])
-        _report_probe(mxc.default_executable(mxc.VERSION), report, dry_run=dry_run)
-        return
-    action = "replace" if os.path.lexists(target) else "install"
     if dry_run:
+        check = check_install(target)
+        if check["ok"]:
+            report.unchanged.append(f"Sandbox: MXC {mxc.VERSION} is installed at {target} "
+                                    f"({len(check['files'])} files; hashes and signatures verified).")
+            _cleanup(report, True, protect=[target])
+            _report_probe(mxc.default_executable(mxc.VERSION), report, dry_run=True)
+            return
+        action = "replace" if os.path.lexists(target) else "install"
         path = download_path()
         if path.is_file() and path.stat().st_size == mxc.ASSET_SIZE:
             source = f"reuse the earlier download {path} after checking its SHA-256"
@@ -600,6 +600,17 @@ def _install(report: Any, dry_run: bool, arch: str) -> None:
     if lock is None:
         raise InstallError("another csa is installing the sandbox right now; try again when it has finished")
     try:
+        # SBX-15: verify, publish and clean up under the one install lock, so
+        # an older csa process can't delete a newer release another process
+        # installs between its check and its cleanup.
+        check = check_install(target)
+        if check["ok"]:
+            report.unchanged.append(f"Sandbox: MXC {mxc.VERSION} is installed at {target} "
+                                    f"({len(check['files'])} files; hashes and signatures verified).")
+            _cleanup(report, False, protect=[target])
+            _report_probe(mxc.default_executable(mxc.VERSION), report)
+            return
+        action = "replace" if os.path.lexists(target) else "install"
         _clear_leftovers()
         zip_path = _obtain(report)
         staging = root / f".staging-{mxc.VERSION}-{secrets.token_hex(4)}"
@@ -635,9 +646,9 @@ def _install(report: Any, dry_run: bool, arch: str) -> None:
         report.done.append(f"Sandbox: {verb} MXC {mxc.VERSION} at {target}{why}: {len(files)} files, {_mb(size)}, "
                            "all signed by Microsoft.")
         _cleanup(report, False, protect=[target])
+        _report_probe(mxc.default_executable(mxc.VERSION), report)
     finally:
         unlock(lock)
-    _report_probe(mxc.default_executable(mxc.VERSION), report)
 
 
 # doctor ----------------------------------------------------------------------

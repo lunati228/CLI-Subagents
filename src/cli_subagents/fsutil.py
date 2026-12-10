@@ -627,6 +627,85 @@ def system_tool(name: str) -> str:
     return str(Path(root) / "System32" / name)
 
 
+def _descendant_pids(pid: int, proc: str = "/proc") -> list[int]:
+    """Every descendant of `pid` still discoverable through its parent chain, breadth-first.
+
+    Walks /proc/<pid>/stat (pid, ppid) where /proc exists (Linux). Returns []
+    when it does not (macOS), so callers fall back to signalling the root's
+    process group only. A descendant whose ancestors all exited before this
+    runs -- a double-forked daemon reparented to init -- has no chain left to
+    walk and cannot be found this way.
+    """
+
+    try:
+        entries = list(Path(proc).iterdir())
+    except OSError:
+        return []
+    children: dict[int, list[int]] = {}
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            rest = text[text.rfind(")") + 2:]
+            ppid = int(rest.split()[1])
+            child = int(entry.name)
+        except (OSError, IndexError, ValueError):
+            continue
+        if child > 1:
+            children.setdefault(ppid, []).append(child)
+    descendants: list[int] = []
+    seen = {pid}
+    frontier = [pid]
+    while frontier:
+        nxt: list[int] = []
+        for parent in frontier:
+            for child in sorted(children.get(parent, [])):
+                if child not in seen:
+                    seen.add(child)
+                    descendants.append(child)
+                    nxt.append(child)
+        frontier = nxt
+    return descendants
+
+
+def _kill_tree_posix(pid: int) -> None:
+    """Terminate a POSIX process tree: SIGTERM, 2s grace, then SIGKILL.
+
+    Descendants are snapshotted BEFORE the root is signalled, because a
+    descendant that called setsid sits in a new process group (a killpg on the
+    root misses it) and one whose parent dies in the first wave is reparented
+    (a later tree walk would miss it). Each snapshotted descendant then gets
+    the signal both by pid and by its own group, which catches a setsid
+    leader's group. The root itself gets both forms too, so a root that is
+    not its group's leader (killpg alone would miss it) still dies. Where
+    /proc is absent the snapshot is empty and this degrades to signalling
+    the root by pid and by group only.
+
+    Snapshotted pids are re-signalled after the grace period without being
+    revalidated, so a pid recycled in that window could in principle be hit.
+    Accepted: the window is only the grace sleep, bounded by taking the
+    snapshot before the first signal rather than walking the tree again.
+    """
+
+    if pid <= 1:
+        return
+    descendants = _descendant_pids(pid)
+    # SIGKILL is POSIX-only in the signal module; this path never runs on
+    # Windows, but the fallback keeps the seam importable/testable there.
+    for index, sig in enumerate((signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM))):
+        hits = 0
+        for target_pid in (pid, *descendants):
+            for target in (os.kill, os.killpg):
+                try:
+                    target(target_pid, sig)
+                    hits += 1
+                except OSError:
+                    pass
+        if index == 0 and hits:
+            time.sleep(2)
+
+
 def kill_tree(pid: int) -> None:
     """Terminate a process and all of its children."""
 
@@ -639,12 +718,7 @@ def kill_tree(pid: int) -> None:
             **no_window_kwargs(),
         )
         return
-    try:  # pragma: no cover
-        os.killpg(pid, signal.SIGTERM)
-        time.sleep(2)
-        os.killpg(pid, signal.SIGKILL)
-    except OSError:
-        pass
+    _kill_tree_posix(pid)
 
 
 def no_window_kwargs() -> dict[str, Any]:

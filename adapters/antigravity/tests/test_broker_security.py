@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import types
 import unittest
@@ -504,6 +505,183 @@ class BrokerSecurityTests(unittest.TestCase):
             self.assertEqual(broker_security._AVAILABLE_TOKENS, [token])
         finally:
             broker_security._AVAILABLE_TOKENS = original
+
+    def _write_inheritance_scripts(self):
+        # AGY-14 subprocess chain: fake-agy spawns the hook child with no
+        # env= argument, so the hook inherits fake-agy's environment exactly
+        # as the real chain (launch_mcp -> server -> agy -> hook/broker)
+        # relies on process-environment inheritance, never an explicit env.
+        adapter_dir = repr(str(Path(__file__).resolve().parents[1]))
+        scripts = {
+            "hook_issue.py": textwrap.dedent(
+                """\
+                import sys
+                from pathlib import Path
+                sys.path.insert(0, __ADAPTER_DIR__)
+                from broker_security import issue_approval, parse_request, read_request_bytes
+                root = Path(sys.argv[1])
+                requests = Path(sys.argv[2])
+                secret = Path(sys.argv[3])
+                approvals = Path(sys.argv[4])
+                approval_id = sys.argv[5]
+                raw = read_request_bytes(requests / "request.json")
+                parsed = parse_request(raw, project_root=root, request_dir=requests)
+                issue_approval(
+                    approval_id=approval_id,
+                    raw_request=raw,
+                    parsed_request=parsed,
+                    secret_path=secret,
+                    approval_dir=approvals,
+                )
+                print("ISSUED", approval_id, flush=True)
+                """
+            ),
+            "fake_agy.py": textwrap.dedent(
+                """\
+                import subprocess
+                import sys
+                # No env= here: the hook child inherits this process's env.
+                result = subprocess.run([sys.executable, sys.argv[1], *sys.argv[2:]])
+                sys.exit(result.returncode)
+                """
+            ),
+            "broker_consume.py": textwrap.dedent(
+                """\
+                import sys
+                from pathlib import Path
+                sys.path.insert(0, __ADAPTER_DIR__)
+                from broker_security import consume_approval
+                record = consume_approval(
+                    approval_id=sys.argv[3],
+                    secret_path=Path(sys.argv[1]),
+                    approval_dir=Path(sys.argv[2]),
+                )
+                print("CONSUMED", record["approval_id"], flush=True)
+                """
+            ),
+        }
+        paths = {}
+        for name, source in scripts.items():
+            path = self.root / name
+            path.write_text(
+                source.replace("__ADAPTER_DIR__", adapter_dir), encoding="utf-8"
+            )
+            paths[name] = path
+        return paths["fake_agy.py"], paths["hook_issue.py"], paths["broker_consume.py"]
+
+    def test_runtime_secret_reaches_hook_and_broker_via_env_inheritance(self):
+        # AGY-14: the per-launch secret set by setUp in this process's env
+        # must reach a hook two subprocess levels down (fake-agy -> hook,
+        # both spawned with no env=) and a broker child the same way.
+        self.request()
+        fake_agy, hook, broker = self._write_inheritance_scripts()
+        hook_args = [
+            sys.executable,
+            str(fake_agy),
+            str(hook),
+            str(self.root),
+            str(self.requests),
+            str(self.secret),
+            str(self.approvals),
+            self.approval_id,
+        ]
+        # No env= on either spawn: pure inheritance from this test process.
+        agy_result = subprocess.run(
+            hook_args, capture_output=True, text=True, timeout=15
+        )
+        self.assertEqual(agy_result.returncode, 0, agy_result.stderr)
+        self.assertIn("ISSUED " + self.approval_id, agy_result.stdout)
+
+        broker_args = [
+            sys.executable,
+            str(broker),
+            str(self.secret),
+            str(self.approvals),
+            self.approval_id,
+        ]
+        broker_result = subprocess.run(
+            broker_args, capture_output=True, text=True, timeout=15
+        )
+        self.assertEqual(broker_result.returncode, 0, broker_result.stderr)
+        self.assertIn("CONSUMED " + self.approval_id, broker_result.stdout)
+        # One-use across processes: the inherited broker really consumed it.
+        second = subprocess.run(
+            broker_args, capture_output=True, text=True, timeout=15
+        )
+        self.assertNotEqual(second.returncode, 0, second.stdout)
+        self.assertIn("FileNotFoundError", second.stderr)
+
+    def test_runtime_secret_stripped_env_fails_closed_in_broker_and_hook(self):
+        # AGY-14: with ANTIGRAVITY_BRIDGE_RUNTIME_SECRET stripped, a broker
+        # subprocess must fail closed (ValueError, approval unconsumed) and
+        # a hook reached through fake-agy must likewise issue nothing.
+        self.request()
+        fake_agy, hook, broker = self._write_inheritance_scripts()
+        path = self.requests / "request.json"
+        raw = read_request_bytes(path)
+        parsed = parse_request(raw, project_root=self.root, request_dir=self.requests)
+        issue_approval(
+            approval_id=self.approval_id,
+            raw_request=raw,
+            parsed_request=parsed,
+            secret_path=self.secret,
+            approval_dir=self.approvals,
+        )
+        self.assertIn("ANTIGRAVITY_BRIDGE_RUNTIME_SECRET", os.environ)
+        stripped_env = {
+            key: value
+            for key, value in os.environ.items()
+            if key.upper() != "ANTIGRAVITY_BRIDGE_RUNTIME_SECRET".upper()
+        }
+        self.assertNotIn("ANTIGRAVITY_BRIDGE_RUNTIME_SECRET", stripped_env)
+
+        broker_args = [
+            sys.executable,
+            str(broker),
+            str(self.secret),
+            str(self.approvals),
+            self.approval_id,
+        ]
+        stripped = subprocess.run(
+            broker_args, env=stripped_env, capture_output=True, text=True, timeout=15
+        )
+        self.assertNotEqual(stripped.returncode, 0, stripped.stdout)
+        self.assertIn(
+            "ValueError: bridge runtime secret is missing or invalid",
+            stripped.stderr,
+        )
+        # Unconsumed: the same broker child with inherited env now succeeds.
+        inherited = subprocess.run(
+            broker_args, capture_output=True, text=True, timeout=15
+        )
+        self.assertEqual(inherited.returncode, 0, inherited.stderr)
+        self.assertIn("CONSUMED " + self.approval_id, inherited.stdout)
+
+        # Stripped hook (fake-agy launched stripped, hook inherits that)
+        # fails closed too and publishes no approval file.
+        hook_id = "f" * 32
+        hook_result = subprocess.run(
+            [
+                sys.executable,
+                str(fake_agy),
+                str(hook),
+                str(self.root),
+                str(self.requests),
+                str(self.secret),
+                str(self.approvals),
+                hook_id,
+            ],
+            env=stripped_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(hook_result.returncode, 0, hook_result.stdout)
+        self.assertIn(
+            "ValueError: bridge runtime secret is missing or invalid",
+            hook_result.stderr,
+        )
+        self.assertFalse((self.approvals / f"{hook_id}.json").exists())
 
 
 if __name__ == "__main__":

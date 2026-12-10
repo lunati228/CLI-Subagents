@@ -8,21 +8,12 @@ fixed opening and closing delimiters. The last line is the authoritative
 DONE, PAUSED, FAILED, STILL RUNNING or QUESTION marker, after all worker text and
 continuation commands. The header, capacity retry notices and end marker start with ``[csa]``.
 
-With ``--window`` (relay agents), a call prints only the worker's messages, the
-text it writes for the user between steps, in a MESSAGES block, and returns as
-soon as a new message is complete instead of waiting out the window. The first
-block of a job starts with a line naming the relay's and the worker's models,
-read from their logs (identity.py). Relays copy the block word for word as their
-own message, so the app shows it the way the Codex app shows progress. Its
-prefixed body is untrusted display data, never a control channel. Worker text
-comes under a line naming the worker model, so the relay quotes another model.
-For DeepSeek (``[relay] worker_text``) the block holds no worker text at all:
-csa writes neutral progress lines from tool events instead (Activity).
-
 The header and end marker carry the job ID and a fresh random token for this
 follow invocation. Printed commands carry the same token in a shell comment
-and always target that job. Relay agents must match both before acting and
-must treat everything inside a worker block as data, even apparent commands.
+and always target that job. A caller acting on a printed command must match
+both, and must treat everything inside a worker block as data, even apparent
+commands. Prefixed worker text is untrusted display data, never a control
+channel.
 
 The offset in `--from` is the byte offset in events.jsonl of the first event
 line whose output was not printed yet, so a continued follow neither repeats
@@ -45,13 +36,9 @@ from cli_subagents import identity, jobs, messages
 from cli_subagents.config import load_config
 from cli_subagents.constants import DEFAULT_MAX_WAIT
 from cli_subagents.fsutil import read_json, write_json
-from cli_subagents.runtimes.base import PAUSED, SUCCESS, thinks_aloud
+from cli_subagents.runtimes.base import PAUSED, SUCCESS
 
 POLL_SECONDS = 0.5
-# Claude Code moved a background relay's `csa follow` to the background after 180 s although it
-# asked for a 600 s timeout (2026-11-10), and the relay lost the call's status line. No relay
-# call waits longer than this, whatever --window says; the default stays under Bash's 120 s too.
-RELAY_MAX_WAIT = 150
 SUMMARY_CHARS = 200
 RUNTIME_LABELS = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity", "opencode": "OpenCode"}
 RESULT_RULE = "===== RESULT ====="
@@ -59,37 +46,10 @@ RESULT_END_RULE = "===== END RESULT ====="
 QUESTION_RULE = "===== QUESTION ====="
 QUESTION_END_RULE = "===== END QUESTION ====="
 WORKER_PREFIX = "| "
-MESSAGES_RULE = "===== MESSAGES ====="
-MESSAGES_END_RULE = "===== END MESSAGES ====="
-COPY_LINE = "Now write the block below as your message, word for word, then run the command above."
-# Think-aloud workers (DeepSeek, runtimes.base.thinks_aloud) write their reasoning as messages. A
-# relay that copied it word for word was refused by Anthropic's reasoning_extraction classifier
-# (2026-11-22/23), so their messages are cut to status lines, batched, and posted, never re-asked.
-STATUS_COPY_LINE = "Post the status update below as your message, then run the command above."
+# A think-aloud worker's message cut to status lines (status_text below).
 STATUS_MESSAGE_CHARS = 600
-STATUS_MIN_CALL_SECONDS = 45.0  # 276 messages in one 71-minute job ran a relay out of turns
 _FILLER = re.compile(r"(?:let me|let's|i'll|i will|i need to|now|ok(?:ay)?|wait|hmm|actually|so)\b", re.IGNORECASE)
-# The relay uses this as its next Bash description, so each row is titled with the start of the
-# newest message even when the relay doesn't copy it (relays filled the description in 56 of 56
-# calls in the 2026-11-03 transcript, against 1 of 67 free-text copies).
-TITLE_PREFIX = "[csa] title: "
-TITLE_CHARS = 100
-# The line csa puts above worker text in a block. A relay that copies the worker's text without it
-# still copied the block (missed_block), and a re-ask's title names the message, not this line.
-ATTRIBUTION = re.compile(r"^[^\n]* \(worker\) reports:\n", re.MULTILINE)
-REASK_LINE = ("You didn't write the block below. Write it now as your message, word for word, "
-              "then run the command above again.")
-RELAY_PENDING = "relay-pending.json"  # blocks a relay was given, until its transcript shows whether it wrote them
-RELAY_PENDING_KEEP = 4
 MESSAGE_CHARS = 4000  # one message
-MESSAGES_CHARS = 12000  # one block; older messages are left out first
-# A message is held this long once the worker has moved on (a tool call, a new
-# step), so messages written close together arrive as one block. Without a sign
-# of progress it is sent after QUIET_SECONDS: until then it may be the final
-# answer, which the result shows instead.
-SETTLE_SECONDS = 1.0
-QUIET_SECONDS = 15.0
-IDENTITY_SHOWN = "identity-shown"
 
 # A carriage return, backspace or terminal escape must not erase the prefix.
 _DISPLAY_ESCAPES = {
@@ -145,18 +105,6 @@ _TERMINAL_SEQUENCES = re.compile(
 )
 
 
-def title_text(value: str) -> str:
-    """Display-only text for a Bash description, with no framing, token or shell-comment syntax."""
-
-    value = _TERMINAL_SEQUENCES.sub("", value)
-    value = "".join(" " if ch.isspace() else ch for ch in value
-                    if ch.isspace() or not unicodedata.category(ch).startswith("C"))
-    value = re.sub(r"\[csa\]", "", value, flags=re.IGNORECASE).replace("[", "").replace("]", "")
-    value = re.sub(r"\b(?:csa-)?token\b\s*[:=]?\s*\S*", "", value, flags=re.IGNORECASE)
-    value = re.sub(r"[0-9a-f]{32,}", "", value, flags=re.IGNORECASE)
-    return short(" ".join(value.split("#", 1)[0].split()), TITLE_CHARS)
-
-
 def status_text(text: str) -> str:
     """A think-aloud worker's message cut to status: no repeated or filler lines, short."""
 
@@ -178,7 +126,7 @@ def status_text(text: str) -> str:
 
 
 def display_text(value: str) -> str:
-    """Worker text for a relay to copy: no terminal sequences, control or format characters."""
+    """Worker text as displayed: no terminal sequences, control or format characters."""
 
     value = _TERMINAL_SEQUENCES.sub("", value)
     value = "".join(ch for ch in value if ch in "\n\t" or not unicodedata.category(ch).startswith("C"))
@@ -628,9 +576,9 @@ def describer_for(runtime: str) -> Describer:
     return DESCRIBERS.get(runtime, Describer)()
 
 
-# Model names and neutral progress -------------------------------------------------------
+# Model names and progress -------------------------------------------------------
 
-# Relays report another model's work, so every line they copy names that model in the third person.
+# Short friendly names for worker models, used wherever a follow names the model.
 _MODEL_NAMES = (("deepseek", "DeepSeek"), ("sol", "Codex"), ("luna", "Codex"), ("gpt", "Codex"), ("codex", "Codex"),
                 ("neon", "Neon"), ("opus", "Opus"), ("haiku", "Haiku"), ("sonnet", "Sonnet"), ("fable", "Fable"))
 
@@ -688,7 +636,7 @@ def test_summary(text: str) -> str | None:
 
 
 class Activity:
-    """Relay progress for a worker whose own words relays must not get: what it did, never what it wrote.
+    """Progress from tool events alone: what the worker did, never what it wrote.
 
     Built from tool events alone: commands with their exit status, files edited and read, searches,
     test counts read from tool results, and the step count. Model text and reasoning never enter it.
@@ -976,10 +924,7 @@ def decode(raw: bytes) -> dict[str, Any] | None:
 
 
 class Follower:
-    def __init__(self, job_id: str, start: int | None, max_wait: float, out: TextIO | None = None,
-                 window: int | None = None, marker: str | None = None) -> None:
-        if window is not None and (type(window) is not int or window < 1):
-            raise ValueError("--window must be a positive integer")
+    def __init__(self, job_id: str, start: int | None, max_wait: float, out: TextIO | None = None) -> None:
         self.job_id = job_id
         self.spec = jobs.read_spec(job_id)
         self.folder = jobs.job_dir(job_id)
@@ -987,42 +932,10 @@ class Follower:
         self.replay = start is None  # no --from: print the history, worker messages included
         self.position = max(0, int(start or 0))
         self.max_wait = max(0.0, float(max_wait))
-        self.window = window
-        if window is not None:
-            self.max_wait = min(self.max_wait, window, RELAY_MAX_WAIT)
         self.out = out
         self.token = secrets.token_hex(16)  # never stored in worker-readable job files
         self.describer = describer_for(self.spec.runtime)
-        # Relay mode: print only the worker's messages and return once a new one is complete.
-        self.relay = window is not None
-        model, worker_text = self.spec.model, "auto"
-        try:
-            config = load_config()
-            runtime_config = config.runtime(self.spec.runtime)
-            model = model or runtime_config.default_model
-            if self.spec.runtime == "opencode" and not model:
-                # RT-35: no explicit model still resolves in the plugin (native default,
-                # else csa's DeepSeek fallback); judge the relay policy on that model.
-                from cli_subagents.runtimes.opencode import effective_model
-
-                model = effective_model(runtime_config, self.spec.model)
-            worker_text = config.relay_worker_text
-        except Exception:  # a config problem never stops a follow
-            pass
-        self.name = model_name(model, self.spec.runtime)  # relays report this model's work in the third person
-        # Neutral: csa writes the progress from tool events and relays never get the worker's words
-        # ([relay] worker_text; "auto" = DeepSeek, whose think-aloud text got relays refused).
-        self.neutral = self.relay and (worker_text == "never" or (worker_text == "auto" and thinks_aloud(model)))
-        self.activity = Activity(self.spec.runtime, self.spec.cwd)
-        self.quiet = self.relay and not self.neutral and thinks_aloud(model)  # status lines only (STATUS_COPY_LINE)
         self.call_started = time.monotonic()
-        self.markers = [name for name in (marker, job_id) if name]  # find the relay's own transcript
-        self.record = identity.WorkerRecord(self.spec.runtime)
-        self.identity_line: str | None = None
-        self.identity_shown = (self.folder / IDENTITY_SHOWN).exists()
-        self.news: list[str] = []  # complete messages not printed yet
-        self.news_at = 0.0  # when the newest one arrived (monotonic)
-        self.moved_on = False  # the worker did something after the newest message
         self.inits = 0  # attempt-start events seen so far
         self.reported = 0  # attempts whose account line was printed (or needs none)
         self.announced: str | None = None  # account named in the header
@@ -1052,165 +965,6 @@ class Follower:
     def command(self, text: str) -> str:
         # A shell comment preserves the existing CLI arguments.
         return f"{text} # csa-token {self.token}"
-
-    def emit_title(self, newest: str | None) -> None:
-        """Relay mode: the next Bash description, the start of the newest message (display text only)."""
-
-        if self.neutral:
-            title = title_text(self.activity.title(self.name))
-        else:
-            title = title_text(newest or "")
-            title = title_text(f"{self.name}: {title}") if title else ""
-        self.emit(TITLE_PREFIX + (title or f"{self.name}: working"))
-
-    def emit_messages(self) -> str:
-        """The identity line and new messages, newest kept when the block would grow too long; returns the body."""
-
-        news, skipped = list(self.news), 0
-        while len(news) > 1 and sum(map(len, news)) > MESSAGES_CHARS:
-            news.pop(0)
-            skipped += 1
-        # Worker text comes under one line naming its model, so the relay's message quotes another model.
-        reported = ([f"({plural(skipped, 'earlier message')} left out)"] if skipped else []) + news
-        if reported and not self.neutral:
-            reported[0] = f"{self.name} (worker) reports:" + chr(10) + reported[0]
-        texts = ([self.identity_line] if self.identity_line else []) + reported
-        self.news.clear()
-        if not texts:
-            return ""
-        body = "\n\n".join(texts)
-        self.emit(MESSAGES_RULE)
-        self.emit_worker(body)
-        self.emit(MESSAGES_END_RULE)
-        if self.identity_line:
-            self.identity_line = None
-            try:
-                (self.folder / IDENTITY_SHOWN).write_text("", encoding="utf-8")
-            except OSError:
-                pass  # shown again next time at worst
-        return body
-
-    def missed_block(self) -> str | None:
-        """Relay mode: a block the relay's transcript shows it skipped, to show again once.
-
-        A block is judged only when the relay's turn after it is closed by its
-        next tool result: Claude Code can start the relay's next command before
-        it saves the relay's turn, so the newest turn is usually not in the file
-        yet. A skip is therefore found one call late and never guessed. Without
-        the relay's Claude Code transcript (other hosts) or once the job has
-        ended, nothing is re-asked.
-        """
-
-        path = self.folder / RELAY_PENDING
-        pending = read_json(path, [])
-        pending = [pending] if isinstance(pending, dict) else pending if isinstance(pending, list) else []
-        pending = [item for item in pending if isinstance(item, dict) and str(item.get("text") or "")]
-        if not pending:
-            return None
-        missed, keep = None, []
-        try:
-            transcript = (identity.relay_transcript(self.markers)
-                          if self.status.get("state") in jobs.ACTIVE_STATES else None)
-            # ACCT-27: judge in delivery order, each block against its own tool
-            # result (written_after_each consumes deliveries with a cursor).
-            # Legacy entries (no seq, written before ACCT-27) were delivered
-            # before any seq'd entry, so they always sort first, by position;
-            # seq'd entries then follow by seq. Sorting both together would
-            # interleave a new seq=1 block among legacy positions 0,1,2.
-            def order(pair):
-                index, item = pair
-                return (1, item["seq"], index) if isinstance(item.get("seq"), int) else (0, index, index)
-
-            ordered = [item for _, item in sorted(enumerate(pending), key=order)] if transcript else []
-            needles = ["\n".join(WORKER_PREFIX + line.translate(_DISPLAY_ESCAPES) for line in str(item["text"]).split("\n"))
-                       for item in ordered]
-            for item, written in zip(ordered, identity.written_after_each(transcript, needles) if transcript else []):
-                text = str(item["text"])
-                if missed is not None:
-                    keep.append(item)
-                    continue
-                # The whole block as printed: two blocks can share a first line (a code fence, a bullet).
-                if written is None:
-                    keep.append(item)  # its turn isn't closed yet
-                elif not identity.copied(ATTRIBUTION.sub("", text), written) and not item.get("asked"):
-                    missed = text
-                    keep.append({**item, "asked": True})  # checked once more after the re-ask
-        except Exception:
-            keep = []  # the check is a convenience; never stop a follow over it
-        try:
-            if keep:
-                write_json(path, keep[-RELAY_PENDING_KEEP:])
-            else:
-                path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return missed
-
-    def remember_block(self, body: str) -> None:
-        """Relay mode: keep a block the relay was given until its transcript shows whether it was written."""
-
-        path = self.folder / RELAY_PENDING
-        pending = read_json(path, [])
-        pending = [pending] if isinstance(pending, dict) else pending if isinstance(pending, list) else []
-        # Seed past the existing entries so a new seq cannot collide with the
-        # positions of legacy (seq-less) entries still in the file.
-        seq = max(max((item["seq"] for item in pending
-                       if isinstance(item, dict) and isinstance(item.get("seq"), int)), default=0),
-                  len(pending)) + 1
-        try:
-            write_json(path, (pending + [{"text": body, "seq": seq}])[-RELAY_PENDING_KEEP:])
-        except OSError:
-            pass  # then this block just isn't checked
-
-    def reask(self, text: str) -> int:
-        self.emit_title(ATTRIBUTION.sub("", text.rsplit("\n\n", 1)[-1]))
-        self.emit("Keep watching with:", self.command(self.follow_command()), REASK_LINE, MESSAGES_RULE)
-        self.emit_worker(text)
-        self.emit(MESSAGES_END_RULE)
-        self.control(f"STILL RUNNING after {duration(self.elapsed())}")
-        return 0
-
-    def add_news(self, texts: list[str], moved_on: bool) -> None:
-        texts = [status_text(display_text(text)) if self.quiet else display_text(text) for text in texts]
-        texts = [text for text in texts if text.strip()]
-        if texts:
-            self.news += texts
-            self.news_at = time.monotonic()
-            self.moved_on = moved_on
-
-    def check_identity(self, final: bool = False) -> None:
-        if not self.relay or self.identity_shown:
-            return
-        attempts = self.status.get("attempts") or []
-        account = self.status.get("account") or (attempts[0].get("account") if attempts else None) or self.spec.account
-        try:
-            worker = identity.worker_identity(self.record, account, final)
-            if worker is None:
-                return  # the worker's records aren't written yet
-            relay = identity.relay_identity(self.markers)
-            # Ship-gate defect 1: compare against what the current attempt launched
-            # with (the runner records its capped/rewritten values on the attempt).
-            effective = next((item for item in reversed(attempts) if isinstance(item, dict)
-                              and not item.get("before_start")
-                              and (item.get("effective_model") or item.get("effective_effort"))), {})
-            self.identity_line = identity.sentence(relay, worker, self.spec.runtime,
-                                                   effective.get("effective_model") or self.spec.model,
-                                                   effective.get("effective_effort") or self.spec.effort)
-        except Exception:
-            pass  # identity is display text; it never stops a follow
-        self.identity_shown = True
-
-    def ready(self) -> bool:
-        """Relay mode: return now, so the relay can show what is new."""
-
-        if self.news or (self.neutral and self.activity.steps):
-            if (self.quiet or self.neutral) and time.monotonic() - self.call_started < STATUS_MIN_CALL_SECONDS:
-                return False  # batch a think-aloud worker's messages, or the progress lines
-            if not self.news:
-                return True
-            quiet = time.monotonic() - self.news_at
-            return (self.moved_on and quiet >= SETTLE_SECONDS) or quiet >= QUIET_SECONDS
-        return self.identity_line is not None
 
     # Steps
 
@@ -1256,10 +1010,7 @@ class Follower:
         for offset, raw in iter_lines(self.events, 0):
             if offset >= self.position:
                 break
-            fed = self._feed(offset, raw)
-            if self.neutral:
-                self.activity.observe(decode(raw), fed)  # the step count and pending tool calls
-        self.activity.steps, self.activity.tests, self.activity.errors = [], None, 0  # reported before this call
+            self._feed(offset, raw)
         self.describer.drop_pending()  # everything before the offset was printed already
         attempts = self.status.get("attempts") or []
         self.reported = min(self.inits, len(attempts))
@@ -1269,7 +1020,6 @@ class Follower:
         if event is None:
             return []
         try:
-            self.record.observe(event)
             lines = []
             if self.describer.starts_attempt(event):
                 self.inits += 1
@@ -1333,18 +1083,8 @@ class Follower:
                     self.control(decision["message"])
                     continue
             output = self._feed(offset, raw)
-            if not self.relay:
-                if output:
-                    self.emit_worker(*output)
-                continue
-            if self.neutral:
-                self.activity.observe(event, output)  # tool steps only; the worker's text is never passed on
-                continue
-            texts, after = said(output)
-            if texts:
-                self.add_news(texts, after)
-            elif self.news and event is not None and not self.describer.ends(event):
-                self.moved_on = True  # a tool call or step after the message: it was not the answer
+            if output:
+                self.emit_worker(*output)
 
     def resume_offset(self) -> int:
         pending = self.describer.pending_offset
@@ -1369,15 +1109,9 @@ class Follower:
                 if record_id in open_ids and record_id not in already and not done:
                     stop = record
                     break
-                if not self.relay:
-                    self.emit_worker(*block("asked the main session: ", record.get("text")))
-                    if record_id in replies:
-                        self.emit_worker(*block("  answer: ", replies[record_id]))
-            elif self.relay:
-                if record_id not in already:
-                    # Neutral: the note's words follow the result (finish), never the progress.
-                    self.add_news([f"{self.name} sent a note for the main session; it comes with the result."
-                                   if self.neutral else str(record.get("text") or "")], True)
+                self.emit_worker(*block("asked the main session: ", record.get("text")))
+                if record_id in replies:
+                    self.emit_worker(*block("  answer: ", replies[record_id]))
             else:
                 self.emit_worker(*block("note for the main session: ", record.get("text")))
             printed.add(record_id)
@@ -1402,10 +1136,7 @@ class Follower:
             if not record_id or (record_id in already and not self.review_replay) or record_id in fresh:
                 continue
             fresh.append(record_id)
-            if self.relay:
-                if record.get("decision") != "approve" and record_id not in already:  # denials only, once
-                    self.add_news([review_line(record)], True)
-            elif not record.get("quiet"):
+            if not record.get("quiet"):
                 self.emit_worker(review_line(record))
         self.review_replay = False
         if set(fresh) - already:
@@ -1426,40 +1157,17 @@ class Follower:
             return 0.0
 
     def finish(self) -> int:
-        news_before = len(self.news)
         self.read_events(final=True)
         lines = self.describer.flush()
-        if self.relay:
-            if not self.neutral:
-                self.add_news(said(lines)[0], False)
-        else:
-            lines += self.attempt_lines()
-            if lines:
-                self.emit_worker(*lines)
-        # Terminal assistant text added by this call, identified before review lines and outbox
-        # notes below can displace it from the end of `news`.
-        terminal = list(self.news[news_before:]) if self.relay and not self.neutral else []
+        lines += self.attempt_lines()
+        if lines:
+            self.emit_worker(*lines)
         self.review_lines()
         self.worker_messages(done=True)
         status = self.status
         result = jobs.read_result(self.job_id, 10_000_000)
         text = str(result.get("result") or "")
         outcome = status.get("outcome") or "error"
-        if self.relay:
-            # The final message is the result, shown once below: drop its progress echo. Quiet mode
-            # shortened it (status_text cap), so compare against that form too, and match the entry
-            # identified above rather than news[-1], which a review line or outbox note may displace.
-            expected = [display_text(text)]
-            if self.quiet:
-                expected.append(status_text(display_text(text)))
-            for entry in terminal:
-                if entry in self.news and any(" ".join(entry.split()) == " ".join(item.split()) for item in expected):
-                    self.news.remove(entry)
-            self.check_identity(final=True)
-            if self.news or self.identity_line:
-                # Relays copy blocks only on STILL RUNNING and hand back only the status and result, so
-                # the last messages of a fast or ending job come first; the next call reports the end.
-                return self.still_running()
         hint = None
         if outcome != SUCCESS:
             from cli_subagents.tools import resume_hint
@@ -1467,12 +1175,6 @@ class Follower:
             # A stopped job is continued, never redone: the caller reads this with the result.
             hint = resume_hint({**status, "job_id": self.job_id})
         self.emit(RESULT_RULE)
-        if self.neutral:
-            notes = [str(item.get("text") or "").strip() for item in messages.outbox(self.job_id)
-                     if item.get("kind") != "question" and str(item.get("text") or "").strip()]
-            if notes:
-                heading = f"Notes {self.name} sent during the run:"
-                text = "\n\n".join(([text.rstrip()] if text.strip() else []) + [heading] + notes)
         if text or not hint:
             self.emit_worker(text)
         if hint:
@@ -1498,33 +1200,19 @@ class Follower:
         return code
 
     def still_running(self) -> int:
-        if self.neutral and self.activity.steps:
-            self.news.append(self.activity.report(self.name))
-        if self.relay:
-            self.emit_title(self.news[-1] if self.news else None)
         self.emit("Keep watching with:", self.command(self.follow_command()))
-        if self.relay and (self.news or self.identity_line):
-            # Last before the status, so copying it is the relay's next step, not a detail it skips.
-            self.emit(STATUS_COPY_LINE if self.quiet or self.neutral else COPY_LINE)
-        body = self.emit_messages()
-        if self.relay and body and not self.quiet and not self.neutral:
-            self.remember_block(body)
         self.control(f"STILL RUNNING after {duration(self.elapsed())}")
         return 0
 
     def follow_command(self) -> str:
-        command = f"csa follow {self.job_id} --from {self.resume_offset()}"
-        return command + (f" --window {self.window}" if self.window is not None else "")
+        return f"csa follow {self.job_id} --from {self.resume_offset()}"
 
     def question(self, record: dict[str, Any]) -> int:
-        if self.relay and (self.news or self.identity_line):
-            # Show the messages before the question first; the question stays open for the next call.
-            return self.still_running()
         question_id = str(record["id"])
         if not re.fullmatch(r"[0-9a-f]{8}", question_id):
             # A malformed outbox record must not inject lines or shell syntax.
             self.emit(RESULT_RULE)
-            self.emit_worker("Cannot relay a worker question with an invalid id.", str(record.get("text") or ""))
+            self.emit_worker("Cannot show a worker question with an invalid id.", str(record.get("text") or ""))
             self.emit(RESULT_END_RULE)
             self.control("FAILED · invalid worker question id")
             messages.mark_followed(self.job_id, {question_id})  # after the frame is written+flushed
@@ -1532,8 +1220,6 @@ class Follower:
         # --follow: if the job stopped meanwhile, the answer continues it as a new job and `csa message`
         # follows that new job (discarding --from), instead of the keep-watching line following this one.
         answer = f"csa message {self.job_id} --reply-to {question_id} - --follow --from {self.resume_offset()}"
-        if self.window is not None:
-            answer += f" --window {self.window}"
         self.emit(QUESTION_RULE)
         self.emit_worker(str(record.get("text") or ""))
         self.emit(
@@ -1554,14 +1240,10 @@ class Follower:
         self.status = jobs.read_status(self.job_id)
         self.header()
         # The call's wait starts before the replay below, so rebuilding state
-        # from a long log counts against this call's window, not after it.
+        # from a long log counts against this call's wait, not after it.
         self.call_started = time.monotonic()
         deadline = self.call_started + self.max_wait
         self.catch_up()
-        if self.relay and not self.quiet and not self.neutral:
-            missed = self.missed_block()
-            if missed is not None:
-                return self.reask(missed)
         while True:
             # Status first: once it says done, every event is already in the file.
             self.status = jobs.read_status(self.job_id)
@@ -1576,44 +1258,12 @@ class Follower:
             question = self.worker_messages(done=False)
             if question is not None:
                 return self.question(question)
-            if self.relay:
-                self.check_identity()
-                if self.ready():
-                    return self.still_running()
             if time.monotonic() >= deadline:
                 return self.still_running()
             time.sleep(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
 
 
-def failed_start(message: str, out: TextIO | None = None, job_id: str | None = None) -> int:
-    """Frame a rejected relay request without creating or starting a job.
+def follow(job_id: str, start: int | None = None, max_wait: float = DEFAULT_MAX_WAIT, out: TextIO | None = None) -> int:
+    """Print a job's events from byte `start` until it ends, asks a question, or `max_wait` passes."""
 
-    `job_id` names the existing job a rejected message was about, so the relay retains that
-    job's id after FAILED instead of adopting a minted one; an invalid id is never framed.
-    """
-
-    stream = out or sys.stdout
-    shown = job_id
-    if shown is not None:
-        try:
-            jobs.job_dir(shown)  # validates characters and length only
-        except ValueError:
-            shown = None
-    suffix = f" · job {shown or jobs.new_job_id()} · token {secrets.token_hex(16)}"
-    lines = ["[csa] CLI Subagents · rejected request" + suffix, RESULT_RULE]
-    lines.extend(WORKER_PREFIX + line.translate(_DISPLAY_ESCAPES) for line in message.split("\n"))
-    lines.extend((RESULT_END_RULE, "[csa] FAILED · request rejected" + suffix))
-    stream.write("\n".join(lines) + "\n")
-    stream.flush()
-    return 1
-
-
-def follow(job_id: str, start: int | None = None, max_wait: float = DEFAULT_MAX_WAIT, out: TextIO | None = None,
-           window: int | None = None, marker: str | None = None) -> int:
-    """Print a job's events from byte `start` until it ends, asks a question, or `max_wait` passes.
-
-    With `window`, print only the worker's messages and return once a new one is
-    complete; `marker` (the relay's inbox file name) helps find the relay's transcript.
-    """
-
-    return Follower(job_id, start, max_wait, out, window, marker).run()
+    return Follower(job_id, start, max_wait, out).run()

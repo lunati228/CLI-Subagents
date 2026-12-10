@@ -1,37 +1,22 @@
-"""DeepSeek workers think out loud in their messages; csa keeps what relays copy to status lines.
+"""DeepSeek workers think out loud in their messages and get a status note at launch.
 
-A relay that copied DeepSeek's reasoning word for word was refused by Anthropic's
-reasoning_extraction classifier (2026-11-22/23). Claude and Codex workers are unchanged.
+Claude and Codex workers are unchanged.
 """
 
-import io
 import json
 import os
 from pathlib import Path
 import sys
-import time
 import unittest
-from unittest.mock import patch
 
 from helpers import TempHome
-from cli_subagents import follow as follow_module, jobs
-from cli_subagents.follow import (
-    COPY_LINE, IDENTITY_SHOWN, MESSAGES_END_RULE, MESSAGES_RULE, RELAY_PENDING, STATUS_COPY_LINE,
-    STATUS_MESSAGE_CHARS, follow, status_text,
-)
+from cli_subagents import jobs
+from cli_subagents.follow import STATUS_MESSAGE_CHARS, status_text
 from cli_subagents.runtimes.base import STATUS_NOTE, JobSpec, thinks_aloud
 from cli_subagents.runtimes.opencode import OpenCodeRuntime
 from cli_subagents.config import RuntimeConfig
 
 DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017"
-
-
-def claude_text(text):
-    return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
-
-
-def claude_tool(command):
-    return {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": command}}]}}
 
 
 class ThinksAloudTests(unittest.TestCase):
@@ -101,58 +86,6 @@ class OpenCodeLaunchTests(TempHome):
     def test_only_a_deepseek_worker_gets_the_status_note(self):
         self.assertIn(STATUS_NOTE, self.note("opencode/deepseek-v4.1-flash-free"))
         self.assertNotIn(STATUS_NOTE, self.note("opencode/some-other-model"))
-
-
-class RelayStatusTests(TempHome):
-    """The 0.2.45 status lines, kept for `[relay] worker_text = "always"` (the default gives DeepSeek neutral progress)."""
-
-    def setUp(self):
-        super().setUp()
-        self.write_config(extra='\n[relay]\nworker_text = "always"')
-        os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
-
-    def make_job(self, model, records):
-        job = jobs.create_job(runtime="claude", prompt="task", cwd=str(self.project), model=model, start=False)["job_id"]
-        (jobs.job_dir(job) / IDENTITY_SHOWN).write_text("", encoding="utf-8")
-        with (jobs.job_dir(job) / "events.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write("".join(json.dumps(event) + "\n" for event in records))
-        return job
-
-    def watch(self, job, window=60):
-        out = io.StringIO()
-        follow(job, max_wait=540, out=out, window=window)
-        return out.getvalue().splitlines()
-
-    @staticmethod
-    def block(lines):
-        start, end = lines.index(MESSAGES_RULE), lines.index(MESSAGES_END_RULE)
-        return lines[start + 1:end]
-
-    def test_a_deepseek_block_is_cleaned_and_posted_without_word_for_word(self):
-        job = self.make_job(DEEPSEEK, [claude_text("Let me check.\n\nFound the bug in parser.py.\n\nLet me check."),
-                                       claude_tool("pytest")])
-        with patch.object(follow_module, "STATUS_MIN_CALL_SECONDS", 0.0):
-            lines = self.watch(job)
-        self.assertEqual(self.block(lines), ["| DeepSeek (worker) reports:", "| Found the bug in parser.py."])
-        self.assertIn(STATUS_COPY_LINE, lines)
-        self.assertNotIn(COPY_LINE, lines)
-        self.assertFalse((jobs.job_dir(job) / RELAY_PENDING).exists())  # never re-asked
-
-    def test_deepseek_messages_are_batched_until_the_call_has_run_a_while(self):
-        job = self.make_job(DEEPSEEK, [claude_text("Reading the parser."), claude_tool("cat parser.py")])
-        with patch.object(follow_module, "STATUS_MIN_CALL_SECONDS", 3.0):
-            start = time.monotonic()
-            lines = self.watch(job)
-        self.assertGreaterEqual(time.monotonic() - start, 3.0)
-        self.assertEqual(self.block(lines), ["| DeepSeek (worker) reports:", "| Reading the parser."])
-
-    def test_a_claude_block_is_unchanged(self):
-        job = self.make_job("claude-opus-5-5", [claude_text("Let me check.\n\nFound it."), claude_tool("pytest")])
-        start = time.monotonic()
-        lines = self.watch(job)
-        self.assertLess(time.monotonic() - start, 10)
-        self.assertEqual(self.block(lines), ["| Opus (worker) reports:", "| Let me check.", "| ", "| Found it."])
-        self.assertIn(COPY_LINE, lines)
 
 
 if __name__ == "__main__":

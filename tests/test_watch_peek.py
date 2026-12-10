@@ -16,7 +16,6 @@ from unittest.mock import patch
 
 from helpers import TempHome
 from cli_subagents import cli, jobs, messages, peek, tools, watch as watch_module
-from cli_subagents.follow import IDENTITY_SHOWN
 from cli_subagents.fsutil import process_start_time, write_json, write_text
 
 DEAD_PID = 999_999_99
@@ -60,7 +59,6 @@ class JobFiles(TempHome):
 
     def make_job(self, runtime="claude", events=(), model="claude-haiku-5-5", **status):
         job = jobs.create_job(runtime=runtime, prompt="task", cwd=str(self.project), model=model, start=False)["job_id"]
-        (jobs.job_dir(job) / IDENTITY_SHOWN).write_text("", encoding="utf-8")
         self.append(job, events)
         now = time.time()
         jobs.update_status(job, **{"state": "running", "account": "a1", "started_at": now - 75,
@@ -415,7 +413,7 @@ class CommandLineTests(TempHome):
     def test_foreground_run_announces_truncated_result_before_claiming(self):
         # CLI-42: a result cut at the read cap must say so (with the full path)
         # on stdout before delivery is claimed, not pass as if complete.
-        args = SimpleNamespace(watch=False, follow=False, relay=False, relay_file=None)
+        args = SimpleNamespace(watch=False, follow=False, relay_file=None)
         base = {"job_id": "job1", "state": "done", "outcome": "success", "result": "x" * 10}
 
         def run(truncated):

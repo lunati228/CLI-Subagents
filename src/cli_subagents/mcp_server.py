@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import sys
 import threading
 import traceback
@@ -238,6 +239,10 @@ class _RpcError(Exception):
 
 # How long serve() waits at end of input for calls still running before it returns.
 SHUTDOWN_JOIN_SECONDS = 5
+# Fixed worker pool for requests: a long subagent_wait occupies one worker, so
+# the bound is well above the calls a client makes at once, and requests past
+# it queue in arrival order instead of spawning a thread each.
+MAX_REQUEST_WORKERS = 8
 
 
 def serve(stdin=None, stdout=None, worker_job: str | None = None, *, host: str | None = None,
@@ -253,7 +258,32 @@ def serve(stdin=None, stdout=None, worker_job: str | None = None, *, host: str |
             stdout.flush()
 
     server = Server(write, worker_job, host=host, neutral=neutral)
-    threads: list[threading.Thread] = []
+    work: queue.Queue = queue.Queue()
+    # Set once serve() stops waiting at end of input: workers then drop queued
+    # requests instead of starting them after serve() has returned. Requests
+    # already running finish, as they did under the per-request joins.
+    stopping = threading.Event()
+
+    def worker_loop() -> None:
+        while True:
+            item = work.get()
+            try:
+                if item is None:
+                    return
+                message, captured = item
+                if stopping.is_set():
+                    server._release_cancel_capture(message.get("id"), captured)
+                    continue
+                server.handle(message, cancel_after_seq=captured)
+            except Exception:  # handle() reports its own errors; never lose a worker
+                pass
+            finally:
+                work.task_done()
+
+    workers = [threading.Thread(target=worker_loop, daemon=True, name=f"csa-mcp-{index}")
+               for index in range(MAX_REQUEST_WORKERS)]
+    for worker in workers:
+        worker.start()
     for raw in stdin:
         line = raw.strip()
         if not line:
@@ -277,13 +307,26 @@ def serve(stdin=None, stdout=None, worker_job: str | None = None, *, host: str |
                 # No method: handle() ignores the frame, so registering a
                 # capture for it would only leak a pending entry.
                 captured = server._capture_cancel_seq(item.get("id")) if item.get("method") is not None else None
-                thread = threading.Thread(target=server.handle, args=(item,),
-                                          kwargs={"cancel_after_seq": captured}, daemon=True)
-                thread.start()
-                threads.append(thread)
-        threads = [thread for thread in threads if thread.is_alive()]
-    for thread in threads:
-        thread.join(timeout=SHUTDOWN_JOIN_SECONDS)
+                if item.get("method") in ("ping", "initialize") and item.get("id") is not None:
+                    # Trivial and order-free: answer inline so a pool full of
+                    # long waits cannot starve ping (it answered instantly
+                    # under the old thread-per-request serve).
+                    server.handle(item, cancel_after_seq=captured)
+                    continue
+                work.put((item, captured))
+    # End of input: give queued and running calls a bounded grace to deliver
+    # their responses, as the per-request joins did, then stop the workers.
+    drained = threading.Event()
+
+    def note_drained() -> None:
+        work.join()
+        drained.set()
+
+    threading.Thread(target=note_drained, daemon=True, name="csa-mcp-drain").start()
+    drained.wait(timeout=SHUTDOWN_JOIN_SECONDS)
+    stopping.set()
+    for _ in workers:
+        work.put(None)
 
 
 def main(worker_job: str | None = None, *, host: str | None = None, neutral: bool = False) -> int:

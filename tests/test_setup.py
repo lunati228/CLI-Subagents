@@ -238,6 +238,35 @@ class SettingsRouteTests(SetupBase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.settings()["enabledPlugins"], {"cli-subagents@cli-subagents": True})
 
+    def test_settings_route_rejects_a_different_source_for_the_same_marketplace_name(self):
+        original = {"extraKnownMarketplaces": {"cli-subagents": {"source": {"source": "github", "repo": "someone/fork"}}},
+                    "enabledPlugins": {}}
+        path = self.claude_dir / "settings.json"
+        path.write_text(json.dumps(original), encoding="utf-8")
+        with patch.object(ClaudeRuntime, "find_binary", return_value=None):
+            code, out = self.run_cli("--host", "claude", "--claude-route", "settings")
+        self.assertEqual(code, 1, out)
+        self.assertIn("different source", out)
+        self.assertEqual(path.read_text(encoding="utf-8"), json.dumps(original))
+        data = self.settings()
+        self.assertEqual(data["extraKnownMarketplaces"]["cli-subagents"],
+                         {"source": {"source": "github", "repo": "someone/fork"}})
+        self.assertNotIn("cli-subagents@cli-subagents", data.get("enabledPlugins", {}))
+        self.assertEqual(list(self.claude_dir.glob("settings.json.csa-backup-*")), [])
+
+    def test_settings_route_enables_the_plugin_at_the_requested_source(self):
+        original = {"extraKnownMarketplaces": {"cli-subagents": {"source": {"source": "github", "repo": "lunati228/CLI-Subagents"}}},
+                    "enabledPlugins": {}}
+        path = self.claude_dir / "settings.json"
+        path.write_text(json.dumps(original), encoding="utf-8")
+        with patch.object(ClaudeRuntime, "find_binary", return_value=None):
+            code, out = self.run_cli("--host", "claude", "--claude-route", "settings")
+        self.assertEqual(code, 0, out)
+        data = self.settings()
+        self.assertEqual(data["extraKnownMarketplaces"]["cli-subagents"],
+                         {"source": {"source": "github", "repo": "lunati228/CLI-Subagents"}})
+        self.assertIs(data["enabledPlugins"]["cli-subagents@cli-subagents"], True)
+
     def test_failed_cli_install_falls_back_to_settings(self):
         os.environ["FAKE_HOST_FAIL"] = "install"
         code, out = self.run_cli("--host", "claude")
@@ -677,7 +706,10 @@ class UpdateTests(SetupBase):
 
     def test_dry_run_and_no_package(self):
         code, out = self.run_update("--dry-run")
-        self.assertIn("would run `python -c print('reinstalled')`", out.replace(Path(sys.executable).stem, "python"))
+        self.assertIn(sys.executable, out)
+        self.assertIn("-c", out)
+        if os.name == "nt":
+            self.assertIn(f'"{sys.executable}"', out)
         self.assertIn("Antigravity: would register the MCP server", out)
         self.assertTrue(all("list" in c["argv"] for c in self.calls()))
         code, out = self.run_update("--no-package", "--host", "antigravity")
@@ -734,6 +766,68 @@ class UpdateTests(SetupBase):
         editable = json.dumps({"url": "file:///src", "dir_info": {"editable": True}})
         self.assertEqual(setup.detect_install("/usr", "/usr/lib/site", editable, None, "py"), ("editable", None))
         self.assertEqual(setup.detect_install("/usr", None, None, None, "py"), ("unknown", None))
+
+    @unittest.skipUnless(os.name == "nt", "Windows shell quoting")
+    def test_manual_package_command_shows_the_full_quoted_executable(self):
+        venv_python = str(self.root / "venv" / "Scripts" / "python.exe")
+        code, out = self.run_update("--dry-run", info=("pip", [venv_python, "-m", "pip", "install", "pkg"]))
+        self.assertEqual(code, 0, out)
+        self.assertIn(f'`"{venv_python}" -m pip install pkg`', out)
+
+    def test_update_without_claude_creates_no_claude_settings(self):
+        config = load_config()
+        config.sandbox.claude.mode = "powershell"
+        save_config(config)
+        with patch.object(ClaudeRuntime, "find_binary", return_value=None):
+            code, out = self.run_update("--no-package")
+        self.assertEqual(code, 0, out)
+        self.assertFalse((self.claude_dir / "settings.json").exists(), out)
+
+    def test_update_without_claude_still_removes_managed_sandbox_hooks(self):
+        config = load_config()
+        config.sandbox.claude.mode = "off"
+        save_config(config)
+        (self.claude_dir / "settings.json").write_text(
+            json.dumps({"model": "fixture", "hooks": setup.claude_sandbox_hooks()}), encoding="utf-8")
+        with patch.object(ClaudeRuntime, "find_binary", return_value=None):
+            code, out = self.run_update("--no-package")
+        self.assertEqual(code, 0, out)
+        data = json.loads((self.claude_dir / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["model"], "fixture")
+        self.assertEqual(data.get("hooks", {}), {})
+
+    def test_deferred_windows_package_skips_antigravity_plugin_from_the_old_package(self):
+        config = load_config()
+        with patch.object(setup, "_install_info", return_value=("pip", [sys.executable, "-c", "pass"])), \
+             patch.object(setup, "_replaces_running_program", return_value=True):
+            code, report = setup.run_update(config, ["antigravity"], package=True, sandbox=False)
+        self.assertEqual(code, 0, setup.format_report(report, "update"))
+        plugin = self.agy_dir / "config" / "plugins" / setup.ANTIGRAVITY_RELAYS / "plugin.json"
+        self.assertFalse(plugin.exists(), setup.format_report(report, "update"))
+        self.assertFalse((self.agy_dir / "config" / "mcp_config.json").exists())
+        todo = " ".join(report.todo)
+        self.assertIn("Windows can't replace csa while it's running", todo)
+        self.assertIn("csa update --no-package --host antigravity", todo)
+
+    def test_unknown_plugin_state_is_an_update_failure_not_an_absence(self):
+        config = load_config()
+        os.environ["FAKE_HOST_FAIL"] = "list"
+        report = setup.Report()
+        self.assertFalse(setup.update_plugin(config, "codex", report))
+        self.assertTrue(report.failed, report.failed)
+        self.assertIn("couldn't check", report.failed[0])
+        code, report = setup.run_update(config, ["codex"], package=False, sandbox=False)
+        self.assertEqual(code, 1, setup.format_report(report, "update"))
+        self.assertTrue(any("couldn't check" in line for line in report.failed), report.failed)
+
+    def test_confirmed_absent_plugin_is_skipped_without_failure(self):
+        os.environ.pop("FAKE_HOST_FAIL", None)
+        config = load_config()
+        report = setup.Report()
+        self.assertFalse(setup.update_plugin(config, "codex", report))
+        self.assertEqual(report.failed, [])
+        code, report = setup.run_update(config, ["codex"], package=False, sandbox=False)
+        self.assertEqual(code, 0, setup.format_report(report, "update"))
 
     def test_a_checkout_is_never_reinstalled(self):
         # The tests run from src/ in this repository, so this must say "checkout" and run nothing.

@@ -18,7 +18,7 @@ from cli_subagents import __version__, context, rules
 from cli_subagents.constants import DEFAULT_MAX_WAIT, DEFAULT_WINDOW
 from cli_subagents.errors import ToolError
 from cli_subagents.config import NAME_RE, Account, config_lock, homes_dir, load_config, save_config
-from cli_subagents.fsutil import make_private_dir
+from cli_subagents.fsutil import batch_argument_problem, make_private_dir
 from cli_subagents.runtimes import AVAILABLE as RUNTIMES, get_runtime
 from cli_subagents.runtimes.base import ACCESS_LEVELS, JobSpec
 
@@ -348,7 +348,7 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    from cli_subagents import jobs, setup, spend, sync, tools
+    from cli_subagents import jobs, limits, setup, spend, sync, tools
 
     config = load_config()
     runtime_config = config.runtime(args.runtime)
@@ -424,8 +424,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             problems += 1
             flag = "" if args.runtime == "claude" else f" --runtime {args.runtime}"
             how = f"run: csa accounts login {entry['name']}{flag}"
-            if args.runtime == "antigravity" and entry["name"] == "primary":
-                how = "run agy in a terminal and sign in"
+            if entry["name"] == "primary" and args.runtime in ("claude", "codex", "antigravity"):
+                # 'primary' is reserved, so `csa accounts login primary` would be refused;
+                # sign in with the host CLI itself instead (the same hints setup uses).
+                how = setup.primary_login_hint(args.runtime)
             print(f"Problem: account '{entry['name']}' is not logged in. To fix it, {how}")
     if not args.live:
         print("\nAdd --live to start one tiny job per account and compare what each one loads.")
@@ -436,16 +438,23 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     model = args.model or ("haiku" if args.runtime == "claude" else None)
     started = []
     for account in runtime_config.pool_accounts():
-        status = jobs.create_job(
-            runtime=args.runtime,
-            prompt="Reply with exactly: OK",
-            cwd=cwd,
-            account=account.name,
-            model=model,
-            access="read",
-            max_turns=1,
-            timeout_seconds=180,
-        )
+        try:
+            status = jobs.create_job(
+                runtime=args.runtime,
+                prompt="Reply with exactly: OK",
+                cwd=cwd,
+                account=account.name,
+                model=model,
+                access="read",
+                max_turns=1,
+                timeout_seconds=180,
+            )
+        except (limits.LimitError, spend.SpendLimitError) as exc:
+            # One probe can fill the job cap and refuse the next; record it and keep
+            # collecting the probes that did start instead of aborting the whole doctor.
+            problems += 1
+            print(f"\n[{account.name}] couldn't start a live probe: {exc}")
+            continue
         started.append((account.name, status["job_id"]))
     loaded: dict[str, dict[str, Any]] = {}
     for name, job_id in started:
@@ -788,8 +797,17 @@ def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
         account = ranked[0]
     setup = runtime.prepare(runtime_config, account, _probe_spec(args.runtime))
     argv, env = runtime.interactive(runtime_config, account, setup)
+    full_argv = [*argv, *extra]
+    # The same guard workers get in fsutil.worker_process: a .cmd/.bat shim runs through
+    # cmd.exe, which would reinterpret unquoted &, |, %, ... in these arguments.
+    problem = batch_argument_problem(full_argv) if os.name == "nt" else None
+    if problem:
+        print(f"csa: {Path(str(full_argv[0])).name} is a batch file run by cmd.exe and {problem}; "
+              "point the runtime's binary setting at the program itself (an .exe, or node with its script)",
+              file=sys.stderr)
+        return 2
     print(f"Starting {args.runtime} on account '{account.name}'", file=sys.stderr)
-    return subprocess.call([*argv, *extra], env=env)
+    return subprocess.call(full_argv, env=env)
 
 
 # Entry point -----------------------------------------------------------------
@@ -1038,16 +1056,38 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return args
 
 
+def _split_launch_passthrough(argv: list[str]) -> tuple[list[str], list[str]]:
+    """Split `csa [global options] launch [options] -- <args for the launched CLI>`.
+
+    The subcommand is the first non-option token once the global options before it
+    (`--home <folder>`, `--home=<folder>`, flag-only options) are skipped, so
+    `csa --home state launch -- --model x` passes `--model x` through like
+    `csa launch -- --model x` does.
+    """
+
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--home":
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        break
+    if index >= len(argv) or argv[index] != "launch" or "--" not in argv[index + 1 :]:
+        return argv, []
+    cut = argv.index("--", index + 1)
+    return argv[:cut], argv[cut + 1 :]
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     # Everything after `csa launch [options] --` goes to the launched CLI.
-    extra: list[str] = []
-    if argv[:1] == ["launch"] and "--" in argv:
-        index = argv.index("--")
-        argv, extra = argv[:index], argv[index + 1 :]
+    argv, extra = _split_launch_passthrough(argv)
     args = parse_args(argv)
     if args.command == "jobs" and args.session is not None and not args.json:
         print("csa: jobs --session requires --json", file=sys.stderr)

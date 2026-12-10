@@ -1,5 +1,6 @@
 """Regression tests for the second audit (orphaned workers, classification, permissions, ...)."""
 
+import argparse
 import contextlib
 import io
 import json
@@ -10,12 +11,13 @@ import stat
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from helpers import TempHome
 
-from cli_subagents import accounts, cli, jobs, runner, sync, tools
+from cli_subagents import accounts, cli, jobs, limits, runner, sync, tools
 from cli_subagents.config import Account, jobs_dir, load_config
 from cli_subagents.fsutil import make_private_dir, open_private, pid_alive, process_start_time, write_json
 from cli_subagents.runtimes.antigravity import AntigravityParser
@@ -424,12 +426,113 @@ class HostLimitTests(TempHome):
             cli.main(["doctor", "--live", "--runtime", "claude"])
         self.assertEqual(models, [None, "gpt-x", "haiku", "haiku"])
 
+    def test_doctor_live_records_an_admission_failure_and_collects_the_other_probes(self):
+        self.write_config(accounts=("a1", "a2"))
+        created = []
+
+        def fake_create(**kwargs):
+            created.append(kwargs["account"])
+            if kwargs["account"] == "a2":
+                raise limits.LimitError("global max_jobs is 1; this probe was refused")
+            return {"job_id": f"job-{kwargs['account']}"}
+
+        waited = []
+
+        def fake_wait(job_id, timeout):
+            waited.append(job_id)
+            return {"outcome": "success", "message": "",
+                    "init": {"model": "m", "mcp_servers": [], "plugins": [], "skills": [], "agents": []}}
+
+        out = io.StringIO()
+        with patch.object(tools, "account_report", return_value={"binary": "x", "accounts": []}), \
+                patch.object(jobs, "create_job", side_effect=fake_create), \
+                patch.object(jobs, "wait_for", side_effect=fake_wait), \
+                contextlib.redirect_stdout(out):
+            code = cli.main(["doctor", "--live"])
+        text = out.getvalue()
+        self.assertEqual(code, 1, text)
+        # pool_accounts() is the two extra accounts here (primary is the fallback, not a probe).
+        self.assertEqual(created, ["a1", "a2"])
+        self.assertEqual(waited, ["job-a1"])
+        self.assertIn("[a2] couldn't start a live probe: global max_jobs is 1", text)
+        self.assertIn("[a1] success", text)
+
+    def test_doctor_primary_login_hint_is_host_specific(self):
+        self.write_config(accounts=())
+        for runtime, hint in (("claude", "run `claude` and use /login"), ("codex", "run `codex login`")):
+            with self.subTest(runtime=runtime):
+                report = {"binary": "x", "limits": {},
+                          "accounts": [{"name": "primary", "enabled": True, "auth": {"loggedIn": False}}]}
+                out = io.StringIO()
+                with patch.object(tools, "account_report", return_value=report), \
+                        contextlib.redirect_stdout(out):
+                    code = cli.cmd_doctor(cli.build_parser().parse_args(["doctor", "--runtime", runtime]))
+                text = out.getvalue()
+                self.assertEqual(code, 1, text)
+                self.assertIn(hint, text)
+                self.assertNotIn("accounts login primary", text)
+
+    @unittest.skipUnless(os.name == "nt", "cmd.exe runs .cmd files on Windows only")
+    def test_launch_refuses_arguments_a_batch_file_would_misread(self):
+        self.write_config(accounts=("a1",))
+        runtime = SimpleNamespace(
+            prepare=lambda *args: {},
+            interactive=lambda *args: (["C:/npm/claude.cmd", "--add-dir", "C:/R&D"], {}),
+        )
+        err = io.StringIO()
+        with patch.object(cli, "get_runtime", return_value=runtime), \
+                patch.object(subprocess, "call") as call, \
+                contextlib.redirect_stderr(err):
+            code = cli.cmd_launch(argparse.Namespace(runtime="claude", account="primary"), [])
+        self.assertEqual(code, 2, err.getvalue())
+        call.assert_not_called()
+        self.assertIn("claude.cmd is a batch file run by cmd.exe", err.getvalue())
+
+    def test_launch_passes_safe_arguments_to_the_program(self):
+        self.write_config(accounts=("a1",))
+        runtime = SimpleNamespace(
+            prepare=lambda *args: {},
+            interactive=lambda *args: (["C:/tools/claude.exe", "--add-dir", "C:/R&D"], {"A": "1"}),
+        )
+        with patch.object(cli, "get_runtime", return_value=runtime), \
+                patch.object(subprocess, "call", return_value=7) as call, \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = cli.cmd_launch(argparse.Namespace(runtime="claude", account="primary"), ["--model", "x"])
+        self.assertEqual(code, 7)
+        call.assert_called_once_with(["C:/tools/claude.exe", "--add-dir", "C:/R&D", "--model", "x"], env={"A": "1"})
+
 
 if __name__ == "__main__":
     unittest.main()
 
 
 class HomeOptionTests(unittest.TestCase):
+    def test_launch_passthrough_works_with_a_global_home_option(self):
+        import os, tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from cli_subagents import cli
+
+        seen = []
+
+        def fake_launch(args, extra):
+            seen.append((args.command, args.csa_home, extra))
+            return 0
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            home = str(root / "csa")
+            env = {"CLI_SUBAGENTS_HOME": home}
+            with patch.dict(os.environ, env), patch.object(cli, "cmd_launch", side_effect=fake_launch):
+                self.assertEqual(cli.main(["launch", "--", "--model", "fixture"]), 0)
+                self.assertEqual(cli.main(["--home", home, "launch", "--", "--model", "fixture"]), 0)
+                self.assertEqual(cli.main([f"--home={home}", "launch", "--runtime", "codex", "--", "--model", "fixture"]), 0)
+        self.assertEqual(seen, [
+            ("launch", None, ["--model", "fixture"]),
+            ("launch", home, ["--model", "fixture"]),
+            ("launch", home, ["--model", "fixture"]),
+        ])
+
     def test_account_home_is_not_taken_as_the_data_folder(self):
         import os, tempfile
         from pathlib import Path

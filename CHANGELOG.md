@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.73
 
 - OpenCode: sandboxed jobs can run shell commands again. OpenCode 2.4 checks a command's folder after csa's shell hook, and the hook had left approved commands parked in the job folder, so every command was refused in headless runs.
 

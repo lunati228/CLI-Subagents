@@ -1465,3 +1465,83 @@ test('an identical jobs poll does not redraw the pane, a changed poll does, and 
   expect(await paneText(pane)).not.toContain('Updating…')
   await pane.unmount()
 })
+
+// An idle live feed backs off: gaps of 2.5s, 5s, then 10s while nothing new arrives, and the
+// first read with new items puts the next one back to 2.5s.
+test('the live feed backs off while nothing new arrives and resets at once on new items', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [],
+    feed: feedOf([{ kind: 'message', text: 'First item.' }]) }
+  const { calls, clock } = panelWorld(on, w)
+  await attachDesktop($, clock)
+  const { pane } = await openLiveJob($, clock)
+  expect(liveCalls(calls)).toHaveLength(1)
+  expect(await paneText(pane)).toContain('First item.')
+  // Nothing new after the first read: spawns at 2.5s, 5s, 10s, 20s after it.
+  await clock.advance(2_500)
+  expect(liveCalls(calls)).toHaveLength(2)
+  await clock.advance(2_500)
+  expect(liveCalls(calls)).toHaveLength(3)
+  await clock.advance(2_500)
+  expect(liveCalls(calls)).toHaveLength(3)
+  await clock.advance(2_500)
+  expect(liveCalls(calls)).toHaveLength(4)
+  await clock.advance(10_000)
+  expect(liveCalls(calls)).toHaveLength(5)
+  // 59s after the first read: 8 spawns in all (9 by 60s, where a fixed 2.5s feed makes 24).
+  await clock.advance(39_000)
+  expect(liveCalls(calls)).toHaveLength(8)
+  // A read with new items resets the gap: the next spawn is 2.5s later, not 10s.
+  w.feed = (cursor, id) => ({ job_id: id, cursor: `${cursor}+`, reset: false, running: true, state: 'running',
+    heartbeat: 'DeepSeek: thinking', items: [{ kind: 'message', text: 'Fresh item.' }], skipped: 0, open_questions: [] })
+  await clock.advance(1_000)
+  expect(liveCalls(calls)).toHaveLength(9)
+  expect(await paneText(pane)).toContain('Fresh item.')
+  await clock.advance(2_500)
+  expect(liveCalls(calls)).toHaveLength(10)
+  await pane.unmount()
+})
+
+// A jobs list that keeps failing is retried after 10s, 20s, 40s, 80s, 160s, then every 300s.
+// Only the first failure redraws (the failed mark); the last figures stay, marked Updating…,
+// until a success closes the stretch and the normal cadence resumes.
+test('repeated jobs failures back off without redraws, keep the last list, and reset on success', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
+  let renders = 0
+  on('ui.render', { component: 'AbovePrompt' }, (_$, e, next) => {
+    renders++
+    return next(e)
+  })
+  const { calls, clock } = panelWorld(on, w)
+  const sessionCalls = () => calls.filter(call => call === 'csa jobs --json --all --session desktop-session').length
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  await clock.advance(50)
+  expect(await paneText(pane)).toContain('Fix the date parser')
+  const readsAtStart = sessionCalls()
+  const rendersAtStart = renders
+  w.sessionRead = 'timeout'
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAtStart + 1)
+  const failed = await paneText(pane)
+  expect(failed).toContain('Fix the date parser')
+  expect(failed).toContain('Updating…')
+  // Five more tries in the next 400s (at +10s, +30s, +70s, +150s, +310s from the first failure),
+  // where the plain 10s poll would try about 41 times; only the failed mark redraws.
+  await clock.advance(400_000)
+  expect(sessionCalls()).toBe(readsAtStart + 6)
+  expect(renders - rendersAtStart).toBe(1)
+  const kept = await paneText(pane)
+  expect(kept).toContain('Fix the date parser')
+  expect(kept).toContain('Updating…')
+  // The next try is due 300s after the last failure; its success clears the mark…
+  w.sessionRead = undefined
+  await clock.advance(210_000)
+  expect(await paneText(pane)).not.toContain('Updating…')
+  // …and the poll after it is back at the normal 10s cadence.
+  const readsAfterReset = sessionCalls()
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAfterReset + 1)
+  await pane.unmount()
+})

@@ -134,8 +134,10 @@ def load_usage(runtime: str) -> dict[str, dict[str, Any]]:
     # read-only. Non-blocking try: if a writer in another process holds the
     # lock, keep the in-memory backfill instead of failing or blocking the
     # read (a later load persists it). Writers under the lock read raw via
-    # _read_usage: update_usage's stale guard must judge the stamp actually
-    # stored, not a backfilled one masquerading as a stamped window.
+    # _read_usage. update_usage's unstamped branch recognises a persisted
+    # backfill (observed_at == updated) as unstamped; its stamped-stale branch
+    # still compares a stamped incoming stamp against the copied one, which
+    # equals the legacy record's last write time.
     path = _usage_path(runtime)
     try:
         handle = try_lock(path.with_suffix(".lock"), timeout=0)
@@ -167,11 +169,23 @@ def update_usage(runtime: str, account: str, **fields: Any) -> dict[str, Any]:
         # stored. Judged here, under the lock, against the stored observed_at.
         incoming = fields.get("observed_at")
         stored_at = record.get("observed_at")
+        # L5 backfill masquerade: load_usage persists observed_at := updated for
+        # legacy records. That copied stamp is not a genuine observation, so it
+        # must not make the unstamped branch below drop every later unstamped
+        # window forever (quota room steps dead after the first load). A genuine
+        # stamp differs from `updated` (the write time) and keeps X-1 protection.
+        stored_updated = record.get("updated")
+        backfilled = (isinstance(stored_at, (int, float)) and not isinstance(stored_at, bool)
+                      and isinstance(stored_updated, (int, float)) and not isinstance(stored_updated, bool)
+                      and stored_at == stored_updated)
+        stale_dropped = False
         if (isinstance(updates.get("windows"), dict) and isinstance(incoming, (int, float))
                 and isinstance(stored_at, (int, float)) and stored_at > incoming):
+            stale_dropped = True
             for stale in ("windows", "groups", "observed_at"):
                 updates.pop(stale, None)
-        elif isinstance(updates.get("windows"), dict) and isinstance(stored_at, (int, float)):
+        elif (isinstance(updates.get("windows"), dict) and isinstance(stored_at, (int, float))
+                and not backfilled):
             # An unstamped incoming window cannot displace a stamped stored one.
             stored_windows = record.get("windows") if isinstance(record.get("windows"), dict) else {}
             kept = {}
@@ -191,6 +205,19 @@ def update_usage(runtime: str, account: str, **fields: Any) -> dict[str, Any]:
         if isinstance(new_windows, dict) and isinstance(record.get("windows"), dict):
             updates["windows"] = {**record["windows"], **new_windows}
         record.update(updates)
+        if backfilled and (stale_dropped or not isinstance(incoming, (int, float))
+                           or isinstance(incoming, bool)):
+            # This update carries no usable observation stamp of its own --
+            # unstamped (windows or not, e.g. a lease last_used), bool-stamped,
+            # or stamped-but-stale with its windows dropped above -- yet it is
+            # applied and `updated` moves below, so the copied stamp would
+            # diverge from `updated` and pose as genuine on the next write,
+            # arming the X-1 unstamped branch against every later unstamped
+            # window. Drop it: the record is legacy again and a later load
+            # re-derives the backfill from the new `updated`. A genuinely
+            # stamped, applied update does not enter here (its stamp replaces
+            # the copied one in `updates`), so X-1 keeps its protection.
+            record.pop("observed_at", None)
         # ACCT-7: fresh windows observed at or after a cooldown's probe time
         # satisfy that probe (utilization applies again, the cooldown lifts).
         # A newer probe recorded concurrently (probe_at after the observation)

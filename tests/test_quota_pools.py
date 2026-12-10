@@ -142,6 +142,53 @@ class QuotaTests(TempHome):
                 self.usage(used=1-left/100)
                 self.assertEqual(quota.room_cap(config.runtime("codex"), self.now), (expected, left))
 
+    def test_unstamped_windows_survive_a_load_backfill(self):
+        # Regression (integrate U1): load_usage persists the L5 backfill
+        # (observed_at := updated); that copied stamp must not make later
+        # unstamped windows updates be dropped as X-1 stale, repeatedly.
+        self.usage(used=0.25)
+        accounts.load_usage("codex")  # backfills + persists observed_at
+        self.usage(used=0.75)
+        stored = accounts.load_usage("codex")["primary"]
+        self.assertEqual(stored["windows"]["five_hour"]["utilization"], 0.75)
+        self.assertEqual(stored["windows"]["five_hour"]["resets_at"], self.now + 1000)
+        self.usage(used=0.5)
+        stored = accounts.load_usage("codex")["primary"]
+        self.assertEqual(stored["windows"]["five_hour"]["utilization"], 0.5)
+
+    def test_unstamped_windows_survive_a_nonwindows_update_after_backfill(self):
+        # Regression (U1 round 1): any unstamped update moves `updated` away
+        # from the copied backfill stamp; without dropping that stamp, the
+        # next unstamped windows write is dropped as X-1 stale forever.
+        self.usage(used=0.25)
+        accounts.load_usage("codex")  # backfills + persists observed_at
+        accounts.update_usage("codex", "primary", last_used=self.now)  # lease shape, accounts.py:795
+        self.usage(used=0.75)
+        stored = accounts.load_usage("codex")["primary"]
+        self.assertEqual(stored["windows"]["five_hour"]["utilization"], 0.75)
+        self.assertEqual(stored["last_used"], self.now)
+        self.usage(used=0.5)
+        stored = accounts.load_usage("codex")["primary"]
+        self.assertEqual(stored["windows"]["five_hour"]["utilization"], 0.5)
+
+    def test_unstamped_windows_survive_a_stale_stamped_drop_after_backfill(self):
+        # Regression (U1 round 2): a stale stamped windows write over a
+        # backfilled record is correctly dropped (X-1), but applying that
+        # write must not leave the copied stamp looking genuine, or later
+        # unstamped windows writes are dropped forever.
+        self.usage(used=0.25)
+        accounts.load_usage("codex")  # backfills + persists observed_at
+        accounts.update_usage("codex", "primary", observed_at=self.now - 100, windows={
+            "five_hour": {"utilization": 0.99, "resets_at": self.now + 1000}})
+        stored = accounts.load_usage("codex")["primary"]
+        self.assertEqual(stored["windows"]["five_hour"]["utilization"], 0.25)  # stale drop kept X-1
+        self.usage(used=0.75)
+        stored = accounts.load_usage("codex")["primary"]
+        self.assertEqual(stored["windows"]["five_hour"]["utilization"], 0.75)
+        self.usage(used=0.5)
+        stored = accounts.load_usage("codex")["primary"]
+        self.assertEqual(stored["windows"]["five_hour"]["utilization"], 0.5)
+
     def test_best_regular_account_uses_its_tightest_open_window(self):
         config = self.configure(steps=True)
         from cli_subagents.config import Account

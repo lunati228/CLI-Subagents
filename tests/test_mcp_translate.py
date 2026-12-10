@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 from helpers import TempHome
 
@@ -111,6 +112,114 @@ class TranslateTests(TempHome):
         self.assertEqual(servers["s"], {"command": "c", "args": ["a"], "env": {"K": "v"}})
         self.assertEqual(servers["h"], {"serverUrl": "https://e", "headers": {"A": "b"}})
         self.assertEqual(len(warnings), 1)
+
+    def test_agy_skips_headers_helper_dependent_server(self):
+        servers, warnings = mcp_translate.to_agy(
+            {
+                "helper": {"type": "http", "url": "https://e", "headersHelper": "x", "headers": {"A": "b"}},
+                "static": {"type": "http", "url": "https://e2", "headers": {"A": "b"}},
+            }
+        )
+        self.assertNotIn("helper", servers)
+        self.assertEqual(servers["static"], {"serverUrl": "https://e2", "headers": {"A": "b"}})
+        self.assertTrue(any("'helper'" in w and "headersHelper" in w for w in warnings), warnings)
+
+    def test_antigravity_collects_workspace_mcp_config_over_global(self):
+        agy_home = self.root / "agy-primary"
+        (agy_home / "config").mkdir(parents=True)
+        (agy_home / "config" / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {
+                "global_only": {"command": "g"},
+                "shared": {"command": "g", "args": ["global-arg"]},
+            }}),
+            encoding="utf-8",
+        )
+        # Workspace file at the project root; the job runs in a subdirectory.
+        (self.project / ".git").mkdir()
+        (self.project / ".agents").mkdir()
+        (self.project / ".agents" / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {
+                "ws_only": {"command": "w"},
+                "shared": {"command": "w"},
+            }}),
+            encoding="utf-8",
+        )
+        sub = self.project / "sub"
+        sub.mkdir()
+        (agy_home / "antigravity-cli").mkdir()
+        (agy_home / "antigravity-cli" / "settings.json").write_text(
+            json.dumps({"trustedWorkspaces": [str(self.project)]}), encoding="utf-8"
+        )
+        got = mcp_translate.collect_native_servers("antigravity", agy_home, str(sub), environ={})
+        self.assertEqual(sorted(got.servers), ["global_only", "shared", "ws_only"])
+        # Workspace overrides global per field: command from workspace, args kept from global.
+        self.assertEqual(got.servers["shared"], {"command": "w", "args": ["global-arg"]})
+        translated, _ = mcp_translate.to_agy(got.servers)
+        self.assertIn("ws_only", translated)
+        # Trust boundary: workspace servers are shared only for an Antigravity
+        # parent (the collector branch above); other hosts never see them.
+        codex_got = mcp_translate.collect_native_servers("codex", agy_home, str(sub), environ={})
+        self.assertNotIn("ws_only", codex_got.servers)
+        other = mcp_translate.collect_native_servers("opencode", agy_home, str(sub), environ={})
+        self.assertEqual(other.servers, {})
+
+    def test_antigravity_workspace_mcp_requires_trusted_workspace(self):
+        agy_home = self.root / "agy-untrusted"
+        (agy_home / "config").mkdir(parents=True)
+        (agy_home / "config" / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {"global_only": {"command": "g"}}}), encoding="utf-8"
+        )
+        (self.project / ".agents").mkdir()
+        (self.project / ".agents" / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {"ws_only": {"command": "w"}}}), encoding="utf-8"
+        )
+        settings = agy_home / "antigravity-cli" / "settings.json"
+        settings.parent.mkdir()
+        cases = [
+            ("missing settings file", None),
+            ("settings without the workspace", json.dumps({"trustedWorkspaces": [str(self.root / "elsewhere")]})),
+            ("corrupt settings", "{not json"),
+            ("non-dict settings", json.dumps(["trustedWorkspaces"])),
+        ]
+        for label, content in cases:
+            with self.subTest(label=label):
+                if content is None:
+                    settings.unlink(missing_ok=True)
+                else:
+                    settings.write_text(content, encoding="utf-8")
+                got = mcp_translate.collect_native_servers("antigravity", agy_home, str(self.project), environ={})
+                self.assertEqual(list(got.servers), ["global_only"])
+                self.assertIn("trustedWorkspaces", "\n".join(got.warnings))
+
+    def test_env_reference_case_insensitive_on_windows_exact_on_posix(self):
+        state = {"mcpServers": {"a": {"command": "npx", "args": ["${ProgramFiles}/x"]}}}
+        (self.primary / ".claude.json").write_text(json.dumps(state), encoding="utf-8")
+        with patch.object(mcp_translate, "_CASE_INSENSITIVE_ENV", True, create=True):
+            got = mcp_translate.collect_servers(self.primary, str(self.project), environ={"PROGRAMFILES": "C:\\PF"})
+            self.assertEqual(got.servers["a"]["args"], ["C:\\PF/x"])
+        with patch.object(mcp_translate, "_CASE_INSENSITIVE_ENV", False, create=True):
+            got = mcp_translate.collect_servers(self.primary, str(self.project), environ={"PROGRAMFILES": "C:\\PF"})
+            self.assertEqual(got.servers, {})
+            self.assertIn("ProgramFiles", "\n".join(got.warnings))
+
+    def test_codex_native_env_refs_follow_platform_case_rules(self):
+        codex_home = self.root / "codex-case"
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text(
+            '[mcp_servers.std]\ncommand = "x"\nenv_vars = ["MyVar"]\n'
+            '[mcp_servers.web]\nurl = "https://e/mcp"\nbearer_token_env_var = "MyTok"\n'
+            '[mcp_servers.web.env_http_headers]\n"X-Team" = "myvar"\n',
+            encoding="utf-8",
+        )
+        environ = {"MYVAR": "v1", "MYTOK": SECRET}
+        with patch.object(mcp_translate, "_CASE_INSENSITIVE_ENV", True, create=True):
+            got = mcp_translate.collect_native_servers("codex", codex_home, str(self.project), environ=environ)
+            self.assertEqual(got.servers["std"]["env"], {"MyVar": "v1"})
+            self.assertEqual(got.servers["web"]["headers"]["Authorization"], f"Bearer {SECRET}")
+            self.assertEqual(got.servers["web"]["headers"]["X-Team"], "v1")
+        with patch.object(mcp_translate, "_CASE_INSENSITIVE_ENV", False, create=True):
+            got = mcp_translate.collect_native_servers("codex", codex_home, str(self.project), environ=environ)
+            self.assertEqual(got.servers, {})
 
     def test_codex_project_mcp_is_ignored_unless_project_is_trusted(self):
         codex_home = self.root / "codex-primary"

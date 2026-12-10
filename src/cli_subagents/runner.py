@@ -28,6 +28,7 @@ from cli_subagents.runtimes.base import (
     CANCELLED,
     ERROR,
     NO_ACCOUNT,
+    PAUSED,
     SUCCESS,
     TIMEOUT,
     USAGE_LIMIT,
@@ -103,6 +104,18 @@ class Runner:
     def cancelled(self) -> bool:
         return (self.folder / "cancel").exists()
 
+    def paused(self) -> bool:
+        return (self.folder / "pause").exists()
+
+    def _stop_outcome(self) -> str | None:
+        """The outcome a stop marker asks for now; a cancel wins over a pause."""
+
+        if self.cancelled():
+            return CANCELLED
+        if self.paused():
+            return PAUSED
+        return None
+
     def _write_status(self, **fields: Any) -> None:
         # The start time tells this runner from a later process that reuses its PID.
         if self.resume_decisions:
@@ -139,6 +152,8 @@ class Runner:
         return "\n".join(notes) or None
 
     def finish(self, outcome: str, message: str = "", result: AttemptResult | None = None) -> int:
+        if outcome == CANCELLED and self._stop_outcome() == PAUSED:
+            outcome = PAUSED  # a pause arrived while the stop was being recorded
         if self._pending_follow_up_ids:
             messages.unmark_read_for_worker(self.job_id, self._pending_follow_up_ids)
             self._pending_follow_up_ids = set()
@@ -162,16 +177,19 @@ class Runner:
             write_text(self.folder / "result.md", text)
         reported = [float(item["cost_usd"]) for item in self.attempts if item.get("cost_usd") is not None]
         total_cost = sum(reported) if reported else None
+        now = time.time()
         fields = dict(
-            state="done",
+            state="paused" if outcome == PAUSED else "done",
             outcome=outcome,
             message=message,
-            finished_at=time.time(),
+            finished_at=now,
             session_id=session,
             cost_usd=total_cost,
             child_pid=None,
             child_started=None,
         )
+        if outcome == PAUSED:
+            fields["paused_at"] = now
         note = self._openrouter_cost_note()
         if note:
             fields["cost_note"] = note
@@ -245,8 +263,9 @@ class Runner:
                 self._fallback_parts = (has_task, has_tail)
 
         while True:
-            if self.cancelled():
-                return self.finish(CANCELLED, "cancelled", last)
+            stopped = self._stop_outcome()
+            if stopped:
+                return self.finish(stopped, stopped, last)
             # Antigravity follow-ups within a running job keep their account. The cache policy
             # applies to a separate resume_job, and quota failover still works after a follow-up.
             agy_follow_up = self.spec.runtime == "antigravity" and last is not None and last.outcome == SUCCESS
@@ -256,8 +275,9 @@ class Runner:
                            and self.spec.runtime == "antigravity" and owner not in excluded else None)
             lease = self._wait_for_account(excluded, prefer=owner, pinned=pinned, cache_owner=cache_owner)
             if lease is None:
-                if self.cancelled():
-                    return self.finish(CANCELLED, "cancelled", last)
+                stopped = self._stop_outcome()
+                if stopped:
+                    return self.finish(stopped, stopped, last)
                 if self._spend_error:
                     return self.finish(BUDGET, self._spend_error, last)
                 if self._pending_follow_up_ids:
@@ -266,8 +286,9 @@ class Runner:
                     return self.finish(last.outcome, last.message, last)
                 return self.finish(NO_ACCOUNT, self._no_account_message(excluded))
             try:
-                if self.cancelled():
-                    return self.finish(CANCELLED, "cancelled", last)
+                stopped = self._stop_outcome()
+                if stopped:
+                    return self.finish(stopped, stopped, last)
                 if (not cache_owner and session and owner and lease.account.name != owner
                         and self.spec.runtime == "antigravity"):
                     reason = "account selected"
@@ -424,7 +445,8 @@ class Runner:
             stopped = self._wait_for_capacity(retry["retry_at"])
             if stopped:
                 return dataclasses.replace(result, outcome=stopped, at_capacity=False,
-                                           message="cancelled" if stopped == CANCELLED else "timed out during capacity retry wait")
+                                           message=stopped if stopped in (CANCELLED, PAUSED)
+                                           else "timed out during capacity retry wait")
             session = result.session_id or session
             if session:
                 owner, prompt = lease.account.name, CAPACITY_CONTINUE_NOTE
@@ -432,8 +454,9 @@ class Runner:
     def _wait_for_capacity(self, retry_at: float) -> str | None:
         last_status = time.monotonic()
         while True:
-            if self.cancelled():
-                return CANCELLED
+            stopped = self._stop_outcome()
+            if stopped:
+                return stopped
             now = time.time()
             if now >= self.deadline:
                 return TIMEOUT
@@ -537,7 +560,7 @@ class Runner:
         last_wait: tuple[str, float] | None = None
         selection = dict(model=self.spec.model, job_id=self.job_id, override=self.spec.override)
         while True:
-            if self.cancelled():
+            if self._stop_outcome():
                 return None
             slots = limits.acquire_execution_slots(self.config, self.spec.runtime, self.spec.model,
                                                    override=self.spec.override, pinned=self.spec.account,
@@ -570,7 +593,7 @@ class Runner:
                 for handle, _path in slots or []:
                     unlock(handle)
             if lease is not None:
-                if self.cancelled() or time.time() >= self.deadline:
+                if self._stop_outcome() or time.time() >= self.deadline:
                     lease.release()
                     return None
                 if cache_owner:
@@ -586,7 +609,7 @@ class Runner:
             if not all_busy and wait is None:
                 return None
             now = time.time()
-            if self.cancelled() or now - queued_since > self.queue_seconds or now >= self.deadline:
+            if self._stop_outcome() or now - queued_since > self.queue_seconds or now >= self.deadline:
                 return None
             if wait is None:
                 self.status(state="queued", message="waiting for a free account slot")
@@ -772,10 +795,11 @@ class Runner:
         exit_code: int | None = None
         sandbox_failure: str | None = None
         with open_private(events_path) as events, open_private(stderr_path, append=False) as stderr:
-            if self.cancelled():
-                # Cancelled during prep/launch construction: abort before spawning the
+            stopped = self._stop_outcome()
+            if stopped:
+                # Stopped during prep/launch construction: abort before spawning the
                 # worker. The caller releases the lease (run()'s finally).
-                result = AttemptResult(CANCELLED, message="cancelled", session_id=session, before_start=True)
+                result = AttemptResult(stopped, message=stopped, session_id=session, before_start=True)
                 attempt.update(ended_at=time.time(), outcome=result.outcome, message=result.message)
                 return result
             try:
@@ -835,6 +859,8 @@ class Runner:
             result = AttemptResult(ERROR, message=sandbox_failure, text=parser.last_text, session_id=parser.session_id)
         elif stop_reason == CANCELLED:
             result = AttemptResult(CANCELLED, message="cancelled", text=parser.last_text, session_id=parser.session_id)
+        elif stop_reason == PAUSED:
+            result = AttemptResult(PAUSED, message="paused", text=parser.last_text, session_id=parser.session_id)
         elif stop_reason == EARLY_STOP and self._early is not None:
             result = dataclasses.replace(
                 self._early, text=self._early.text or parser.last_text, session_id=self._early.session_id or parser.session_id
@@ -862,6 +888,8 @@ class Runner:
                 result.cost_usd, result.usage = reported.cost_usd, reported.usage
             except Exception:
                 pass
+        if result.outcome == CANCELLED and self._stop_outcome() == PAUSED:
+            result = dataclasses.replace(result, outcome=PAUSED, message="paused")
         attempt.update(
             ended_at=time.time(),
             outcome=result.outcome,
@@ -977,9 +1005,10 @@ class Runner:
                     fields["session_id"] = session
                 self.status(state="running", account=account.name, progress=parser.progress(),
                             init=getattr(parser, "init", None), **fields)
-            if self.cancelled():
+            stopped = self._stop_outcome()
+            if stopped:
                 kill_tree(process.pid)
-                return CANCELLED
+                return stopped
             if time.monotonic() - started > time_limit:
                 kill_tree(process.pid)
                 return TIMEOUT

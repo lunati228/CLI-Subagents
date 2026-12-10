@@ -50,8 +50,8 @@ holds the last items and the final cost. A cursor that isn't csa's exits with co
 | `cursor` | Opaque. Pass it to the next read. Never parse it. |
 | `reset` | `true` when the log no longer matches the cursor (truncated or replaced): clear the view; `items` start from the beginning of the log again. |
 | `running` | Keep polling while `true`. It stays `true` while the job's worker process is still alive. |
-| `state` | `running`, `waiting` (an open question), `queued`; `done`, `failed`, `cancelled` once finished. The same words as `csa jobs --json`. |
-| `outcome` | Finished jobs: `success`, `failed`, `cancelled` or `usage_limit`; else `null`. |
+| `state` | `running`, `waiting` (an open question), `queued`; `done`, `failed`, `cancelled`, `paused` once stopped. The same words as `csa jobs --json`. |
+| `outcome` | Stopped jobs: `success`, `failed`, `cancelled`, `paused` or `usage_limit`; else `null`. |
 | `heartbeat` | One line about what the worker does now, from the newest step or thinking: `"<Model>: running tests"`, `"<Model>: editing parser.py"`, `"<Model>: thinking"`. When a read brings nothing new it repeats the last one. `null` once the job stopped, or before its first step. |
 | `heartbeat_at` | Unix time of the newest event (the log's modification time). |
 | `steps` | Tool steps so far, the same count as `csa peek`. |

@@ -3,10 +3,10 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, ModelUsage, ProcessRunResult, Register, RenderInput, Timer } from 'claude-code'
 
-import type { Job, Limit, Peek, QuotaReading, Reading, Snapshot, WorkflowRun } from '../../types'
+import type { Job, JobControlVerb, Limit, Peek, QuotaReading, Reading, Snapshot, WorkflowRun } from '../../types'
 import {
-  activeAgent, activeJob, agentRows, ago, appendLive, appRow, combinedCost, costSummary, endedJobs, jobRow, modelName, parseFeed,
-  parseJobs, parsePeek, parseUsage, sessionJobs, usageView, windowLabel, workflowActive,
+  activeAgent, activeJob, agentRows, ago, appendLive, appRow, cleanTitle, combinedCost, costSummary, endedJobs, jobRow, modelName,
+  parseFeed, parseJobs, parsePeek, parseUsage, sessionJobs, usageView, windowLabel, workflowActive,
 } from './data'
 import type { AgentRow } from './data'
 import { agentsPane, band, detailPane, splitMeta, spendPane, usagePane } from './views'
@@ -136,6 +136,8 @@ const JOBS_PANE_MS = 10_000
 const USAGE_FRESH_MS = 5 * 60_000
 const GIT_MS = 30_000
 const COMMAND_TIMEOUT_MS = 5_000
+// A control is not a read: cancel waits up to 15 s for the worker to stop, so it gets longer.
+const CONTROL_TIMEOUT_MS = 20_000
 // A read a press starts waits this long, so the redraw the press asked for goes out first.
 const AFTER_DRAW_MS = 50
 const USAGE_TIMEOUT_MS = 22_000 // Allow for another writer and bounded provider reads.
@@ -147,6 +149,7 @@ const allJobs = atom({ plugin: 'cli-subagents', key: 'allJobs' } as const, false
 const jobDetail = atom({ plugin: 'cli-subagents', key: 'jobDetail' } as const, null)
 const finishedShown = atom({ plugin: 'cli-subagents', key: 'finishedShown' } as const, 0)
 const viewDenied = atom({ plugin: 'cli-subagents', key: 'viewDenied' } as const, null)
+const jobControl = atom({ plugin: 'cli-subagents', key: 'jobControl' } as const, null)
 const git = atom({ plugin: 'cli-subagents', key: 'git' } as const, null)
 
 // A command's result, or null when it could not start or ran past its timeout.
@@ -318,6 +321,7 @@ const clearJob = async ($: EngineInterface) => {
   peekRequest++
   stopLive()
   await update($, jobDetail, () => null)
+  await update($, jobControl, () => null)
 }
 
 const stale = (reading: Reading<unknown> | null, now: number, interval: number) => !reading || now - reading.at >= interval
@@ -370,6 +374,91 @@ const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, s
   } finally {
     pollingJobs = false
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The open job's controls (`csa pause|resume|cancel <id>`). A press writes its pending word and
+// returns; the command runs after that draw, like every read a press starts. Its raw result is
+// read, not a JSON payload: a control answers in words, and a failure is shown in the detail.
+
+// A direct read, bypassing the poll's staleness: a control just changed the job, so the lists
+// are refreshed now and not at the next tick. Returns this session's fresh list.
+const refreshJobLists = async ($: EngineInterface) => {
+  const now = await $.clock.now()
+  const data = await readSessionJobs($)
+  await update($, ownJobs, prev => kept(prev, data, now))
+  if (await read($, allJobs)) await readAllJobs($, now)
+  return data
+}
+
+// The job a resume started: the id its output names when the refreshed lists know it, else the
+// timestamped id it printed, else the newest job linked from the one it continues.
+const continuationId = (stdout: string, jobs: Job[] | null, extra: Job[] | null, from: string) => {
+  const pool = [...(jobs ?? []), ...(extra ?? [])]
+  const named = stdout.match(/[a-z0-9][a-z0-9-]{1,63}/g) ?? []
+  const known = named.find(id => id !== from && pool.some(job => job.job_id === id))
+  if (known) return known
+  const patterned = stdout.match(/\b\d{8}-\d{6}-[a-z0-9][a-z0-9-]*\b/)?.[0]
+  if (patterned && patterned !== from) return patterned
+  const by = pool.find(job => job.job_id === from)?.continued_by
+  const linked = pool.filter(job => job.continues === from || job.job_id === by)
+  return linked.sort((a, b) => (b.started_at ?? 0) - (a.started_at ?? 0) || b.job_id.localeCompare(a.job_id))[0]?.job_id ?? null
+}
+
+const controlFailure = (verb: JobControlVerb, result: ProcessRunResult | null) => {
+  const line = (text: string) => text.split('\n').map(part => part.trim()).find(Boolean)
+  const reason = result === null ? 'csa did not answer' : line(result.stderr) ?? line(result.stdout) ?? `csa exited ${result.exitCode}`
+  return `Couldn't ${verb} the job: ${reason}`
+}
+
+const finishJobControl = async ($: EngineInterface, verb: JobControlVerb, id: string) => {
+  const result = await run(() => $.process.run(['csa', verb, id], { timeoutMs: CONTROL_TIMEOUT_MS }))
+  if (result === null || result.exitCode !== 0) {
+    await update($, jobControl, prev => prev?.id === id
+      ? { id, pending: null, confirmCancel: false, error: controlFailure(verb, result) } : prev)
+    return
+  }
+  // The job changed: forget its kept peek, stop its live feed, and read lists and detail fresh.
+  peeks.delete(id)
+  if (liveId === id) stopLive()
+  await update($, jobControl, prev => prev?.id === id ? null : prev)
+  const ownData = await refreshJobLists($)
+  const current = await read($, jobDetail)
+  if (current?.id !== id) return
+  // The kept live feed still says the old state and would outrank the fresh peek; drop it.
+  await update($, jobDetail, prev => prev?.id === id ? { ...prev, live: null } : prev)
+  if (verb !== 'resume') {
+    await loadJob($, id, current.title, current.model ?? null, true)
+    return
+  }
+  // A resume is a new job continuing this one; the detail follows it as the same agent.
+  const all = await read($, jobs)
+  const nextId = continuationId(result.stdout, ownData, all?.data ?? null, id)
+  if (nextId === null || nextId === id) {
+    await loadJob($, id, current.title, current.model ?? null, true)
+    return
+  }
+  const next = [...(ownData ?? []), ...(all?.data ?? [])].find(job => job.job_id === nextId)
+  await loadJob($, nextId, next ? cleanTitle(next.title) ?? current.title : current.title, current.model ?? null, true)
+}
+
+// Pressing a control again while one runs changes nothing.
+const runJobControl = async ($: EngineInterface, verb: JobControlVerb, id: string) => {
+  const current = await read($, jobControl)
+  if (current?.pending) return
+  await update($, jobControl, () => ({ id, pending: verb, confirmCancel: false, error: null }))
+  $.clock.after(AFTER_DRAW_MS, () => void finishJobControl($, verb, id).catch(() => undefined))
+}
+
+// Cancel asks first: its press only shows the Yes/No row; Yes runs the same path as the others.
+const askCancel = async ($: EngineInterface, id: string) => {
+  const current = await read($, jobControl)
+  if (current?.id === id && current.pending) return
+  await update($, jobControl, () => ({ id, pending: null, confirmCancel: true, error: null }))
+}
+
+const dismissCancel = async ($: EngineInterface, id: string) => {
+  await update($, jobControl, prev => prev?.id === id ? { ...prev, confirmCancel: false } : prev)
 }
 
 const readGit = async ($: EngineInterface, now: number) => {
@@ -482,6 +571,7 @@ const openRow = ($: EngineInterface, row: AgentRow) => async () => {
     await update($, viewDenied, () => shown.deny ? { id: row.key, reason: shown.deny } : null)
   } else if (row.open?.kind === 'peek') {
     await update($, viewDenied, () => null)
+    await update($, jobControl, () => null)
     await loadJob($, row.open.jobId, row.title, splitMeta(row.meta).model)
   }
 }
@@ -506,19 +596,30 @@ const sessionLines = async ($: EngineInterface, snap: Snapshot) => {
 // Every read a draw needs goes out at once, one round trip, so a press redraws without a wait.
 const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>) => {
   const ui = $.ui.resolve(e)
-  const [now, detail, native, own, all, showAll, snap, more, denied] = await Promise.all([
+  const [now, detail, native, own, all, showAll, snap, more, denied, control] = await Promise.all([
     $.clock.now(), read($, jobDetail), $.agent.list().catch((): AgentInfo[] => []), read($, ownJobs), read($, jobs),
-    read($, allJobs), read($, snapshot), read($, finishedShown), read($, viewDenied),
+    read($, allJobs), read($, snapshot), read($, finishedShown), read($, viewDenied), read($, jobControl),
   ])
   if (detail !== null) {
     const { id, title, loading, data } = detail
     const model = detail.model ?? null
     const live = detail.live ?? null
+    const controlState = control?.id === id ? control : null
     return detailPane(ui, {
       title, model, loading, failed: detail.failed === true,
       data: data && { ...data, model: modelName(data.model) },
-      live: live && { items: live.items, heartbeat: live.heartbeat, state: live.state, running: live.running, failed: live.failed === true },
-    }, { back: () => clearJob($), refresh: () => loadJob($, id, title, model, true) })
+      live: live && { items: live.items, heartbeat: live.heartbeat, state: live.state, outcome: live.outcome, running: live.running, failed: live.failed === true },
+      // Only this session's own jobs offer controls: not a helper's, not a chain's context job.
+      own: own?.data?.some(job => job.job_id === id && !job.chain_context && !job.parent_job) ?? false,
+      pending: controlState?.pending ?? null,
+      confirmCancel: controlState?.confirmCancel === true,
+      controlError: controlState?.error ?? null,
+    }, {
+      back: () => clearJob($), refresh: () => loadJob($, id, title, model, true),
+      pause: () => runJobControl($, 'pause', id), resume: () => runJobControl($, 'resume', id),
+      cancel: () => askCancel($, id), confirmCancel: () => runJobControl($, 'cancel', id),
+      dismissCancel: () => dismissCancel($, id),
+    })
   }
 
   const reading = showAll ? all : own

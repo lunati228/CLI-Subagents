@@ -164,9 +164,9 @@ class ContinueAccessTests(TempHome):
         self.assertIn("paused", reply["delivered"])
         new_job = reply["new_job"]["job_id"]
         old = jobs.read_status(job)
-        self.assertEqual((old["state"], old["outcome"]), ("done", "cancelled"))
+        self.assertEqual((old["state"], old["outcome"]), ("paused", "paused"))
         self.assertIn(f"paused to continue as job {new_job}", old["message"])
-        self.assertFalse(jobs.is_pending(job))  # the caller paused it: no wake-up for "cancelled"
+        self.assertFalse(jobs.is_pending(job))  # the caller paused it: no wake-up for "paused"
         self.assertEqual(jobs.read_status(new_job)["continues"], job)
         final = jobs.wait_for(new_job, 60)
         self.assertEqual(final["outcome"], "success", final)

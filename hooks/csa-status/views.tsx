@@ -2,9 +2,9 @@
 // register.tsx gathers it and passes the presses in.
 import type { Color, Elements, RenderChildren } from 'claude-code'
 
-import type { LiveItem } from '../../types'
+import type { JobControlVerb, LiveItem } from '../../types'
 import type { AgentRow, CostSummary, Gauge, QuotaRow, QuotaSection, RowResult, SpendRow, Tightest } from './data'
-import { bar, percentUsed, spendBar, usd, usedTone } from './data'
+import { bar, jobControls, percentUsed, spendBar, usd, usedTone } from './data'
 
 type Ui = Elements['desktop']
 type Press = () => void | Promise<unknown>
@@ -334,9 +334,10 @@ const FINISHED_PAGE = 10
 // A finished row's status word, in the theme's own colours: done green, a failure or a usage limit
 // red. A cancel is neither error nor success, so it takes a calm blue, which stays apart from both
 // for red-green colour blindness too, where grey would read as the dimmed meta beside it. For grey
-// instead, set CANCELLED to undefined.
+// instead, set CANCELLED to undefined. A paused job is not finished: it waits to be resumed, so it
+// takes the amber (`warning`) of a running job waiting on the person, apart from every ending.
 const CANCELLED: Color | undefined = 'suggestion'
-const RESULT_TONE: Record<RowResult, Color | undefined> = { done: 'success', failed: 'error', limit: 'error', cancelled: CANCELLED }
+const RESULT_TONE: Record<RowResult, Color | undefined> = { done: 'success', failed: 'error', limit: 'error', cancelled: CANCELLED, paused: 'warning' }
 
 export type WorkflowGroup = { runId: string; active: { id: string; name: string; model: string; age: string }[]; summary: string }
 
@@ -494,9 +495,17 @@ export type DetailModel = {
   loading: boolean
   // The last read failed; `data`, if any, is from before it.
   failed: boolean
-  data: { model: string | null; state: string; now: string | null; message: string | null; tools: string[]; lastNote: string | null; lastMessage: string | null } | null
+  data: { model: string | null; state: string; outcome: string | null; now: string | null; message: string | null; tools: string[]; lastNote: string | null; lastMessage: string | null } | null
   // The job's live feed, oldest first, while it runs and after; null before its first read.
-  live: { items: (LiveItem & { n: number })[]; heartbeat: string | null; state: string; running: boolean; failed: boolean } | null
+  live: { items: (LiveItem & { n: number })[]; heartbeat: string | null; state: string; outcome: string | null; running: boolean; failed: boolean } | null
+  // Only a job this session started offers controls; another session's never does.
+  own: boolean
+  // The control running now, if any; its button is replaced by this word while it runs.
+  pending: JobControlVerb | null
+  // A cancel was pressed and waits for its Yes.
+  confirmCancel: boolean
+  // The last control's failure, shown where it happened.
+  controlError: string | null
 }
 
 // The newest live items the view draws; the rest stay kept for the next draw.
@@ -551,11 +560,18 @@ const toolLine = (ui: Ui, line: string, key: string) => {
   )
 }
 
-export const detailPane = (ui: Ui, m: DetailModel, press: { back: Press; refresh: Press }) => {
+const CONTROL_PENDING = { pause: 'Pausing…', resume: 'Resuming…', cancel: 'Cancelling…' } as const
+
+export const detailPane = (ui: Ui, m: DetailModel, press: {
+  back: Press; refresh: Press; pause: Press; resume: Press; cancel: Press; confirmCancel: Press; dismissCancel: Press
+}) => {
   const { Box, Button, Text } = ui
   const model = m.model ?? m.data?.model ?? null
-  // The live feed is the newer of the two reads while it runs.
+  // The live feed is the newer of the two reads while it runs; its ending is the newer outcome too.
   const state = m.live?.state ?? m.data?.state ?? null
+  const outcome = m.live?.outcome ?? m.data?.outcome ?? null
+  const controls = m.own ? jobControls(state, outcome) : { pause: false, resume: false, cancel: false }
+  const showControls = controls.pause || controls.resume || controls.cancel
   const isLive = state === 'running' || state === 'waiting'
   const heartbeat = m.live?.running ? m.live.heartbeat ?? m.data?.now ?? null : m.data?.now ?? null
   const now = m.data && [heartbeat, m.data.message !== heartbeat ? m.data.message : null].filter((line): line is string => Boolean(line))
@@ -565,7 +581,20 @@ export const detailPane = (ui: Ui, m: DetailModel, press: { back: Press; refresh
       <Box flexDirection="row" columnGap="xs" alignItems="center">
         <Button key="csa-back" label="‹ Agents" onPress={press.back} />
         {m.loading ? <Text size="footnote" dimColor>{'Reading job details…'}</Text> : <Button key="csa-refresh-job" dimColor label="Refresh" onPress={press.refresh} />}
+        {m.pending && <Text size="footnote" dimColor>{CONTROL_PENDING[m.pending]}</Text>}
+        {!m.pending && !m.confirmCancel && controls.pause && <Button key="csa-pause-job" label="Pause" onPress={press.pause} />}
+        {!m.pending && !m.confirmCancel && controls.resume && <Button key="csa-resume-job" label="Resume" onPress={press.resume} />}
+        {!m.pending && !m.confirmCancel && controls.cancel && <Button key="csa-cancel-job" label="Cancel" onPress={press.cancel} />}
       </Box>
+      {m.confirmCancel && !m.pending && (
+        <Box flexDirection="row" columnGap="xs" alignItems="center">
+          <Text size="footnote" weight="semibold" color="warning">{'Cancel job?'}</Text>
+          <Button key="csa-cancel-confirm" label="Yes" onPress={press.confirmCancel} />
+          <Button key="csa-cancel-dismiss" label="No" onPress={press.dismissCancel} />
+        </Box>
+      )}
+      {m.controlError && <Text color="warning" wrap="wrap">{m.controlError}</Text>}
+      {showControls && <Text size="footnote" dimColor wrap="wrap">{"Pause keeps the agent's conversation so you can resume it. Cancel ends it."}</Text>}
       <Box flexDirection="column" rowGap="xs">
         <Text size="heading" weight="semibold" wrap="wrap" maxLines={2}>{m.title}</Text>
         {(model || state) && (

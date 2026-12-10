@@ -98,9 +98,14 @@ def find_job_id(value: Any, depth: int = 0) -> str | None:
 
 def _finished_summary(job_id: str, status: dict[str, Any]) -> str:
     result = jobs.read_result(job_id, RESULT_PREVIEW_CHARS)
-    lines = [f"CLI Subagents job {job_id} finished: {status.get('outcome')}."]
+    paused = status.get("outcome") == "paused"
+    lines = [f"CLI Subagents job {job_id} {'paused' if paused else 'finished'}: {status.get('outcome')}."]
     if status.get("message"):
         lines.append(f"Message: {status['message']}")
+    if paused:
+        lines.append(f"It is paused, not finished: resume it with `csa resume {job_id}` or subagent_resume. "
+                     f"Resuming mints a new job, so run `csa watch {job_id}` afterwards to re-attach to the "
+                     "newest job of its chain.")
     text = (result.get("result") or "").strip()
     if text:
         lines += ["Result:", text]
@@ -153,7 +158,7 @@ def _watch(job_id: str, deadline_seconds: float) -> tuple[int, str]:
             status = jobs.read_status(job_id)
         except ValueError:
             return 0, ""
-        if status.get("state") == "done":
+        if status.get("state") in ("done", "paused"):
             if not jobs.claim_delivery(job_id):
                 return 0, ""  # the model already collected it (subagent_wait, subagent_result)
             return WAKE, _finished_summary(job_id, status)
@@ -210,7 +215,7 @@ def pending_jobs(cwd: str, limit: int = MAX_PENDING_JOBS) -> list[dict[str, Any]
             continue
         if not marked and (status.get("outcome") != LOST or path.name in continued):
             continue
-        if status.get("state") == "done" and _same_dir(str(status.get("cwd") or ""), cwd):
+        if status.get("state") in ("done", "paused") and _same_dir(str(status.get("cwd") or ""), cwd):
             found.append(status)
 
     def finished(status: dict[str, Any]) -> float:
@@ -266,7 +271,8 @@ def _finished_lines(found: list[dict[str, Any]]) -> list[str]:
     lines = ["CLI Subagents jobs that finished without their result being collected (newest first):"]
     for status in found:
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(status.get("finished_at") or status.get("updated_at") or 0))
-        line = f"- {status['job_id']}: {status.get('outcome')}, finished {when}"
+        verb = "paused" if status.get("outcome") == "paused" else "finished"
+        line = f"- {status['job_id']}: {status.get('outcome')}, {verb} {when}"
         if status.get("message"):
             line += f" ({str(status['message'])[:200]})"
         if hint := resume_hint(status):

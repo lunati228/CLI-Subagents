@@ -151,30 +151,73 @@ def claude_account_label(home: Path, *, default_location: bool) -> str:
     return "an unknown account"
 
 
-def detect_claude_plan(home: Path) -> str | None:
-    """A Claude account's plan from its login info, read from two fields only.
+def _claude_plan_from_token(value: object) -> str | None:
+    """Known Claude plan named by a token, or None for an unknown value (e.g. `default_raven`)."""
 
-    Reads `oauthAccount.userRateLimitTier` and `oauthAccount.organizationRateLimitTier`
-    of `<config dir>/.claude.json` (for the default folder, `~/.claude.json`). Nothing else
-    in that file is looked at.
+    if not isinstance(value, str) or not value.strip():
+        return None
+    normalized = normalize_plan(value)
+    if normalized in PRESETS["claude"]:
+        return normalized
+    lowered = value.strip().lower()
+    for needle, plan in CLAUDE_TIERS:
+        if re.search(rf"(^|[_\-]){needle}($|[_\-])", lowered):
+            return plan
+    return None
+
+
+def _claude_org_marker_plan(account: dict[str, object]) -> str | None:
+    """Team/enterprise from organization markers, which describe the current seat."""
+
+    for key in ("organizationType", "seatTier"):
+        value = account.get(key)
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            for marker in ("enterprise", "team"):
+                if re.search(rf"(^|[_\-]){marker}($|[_\-])", lowered):
+                    return marker
+    return None
+
+
+def detect_claude_plan(home: Path) -> str | None:
+    """A Claude account's plan from its non-secret login metadata in `.claude.json`.
+
+    Priority: organization markers (`organizationType`/`seatTier` for team/enterprise),
+    then a known `subscriptionType`, then `organizationRateLimitTier` before
+    `userRateLimitTier`. The tier fields can go stale when a login changes seat
+    (a personal max tier left behind after moving to a Team seat), so current-seat
+    markers win and unknown values are ignored. For the default folder the sibling
+    `~/.claude.json` comes first (ACCT-30, as in runtimes/claude._state_files).
     """
 
     home = Path(home).expanduser()
-    # ACCT-30: same precedence as runtimes/claude._state_files (mirrored here; importing
-    # the runtime from plans would cycle). For the default folder the worker runs
-    # without CLAUDE_CONFIG_DIR and uses the sibling ~/.claude.json, so it comes
-    # first; an extra account's home keeps only its own file.
     candidates = [home / ".claude.json"]
     if same_path(home, Path.home() / ".claude"):
         candidates.insert(0, Path.home() / ".claude.json")
     for path in candidates:
         account = _claude_oauth_account(path)
-        for key in ("userRateLimitTier", "organizationRateLimitTier"):
+        # subscriptionType/markers normally live in oauthAccount; accept a top-level spelling too.
+        try:
+            state = read_json(path)
+        except OSError:
+            state = {}
+        if isinstance(state, dict):
+            account = dict(account)
+            for key in ("organizationType", "seatTier", "subscriptionType"):
+                if account.get(key) is None and isinstance(state.get(key), str):
+                    account[key] = state[key]
+        plan = _claude_org_marker_plan(account)
+        if plan:
+            return plan
+        plan = _claude_plan_from_token(account.get("subscriptionType"))
+        if plan:
+            return plan
+        for key in ("organizationRateLimitTier", "userRateLimitTier"):
             tier = account.get(key)
             if isinstance(tier, str):
-                for needle, plan in CLAUDE_TIERS:
+                for needle, tier_plan in CLAUDE_TIERS:
                     if re.search(rf"(^|_){needle}($|_)", tier.lower()):
-                        return plan
+                        return tier_plan
     return None
 
 

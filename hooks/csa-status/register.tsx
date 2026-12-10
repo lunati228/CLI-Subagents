@@ -172,9 +172,65 @@ const json = (result: ProcessRunResult | null): unknown => {
 
 const payload = async (command: () => Promise<ProcessRunResult>) => json(await run(command))
 
-// What a read that failed leaves: the last good figures, marked, never null or empty in their place.
-const kept = <T,>(prev: Reading<T> | null, data: T | null, now: number): Reading<T> =>
-  data !== null || !prev?.data ? { at: now, data } : { ...prev, at: now, failed: true }
+// Last attempt time per jobs list, whatever it answered. The atom's `at` stays put when a
+// poll's figures are unchanged (no redraw), so staleness is judged from these instead.
+let ownJobsCheckedAt = 0
+let allJobsCheckedAt = 0
+const jobsCheckedAt = (all: boolean) => all ? allJobsCheckedAt : ownJobsCheckedAt
+const jobsStale = (all: boolean, now: number, interval: number) => now - jobsCheckedAt(all) >= interval
+
+// A jobs list that keeps failing is retried less and less often: after 10s, 20s, 40s and so on,
+// capped at five minutes, until a read succeeds and puts it back on its normal cadence. The
+// delay doubles per failure and is kept per list, like the last-attempt times above.
+const JOB_FAIL_BASE_MS = JOBS_PANE_MS
+const JOB_FAIL_MAX_MS = 5 * 60_000
+let ownRetryDelay = JOB_FAIL_BASE_MS
+let allRetryDelay = JOB_FAIL_BASE_MS
+let ownRetryAt = 0
+let allRetryAt = 0
+const jobsReady = (all: boolean, now: number, interval: number) =>
+  jobsStale(all, now, interval) && now >= (all ? allRetryAt : ownRetryAt)
+const noteJobsFailure = (all: boolean, now: number) => {
+  const delay = all ? allRetryDelay : ownRetryDelay
+  if (all) {
+    allRetryAt = now + delay
+    allRetryDelay = Math.min(delay * 2, JOB_FAIL_MAX_MS)
+  } else {
+    ownRetryAt = now + delay
+    ownRetryDelay = Math.min(delay * 2, JOB_FAIL_MAX_MS)
+  }
+}
+const noteJobsSuccess = (all: boolean) => {
+  if (all) {
+    allRetryAt = 0
+    allRetryDelay = JOB_FAIL_BASE_MS
+  } else {
+    ownRetryAt = 0
+    ownRetryDelay = JOB_FAIL_BASE_MS
+  }
+}
+
+// What a jobs read leaves: changed figures, or the last good ones when the read failed.
+// Identical figures keep the atom as it is; only clearing a failed mark counts as a change.
+// A failure after one already marked keeps the atom too: the mark is already shown, so marking
+// it again would only redraw the pane for every backed-off retry.
+const keptJobs = (prev: Reading<Job[]> | null, data: Job[] | null, now: number, all: boolean): Reading<Job[]> => {
+  const gap = now - jobsCheckedAt(all)
+  if (all) allJobsCheckedAt = now; else ownJobsCheckedAt = now
+  if (data === null) {
+    noteJobsFailure(all, now)
+    if (!prev) return { at: now, data }
+    if (!prev.data || prev.failed) return prev
+    return { ...prev, at: now, failed: true }
+  }
+  noteJobsSuccess(all)
+  if (prev?.data && JSON.stringify(prev.data) === JSON.stringify(data)) {
+    // Unchanged figures skip the redraw, except once when this poll ends a stale stretch the
+    // pane was showing as Updating…, or clears a failed mark: then the pane must redraw.
+    return prev.failed || gap >= 2 * JOBS_PANE_MS ? { at: now, data: prev.data } : prev
+  }
+  return { at: now, data }
+}
 
 // git's answer, null when it ran and failed (no repository), undefined when it never answered.
 const output = async (command: () => Promise<ProcessRunResult>) => {
@@ -252,16 +308,24 @@ const readPeek = async ($: EngineInterface, id: string, request: number, follow 
 
 // The open job's live feed (`csa peek <job> --json --since <cursor>`, docs/live-feed.md): read
 // every LIVE_MS while the job runs and its details are open, skipped while another pane shows,
-// and stopped when the job ends, the view goes back or the pane closes.
+// and stopped when the job ends, the view goes back or the pane closes. While reads keep coming
+// back with nothing new the gap backs off through the LIVE_MS ticks — the first empty read
+// leaves it at 2.5s, then 5s, then 10s at the cap — and a read with new items puts the next
+// one back to a single tick.
 const LIVE_MS = 2_500
+const LIVE_MAX_MS = 10_000
 let liveTimer: Timer | null = null
 let liveId: string | null = null
 let liveReading = false
+let liveDelayMs = LIVE_MS
+let liveWaitTicks = 0
 
 const stopLive = () => {
   liveTimer?.cancel()
   liveTimer = null
   liveId = null
+  liveDelayMs = LIVE_MS
+  liveWaitTicks = 0
 }
 
 const startLive = ($: EngineInterface, id: string) => {
@@ -281,6 +345,11 @@ const readLive = async ($: EngineInterface, id: string) => {
     return
   }
   if (!pane.isShown) return
+  // Backing off: this tick is one of the gap's, spent without a read.
+  if (liveWaitTicks > 0) {
+    liveWaitTicks--
+    return
+  }
   liveReading = true
   try {
     const argv = ['csa', 'peek', id, '--json', '--since', detail.live?.cursor ?? '0']
@@ -290,6 +359,15 @@ const readLive = async ($: EngineInterface, id: string) => {
     // A csa older than the live feed: the details read before stay, and nothing is asked again.
     if (refusesArgument(result)) return stopLive()
     const data = parseFeed(json(result), id)
+    // New items (or a restarted feed) reset the gap; nothing new doubles it for the read after
+    // next, up to the cap. Skipped items count as new: the view gains a notice for them.
+    if (data !== null && (data.items.length > 0 || data.reset || data.skipped > 0)) {
+      liveDelayMs = LIVE_MS
+      liveWaitTicks = 0
+    } else {
+      liveWaitTicks = liveDelayMs / LIVE_MS - 1
+      liveDelayMs = Math.min(liveDelayMs * 2, LIVE_MAX_MS)
+    }
     const updated = await update($, jobDetail, current => {
       if (current?.id !== id) return current
       if (data === null) return current.live ? { ...current, live: { ...current.live, failed: true as const } } : current
@@ -324,8 +402,6 @@ const clearJob = async ($: EngineInterface) => {
   await update($, jobControl, () => null)
 }
 
-const stale = (reading: Reading<unknown> | null, now: number, interval: number) => !reading || now - reading.at >= interval
-
 // Every session's newest jobs. Its own guard: a session read in flight never makes a switch to
 // All wait for the next poll.
 const readAllJobs = async ($: EngineInterface, now: number) => {
@@ -333,7 +409,9 @@ const readAllJobs = async ($: EngineInterface, now: number) => {
   readingAll = true
   try {
     const data = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: COMMAND_TIMEOUT_MS })))
-    await update($, jobs, prev => kept(prev, data, now))
+    const prev = await read($, jobs)
+    const next = keptJobs(prev, data, now, true)
+    if (next !== prev) await update($, jobs, () => next)
   } finally {
     readingAll = false
   }
@@ -341,7 +419,7 @@ const readAllJobs = async ($: EngineInterface, now: number) => {
 
 // Stamped with the time the pane opened, as a poll is with its tick's: the two keep one cadence.
 const prefetchAllJobs = async ($: EngineInterface, opened: number) => {
-  if (stale(await read($, jobs), opened, JOBS_PANE_MS)) await readAllJobs($, opened)
+  if (jobsReady(true, opened, JOBS_PANE_MS)) await readAllJobs($, opened)
 }
 
 // A job this session started has stopped: a system notification where the person's channel
@@ -360,16 +438,18 @@ const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, s
   if (pollingJobs) return
   pollingJobs = true
   try {
-    const [own, all, showAll] = await Promise.all([read($, ownJobs), read($, jobs), read($, allJobs)])
+    const [own, showAll] = await Promise.all([read($, ownJobs), read($, allJobs)])
     const reads: Promise<unknown>[] = []
     // The session's list at the pane's pace only while a pane shows it; else at the band's.
-    if (stale(own, now, (agentsShown && !showAll) || spendShown ? JOBS_PANE_MS : BAND_MS)) {
+    if (jobsReady(false, now, (agentsShown && !showAll) || spendShown ? JOBS_PANE_MS : BAND_MS)) {
       reads.push(readSessionJobs($).then(async data => {
-        await update($, ownJobs, prev => kept(prev, data, now))
+        const prev = await read($, ownJobs)
+        const next = keptJobs(prev, data, now, false)
+        if (next !== prev) await update($, ownJobs, () => next)
         if (data) await announceEnded($, own?.data ?? null, data, now)
       }))
     }
-    if (agentsShown && showAll && stale(all, now, JOBS_PANE_MS)) reads.push(readAllJobs($, now))
+    if (agentsShown && showAll && jobsReady(true, now, JOBS_PANE_MS)) reads.push(readAllJobs($, now))
     await Promise.all(reads)
   } finally {
     pollingJobs = false
@@ -386,7 +466,9 @@ const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, s
 const refreshJobLists = async ($: EngineInterface) => {
   const now = await $.clock.now()
   const data = await readSessionJobs($)
-  await update($, ownJobs, prev => kept(prev, data, now))
+  const prev = await read($, ownJobs)
+  const next = keptJobs(prev, data, now, false)
+  if (next !== prev) await update($, ownJobs, () => next)
   if (await read($, allJobs)) await readAllJobs($, now)
   return data
 }
@@ -461,11 +543,20 @@ const dismissCancel = async ($: EngineInterface, id: string) => {
   await update($, jobControl, prev => prev?.id === id ? { ...prev, confirmCancel: false } : prev)
 }
 
+// rev-parse's answer depends only on the cwd, so it is kept per cwd and read once; status still
+// repeats. A git that never answered (undefined) is not kept: a later read may succeed.
+const gitDirs = new Map<string, string | null>()
+
 const readGit = async ($: EngineInterface, now: number) => {
   const cwd = await $.session.cwd()
   const [status, dirs] = await Promise.all([
     output(() => $.process.run(['git', 'status', '--porcelain=v2', '--branch'], { cwd, timeoutMs: 5000 })),
-    output(() => $.process.run(['git', 'rev-parse', '--git-dir', '--git-common-dir'], { cwd, timeoutMs: 5000 })),
+    gitDirs.has(cwd) ? Promise.resolve(gitDirs.get(cwd))
+      : output(() => $.process.run(['git', 'rev-parse', '--git-dir', '--git-common-dir'], { cwd, timeoutMs: 5000 }))
+        .then(answer => {
+          if (answer !== undefined) gitDirs.set(cwd, answer)
+          return answer
+        }),
   ])
   // A git that never answered leaves the branch shown; one that answered "no repository" clears it.
   if (status === undefined) return update($, git, prev => prev && { ...prev, at: now })
@@ -551,6 +642,10 @@ const startPanelPolling = async ($: EngineInterface) => {
 
 const openPanel = async ($: EngineInterface, id: keyof typeof PANEL_TITLES) => {
   if (id === AGENTS_PANE) await clearJob($)
+  // Back to the main conversation in the same press: with Background tasks shown in this seat,
+  // `focus` alone leaves the pane underneath it, so it does nothing. A refused or failed
+  // return changes nothing — the pane still opens below.
+  await $.ui.view({}).catch(() => undefined)
   // `focus` asks the surface to raise the pane over what is shown in its seat (the app's own
   // Background tasks among them); the surface grants it only over an empty composer.
   const pane = await $.ui.open({ id, title: PANEL_TITLES[id], focus: true, closeOnEscape: true })
@@ -560,7 +655,9 @@ const openPanel = async ($: EngineInterface, id: keyof typeof PANEL_TITLES) => {
     const opened = await $.clock.now()
     $.clock.after(1, () => void prefetchAllJobs($, opened).catch(() => undefined))
   }
-  await startPanelPolling($)
+  // The press draws first, like a scope switch: the tick runs after that draw, so a slow
+  // read never holds the press. It also starts the polling interval on first use.
+  $.clock.after(AFTER_DRAW_MS, () => void startPanelPolling($).catch(() => undefined))
 }
 
 // A row's press: a native agent's transcript in the main view, else the csa job's details here.
@@ -640,7 +737,7 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
     csaState: reading === null ? 'reading' : reading.data === null ? 'missing' : 'ready',
     // A list kept from an earlier look while its fresh read runs, or from before a read that failed;
     // a regular poll never shows it.
-    isUpdating: reading !== null && (reading.failed === true || now - reading.at >= 2 * JOBS_PANE_MS),
+    isUpdating: reading !== null && (reading.failed === true || now - jobsCheckedAt(showAll) >= 2 * JOBS_PANE_MS),
   }, {
     // The switch draws from the kept list at once; the fresh read runs after that redraw.
     scope: value => async () => {

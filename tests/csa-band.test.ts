@@ -5,7 +5,7 @@ import type { Job } from '../types'
 import { fullUsage, job, now, peek } from './csa-panel-fixtures'
 
 type World = {
-  beneath?: string; agents: AgentInfo[]; weekly: number; appLimits?: SessionRateLimit[]
+  beneath?: string; agents: AgentInfo[]; weekly: number; appLimits?: SessionRateLimit[]; cwd?: string
   isNotifySent: boolean; toasts: string[]; notes: string[]
   helpers?: Job[]
   activeJob?: Job
@@ -26,7 +26,7 @@ type World = {
 const world = (on: On, w: World, time = 1_000_000) => {
   const clock = mock.clock(on, { now: time })
   on('session.surfaces', () => ({ value: ['desktop'] }) as never)
-  on('session.cwd', () => ({ value: '/p/repo' }) as never)
+  on('session.cwd', () => ({ value: w.cwd ?? '/p/repo' }) as never)
   on('session.turns', () => ({ value: 3 }) as never)
   on('session.usage', () =>
     ({
@@ -458,22 +458,31 @@ test('the Agents button highlights only the running count and mutes the zero sta
 })
 
 const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,
-  manualUsage?: () => Promise<{ exitCode: number; stdout: string }>) => {
+  manualUsage?: () => Promise<{ exitCode: number; stdout: string }>, mainViewFailure?: 'deny' | 'throw') => {
   const clock = world(on, w, now * 1000)
   const calls: string[] = []
   const viewed: string[] = []
   const focused: string[] = []
+  const mainViews: Record<string, unknown>[] = []
+  const sequence: string[] = []
   let pane: string | null = null
   on('session.id', () => ({ value: 'desktop-session' }) as never)
   on('session.attach', (_$, e) => ({ clientId: e.clientId }) as never)
   on('ui.open', (_$, e) => {
     if (e.focus) focused.push(e.id)
+    sequence.push(`open:${e.id}`)
     pane = e.id
     return { value: { isPlaced: true } } as never
   })
   on('ui.panes', () => ({ value: pane ? [{ id: pane, isPlaced: true, isShown: true }] : [] }) as never)
   on('ui.view', (_$, e) => {
     if (e.agentId) viewed.push(e.agentId)
+    else {
+      mainViews.push({ ...e })
+      sequence.push('view:{}')
+      if (mainViewFailure === 'throw') throw new Error('main view unavailable')
+      if (mainViewFailure === 'deny') return { value: { deny: 'main view unavailable' } } as never
+    }
     return { value: e.agentId === 'gone' ? { deny: 'no agent holds the id' } : {} } as never
   })
   on('process.run', async (_$, { argv }) => {
@@ -522,7 +531,7 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,
     const failed = failure === 'all' || ((failure === 'peek' || w.peekFails) && argv[1] === 'peek')
     return { value: { exitCode: failed ? 1 : 0, stdout: JSON.stringify(data) } } as never
   })
-  return { calls, clock, viewed, focused, opened: () => pane, hidePane: () => { pane = null } }
+  return { calls, clock, viewed, focused, mainViews, sequence, opened: () => pane, hidePane: () => { pane = null } }
 }
 
 // The attach starts the csa reads on the clock's next tick: given the clock, they have run.
@@ -1247,6 +1256,37 @@ test('attaching waits on no csa process, and the band draws its rows before any 
   expect(calls.some(call => call.startsWith('csa jobs'))).toBe(true)
 })
 
+// While the Usage pane shows, git status repeats every 30s but rev-parse (depends only on cwd)
+// runs once per cwd; returning to a seen cwd needs no new rev-parse.
+test('git rev-parse is read once per cwd while status repeats', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
+  const { calls, clock } = panelWorld(on, w)
+  const revParse = () => calls.filter(call => call === 'git rev-parse --git-dir --git-common-dir').length
+  const status = () => calls.filter(call => call === 'git status --porcelain=v2 --branch').length
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-quota' })
+  await clock.advance(50)
+  expect(status()).toBe(1)
+  expect(revParse()).toBe(1)
+  // Step tick by tick to the next status read (the 30s git cadence on the 10s tick grid), so the
+  // counts at that read are exact however the grid aligns.
+  const untilStatus = async (target: number) => {
+    for (let i = 0; i < 10 && status() < target; i++) await clock.advance(10_000)
+    expect(status()).toBe(target)
+  }
+  await untilStatus(2)
+  expect(revParse()).toBe(1)
+  await untilStatus(3)
+  expect(revParse()).toBe(1)
+  w.cwd = '/p/other'
+  await untilStatus(4)
+  expect(revParse()).toBe(2)
+  w.cwd = '/p/repo'
+  await untilStatus(5)
+  expect(revParse()).toBe(2)
+})
+
 // csa processes started per 10 minutes (the proof note's spawn counts): idle with no pane, with the
 // Agents pane open on this session and on All; peeks read when Finished unfolds (its first rows,
 // here two), and per press on a finished job, twice.
@@ -1349,4 +1389,190 @@ test('a press on the band opens its pane asking for the front, so it shows over 
   const band = await mountBand($)
   for (const key of ['csa-agents', 'csa-quota', 'csa-cost']) await band.press({ key })
   expect(focused).toEqual(['csa-agents', 'csa-quota', 'csa-spend'])
+})
+
+test('a press on Agents, Usage or Cost first returns to the main conversation, then opens its pane', async ($, on) => {
+  const { clock, focused, mainViews, sequence } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  for (const key of ['csa-agents', 'csa-quota', 'csa-cost']) await band.press({ key })
+  expect(mainViews).toEqual([{}, {}, {}])
+  expect(sequence).toEqual([
+    'view:{}', 'open:csa-agents',
+    'view:{}', 'open:csa-quota',
+    'view:{}', 'open:csa-spend',
+  ])
+  expect(focused).toEqual(['csa-agents', 'csa-quota', 'csa-spend'])
+})
+
+test('a denied return to the main conversation does not stop the pane opening', async ($, on) => {
+  const { clock, focused, mainViews, opened } = panelWorld(
+    on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] },
+    undefined, now, undefined, 'deny')
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  expect(mainViews).toEqual([{}])
+  expect(focused).toEqual(['csa-agents'])
+  expect(opened()).toBe('csa-agents')
+})
+
+test('a failed return to the main conversation does not stop the pane opening', async ($, on) => {
+  const { clock, focused, mainViews, opened } = panelWorld(
+    on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] },
+    undefined, now, undefined, 'throw')
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  expect(mainViews).toEqual([{}])
+  expect(focused).toEqual(['csa-agents'])
+  expect(opened()).toBe('csa-agents')
+})
+
+// A press must not wait for a full data tick: with every csa read hanging, the press still
+// returns after view->open, spawns nothing yet, and the tick's spawns happen after the draw.
+test('pressing Agents opens the pane without waiting for the data tick', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], csaHangs: true }
+  const { calls, clock, sequence, opened } = panelWorld(on, w)
+  const band = await mountBand($)
+  const pressed = await Promise.race([
+    band.press({ key: 'csa-agents' }).then(() => 'pressed'),
+    new Promise(resolve => (globalThis as unknown as { setTimeout: (f: () => void, ms: number) => void })
+      .setTimeout(() => resolve('held'), 2000)),
+  ])
+  expect(pressed).toBe('pressed')
+  expect(sequence).toEqual(['view:{}', 'open:csa-agents'])
+  expect(opened()).toBe('csa-agents')
+  expect(calls).toEqual([])
+  // The reads still start after the draw: the deferred tick and the All prefetch spawn.
+  await clock.advance(50)
+  expect(calls.filter(call => call === 'csa jobs --json --all --session desktop-session')).toHaveLength(1)
+  expect(calls.filter(call => call === 'csa jobs --json --all')).toHaveLength(1)
+})
+
+// An identical jobs payload must not update the atom (no redraw); a changed one must.
+test('an identical jobs poll does not redraw the pane, a changed poll does, and a failed poll keeps the figures', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
+  // The band's handler calls next(e) on every render, so this wrap (registered before the
+  // engine stand-in beneath it) counts the band's redraws; the band reads the jobs atom.
+  let renders = 0
+  on('ui.render', { component: 'AbovePrompt' }, (_$, e, next) => {
+    renders++
+    return next(e)
+  })
+  const { calls, clock } = panelWorld(on, w)
+  const sessionCalls = () => calls.filter(call => call === 'csa jobs --json --all --session desktop-session').length
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  // Flush the press's deferred tick and the All prefetch, then take the baseline.
+  await clock.advance(50)
+  expect(await paneText(pane)).toContain('Fix the date parser')
+  const baseline = renders
+  const readsAtBaseline = sessionCalls()
+  // Two identical polls: each still reads (cadence kept) but neither updates the atom.
+  await clock.advance(10_000)
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAtBaseline + 2)
+  expect(renders - baseline).toBe(0)
+  expect(await paneText(pane)).not.toContain('Updating…')
+  // A changed payload updates once and redraws.
+  w.activeJob = { ...job, title: 'Changed parser title' }
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAtBaseline + 3)
+  expect(renders - baseline).toBe(1)
+  expect(await paneText(pane)).toContain('Changed parser title')
+  // A failed poll keeps the last figures, marked, and the next tick retries and clears the mark.
+  w.sessionRead = 'timeout'
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAtBaseline + 4)
+  const keptText = await paneText(pane)
+  expect(keptText).toContain('Changed parser title')
+  expect(keptText).toContain('Updating…')
+  w.sessionRead = undefined
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAtBaseline + 5)
+  expect(await paneText(pane)).not.toContain('Updating…')
+  await pane.unmount()
+})
+
+// An idle live feed backs off: gaps of 2.5s, 5s, then 10s while nothing new arrives, and the
+// first read with new items puts the next one back to 2.5s.
+test('the live feed backs off while nothing new arrives and resets at once on new items', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [],
+    feed: feedOf([{ kind: 'message', text: 'First item.' }]) }
+  const { calls, clock } = panelWorld(on, w)
+  await attachDesktop($, clock)
+  const { pane } = await openLiveJob($, clock)
+  expect(liveCalls(calls)).toHaveLength(1)
+  expect(await paneText(pane)).toContain('First item.')
+  // Nothing new after the first read: spawns at 2.5s, 5s, 10s, 20s after it.
+  await clock.advance(2_500)
+  expect(liveCalls(calls)).toHaveLength(2)
+  await clock.advance(2_500)
+  expect(liveCalls(calls)).toHaveLength(3)
+  await clock.advance(2_500)
+  expect(liveCalls(calls)).toHaveLength(3)
+  await clock.advance(2_500)
+  expect(liveCalls(calls)).toHaveLength(4)
+  await clock.advance(10_000)
+  expect(liveCalls(calls)).toHaveLength(5)
+  // 59s after the first read: 8 spawns in all (9 by 60s, where a fixed 2.5s feed makes 24).
+  await clock.advance(39_000)
+  expect(liveCalls(calls)).toHaveLength(8)
+  // A read with new items resets the gap: the next spawn is 2.5s later, not 10s.
+  w.feed = (cursor, id) => ({ job_id: id, cursor: `${cursor}+`, reset: false, running: true, state: 'running',
+    heartbeat: 'DeepSeek: thinking', items: [{ kind: 'message', text: 'Fresh item.' }], skipped: 0, open_questions: [] })
+  await clock.advance(1_000)
+  expect(liveCalls(calls)).toHaveLength(9)
+  expect(await paneText(pane)).toContain('Fresh item.')
+  await clock.advance(2_500)
+  expect(liveCalls(calls)).toHaveLength(10)
+  await pane.unmount()
+})
+
+// A jobs list that keeps failing is retried after 10s, 20s, 40s, 80s, 160s, then every 300s.
+// Only the first failure redraws (the failed mark); the last figures stay, marked Updating…,
+// until a success closes the stretch and the normal cadence resumes.
+test('repeated jobs failures back off without redraws, keep the last list, and reset on success', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
+  let renders = 0
+  on('ui.render', { component: 'AbovePrompt' }, (_$, e, next) => {
+    renders++
+    return next(e)
+  })
+  const { calls, clock } = panelWorld(on, w)
+  const sessionCalls = () => calls.filter(call => call === 'csa jobs --json --all --session desktop-session').length
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  await clock.advance(50)
+  expect(await paneText(pane)).toContain('Fix the date parser')
+  const readsAtStart = sessionCalls()
+  const rendersAtStart = renders
+  w.sessionRead = 'timeout'
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAtStart + 1)
+  const failed = await paneText(pane)
+  expect(failed).toContain('Fix the date parser')
+  expect(failed).toContain('Updating…')
+  // Five more tries in the next 400s (at +10s, +30s, +70s, +150s, +310s from the first failure),
+  // where the plain 10s poll would try about 41 times; only the failed mark redraws.
+  await clock.advance(400_000)
+  expect(sessionCalls()).toBe(readsAtStart + 6)
+  expect(renders - rendersAtStart).toBe(1)
+  const kept = await paneText(pane)
+  expect(kept).toContain('Fix the date parser')
+  expect(kept).toContain('Updating…')
+  // The next try is due 300s after the last failure; its success clears the mark…
+  w.sessionRead = undefined
+  await clock.advance(210_000)
+  expect(await paneText(pane)).not.toContain('Updating…')
+  // …and the poll after it is back at the normal 10s cadence.
+  const readsAfterReset = sessionCalls()
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAfterReset + 1)
+  await pane.unmount()
 })

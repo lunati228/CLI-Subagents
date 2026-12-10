@@ -1,0 +1,10 @@
+# node docs/research/2026-12-10-perf-pane/raw/timing.mjs
+parseJobs 1 job (fixture)              median 0.002 ms  worst 0.041 ms  min 0.001
+parseJobs 200 jobs                     median 0.077 ms  worst 0.487 ms  min 0.023
+sessionJobs 200 jobs                   median 0.056 ms  worst 0.114 ms  min 0.051
+agentRows 30 jobs                      median 0.071 ms  worst 0.301 ms  min 0.050
+agentRows 200 jobs                     median 0.300 ms  worst 0.621 ms  min 0.181
+parseUsage fullUsage                   median 0.003 ms  worst 0.023 ms  min 0.003
+usageView fullUsage                    median 0.023 ms  worst 0.171 ms  min 0.017
+usageView small usage                  median 0.009 ms  worst 0.029 ms  min 0.008
+costSummary 200 jobs                   median 0.124 ms  worst 0.277 ms  min 0.106

@@ -516,10 +516,24 @@ def resume_point(job_id: str) -> tuple[str, str | None] | None:
     None when the job never had a conversation.
     """
 
+    return _resume_point(job_id)
+
+
+def _resume_point(job_id: str, status: dict[str, Any] | None = None,
+                  spec: dict[str, Any] | None = None) -> tuple[str, str | None] | None:
+    """resume_point over already-read records; None means read them from disk.
+
+    list_jobs passes the status/spec from its single scan (a parsed status.json
+    is exactly what load_status would return), so listed jobs do not re-open
+    both files here. inbox-closed.json is still read: only listed jobs need it.
+    """
+
     folder = job_dir(job_id)
-    status = load_status(folder) or {}
+    if status is None:
+        status = load_status(folder) or {}
     closed = read_json(folder / "inbox-closed.json", {}) or {}
-    spec = read_json(folder / "spec.json", {}) or {}
+    if spec is None:
+        spec = read_json(folder / "spec.json", {}) or {}
     inherited = spec.get("resume_session")
     attempts = [item for item in status.get("attempts") or [] if isinstance(item, dict)]
 
@@ -710,11 +724,14 @@ def _runner_pid_alive(folder: Path) -> bool:
     return started <= written + 2
 
 
-def read_status(job_id: str) -> dict[str, Any]:
+def _mark_dead_runner(job_id: str, status: dict[str, Any]) -> dict[str, Any]:
+    """Mark an active job lost when its runner is gone (read_status's recovery step).
+
+    Shared with list_jobs, which passes the status it already read in its single
+    scan instead of opening status.json again through read_status.
+    """
+
     folder = job_dir(job_id)
-    status = load_status(folder)
-    if not isinstance(status, dict):
-        raise ValueError(f"unknown job: {job_id}")
     if status.get("state") in ACTIVE_STATES:
         pid = status.get("runner_pid") or _runner_pid(folder)
         stale = time.time() - float(status.get("updated_at") or 0) > 15
@@ -750,6 +767,13 @@ def read_status(job_id: str) -> dict[str, Any]:
             except OSError:
                 pass
     return status
+
+
+def read_status(job_id: str) -> dict[str, Any]:
+    status = load_status(job_dir(job_id))
+    if not isinstance(status, dict):
+        raise ValueError(f"unknown job: {job_id}")
+    return _mark_dead_runner(job_id, status)
 
 
 def _stop_orphan(status: dict[str, Any]) -> None:
@@ -1010,35 +1034,109 @@ def list_jobs(limit: int = 20, *, resumable_only: bool = False,
     folder = jobs_dir()
     if not folder.is_dir():
         return []
+    # One scan reads each visible job's status.json once and serves ordering,
+    # continued_by (which fundamentally needs every job's continues, even past
+    # the limit) and the listed entries. The old code re-read status.json in
+    # _job_created_at, again for continued_by, then again via read_status and
+    # resume_point for listed jobs, and spec.json twice for listed jobs.
+    missing = object()
+    specs: dict[tuple[str, bool], Any] = {}
+
+    def spec_of(job_id: str, *, validate: bool) -> Any:
+        # validate=True mirrors job_visible (job_dir-checked); False mirrors the
+        # direct folder reads _job_created_at and the entry loop used.
+        key = (job_id, validate)
+        if key not in specs:
+            try:
+                base = job_dir(job_id) if validate else folder / job_id
+                specs[key] = read_json(base / "spec.json", missing)
+            except (ValueError, OSError):
+                specs[key] = missing
+        return specs[key]
+
+    def visible(job_id: str) -> bool:  # job_visible over cached specs
+        if helper_root is None:
+            return True
+        seen = {helper_root}
+        current: Any = job_id
+        while isinstance(current, str) and current not in seen:
+            seen.add(current)
+            spec = spec_of(current, validate=True)
+            if not isinstance(spec, dict):
+                return False
+            parent = spec.get("parent_job")
+            if parent == helper_root:
+                return True
+            current = parent
+        return False
+
+    def created_of(job_id: str, raw_status: Any) -> float:
+        # _job_created_at's sources (status created_at, spec created, id prefix)
+        # over the records this scan already read.
+        if isinstance(raw_status, dict):
+            try:
+                created = float(raw_status.get("created_at") or 0)
+            except (ValueError, TypeError, OSError):
+                created = 0.0
+            if created:
+                return created
+        spec = spec_of(job_id, validate=False)  # read lazily: only without a status stamp
+        if isinstance(spec, dict):
+            try:
+                created = float(spec.get("created") or 0)
+            except (ValueError, TypeError, OSError):
+                created = 0.0
+            if created:
+                return created
+        try:
+            return time.mktime(time.strptime(job_id[:15], "%Y%m%d-%H%M%S"))
+        except (ValueError, OverflowError, OSError):
+            return 0.0
+
+    statuses: dict[str, Any] = {}
+    created: dict[str, float] = {}
+    for path in folder.iterdir():
+        if path.is_dir() and visible(path.name):
+            statuses[path.name] = read_json(path / "status.json", missing)
+            created[path.name] = created_of(path.name, statuses[path.name])
     # Newest first by the stored numeric created_at; jobs created within the same
     # second (1s timestamp plus a random suffix in the id) must not order by suffix.
-    every = sorted((path.name for path in folder.iterdir()
-                    if path.is_dir() and job_visible(path.name, helper_root)),
-                   key=lambda job_id: (_job_created_at(folder, job_id), job_id), reverse=True)
-    visible = set(every) if helper_root is not None else None
+    every = sorted(statuses, key=lambda job_id: (created[job_id], job_id), reverse=True)
+    visible_set = set(every) if helper_root is not None else None
     continued_by: dict[str, str] = {}
     for job_id in reversed(every):  # oldest first, so the newest continuation wins
-        status = read_json(folder / job_id / "status.json", {}) or {}
+        status = statuses[job_id]
         if isinstance(status, dict) and status.get("continues"):
             continued_by[str(status["continues"])] = job_id
     jobs = []
     for job_id in every:
         if len(jobs) >= limit:
             break
+        cached = statuses[job_id]
+        spec_value = spec_of(job_id, validate=False)
+        spec = spec_value if isinstance(spec_value, dict) else {}
         try:
-            status = read_status(job_id)
-            point = None if status.get("state") in ACTIVE_STATES else resume_point(job_id)
+            if isinstance(cached, dict):
+                # A parsed status.json is what load_status returns; run the same
+                # dead-runner recovery read_status would, on a copy, then reuse
+                # both records for the resume point. Anything else (missing,
+                # torn, wrong type) takes the original read_status path, which
+                # rebuilds a damaged record exactly as before.
+                status = _mark_dead_runner(job_id, dict(cached))
+                point = None if status.get("state") in ACTIVE_STATES else _resume_point(job_id, status, spec)
+            else:
+                status = read_status(job_id)
+                point = None if status.get("state") in ACTIVE_STATES else resume_point(job_id)
         except ValueError:
             continue
         entry = {key: status.get(key) for key in
                  ("job_id", "runtime", "state", "outcome", "account", "created_at", "cwd", "override", "continues")}
-        spec = read_json(folder / job_id / "spec.json", {}) or {}
         entry["model"] = spec.get("model")
         entry["task"] = " ".join(str(spec.get("prompt") or "").split())[:100]
         entry["resumable"] = point is not None
         entry["continued_by"] = continued_by.get(job_id)
         previous = entry["continues"]
-        if visible is not None and (not isinstance(previous, str) or previous not in visible):
+        if visible_set is not None and (not isinstance(previous, str) or previous not in visible_set):
             entry["continues"] = None
         if status.get("damaged"):
             entry["damaged"] = True

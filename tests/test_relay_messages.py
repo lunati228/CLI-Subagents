@@ -31,8 +31,8 @@ class RelayMessageTests(TempHome):
             [sys.executable, str(Path(__file__).with_name("fake_opencode.py"))])
         os.environ.pop("CLAUDE_CODE_SESSION_ID", None)  # no relay transcript lookup unless a test sets one
 
-    def make_job(self, runtime, records):
-        job = jobs.create_job(runtime=runtime, prompt="task", cwd=str(self.project), start=False)["job_id"]
+    def make_job(self, runtime, records, model=None):
+        job = jobs.create_job(runtime=runtime, prompt="task", cwd=str(self.project), model=model, start=False)["job_id"]
         (jobs.job_dir(job) / IDENTITY_SHOWN).write_text("", encoding="utf-8")  # test_identity.py covers that line
         self.append(job, records)
         return job
@@ -108,7 +108,11 @@ class RelayMessageTests(TempHome):
         }
         for runtime, events in records.items():
             with self.subTest(runtime=runtime):
-                body = self.block(self.watch(self.make_job(runtime, events)))
+                # RT-35: a default opencode job resolves to the DeepSeek fallback, whose think-aloud
+                # text neutral relay suppresses (test_relay_neutral.py covers that); pin a
+                # non-DeepSeek model here so this shape test still sees the worker's words.
+                model = "opencode/gpt-6.2-sol" if runtime == "opencode" else None
+                body = self.block(self.watch(self.make_job(runtime, events, model=model)))
                 self.assertEqual(body[-1], "| Checking the parser.")
 
     def test_reasoning_is_not_a_message(self):

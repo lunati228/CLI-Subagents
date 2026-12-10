@@ -279,9 +279,14 @@ def _approved_command(payloads: list[dict[str, Any]]) -> dict[str, str] | None:
 SHELL_APPROVAL_SECONDS = 15
 
 
+# RT-35: csa's fallback model, the plugin's last resort when neither the job nor
+# OpenCode's own defaults name one. Single source: runtimes/opencode imports this.
+DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free"
+
+
 def plugin_source(python: str, script: Path, context: Path | None, *, steps: int | None = None,
                   model: str | None = None, variant: str | None = None,
-                  fallback: str = "opencode/deepseek-v4.1-flash-free", restricted: tuple[str, ...] = (),
+                  fallback: str = DEFAULT_MODEL, restricted: tuple[str, ...] = (),
                   permissions: list[dict[str, str]] | None = None, plugin_id: str = "cli-subagents.worker",
                   guarded: bool = True, review_seconds: int = 10, sandbox: bool = False) -> str:
     """A native v2 Promise plugin (OpenCode v2.1.4 `packages/plugin/src/promise`).

@@ -44,6 +44,10 @@ from cli_subagents.runtimes.base import (
 
 SYNC_PLAN = sync.SyncPlan(folders=("skills", "plugins"), files=("AGENTS.md",))  # entries linked, file hard-linked
 FILE_AUTH = "cli_auth_credentials_store=file"
+# RT-17: native spawning features, as named in the reviewer's CODEX_OFF_FEATURES
+# (agy_review/reviewer.py). Only these two: the reviewer's full list also turns
+# off shell/tools, which a worker needs.
+NATIVE_AGENT_FEATURES = ("multi_agent", "multi_agent_v2")
 SELF_COMMANDS = {"csa", "csa.exe", "cli-subagents-mcp", "cli-subagents-mcp.exe"}
 PLUGIN_SERVER = "cli-subagents"  # this tool's server name in its plugin manifests
 JOB_TOOLS = ("subagent_start", "subagent_wait", "subagent_message", "subagent_status", "subagent_result",
@@ -253,7 +257,9 @@ def self_server_overrides(files: list[Path], delegate_env: dict[str, str] | None
             overrides += ["-c", f"mcp_servers.{name}.enabled=false"]
             continue
         for key, value in sorted(delegate_env.items()):
-            overrides += ["-c", f"mcp_servers.{name}.env.{key}={json.dumps(value)}"]
+            # RT-33: TOML strings via _toml_value (ensure_ascii=False); json.dumps escapes
+            # non-BMP characters as surrogate pairs that TOML rejects.
+            overrides += ["-c", f"mcp_servers.{name}.env.{key}={_toml_value(value)}"]
         # A headless worker can't approve tool calls (approval policy "never"), and Codex 0.162
         # still asks for unannotated MCP tools in Auto: approve only csa's own job tools by name.
         for tool in JOB_TOOLS:
@@ -313,7 +319,11 @@ def reasoning_summary_args(config: RuntimeConfig, files: list[Path]) -> list[str
     profile = None
     profiles: dict[str, Any] = {}
     for path in files:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        try:
+            # RT-21: a malformed (e.g. untrusted) project file must not abort the launch here.
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue
         if "model_reasoning_summary" in data:
             return []
         profile = data.get("profile", profile)
@@ -322,7 +332,7 @@ def reasoning_summary_args(config: RuntimeConfig, files: list[Path]) -> list[str
                 profiles.setdefault(name, {}).update(settings)
     if isinstance(profile, str) and "model_reasoning_summary" in profiles.get(profile, {}):
         return []
-    return ["-c", f"model_reasoning_summary={json.dumps(config.reasoning_summary)}"]
+    return ["-c", f"model_reasoning_summary={_toml_value(config.reasoning_summary)}"]  # RT-33
 
 
 def configured_windows_sandbox(home: Path) -> str | None:
@@ -348,7 +358,7 @@ def windows_sandbox_args(config: RuntimeConfig, home: Path, access: str) -> list
         return []
     if configured_windows_sandbox(home) is not None:
         return []
-    return ["-c", f'windows.sandbox="{config.windows_sandbox}"']
+    return ["-c", f"windows.sandbox={_toml_value(config.windows_sandbox)}"]  # RT-33
 
 
 def windows_sandbox_summary(config: RuntimeConfig) -> str:
@@ -364,7 +374,9 @@ def windows_sandbox_summary(config: RuntimeConfig) -> str:
 
 
 def _toml_literal(value: str) -> str:
-    return "'" + value + "'" if "'" not in value else json.dumps(value)
+    # RT-33: delegate to the TOML string encoder (ensure_ascii=False) so non-BMP
+    # characters stay literal instead of becoming TOML-rejected surrogate escapes.
+    return _toml_value(value)
 
 
 def _parent_overrides(job_id: str) -> list[str]:
@@ -850,14 +862,27 @@ class CodexRuntime:
             report["conflicts"].append("config.toml: is a link in the account folder, left in place")
             return
         # launch() turns this tool's own server off with -c overrides.
-        primary_text = source.read_text(encoding="utf-8") if source.is_file() else ""
+        # RT-15: parse the primary before merging or writing. A malformed primary leaves
+        # the destination untouched: never overwrite a valid account config with
+        # unvalidated TOML, and never create one from it either.
+        try:
+            primary_text = source.read_text(encoding="utf-8") if source.is_file() else ""
+            tomllib.loads(primary_text)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            report["conflicts"].append(
+                f"config.toml: primary config is not valid TOML ({exc}); left the account config untouched"
+            )
+            return
         current = destination.read_text(encoding="utf-8") if destination.is_file() else None
         content = primary_text
         if current is not None:
             try:
                 content = merge_config(primary_text, current)
                 tomllib.loads(content)
-            except tomllib.TOMLDecodeError as exc:
+            except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+                # The primary was validated above, so writing it as is is a validated
+                # fallback for a merge conflict (the pre-RT-15 behaviour), not an
+                # unvalidated write.
                 content = primary_text
                 report["warnings"].append(
                     f"config.toml: could not keep the account's own trust and notice settings ({exc}); "
@@ -898,7 +923,8 @@ class CodexRuntime:
         command = self.find_binary(config)
         if not command:
             raise RuntimeError("codex binary not found; install Codex or set [codex] binary in config.toml")
-        files = config_files(account.home, spec.cwd)
+        # RT-21: Codex loads project .codex/config.toml layers only for trusted projects.
+        files = config_files(account.home, spec.cwd, trusted_only=True)
         delegate_env = None
         if spec.can_delegate:
             from cli_subagents.config import home as csa_home
@@ -923,7 +949,7 @@ class CodexRuntime:
         elif spec.access == "edit":
             # Without explicit roots a resumed thread restores its saved writable folders, so extra
             # folders a continuation dropped would stay writable. Naming them replaces that list.
-            argv += ["-c", f"sandbox_workspace_write.writable_roots={json.dumps(list(spec.add_dirs))}"]
+            argv += ["-c", f"sandbox_workspace_write.writable_roots={_toml_value(list(spec.add_dirs))}"]  # RT-33
         model = spec.model or config.default_model
         if model:
             argv += ["-m", model]
@@ -932,7 +958,7 @@ class CodexRuntime:
             effort = "xhigh" if spec.effort == "max" else spec.effort
             argv += ["-c", f"model_reasoning_effort={effort}"]
         if config.web_search is not None:
-            argv += ["-c", f"web_search={json.dumps(config.web_search)}"]
+            argv += ["-c", f"web_search={_toml_value(config.web_search)}"]  # RT-33
         argv += reasoning_summary_args(config, files)
         argv += windows_sandbox_args(config, account.home, spec.access)
         if spec.access == "edit" and config.network_access:
@@ -940,6 +966,11 @@ class CodexRuntime:
             # local sockets, so test runners such as VSTest hang. Claude edit jobs have network too.
             argv += ["-c", "sandbox_workspace_write.network_access=true"]
         argv += no_nesting
+        if not spec.can_delegate:
+            # RT-17: the CSA server is off above; native spawning must be off too, or the
+            # worker can start helpers below the final depth outside csa's admission.
+            for feature in NATIVE_AGENT_FEATURES:
+                argv += ["-c", f"features.{feature}=false"]
         argv += _parent_overrides(spec.job_id)
         env = self.account_env(config, account)
         warnings: list[str] = []

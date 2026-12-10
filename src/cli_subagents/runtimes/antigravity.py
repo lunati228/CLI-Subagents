@@ -198,6 +198,9 @@ GOOGLE_LOGIN_ENV = (
     "GOOGLE_GENAI_USE_GCA",
     "GOOGLE_CLOUD_ACCESS_TOKEN",
     "CLOUDSDK_CONFIG",
+    # RT-19: selects Application Default Credentials, so an extra account would
+    # otherwise authenticate with machine credentials instead of its file login.
+    "AGY_ADC_AUTH",
 )
 
 

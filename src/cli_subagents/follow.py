@@ -984,7 +984,14 @@ class Follower:
         model, worker_text = self.spec.model, "auto"
         try:
             config = load_config()
-            model = model or config.runtime(self.spec.runtime).default_model
+            runtime_config = config.runtime(self.spec.runtime)
+            model = model or runtime_config.default_model
+            if self.spec.runtime == "opencode" and not model:
+                # RT-35: no explicit model still resolves in the plugin (native default,
+                # else csa's DeepSeek fallback); judge the relay policy on that model.
+                from cli_subagents.runtimes.opencode import effective_model
+
+                model = effective_model(runtime_config, self.spec.model)
             worker_text = config.relay_worker_text
         except Exception:  # a config problem never stops a follow
             pass

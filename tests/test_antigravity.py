@@ -193,6 +193,23 @@ class ConfigAndEnvTests(AgyHome):
         if os.name != "nt":
             self.assertTrue(extra["XDG_CONFIG_HOME"].startswith(folder))
 
+    def test_extra_account_env_drops_the_adc_selector(self):
+        # RT-19: AGY_ADC_AUTH selects Application Default Credentials; an extra
+        # account with a file login must not inherit it. Reviewers unset the same list.
+        self.write_agy_config()
+        config = self.runtime_config()
+        runtime = AntigravityRuntime()
+        with patch.dict(os.environ, {"AGY_ADC_AUTH": "true"}):
+            primary = runtime.account_env(config, config.primary_account())
+            extra = runtime.account_env(config, config.find("a1"))
+        self.assertEqual(primary.get("AGY_ADC_AUTH"), "true")
+        self.assertNotIn("AGY_ADC_AUTH", extra)
+        from cli_subagents.agy_review.reviewer import reviewer_env
+        from cli_subagents.runtimes.antigravity import GOOGLE_LOGIN_ENV
+
+        env = reviewer_env({"unset_env": [*GOOGLE_LOGIN_ENV]}, base={"AGY_ADC_AUTH": "true", "PATH": "p"})
+        self.assertNotIn("AGY_ADC_AUTH", env)
+
     def test_launch_rejects_oversized_windows_command_line_before_start(self):
         # RT-34, launch level: an emoji-heavy prompt is refused on the win32 branch, a normal one launches.
         self.write_agy_config()

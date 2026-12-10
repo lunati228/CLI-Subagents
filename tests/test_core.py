@@ -18,7 +18,7 @@ from cli_subagents import accounts, fsutil, jobs, mcp_server, runner, sync
 from cli_subagents.config import Account, load_config
 from cli_subagents.fsutil import is_link, read_json, write_json
 from cli_subagents.runtimes.base import clean_environment
-from cli_subagents.runtimes.claude import ClaudeParser, ClaudeRuntime
+from cli_subagents.runtimes.claude import ClaudeParser, ClaudeRuntime, _project_dir_name
 
 
 class EnvironmentTests(unittest.TestCase):
@@ -260,6 +260,42 @@ class SharedSetupTests(TempHome):
         self.assertEqual(sorted(servers), ["local-one", "shared"])
         self.assertEqual(report["plugin_dirs"], [str(plugin)])
         self.assertFalse(report["conflicts"])
+
+    def test_project_disabled_mcp_server_is_not_shared(self):
+        # RT-20: the primary project's disabledMcpServers must apply to the job config.
+        self.write_config()
+        self.make_primary()
+        state_path = self.primary / ".claude.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["projects"][str(self.project).replace("\\", "/")]["disabledMcpServers"] = ["shared"]
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        _account, report = self.prepare()
+        servers = json.loads(Path(report["mcp_config_path"]).read_text(encoding="utf-8"))["mcpServers"]
+        self.assertEqual(sorted(servers), ["local-one"])
+        self.assertEqual(report["mcp_servers"], ["local-one"])
+
+    def test_session_transfer_merges_sidecars_on_every_transfer(self):
+        # RT-23: A -> B, new sidecars appear on B, B -> A must bring them back merged.
+        session = "0123456789abcdef"
+        name = _project_dir_name(str(self.project))
+        a = Account("a1", self.root / "homes" / "a1")
+        b = Account("a2", self.root / "homes" / "a2")
+        a_project = a.home / "projects" / name
+        (a_project / session / "tool-results").mkdir(parents=True)
+        (a_project / f"{session}.jsonl").write_text("v1", encoding="utf-8")
+        (a_project / session / "tool-results" / "r1.txt").write_text("one", encoding="utf-8")
+        runtime = ClaudeRuntime()
+        self.assertTrue(runtime.transfer_session(a, b, session, str(self.project)))
+        b_project = b.home / "projects" / name
+        (b_project / f"{session}.jsonl").write_text("v2", encoding="utf-8")
+        (b_project / session / "subagents").mkdir(parents=True)
+        (b_project / session / "subagents" / "agent-1.jsonl").write_text("child", encoding="utf-8")
+        (b_project / session / "tool-results" / "r2.txt").write_text("two", encoding="utf-8")
+        self.assertTrue(runtime.transfer_session(b, a, session, str(self.project)))
+        self.assertEqual((a_project / f"{session}.jsonl").read_text(encoding="utf-8"), "v2")
+        self.assertEqual((a_project / session / "tool-results" / "r1.txt").read_text(encoding="utf-8"), "one")
+        self.assertEqual((a_project / session / "tool-results" / "r2.txt").read_text(encoding="utf-8"), "two")
+        self.assertEqual((a_project / session / "subagents" / "agent-1.jsonl").read_text(encoding="utf-8"), "child")
 
     def test_one_shared_pool_not_copies(self):
         self.write_config()

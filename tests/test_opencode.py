@@ -269,6 +269,24 @@ class LaunchTests(OpenCodeHome):
         _data, settings = self.plugin_settings(self.launch())
         self.assertEqual((settings["model"], settings["variant"]), ("opencode/glm-5.3-flash-free", None))
 
+    def test_status_note_follows_the_model_the_plugin_selects(self):
+        # RT-35: no explicit model and no native default -> plugin picks the DeepSeek
+        # fallback, so the status-only note applies; an explicit/native other model does not.
+        note_fragment = "Between tool calls, write at most one short status line"
+        self.assertIn(note_fragment, self.launch().stdin)
+        self.assertNotIn(note_fragment, self.launch(model="provider/glm-5.3-flash-free").stdin)
+        self.config.primary.mkdir(parents=True, exist_ok=True)
+        (self.config.primary / "opencode.json").write_text(
+            json.dumps({"model": "provider/native-model"}), encoding="utf-8")
+        self.assertNotIn(note_fragment, self.launch().stdin)
+        (self.config.primary / "opencode.json").write_text(
+            json.dumps({"model": "opencode/deepseek-v4.1-flash-free"}), encoding="utf-8")
+        self.assertIn(note_fragment, self.launch().stdin)
+        # The generated config's model (OPENCODE_CONFIG_CONTENT) is a native choice too.
+        (self.config.primary / "opencode.json").unlink()
+        os.environ["OPENCODE_CONFIG_CONTENT"] = json.dumps({"model": "provider/private-model"})
+        self.assertNotIn(note_fragment, self.launch().stdin)
+
     def test_invalid_model_or_variant_is_refused_before_start(self):
         for values in ({"model": "no-provider"}, {"model": "provider/model#"}, {"model": "/model"},
                        {"effort": "high; rm"}, {"model": "provider/model#a#b"}):

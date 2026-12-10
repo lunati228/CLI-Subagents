@@ -451,8 +451,14 @@ class ClaudeRuntime:
             # Fresh temporary file plus rename: never writes through a link or a hard link.
             replace_with_copy(transcript, destination / transcript.name, private=True)
             sidecar = transcript.parent / session_id  # subagent transcripts and tool results
-            if sidecar.is_dir() and not is_link(sidecar) and not os.path.lexists(destination / session_id):
-                shutil.copytree(sidecar, destination / session_id, symlinks=True)
+            destination_sidecar = destination / session_id
+            if is_link(destination_sidecar):
+                return False
+            if sidecar.is_dir() and not is_link(sidecar):
+                # RT-23: merge on every transfer, not only into an absent folder, so a
+                # session returning to a previous account keeps its newer sidecar files.
+                # Success is reported only after both copies above have landed.
+                shutil.copytree(sidecar, destination_sidecar, symlinks=True, dirs_exist_ok=True)
         except OSError:
             return False
         return True
@@ -532,6 +538,8 @@ class ClaudeRuntime:
 
     def _mcp_servers(self, primary: Path, cwd: str) -> dict[str, Any]:
         servers: dict[str, Any] = {}
+        # RT-20: the primary project's disabledMcpServers wins, as in mcp_translate.
+        disabled: set[str] = set()
         wanted = _norm(cwd)
         for path in _state_files(primary):
             state = read_json(path, {}) or {}
@@ -547,6 +555,15 @@ class ClaudeRuntime:
                         local = project.get("mcpServers")
                         if isinstance(local, dict):
                             servers.update(local)
+                        names = project.get("disabledMcpServers")
+                        if isinstance(names, list):
+                            disabled.update(str(item) for item in names)
+        for path in (primary / "settings.json", primary / "settings.local.json"):
+            layer = read_json(path, {}) or {}
+            if isinstance(layer, dict) and isinstance(layer.get("disabledMcpServers"), list):
+                disabled.update(str(item) for item in layer["disabledMcpServers"])
+        for name in disabled:
+            servers.pop(name, None)
         return servers
 
     def _plugin_dirs(self, primary: Path, report: dict[str, Any]) -> list[str]:

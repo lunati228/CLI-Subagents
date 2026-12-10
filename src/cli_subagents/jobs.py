@@ -208,6 +208,7 @@ def _create_job(
     resume_account = None
     resume_activity_at = None
     resume_from_model = None
+    previous_host_session = None
     title = _prompt_title(prompt)
     if resume_job:
         resume_job = latest_continuation(resume_job, helper_root=helper_root)
@@ -235,6 +236,10 @@ def _create_job(
             )
         resume_session, resume_account = point
         previous_spec = read_json(job_dir(resume_job) / "spec.json", {}) or {}
+        # A pane-spawned `csa resume` may lack CLAUDE_CODE_SESSION_ID: the continuation
+        # keeps the previous job's host session then, or the pane files it under another
+        # session (chain_context) with no controls. The env var still wins when present.
+        previous_host_session = previous_spec.get("host_session_id") or None
         title = job_title(previous_spec, previous)
         if override is None:
             # The user authorized this work when it started; continuing it is the same work.
@@ -315,7 +320,7 @@ def _create_job(
         parent=host_context(caller_host, str(resolved_cwd)),
         excluded_accounts=sorted(excluded_accounts),
         parent_job=parent_job,
-        host_session_id=os.environ.get("CLAUDE_CODE_SESSION_ID") or None,
+        host_session_id=os.environ.get("CLAUDE_CODE_SESSION_ID") or previous_host_session or None,
         depth=depth + 1,
         can_delegate=depth + 1 < config.max_depth,
         created=time.time(),

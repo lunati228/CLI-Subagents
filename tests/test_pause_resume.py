@@ -195,6 +195,45 @@ class PauseResumeTests(TempHome):
         self.assertFalse(jobs.is_pending(old))  # the caller resumed it: its paused result is collected
         self.assertNotIn(old, [item["job_id"] for item in hooks.pending_jobs(str(self.project))])
 
+    def test_resume_inherits_the_host_session_when_the_env_var_is_absent(self):
+        # The Agents pane spawns `csa resume` without CLAUDE_CODE_SESSION_ID in its
+        # environment; the continuation must keep the old job's session or the pane
+        # files it under another session (chain_context) and shows no controls.
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "session-x"}):
+            old = self.paused_record()
+        self.assertEqual(jobs.read_spec(old).host_session_id, "session-x")
+
+        saved = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+        try:
+            with patch.object(jobs, "spawn_detached", return_value=os.getpid()):
+                reply = tools.resume_job(old, "carry on")
+        finally:
+            if saved is not None:
+                os.environ["CLAUDE_CODE_SESSION_ID"] = saved
+        new_job = reply["new_job"]["job_id"]
+        self.open_records.append(new_job)
+        self.assertEqual(jobs.read_spec(new_job).host_session_id, "session-x")
+
+        # The environment still wins when it is present.
+        now = time.time()
+        jobs.update_status(new_job, state="paused", outcome="paused", session_id="thread-1",
+                           account="primary", paused_at=now, finished_at=now)
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "session-y"}):
+            with patch.object(jobs, "spawn_detached", return_value=os.getpid()):
+                reply = tools.resume_job(new_job, "carry on")
+        newest = reply["new_job"]["job_id"]
+        self.open_records.append(newest)
+        self.assertEqual(jobs.read_spec(newest).host_session_id, "session-y")
+
+    def test_a_fresh_job_without_the_env_var_has_no_host_session(self):
+        saved = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+        try:
+            job = jobs.create_job(runtime="codex", prompt="map the area", cwd=str(self.project), start=False)["job_id"]
+        finally:
+            if saved is not None:
+                os.environ["CLAUDE_CODE_SESSION_ID"] = saved
+        self.assertIsNone(jobs.read_spec(job).host_session_id)
+
     def test_resume_a_cancelled_job(self):
         old = self.make_record(state="done", outcome="cancelled")
         with patch.object(jobs, "spawn_detached", return_value=os.getpid()):

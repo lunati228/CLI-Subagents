@@ -432,6 +432,44 @@ class CommandsTests(TempCase):
         # Nested command text for an interpreter stays inspected as suspicious.
         self.assertTrue(commands.suspicious('bash -c "shutdown"'))
 
+    def test_gate30_wrappers_keywords_and_interpreter_positions(self) -> None:
+        # Review round 1: each line below was flagged by main's anywhere-match but
+        # missed by positioned matching. Command-position scanning now restarts after
+        # shell keywords/separators ({, }, !, then/do/if...), sees through wrappers
+        # with their options/duration (timeout, nice, stdbuf, pkexec, nohup,
+        # Start-Process), and evaluates interpreter -Command/-c arguments recursively.
+        for command in ("timeout 5 shutdown", "if ($true) { shutdown }", "powershell -Command shutdown",
+                        "Start-Process shutdown", "{ shutdown; }", "! shutdown", "timeout 5 git push --force",
+                        "nice -n 5 shutdown", "stdbuf -oL shutdown", "pkexec shutdown", "nohup shutdown"):
+            with self.subTest(command=command):
+                self.assertIsNone(commands.denial(command))
+                self.assertTrue(commands.review_reason(command))
+        for command in ("timeout 5 mimikatz", "timeout 5 gh auth token"):
+            with self.subTest(command=command):
+                self.assertTrue(commands.denial(command))
+        # The GATE-30 win stays: the same words as search terms are plain arguments.
+        for command in ("rg shutdown README.md", "rg status"):
+            with self.subTest(command=command):
+                self.assertIsNone(commands.denial(command))
+                self.assertIsNone(commands.review_reason(command))
+
+    def test_gate30_round2_interpreter_tiers_and_command_v(self) -> None:
+        # Review round 2: a positional argument to pwsh/powershell is an implicit
+        # -Command, and Start-Process -ArgumentList is the launched shell's own
+        # arguments — each keeps its tier (DENY stays DENY, not just suspicious).
+        self.assertTrue(commands.denial("pwsh mimikatz"))
+        self.assertIsNone(commands.denial("powershell shutdown"))
+        self.assertTrue(commands.review_reason("powershell shutdown"))
+        self.assertTrue(commands.denial("Start-Process -FilePath powershell -ArgumentList mimikatz"))
+        # `command -v/-V` only prints where a name resolves; nothing runs, so the
+        # name after it is an operand, not a command — but plain `command` executes.
+        for line in ("command -v shutdown", "command -V shutdown"):
+            with self.subTest(line=line):
+                self.assertIsNone(commands.denial(line))
+                self.assertIsNone(commands.review_reason(line))
+                self.assertIsNone(commands.suspicious(line))
+        self.assertTrue(commands.review_reason("command shutdown"))
+
     def test_suspicious(self) -> None:
         self.assertTrue(commands.suspicious('bash -c "git push --force"'))
         self.assertIsNone(commands.suspicious('git commit -m "npm publish"'))
@@ -769,6 +807,41 @@ class GapTests(TempCase):
                 self.assertEqual(self.run_cmd(line, access="edit", sandbox=True).action, "review")
         self.assertEqual(self.run_cmd("git diff -- HEAD~1", access="read", sandbox=False).action, "review")
         self.assertEqual(self.run_cmd("git show HEAD~1:.env", access="read", sandbox=False).action, "deny")
+
+    def test_git_revision_exemption_needs_revision_subcommand(self) -> None:
+        # GATE-29 round 1: only revision-taking subcommands earn the exemption; a
+        # file-operand subcommand names a literal file, so FOO~1 there stays checked.
+        for line in ("git log HEAD~1", "git diff HEAD~1", "git show HEAD~1", "git blame HEAD~1",
+                     "git rev-parse HEAD~1"):
+            with self.subTest(line=line):
+                self.assertTrue({word: exempt for word, exempt in commands.path_candidates(line)}["HEAD~1"])
+        for line, word in (("git add FOO~1", "FOO~1"), ("git checkout HEAD~1", "HEAD~1"),
+                           ("git restore HEAD~1", "HEAD~1"), ("git rm HEAD~1", "HEAD~1"),
+                           ("git reset HEAD~1", "HEAD~1"), ("git status HEAD~1", "HEAD~1")):
+            with self.subTest(line=line):
+                self.assertFalse({candidate: exempt for candidate, exempt in commands.path_candidates(line)}[word])
+        self.assertEqual(self.run_cmd("git add FOO~1", access="read", sandbox=False).action, "review")
+        self.assertEqual(self.run_cmd("git diff HEAD~1", access="read", sandbox=False).action, "approve")
+        self.assertEqual(self.run_cmd("git log HEAD~1", access="read", sandbox=False).action, "approve")
+        # Round-0 protections intact: non-git HEAD~1 after any separator or
+        # substitution still reviews (never inherits the git exemption).
+        for line in ("git diff HEAD~1; cat HEAD~1", "git diff HEAD~1 | cat HEAD~1",
+                     "cat HEAD~1 | git diff HEAD~1", "git diff HEAD~1 && cat HEAD~1",
+                     "git diff HEAD~1\ncat HEAD~1", "git diff HEAD~1 `cat HEAD~1`",
+                     "git diff HEAD~1 $(cat HEAD~1)"):
+            with self.subTest(line=line):
+                self.assertEqual(self.run_cmd(line, access="edit", sandbox=True).action, "review")
+
+    def test_round2_interpreter_tiers_at_decide(self) -> None:
+        # The same three lines at decide() level: denial patterns deny outright.
+        self.assertEqual(self.run_cmd("pwsh mimikatz", access="read", sandbox=False).action, "deny")
+        self.assertEqual(self.run_cmd("powershell shutdown", access="read", sandbox=False).action, "review")
+        self.assertEqual(
+            self.run_cmd("Start-Process -FilePath powershell -ArgumentList mimikatz",
+                         access="read", sandbox=False).action, "deny")
+        # `command -v shutdown` runs nothing and approves as a plain read.
+        self.assertEqual(self.run_cmd("command -v shutdown", access="read", sandbox=False).action, "approve")
+        self.assertEqual(self.run_cmd("command shutdown", access="read", sandbox=False).action, "review")
 
     def test_search_term_shutdown_is_a_plain_read(self) -> None:
         # GATE-30 at the decide() level: `shutdown` as a search term approves as a read.

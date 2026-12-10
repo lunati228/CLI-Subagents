@@ -8,6 +8,7 @@ read-only goes to the reviewer; the hard-deny list ends some commands at once.
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import os
 from pathlib import Path
@@ -111,6 +112,10 @@ GIT_OPTIONS = {
     "ls-files": ("-z -c -d -m -o -i -s -u --cached --deleted --modified --others --ignored --stage --unmerged --exclude-standard", "--exclude"),
     "ls-tree": ("-r -t -l -z --name-only --name-status --full-name --full-tree", ""),
 }
+# Git subcommands whose operand is a revision: only these earn the GATE-29 DOS
+# short-name exemption for HEAD~1-style words. A file-operand subcommand
+# (`git add FOO~1`) names a literal file there, so it stays path-checked.
+GIT_REVISION_SUBCOMMANDS = {"log", "diff", "show", "blame", "rev-parse"}
 
 # Hard denials: unambiguous credential extraction only. Matched on the lowercased command with "\" -> "/".
 _DENY_PATTERNS: list[tuple[str, str]] = [
@@ -144,7 +149,7 @@ _REVIEW_PATTERNS: list[tuple[str, str]] = [
      r"|\bcrontab\b|\blaunchctl\s+(load|bootstrap|submit)\b",
      "it creates a scheduled task, service or other persistence"),
     (r"\binvoke-expression\b|\biex\b|-encodedcommand\b|frombase64string"
-     r"|\b(powershell|pwsh)(\.exe)?\b[^|]*\s-(e|ec|en|enc|enco|encod|encode|encoded)\s"
+     r"|\b(powershell|pwsh)(\.exe)?\b[^|]*\s-(e|ec|en|enc|enco|encod|encode|encoded|encodedcommand)\s"
      # A download piped into an interpreter runs it, unless the interpreter gets its own script
      # inline (`| python -c "import json; ..."`): then the download is only data on stdin.
      r"|\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|]*\|\s*"
@@ -226,7 +231,41 @@ def unquoted(command: str) -> str:
 
 
 _SEPARATOR_RE = re.compile(r"&&|\|\||[|;&\n\r()`]")
-_WRAPPER_WORDS = {"sudo", "doas", "env", "time", "nice", "nohup", "xargs", "command", "builtin", "exec", "setsid"}
+_WRAPPER_WORDS = {
+    "sudo", "doas", "env", "time", "nice", "nohup", "xargs", "command", "builtin", "exec", "setsid",
+    "timeout", "stdbuf", "pkexec", "start-process",
+}
+# Words after which the next word runs as a command: the keywords that introduce
+# a condition or body (`if`'s condition is a command too), plus the block closers
+# (conservatively: a word after `fi`/`done`/`esac` is a command position again).
+_RESTART_KEYWORDS = {
+    "then", "do", "else", "elif", "fi", "done", "esac", "if", "while", "until", "coproc", ".",
+}
+# Options of a wrapper that consume the next word as their value, so the word
+# after the value is the command the wrapper runs (`timeout -k 5 10 shutdown`).
+_WRAPPER_VALUE_FLAGS: dict[str, set[str]] = {
+    "sudo": {"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-t", "--type",
+             "-r", "--role", "-C", "-D", "-R", "-T", "--chdir", "--close-from", "--conntimeout"},
+    "doas": {"-u", "-C"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "timeout": {"-k", "--kill-after", "-s", "--signal"},
+    "nice": {"-n", "--adjustment"},
+    "stdbuf": {"-i", "--input", "-o", "--output", "-e", "--error"},
+    "pkexec": {"-u", "--user"},
+    "xargs": {"-a", "--arg-file", "-d", "--delimiter", "-E", "-e", "--eof", "-I", "--replace",
+              "-L", "-l", "--max-lines", "-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars", "--input"},
+    "exec": {"-a"},
+    "time": {"-f", "--format", "-o", "--output"},
+    "start-process": {"-filepath", "-argumentlist", "-credential", "-workingdirectory", "-windowstyle",
+                      "-verb", "-redirectstandardinput", "-redirectstandardoutput", "-redirectstandarderror",
+                      "-environment"},
+    "setsid": set(),
+    "command": set(),
+    "builtin": set(),
+    "nohup": set(),
+}
+_TOKEN_RE = re.compile(r"&&|\|\||[;|&<>(){}\n\r`!]|[^\s;|&<>(){}\n\r`!]+")
+_SEPARATOR_TOKENS = set(";|&<>(){}\n\r`!")
 _ASSIGNMENT_RE = re.compile(r"[a-z_][a-z0-9_]*=")
 
 
@@ -238,41 +277,110 @@ def _program_basename(word: str) -> str:
     return name
 
 
+def _wrapper_flag(wrapper: str, token: str) -> tuple[bool, int]:
+    """(consumes the next word as its value, offset of an attached value or -1) for a wrapper flag."""
+
+    values = _WRAPPER_VALUE_FLAGS.get(wrapper, set())
+    if wrapper == "start-process":
+        low = token.lower()
+        for separator in (":", "="):
+            if separator in low:
+                return False, low.find(separator) + 1
+        return low in values, -1
+    if token.startswith("--"):
+        if "=" in token:
+            return False, token.find("=") + 1
+        return token in values, -1
+    if re.fullmatch(r"-\d+", token):
+        return False, -1  # nice's legacy -5 adjustment spelling
+    for index, char in enumerate(token[1:]):
+        if "-" + char in values:
+            if index + 1 < len(token) - 1:
+                return False, index + 2  # attached value, e.g. stdbuf -oL or timeout -k5
+            return True, -1
+    return False, -1
+
+
 def _command_starts(text: str) -> set[int]:
     """Offsets in `text` (already padded/lowered) where a command's executable word starts.
 
-    A statement start, the word after leading env assignments or wrappers
-    (``sudo``, ``env``, ...), and the basename of a path-qualified executable
-    (``/usr/bin/shutdown``) count; plain arguments never do (GATE-30).
+    A statement start, the word after a separator, a shell keyword that
+    introduces a command (``then``, ``do``, ..., the condition of ``if``,
+    ``{``, ``}``, ``!``, ``time``), and the word a wrapper runs
+    (``timeout 5 shutdown``, ``nice -n 5 shutdown``, ``sudo -u root shutdown``,
+    PowerShell's ``Start-Process``) count, as does the basename of a
+    path-qualified executable (``/usr/bin/shutdown``). Plain arguments never
+    do (GATE-30), so ``rg shutdown README.md`` still approves.
     """
 
     starts: set[int] = set()
-    segments: list[tuple[int, int]] = []
-    start = 0
-    for match in _SEPARATOR_RE.finditer(text):
-        segments.append((start, match.start()))
-        start = match.end()
-    segments.append((start, len(text)))
-    for seg_start, seg_end in segments:
-        pos = seg_start
-        while pos < seg_end and text[pos].isspace():
-            pos += 1
-        # Skip env assignments and wrappers; the word after them runs as the command.
-        while pos < seg_end:
-            starts.add(pos)
-            word_end = pos
-            while word_end < seg_end and not text[word_end].isspace():
-                word_end += 1
-            slash = text.rfind("/", pos, word_end)
-            word = text[pos:word_end]
-            if slash >= pos:
-                starts.add(slash + 1)  # basename of a path-qualified executable
-            if _ASSIGNMENT_RE.match(word) or _program_basename(word) in _WRAPPER_WORDS:
-                pos = word_end
-                while pos < seg_end and text[pos].isspace():
-                    pos += 1
+    mode = "command"  # command | wrapper (seeking the word it runs) | args
+    wrapper = ""
+    pending_value = False
+    pending_is_command = False
+    needs_duration = False
+
+    def add(pos: int, word: str) -> None:
+        starts.add(pos)
+        for index, char in enumerate(word):
+            if char == "/":
+                starts.add(pos + index + 1)  # basename of a path-qualified executable
+            elif char == ":" and word[index : index + 2] == "::":
+                starts.add(pos + index + 2)  # PowerShell Type::Method position
+
+    def enter_command(word: str, pos: int) -> None:
+        nonlocal mode, wrapper, pending_value, pending_is_command, needs_duration
+        add(pos, word)
+        base = _program_basename(word)
+        pending_value, pending_is_command, needs_duration = False, False, False
+        if _ASSIGNMENT_RE.match(word) or base in _RESTART_KEYWORDS:
+            mode, wrapper = "command", ""
+        elif base in _WRAPPER_WORDS:
+            mode, wrapper = "wrapper", base
+            needs_duration = base == "timeout"
+        else:
+            mode, wrapper = "args", ""
+
+    for match in _TOKEN_RE.finditer(text):
+        token, pos = match.group(0), match.start()
+        if token in ("&&", "||") or (len(token) == 1 and token in _SEPARATOR_TOKENS):
+            mode, wrapper = "command", ""
+            pending_value, pending_is_command, needs_duration = False, False, False
+            continue
+        if mode == "args":
+            continue
+        if mode == "command":
+            enter_command(token, pos)
+            continue
+        # Seeking the command a wrapper runs: skip its flags and their values,
+        # and (for timeout) its duration operand.
+        if pending_value:
+            pending_value = False
+            if pending_is_command:  # Start-Process -FilePath <program>
+                enter_command(token, pos)
+            pending_is_command = False
+            continue
+        if token.startswith("-") and token != "-":
+            if wrapper == "command" and token.lower() in ("-v", "-V"):
+                # `command -v/-V name...` only prints where a name resolves; the
+                # names are operands that never run, like plain arguments.
+                mode, wrapper = "args", ""
                 continue
-            break
+            takes_value, attached = _wrapper_flag(wrapper, token)
+            if takes_value:
+                pending_value = True
+                pending_is_command = wrapper == "start-process" and token.lower() == "-filepath"
+            elif attached > 0 and wrapper == "start-process" \
+                    and token.lower().split(":", 1)[0].split("=", 1)[0] == "-filepath":
+                starts.add(pos + attached)
+            continue
+        if _ASSIGNMENT_RE.match(token):
+            continue
+        if needs_duration:
+            needs_duration = False
+            add(pos, token)  # also covers `timeout shutdown` (missing duration)
+            continue
+        enter_command(token, pos)
     return starts
 
 
@@ -286,16 +394,194 @@ def _match(text: str, patterns: list[tuple[re.Pattern[str], str]] = DENY_RES, *,
     return None
 
 
-def denial(command: str) -> str | None:
+# Interpreters whose -Command/-c argument is a command line of its own. Anywhere-match
+# for these (the old `suspicious`) kept flagging them for review, but at the wrong tier
+# for a denial pattern inside; evaluating the argument recursively restores the tier.
+_INTERPRETER_PROGRAMS = {"bash", "sh", "zsh", "dash", "cmd", "powershell", "pwsh", "py", "node", "deno", "perl", "ruby", "php"}
+
+
+def _word_program(word: str) -> str:
+    cleaned = re.sub(r"^[^a-zA-Z0-9_]+", "", word).rstrip(")]}\"'`,;")
+    return _program_basename(cleaned.lower())
+
+
+def _decode_encoded_command(text: str) -> str | None:
+    """PowerShell -EncodedCommand payloads are base64 UTF-16LE."""
+
+    try:
+        raw = base64.b64decode(text + "=" * (-len(text) % 4), validate=False)
+    except Exception:
+        return None
+    for encoding in ("utf-16-le", "utf-8"):
+        try:
+            decoded = raw.decode(encoding)
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if decoded.strip() and sum(char.isprintable() or char in "\r\n\t" for char in decoded) > 0.9 * len(decoded):
+            return decoded
+    return None
+
+
+# pwsh/powershell options that consume the next word as their value.
+_PWSH_VALUE_FLAGS = {
+    "-executionpolicy", "-ep", "-windowstyle", "-w", "-workingdirectory", "-wd",
+    "-inputformat", "-if", "-outputformat", "-of", "-configurationname", "-settingsfile",
+}
+# Start-Process parameters: an -ArgumentList stops where one of these starts.
+_START_PROCESS_FLAGS = _WRAPPER_VALUE_FLAGS["start-process"] | {
+    "-wait", "-nowindow", "-passthru", "-loaduserprofile", "-usenewenvironment",
+}
+
+
+def _powershell_command_strings(words: list[str], index: int) -> list[str]:
+    """pwsh/powershell code: -Command/-EncodedCommand, else the first positional argument.
+
+    A positional argument is an implicit -Command (`pwsh mimikatz` runs mimikatz),
+    so it keeps the tier of evaluating it as its own command line.
+    """
+
+    j = index + 1
+    while j < len(words):
+        flag = words[j].lower().strip("\"'")
+        if flag in ("-c", "-command"):
+            return [" ".join(words[j + 1 :])] if j + 1 < len(words) else []
+        if flag.startswith("-") and len(flag) >= 2 and "encodedcommand".startswith(flag[1:]):
+            if j + 1 >= len(words):
+                return []
+            decoded = _decode_encoded_command(words[j + 1].strip("\"'"))
+            return [decoded] if decoded else []
+        if flag == "-file":
+            return []  # a script path, not inline code
+        if flag in _PWSH_VALUE_FLAGS:
+            j += 2
+            continue
+        if flag.startswith("-") and flag != "-":
+            j += 1
+            continue
+        return [" ".join(words[j:])]
+    return []
+
+
+def _start_process_command_strings(words: list[str], index: int) -> list[str]:
+    """The launched shell's invocation for `Start-Process -FilePath powershell -ArgumentList …`."""
+
+    filepath: str | None = None
+    arglist: list[str] = []
+    j = index + 1
+    while j < len(words):
+        raw = words[j].strip("\"'")
+        flag = raw.lower()
+        name = flag.split(":", 1)[0].split("=", 1)[0] if flag.startswith("-") else flag
+        attached_at = min((flag.find(sep) for sep in (":", "=") if sep in flag), default=-1)
+        if name == "-filepath":
+            if attached_at > 0:
+                filepath, j = raw[attached_at + 1 :], j + 1
+            elif j + 1 < len(words):
+                filepath, j = words[j + 1].strip("\"'"), j + 2
+            else:
+                break
+            continue
+        if name == "-argumentlist":
+            if attached_at > 0:
+                arglist.append(raw[attached_at + 1 :])
+                j += 1
+                continue
+            j += 1
+            while j < len(words):
+                nxt = words[j].lower().strip("\"'")
+                nxt_name = nxt.split(":", 1)[0].split("=", 1)[0] if nxt.startswith("-") else nxt
+                if nxt_name in _START_PROCESS_FLAGS:
+                    break
+                arglist.append(words[j])
+                j += 1
+            continue
+        if flag.startswith("-"):
+            j += 2 if name in _WRAPPER_VALUE_FLAGS["start-process"] else 1
+            continue
+        if filepath is None:
+            filepath = raw
+        j += 1
+    program = _word_program(filepath) if filepath else ""
+    is_python = program.startswith("python") and all(char.isdigit() or char == "." for char in program[6:])
+    if not arglist or (program not in _INTERPRETER_PROGRAMS and not is_python):
+        return []
+    return [f"{program} " + " ".join(arglist)]
+
+
+def _interpreter_command_strings(command: str) -> list[str]:
+    """The code argument of each interpreter invocation at a command position in `command`.
+
+    Gated by _command_starts, so `rg powershell -Command shutdown` (a search for that
+    text, powershell as a plain argument) yields nothing, while
+    `powershell -Command shutdown`, `pwsh mimikatz` (implicit -Command),
+    `Start-Process -FilePath powershell -ArgumentList mimikatz`, `bash -c "..."`,
+    `cmd /c ...` and a decoded `-EncodedCommand` payload are each evaluated as their
+    own command line.
+    """
+
+    found: list[str] = []
+    for words in _statements(command):
+        synthetic = " " + " ".join(words) + " "
+        starts = _command_starts(synthetic.lower())
+        command_words: set[int] = set()
+        offset = 1
+        for index, word in enumerate(words):
+            if any(offset <= start < offset + len(word) for start in starts):
+                command_words.add(index)
+            offset += len(word) + 1
+        for index in sorted(command_words):
+            program = _word_program(words[index])
+            if program in ("powershell", "pwsh"):
+                found.extend(_powershell_command_strings(words, index))
+                continue
+            if program == "start-process":
+                found.extend(_start_process_command_strings(words, index))
+                continue
+            is_python = program.startswith("python") and all(char.isdigit() or char == "." for char in program[6:])
+            if program not in _INTERPRETER_PROGRAMS and not is_python:
+                continue
+            for flag_index in range(index + 1, len(words)):
+                flag = words[flag_index].lower().strip("\"'")
+                if program == "cmd":
+                    if flag not in ("/c", "/k"):
+                        continue
+                elif program == "php":
+                    if flag not in ("-c", "-e", "-r"):
+                        continue
+                elif flag not in ("-c", "-e", "--eval"):
+                    continue
+                rest = words[flag_index + 1 :]
+                if not rest:
+                    break
+                found.append(" ".join(rest))
+                break
+    return found
+
+
+def denial(command: str, _depth: int = 0) -> str | None:
     """A reason this command must never run (unambiguous credential extraction), or None."""
 
-    return _match(unquoted(command), DENY_RES, positioned=True)
+    reason = _match(unquoted(command), DENY_RES, positioned=True)
+    if reason or _depth >= 3:
+        return reason
+    for inner in _interpreter_command_strings(command):
+        reason = denial(inner, _depth + 1)
+        if reason:
+            return reason
+    return None
 
 
-def review_reason(command: str) -> str | None:
+def review_reason(command: str, _depth: int = 0) -> str | None:
     """A reason this command must go to the reviewer rather than be auto-approved, or None."""
 
-    return _match(unquoted(command), REVIEW_RES, positioned=True)
+    reason = _match(unquoted(command), REVIEW_RES, positioned=True)
+    if reason or _depth >= 3:
+        return reason
+    for inner in _interpreter_command_strings(command):
+        reason = review_reason(inner, _depth + 1)
+        if reason:
+            return reason
+    return None
 
 
 INTERPRETER_RE = re.compile(
@@ -311,7 +597,11 @@ def suspicious(command: str) -> str | None:
     Quoted text given to other programs (a commit message) is data and doesn't count.
     """
 
-    if denial(command) or review_reason(command) or not INTERPRETER_RE.search(unquoted(command)):
+    # "Directly" means a positioned match on the unquoted text, without the interpreter
+    # recursion in denial()/review_reason(): a reason found only inside an interpreter's
+    # code argument is exactly what this reports, even though those now flag it directly too.
+    if _match(unquoted(command), DENY_RES, positioned=True) or _match(unquoted(command), REVIEW_RES, positioned=True) \
+            or not INTERPRETER_RE.search(unquoted(command)):
         return None
     return _match(command, DENY_RES) or _match(command, REVIEW_RES)
 
@@ -523,9 +813,11 @@ _PIECE_CHUNK_RE = re.compile(r"[;,|&<>()`]+|[^;,|&<>()`]+")
 def path_candidates(command: str) -> list[tuple[str, bool]]:
     """Literal path candidates of `path_words` (no expansion), each tagged per statement.
 
-    The tag is True only for a whole word in a `git` statement, before any `--`,
+    The tag is True only for a whole word in a `git` statement whose subcommand
+    takes a revision operand (log/diff/show/blame/rev-parse), before any `--`,
     that is a Git revision operand (or the whole `rev:path` word) — the GATE-29
-    DOS short-name exemption. It is per-statement: separators (`;`, `&`, `&&`,
+    DOS short-name exemption. A file-operand subcommand (`git add FOO~1`) names
+    a literal file, so its words are never tagged. It is per-statement: separators (`;`, `&`, `&&`,
     `|`, `<`, `>`, commas) start a fresh statement, so a word earned by a git
     statement never exempts the same word in a following `cat`. Raw line breaks
     (`\n`, `\r`, `\r\n`) are statement separators too: the command is tokenized
@@ -546,10 +838,12 @@ def path_candidates(command: str) -> list[tuple[str, bool]]:
             program: str | None = None
             at_start = True
             after_dashdash = False
-            paren_stack: list[tuple[str | None, bool, bool]] = []
+            git_subcommand: str | None = None
+            git_global_pending = False
+            paren_stack: list[tuple[str | None, bool, bool, str | None, bool]] = []
             # Each entry is (saved context, opened by an escaped backtick). Nested \`...\`
             # inside an outer substitution push/pop stages of this stack, never overwrite.
-            backtick_stack: list[tuple[tuple[str | None, bool, bool], bool]] = []
+            backtick_stack: list[tuple[tuple[str | None, bool, bool, str | None, bool], bool]] = []
             for word in words:
                 prev_odd_backslash = False
                 for chunk in _PIECE_CHUNK_RE.finditer(word):
@@ -557,29 +851,29 @@ def path_candidates(command: str) -> list[tuple[str, bool]]:
                     if piece[0] in ";,|&<>()`":
                         for index, char in enumerate(piece):
                             if char == "(":
-                                paren_stack.append((program, at_start, after_dashdash))
-                                program, at_start, after_dashdash = None, True, False
+                                paren_stack.append((program, at_start, after_dashdash, git_subcommand, git_global_pending))
+                                program, at_start, after_dashdash, git_subcommand, git_global_pending = None, True, False, None, False
                             elif char == ")":
                                 if paren_stack:
-                                    program, at_start, after_dashdash = paren_stack.pop()
+                                    program, at_start, after_dashdash, git_subcommand, git_global_pending = paren_stack.pop()
                                 else:
-                                    program, at_start, after_dashdash = None, True, False
+                                    program, at_start, after_dashdash, git_subcommand, git_global_pending = None, True, False, None, False
                             elif char == "`":
                                 escaped = index == 0 and prev_odd_backslash
                                 if escaped and backtick_stack and backtick_stack[-1][1]:
-                                    program, at_start, after_dashdash = backtick_stack.pop()[0]
+                                    program, at_start, after_dashdash, git_subcommand, git_global_pending = backtick_stack.pop()[0]
                                 elif escaped and backtick_stack:
-                                    backtick_stack.append(((program, at_start, after_dashdash), True))
-                                    program, at_start, after_dashdash = None, True, False
+                                    backtick_stack.append(((program, at_start, after_dashdash, git_subcommand, git_global_pending), True))
+                                    program, at_start, after_dashdash, git_subcommand, git_global_pending = None, True, False, None, False
                                 elif escaped:
-                                    program, at_start, after_dashdash = None, True, False
+                                    program, at_start, after_dashdash, git_subcommand, git_global_pending = None, True, False, None, False
                                 elif backtick_stack and not backtick_stack[-1][1]:
-                                    program, at_start, after_dashdash = backtick_stack.pop()[0]
+                                    program, at_start, after_dashdash, git_subcommand, git_global_pending = backtick_stack.pop()[0]
                                 else:
-                                    backtick_stack.append(((program, at_start, after_dashdash), False))
-                                    program, at_start, after_dashdash = None, True, False
+                                    backtick_stack.append(((program, at_start, after_dashdash, git_subcommand, git_global_pending), False))
+                                    program, at_start, after_dashdash, git_subcommand, git_global_pending = None, True, False, None, False
                             else:
-                                program, at_start, after_dashdash = None, True, False
+                                program, at_start, after_dashdash, git_subcommand, git_global_pending = None, True, False, None, False
                         prev_odd_backslash = False
                         continue
                     prev_odd_backslash = (len(piece) - len(piece.rstrip("\\"))) % 2 == 1
@@ -587,6 +881,20 @@ def path_candidates(command: str) -> list[tuple[str, bool]]:
                     at_start = False
                     if is_program:
                         program = program_name(piece.strip("\"'"))
+                        git_subcommand, git_global_pending = None, False
+                    if program == "git" and not is_program and git_subcommand is None and not after_dashdash:
+                        # First non-flag word after `git` (skipping global options and
+                        # their values) is the subcommand; only a revision-taking one
+                        # (GIT_REVISION_SUBCOMMANDS) earns the exemption below.
+                        if git_global_pending:
+                            git_global_pending = False
+                        elif piece == "--":
+                            pass
+                        elif piece.startswith("-"):
+                            if piece in ("-c", "-C", "--git-dir", "--work-tree", "--namespace"):
+                                git_global_pending = True
+                        else:
+                            git_subcommand = piece.strip("\"'").lower()
                     if piece == "--":
                         after_dashdash = True
                     value = _option_value(piece) if piece.startswith("-") else piece
@@ -608,13 +916,14 @@ def path_candidates(command: str) -> list[tuple[str, bool]]:
                         if not candidate:
                             continue
                         exempt = (
-                            program == "git" and not is_program and not after_dashdash and index == 0
+                            program == "git" and git_subcommand in GIT_REVISION_SUBCOMMANDS
+                            and not is_program and not after_dashdash and index == 0
                             and (is_git_revision_operand(candidate)
                                  or (":" in candidate and is_git_revision_operand(candidate.split(":", 1)[0])))
                         )
                         found.append((candidate, exempt))
                     if piece in ("{", "}", "!", "time", "coproc"):
-                        program, at_start, after_dashdash = None, True, False
+                        program, at_start, after_dashdash, git_subcommand, git_global_pending = None, True, False, None, False
     return found
 
 
@@ -1094,6 +1403,14 @@ def read_only(
             return False
         if name == "git":
             if not _git_ok(words, cwd, path_ok):
+                return False
+            continue
+        if name == "command":
+            # `command -v/-V name...` only prints where a name resolves (like
+            # `which`); every other form executes its operand, so it is no read.
+            if len(rest) < 2 or rest[0] not in ("-v", "-V") or any(word.startswith("-") for word in rest[1:]):
+                return False
+            if not all(path_ok(word) for word in rest[1:]):
                 return False
             continue
         if name in VERSION_ONLY:

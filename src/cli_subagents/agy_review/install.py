@@ -59,12 +59,13 @@ def merged_hooks(user_hooks: Any, command: str, timeout: int = HOOK_TIMEOUT) -> 
 
 
 def _read_allow_rules(read_folders: Iterable[str | Path]) -> list[str]:
-    """permissions.allow read rules for a job's folders: the folder read itself and its `.git` entry.
+    """permissions.allow read rules for a job's folders: only each folder's exact `.git` entry.
 
     agy 1.5.24+ keeps its builtin protection on sensitive paths (.git, .env, ...) even when a hook
-    approves the call, and a headless denial of one aborts the whole run. The folder rule covers
-    ordinary in-workspace reads; the exact `.git` rule is the one agy's own denial message
-    prescribes for a worktree's `.git` file (the usual case when a job sits in a linked worktree).
+    approves the call, and a headless denial of one aborts the whole run. The exact `.git` rule is
+    the one agy's own denial message prescribes for a worktree's `.git` file (the usual case when a
+    job sits in a linked worktree). Ordinary in-workspace reads already work, so the folder itself
+    gets no rule: a folder-wide allow could let agy skip the gate for .env and other secrets there.
 
     WARNING: a folder whose path contains "(" or ")" gets NO rule. agy's permission syntax is
     `read_file(path)` with no documented escaping, so such a path cannot be expressed (the adapter
@@ -84,17 +85,17 @@ def _read_allow_rules(read_folders: Iterable[str | Path]) -> list[str]:
             continue
         folder_text = text if is_root else text.rstrip("/")
         git_text = folder_text + ".git" if folder_text.endswith("/") else folder_text + "/.git"
-        for rule in (f"read_file({folder_text})", f"read_file({git_text})"):
-            if rule not in rules:
-                rules.append(rule)
+        rule = f"read_file({git_text})"
+        if rule not in rules:
+            rules.append(rule)
     return rules
 
 
 def gated_settings(user_settings: Any, read_folders: Iterable[str | Path] = ()) -> dict[str, Any]:
     """The user's settings.json content with the permission mode the gate relies on.
 
-    With `read_folders` (a job's cwd and added folders), permissions.allow also gains read rules
-    for those folders and their `.git` entries (see _read_allow_rules). The user's own rules are
+    With `read_folders` (a job's cwd and added folders), permissions.allow also gains a read rule
+    for each folder's exact `.git` entry (see _read_allow_rules). The user's own rules are
     kept, nothing is added twice, and no write, command or network rule is introduced: secrets
     such as .env or .git/config get no rule of their own and stay with the review gate, which
     answers for every tool call before agy's permission layer applies.

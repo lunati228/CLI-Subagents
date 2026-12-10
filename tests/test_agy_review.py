@@ -1383,9 +1383,7 @@ class InstallTests(unittest.TestCase):
                 "allow": [
                     "read_file(/user/keep)",
                     "command(git status)",
-                    "read_file(/tmp/ws)",
                     "read_file(/tmp/ws/.git)",
-                    "read_file(/tmp/extra)",
                     "read_file(/tmp/extra/.git)",
                 ],
                 "deny": ["read_file(/secret)"],
@@ -1394,21 +1392,23 @@ class InstallTests(unittest.TestCase):
         allow = gated["permissions"]["allow"]
         # Nothing beyond reads was added, and no secret path is blanket-allowed.
         self.assertTrue(all(rule.startswith("read_file(") for rule in allow[2:]))
-        for secret in ("read_file(/tmp/ws/.env)", "read_file(/tmp/ws/.git/config)", "read_file(/tmp/extra/.env)"):
+        # The folders themselves get no rule: a folder-wide allow could let agy skip the gate for .env.
+        for secret in ("read_file(/tmp/ws)", "read_file(/tmp/extra)",
+                       "read_file(/tmp/ws/.env)", "read_file(/tmp/ws/.git/config)", "read_file(/tmp/extra/.env)"):
             self.assertNotIn(secret, allow)
         # Re-running with the same folders adds no duplicates.
         self.assertEqual(install.gated_settings(gated, ["/tmp/ws", "/tmp/extra"])["permissions"]["allow"], allow)
         self.assertEqual(
             install.gated_settings(None, ["/tmp/ws"]),
             {"toolPermission": "request-review",
-             "permissions": {"allow": ["read_file(/tmp/ws)", "read_file(/tmp/ws/.git)"]}},
+             "permissions": {"allow": ["read_file(/tmp/ws/.git)"]}},
         )
 
     def test_gated_settings_root_folder_rules(self) -> None:
         gated = install.gated_settings(None, ["C:\\", "/"])
         self.assertEqual(
             gated["permissions"]["allow"],
-            ["read_file(C:/)", "read_file(C:/.git)", "read_file(/)", "read_file(/.git)"],
+            ["read_file(C:/.git)", "read_file(/.git)"],
         )
 
     def test_gated_settings_paren_folder_is_skipped(self) -> None:
@@ -1416,7 +1416,7 @@ class InstallTests(unittest.TestCase):
         # gets no rule (documented in install.py and the changelog); other folders still do.
         gated = install.gated_settings(None, ["/tmp/ws (1)", "/tmp/ok"])
         self.assertEqual(gated["permissions"]["allow"],
-                         ["read_file(/tmp/ok)", "read_file(/tmp/ok/.git)"])
+                         ["read_file(/tmp/ok/.git)"])
 
     def test_gated_settings_malformed_permissions_preserved(self) -> None:
         for permissions in ("nope", ["read_file(/x)"], {"allow": "read_file(/x)"}, {"allow": None}):
@@ -1429,7 +1429,7 @@ class InstallTests(unittest.TestCase):
         # A list with a non-string entry is kept verbatim, with the new rules appended after it.
         gated = install.gated_settings({"permissions": {"allow": ["read_file(/keep)", 7]}}, ["/tmp/ws"])
         self.assertEqual(gated["permissions"]["allow"],
-                         ["read_file(/keep)", 7, "read_file(/tmp/ws)", "read_file(/tmp/ws/.git)"])
+                         ["read_file(/keep)", 7, "read_file(/tmp/ws/.git)"])
 
 
 class ContextTests(TempCase):

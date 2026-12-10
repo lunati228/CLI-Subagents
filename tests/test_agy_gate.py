@@ -196,9 +196,7 @@ class GateJobTests(AgyHome):
         extra.mkdir()
         project = self.project.as_posix()
         expected = [
-            f"read_file({project})",
             f"read_file({project}/.git)",
-            f"read_file({extra.as_posix()})",
             f"read_file({extra.as_posix()}/.git)",
         ]
         config = self.runtime_config()

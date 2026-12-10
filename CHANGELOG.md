@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Antigravity jobs in a git worktree no longer end when the model reads the worktree's `.git` file: the settings csa generates now allow `read_file` for the job's folder, its added folders and their `.git` entries (reads only; secrets stay with the review gate). A folder whose path contains parentheses gets no such rule — agy's rule syntax cannot express it.
+- Antigravity jobs in a git worktree no longer end when the model reads the worktree's `.git` file: the settings csa generates now allow `read_file` for exactly the `.git` entry of the job's folder and its added folders (nothing else; secrets stay with the review gate). A folder whose path contains parentheses gets no such rule — agy's rule syntax cannot express it.
 
 ## 0.2.72
 

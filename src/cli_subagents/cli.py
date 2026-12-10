@@ -524,6 +524,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"Started {status['job_id']}", file=sys.stderr)
     status = jobs.wait_for(status["job_id"], _sync_wait_seconds(status["job_id"]))
     result = jobs.read_result(status["job_id"], 1_000_000)
+    if result.get("result_truncated"):
+        print(f"[csa] result truncated (result_truncated=true): showing the first "
+              f"{len(result.get('result') or '')} characters; the full result is at {result.get('result_path')}")
     if result.get("state") == "done":
         jobs.claim_delivery(status["job_id"])
     if result.get("result"):

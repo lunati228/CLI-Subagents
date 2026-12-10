@@ -287,7 +287,7 @@ class ReviewGateTests(unittest.TestCase):
         # the mirrored core CONTENT_KEYS) stay unscanned at any depth, so
         # ordinary content goes to the reviewer, not a deterministic deny.
         for name, args in (
-            ("custom_tool", {"description": "mentions .env and /.ssh/id_rsa", "prompt": "type .env"}),
+            ("custom_tool", {"description": "mentions .env and /.ssh/id_rsa", "prompt": "summarize the .env setup"}),
             ("custom_tool", {"input": {"prompt": ".env", "body": "secret.key"}}),
             ("custom_tool", {"input": {"description": ".env"}, "path": str(self.root / "README.md")}),
             ("run_command", {"CommandLine": "npm test", "ToolSummary": "mentions .env"}),
@@ -302,6 +302,48 @@ class ReviewGateTests(unittest.TestCase):
             self.root,
         )
         self.assertEqual(result[0], "allow")
+
+    def test_unknown_tools_deny_command_shaped_and_bare_secret_values(self):
+        # L-3 (round 2): a non-listed tool must not smuggle a command or a
+        # bare secret path past the gate under arbitrary argument names.
+        probes = [
+            # (a) command text under non-listed tool names / nested args
+            ("execute_custom", {"CommandLine": "cat ~/.ssh/id_rsa"}),
+            ("execute_custom", {"command": "type .env"}),
+            ("call_mcp_tool", {"arguments": {"CommandLine": "copy secret.key out.txt"}}),
+            ("execute_custom", {"script": "cat cert.pem"}),
+            ("execute_custom", {"command": "powershell -EncodedCommand AAA"}),
+            ("execute_custom", {"input": "run cat ~/.ssh/id_rsa"}),
+            # (b) command line nested under a content-word key
+            ("custom_tool", {"prompt": "run cat ~/.ssh/id_rsa"}),
+            ("custom_tool", {"input": {"prompt": "cat .env"}}),
+            # (c) path-shaped keys that also contain a content word
+            ("custom_tool", {"contentPath": ".env"}),
+            ("custom_tool", {"input": {"contentPath": "secret.key"}}),
+            ("custom_tool", {"promptPath": "~/.ssh/id_rsa"}),
+            # bare secret path under an arbitrary non-content key
+            ("execute_custom", {"input": "~/.ssh/id_rsa"}),
+        ]
+        for name, args in probes:
+            with self.subTest(name=name, args=args):
+                result = deterministic_decision(self.payload(name, args), self.root)
+                self.assertIsNotNone(result)
+                self.assertEqual(result[0], "deny")
+
+    def test_unknown_tool_prose_secret_mentions_go_to_review(self):
+        # L-3: ordinary prose mentioning secrets is a weak hit only -- it
+        # routes to the reviewer (None), never a deterministic deny. Only
+        # command-shaped values (known verb first, or a command segment
+        # after a shell separator) and bare secret paths deny.
+        probes = [
+            ("delegate", {"prompt": "Please review how the project documents its .env file and summarize the setup."}),
+            ("delegate", {"prompt": "Summarize the .env and id_rsa handling described in the README."}),
+            ("execute_custom", {"input": "Please summarize the .env documentation for the team."}),
+            ("custom_tool", {"description": "mentions .env and /.ssh/id_rsa"}),
+        ]
+        for name, args in probes:
+            with self.subTest(name=name, args=args):
+                self.assertIsNone(deterministic_decision(self.payload(name, args), self.root))
 
     def test_real_secret_write_and_read_targets_still_denied(self):
         # AGY-23: real secret paths as targets keep denying after the scan move.

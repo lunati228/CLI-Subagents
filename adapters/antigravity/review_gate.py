@@ -222,6 +222,146 @@ def _is_scan_path_key(key: Any) -> bool:
     )
 
 
+def _is_excluded_scan_content_key(key: Any) -> bool:
+    """Content-key exclusion for the target scan (L-3).
+
+    The explicit SCAN_CONTENT_KEYS list always excludes. A word-based
+    content key that is also path-shaped (``contentPath``, ``promptPath``)
+    does NOT exclude: any key containing "path" is a path target even when
+    it contains a content word, so ``{"contentPath": ".env"}`` is scanned.
+    """
+
+    if _normalized_scan_key(key) in SCAN_CONTENT_KEYS:
+        return True
+    return _is_scan_content_key(key) and not _is_scan_path_key(key)
+
+
+# L-3 (AGY-23 residual): tools outside the known read/write/command sets
+# were scanned only through recognized path keys, so a command smuggled
+# under an arbitrary argument name (execute_custom, call_mcp_tool args)
+# or a bare secret path reached only model review. For unknown tools,
+# scan every string value instead -- with a strong/weak split so prose
+# is not hard-denied:
+#   strong (deny): a command-shaped value carrying a secret path, a
+#     hard-deny command marker in command-shaped text, or a bare secret
+#     path (single token) under a non-content key;
+#   weak (review): prose merely mentioning a secret file. Content keys
+#     (prompt/body/description/...) suppress the bare-path deny only;
+#     a command-shaped value still denies even nested under one, e.g.
+#     prompt="run cat ~/.ssh/id_rsa". Prose that merely mentions secrets
+#     inside a prompt remains the reviewer's call (documented residual:
+#     a command buried mid-sentence in prose is not command-shaped).
+# Known read/write tools keep serialized content fully exempt (a write's
+# CodeContent is data, not executed text), and known command tools keep
+# their existing full-text scan above.
+_UNKNOWN_SCAN_EXCLUDED_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS | _SCAN_COMMAND_TOOL_NAMES
+_STRONG_SECRET_MARKERS = (
+    "/.ssh/", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    ".env", ".pem", ".key", "secrets.", "/.secrets/",
+)
+_COMMAND_VERBS = {
+    "cat", "type", "get-content", "gc", "cp", "copy", "mv", "move", "rm",
+    "del", "rmdir", "remove-item", "head", "tail", "curl", "wget", "echo",
+    "powershell", "pwsh", "cmd", "bash", "sh", "zsh", "python", "python3",
+    "py", "node", "certutil", "invoke-expression", "iex", "reg", "schtasks",
+    "sc", "git", "diskpart", "bcdedit", "format-volume", "cipher", "netsh",
+}
+_COMMAND_WRAPPERS = {"run", "execute", "exec", "sudo"}
+_COMMAND_SEGMENT_SPLIT = re.compile(r";|&&|\|\||\||\n|`")
+_EXECUTABLE_SUFFIXES = (".exe", ".sh", ".ps1", ".bat", ".cmd", ".py")
+
+
+def _segment_command_shape(segment: str) -> bool:
+    """True when one shell segment starts with a known command verb.
+
+    Leading wrappers (run/exec/sudo) are unwrapped, so "run cat ..." is
+    command-shaped; a path-prefixed verb ("/bin/cat") counts too.
+    """
+
+    tokens = segment.strip().split()
+    index = 0
+    while index < len(tokens):
+        token = tokens[index].strip("\"'([{“”").rstrip("\"'),:;|&<>`").lower()
+        token = token.replace("\\", "/").rsplit("/", 1)[-1]
+        if token in _COMMAND_WRAPPERS and index + 1 < len(tokens):
+            index += 1
+            continue
+        if token in _COMMAND_VERBS:
+            return True
+        # An executable invocation with a redirection is a command segment
+        # even when the program name is not a known verb.
+        return token.endswith(_EXECUTABLE_SUFFIXES) and any(
+            char in segment for char in "><"
+        )
+    return False
+
+
+def _is_command_shaped(value: str) -> bool:
+    """Command-line-shaped text: a known verb, optionally after a shell
+    separator. Splitting on separators keeps prose like "fix .env
+    loading; update docs" weak (no segment starts with a command verb)
+    while "echo hi && cat ~/.ssh/id_rsa" denies via its second segment.
+    """
+
+    return any(_segment_command_shape(segment) for segment in _COMMAND_SEGMENT_SPLIT.split(value))
+
+
+def _is_bare_secret_path(value: str) -> bool:
+    text = value.strip().strip("\"'")
+    if not text or any(char.isspace() for char in text):
+        return False
+    return any(marker in _normalize_scan_text(text) for marker in _STRONG_SECRET_MARKERS)
+
+
+def _unknown_value_hit(value: str, *, under_content: bool, is_command_key: bool) -> bool:
+    normalized = _normalize_scan_text(value)
+    command_shaped = _is_command_shaped(value)
+    if any(marker in normalized for marker in HARD_DENY_COMMAND_MARKERS):
+        if is_command_key or command_shaped:
+            return True
+    if not any(marker in normalized for marker in _STRONG_SECRET_MARKERS):
+        return False
+    if is_command_key or command_shaped:
+        return True
+    return not under_content and _is_bare_secret_path(value)
+
+
+def _unknown_tool_secret_hit(tool_call: dict[str, Any]) -> bool:
+    """Strong secret/command hit anywhere in an unlisted tool's args."""
+
+    args = tool_call.get("args", {}) if isinstance(tool_call.get("args", {}), dict) else {}
+    found = False
+
+    def visit(value: Any, under_content: bool, is_command_key: bool, depth: int) -> None:
+        nonlocal found
+        if found or depth > 6:
+            return
+        if isinstance(value, str):
+            found = _unknown_value_hit(value, under_content=under_content, is_command_key=is_command_key)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item, under_content, is_command_key, depth + 1)
+                if found:
+                    return
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                normalized = _normalized_scan_key(key)
+                if normalized in SCAN_CONTENT_KEYS:
+                    child_content = True
+                elif _is_scan_path_key(key):
+                    child_content = False
+                elif _is_scan_content_key(key):
+                    child_content = True
+                else:
+                    child_content = under_content
+                visit(item, child_content, normalized in SCAN_COMMAND_KEYS, depth + 1)
+                if found:
+                    return
+
+    visit(args, False, False, 0)
+    return found
+
+
 def _scan_target_texts(tool_call: dict[str, Any]) -> list[str]:
     """Actual target fields for the AGY-23 scan, at any nesting depth.
 
@@ -231,6 +371,9 @@ def _scan_target_texts(tool_call: dict[str, Any]) -> list[str]:
     command text for command tools. Content fields (bodies/prompts/
     descriptions and the mirrored content keys) are excluded with their
     subtrees, so serialized content mentioning secrets is not a target.
+    A key that is both a content word and path-shaped (``contentPath``)
+    is a path target, not content (L-3), unless it is on the explicit
+    SCAN_CONTENT_KEYS list.
     """
 
     args = tool_call.get("args", {}) if isinstance(tool_call.get("args", {}), dict) else {}
@@ -253,7 +396,7 @@ def _scan_target_texts(tool_call: dict[str, Any]) -> list[str]:
                 collect(item, depth + 1)
         elif isinstance(value, dict):
             for key, item in value.items():
-                if _is_scan_content_key(key):
+                if _is_excluded_scan_content_key(key):
                     continue
                 collect(item, depth + 1)
 
@@ -266,7 +409,7 @@ def _scan_target_texts(tool_call: dict[str, Any]) -> list[str]:
                     if is_command_tool:
                         collect(item, depth + 1)
                     continue
-                if _is_scan_content_key(key):
+                if _normalized_scan_key(key) in SCAN_CONTENT_KEYS:
                     continue
                 if _is_scan_path_key(key):
                     collect(item, depth + 1)
@@ -315,6 +458,12 @@ def deterministic_decision(
     secret_suffixes = (".env", ".pem", ".key", "secrets.", "/.secrets/")
     if any(marker in text for text in normalized_scan for marker in secret_suffixes):
         return "deny", "Action targets a secret-bearing file class."
+
+    # L-3: unlisted tools get the strong-hit scan over all string values
+    # (command-shaped secret commands and bare secret paths deny; mere
+    # prose mentions fall through to model review).
+    if name not in _UNKNOWN_SCAN_EXCLUDED_TOOLS and _unknown_tool_secret_hit(tool_call):
+        return "deny", "Action targets a secret-bearing file class via an unlisted tool."
 
     if name in {"run_command", "command", "powershell", "bash", "shell"}:
         # Command semantics: the command text itself stays fully scanned.

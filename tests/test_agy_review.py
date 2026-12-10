@@ -1508,6 +1508,7 @@ class ReviewerKillTests(TempCase):
         process = mock.Mock(pid=4321)
         process.communicate.side_effect = [subprocess.TimeoutExpired(["reviewer"], 1), (b"", b"")]
         with mock.patch.object(reviewer.signal, "SIGKILL", sigkill, create=True), \
+                mock.patch.object(reviewer.sys, "platform", "linux"), \
                 mock.patch.object(reviewer.os, "name", "posix"), \
                 mock.patch.object(reviewer, "_proc_parents", return_value=None), \
                 mock.patch.object(reviewer.os, "killpg", create=True) as killpg, \
@@ -1520,15 +1521,85 @@ class ReviewerKillTests(TempCase):
         killpg.assert_called_once_with(4321, sigkill)
 
     def test_posix_kill_falls_back_to_the_direct_child(self) -> None:
-        # No /proc (macOS, or a mocked POSIX on a host without one): the documented
-        # fallback is the previous direct-child kill (killpg attempt, then the child).
+        # No /proc on a non-darwin POSIX (or a mocked POSIX on a host without one):
+        # the documented fallback is the previous direct-child kill (killpg
+        # attempt, then the child). Darwin itself uses pgrep (tests below).
         process = mock.Mock(pid=5)
         with mock.patch.object(reviewer.signal, "SIGKILL", getattr(signal, "SIGKILL", 9), create=True), \
+                mock.patch.object(reviewer.sys, "platform", "linux"), \
                 mock.patch.object(reviewer.os, "name", "posix"), \
                 mock.patch.object(reviewer, "_proc_parents", return_value=None), \
                 mock.patch.object(reviewer.os, "killpg", create=True, side_effect=OSError):
             reviewer._kill(process)
         process.kill.assert_called_once()
+
+    def _fake_pgrep(self, children_by_pid):
+        """A fake /usr/bin/pgrep -P: records argv, answers from the map, no real processes."""
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            children = children_by_pid.get(int(argv[2]), [])
+            return mock.Mock(stdout="".join(f"{child}\n" for child in children),
+                             returncode=0 if children else 1)
+
+        return calls, fake_run
+
+    def test_darwin_kill_enumerates_descendants_via_pgrep_bottom_up(self) -> None:
+        # GATE-24/L-4: macOS has no /proc, so descendants come from repeated
+        # `pgrep -P <pid>` (absolute path, never PATH-resolved) and get the
+        # same leaves-first TERM -> bounded wait -> KILL discipline as Linux.
+        sigterm = getattr(signal, "SIGTERM", 15)
+        sigkill = getattr(signal, "SIGKILL", 9)
+        records, fake_kill, _, _ = self._fake_tree_kill({100, 101, 102, 103}, term_survivors=(102,))
+        calls, fake_run = self._fake_pgrep({100: [101, 102], 101: [103]})
+        process = mock.Mock(pid=100)
+        with mock.patch.object(reviewer.signal, "SIGTERM", sigterm, create=True), \
+                mock.patch.object(reviewer.signal, "SIGKILL", sigkill, create=True), \
+                mock.patch.object(reviewer.sys, "platform", "darwin"), \
+                mock.patch.object(reviewer.os, "name", "posix"), \
+                mock.patch.object(reviewer, "_proc_parents", return_value=None), \
+                mock.patch.object(reviewer, "KILL_WAIT_SECONDS", 0.3), \
+                mock.patch.object(reviewer.os, "killpg", create=True) as killpg, \
+                mock.patch.object(reviewer.os, "kill", side_effect=fake_kill), \
+                mock.patch.object(reviewer.subprocess, "run", side_effect=fake_run):
+            killed = reviewer._kill(process)
+        self.assertTrue(killed)
+        self.assertEqual([(pid, sig) for pid, sig in records if sig != 0],
+                         [(103, sigterm), (101, sigterm), (102, sigterm), (100, sigterm), (102, sigkill)])
+        killpg.assert_not_called()
+        process.kill.assert_not_called()
+        self.assertEqual([call[0] for call in calls], ["/usr/bin/pgrep"] * len(calls))
+        self.assertEqual({call[1] for call in calls}, {"-P"})
+        self.assertEqual({int(call[2]) for call in calls}, {100, 101, 102, 103})
+
+    def test_darwin_pgrep_failure_falls_back_to_the_direct_child(self) -> None:
+        # pgrep missing or failing on darwin: the documented direct-child
+        # fallback (killpg attempt, then the child) still applies.
+        sigkill = getattr(signal, "SIGKILL", 9)
+        process = mock.Mock(pid=100)
+        with mock.patch.object(reviewer.signal, "SIGKILL", sigkill, create=True), \
+                mock.patch.object(reviewer.sys, "platform", "darwin"), \
+                mock.patch.object(reviewer.os, "name", "posix"), \
+                mock.patch.object(reviewer, "_proc_parents", return_value=None), \
+                mock.patch.object(reviewer.os, "killpg", create=True) as killpg, \
+                mock.patch.object(reviewer.subprocess, "run", side_effect=OSError("no pgrep")):
+            self.assertTrue(reviewer._kill(process))
+        killpg.assert_called_once_with(100, sigkill)
+        process.kill.assert_not_called()
+        # A pgrep error exit (>1) is a failure too, not "no children".
+        with mock.patch.object(reviewer.subprocess, "run",
+                               return_value=mock.Mock(stdout="", returncode=2)):
+            self.assertIsNone(reviewer._pgrep_children(100))
+
+    def test_darwin_pgrep_enumeration_is_depth_bounded(self) -> None:
+        # Enumeration stops at the depth bound instead of walking forever.
+        calls, fake_run = self._fake_pgrep({100: [101], 101: [102], 102: [103]})
+        with mock.patch.object(reviewer, "_DARWIN_KILL_MAX_DEPTH", 2), \
+                mock.patch.object(reviewer.subprocess, "run", side_effect=fake_run):
+            order = reviewer._darwin_descendants_bottom_up(100)
+        self.assertEqual(order, [102, 101, 100])
+        self.assertEqual({int(call[2]) for call in calls}, {100, 101})
 
     def _fake_tree_kill(self, alive_pids, *, term_survivors=(), kill_survivors=()):
         """(records, fake os.kill): a fake process tree, signalled but never real.

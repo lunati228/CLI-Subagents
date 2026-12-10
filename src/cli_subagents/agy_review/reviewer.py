@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -276,6 +277,55 @@ def _descendants_bottom_up(root_pid: int, parents: dict[int, int]) -> list[int]:
     return order
 
 
+# GATE-24/L-4 (darwin): no /proc on macOS, so enumerate the reviewer tree
+# with repeated `pgrep -P <pid>`. Absolute /usr/bin/pgrep, never PATH-
+# resolved (a worker PATH can hold a planted pgrep; cf. absolute taskkill
+# on Windows). Residual, accepted: pgrep -P sees only current parent links;
+# a descendant that double-forks/reparents to pid 1 before/during
+# enumeration cannot be enumerated after reparenting without /proc.
+_PGREP_PATH = "/usr/bin/pgrep"
+_PGREP_TIMEOUT_SECONDS = 5
+_DARWIN_KILL_MAX_DEPTH = 32
+_DARWIN_KILL_MAX_PIDS = 1024
+
+
+def _pgrep_children(pid: int) -> list[int] | None:
+    """Direct children via `pgrep -P`; None on missing/failure (exit >1, timeout, OSError). Exit 1 = no matches = []."""
+    try:
+        result = subprocess.run([_PGREP_PATH, "-P", str(pid)], capture_output=True, check=False,
+                                timeout=_PGREP_TIMEOUT_SECONDS, **_no_window())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 1:
+        return []
+    if result.returncode != 0:
+        return None
+    out = result.stdout
+    if isinstance(out, bytes):
+        out = out.decode("ascii", errors="replace")
+    return [int(t) for line in str(out or "").splitlines() if (t := line.strip()).isdigit()]
+
+
+def _darwin_descendants_bottom_up(root_pid: int) -> list[int] | None:
+    """Descendants via repeated pgrep -P (bounded depth/count), leaves first; None if pgrep fails."""
+    parents: dict[int, int] = {}
+    seen = {root_pid}
+    frontier = [root_pid]
+    depth = 0
+    while frontier and depth < _DARWIN_KILL_MAX_DEPTH and len(parents) < _DARWIN_KILL_MAX_PIDS:
+        nxt: list[int] = []
+        for pid in frontier:
+            children = _pgrep_children(pid)
+            if children is None:
+                return None
+            for child in children:
+                if child in seen or child <= 0 or len(parents) >= _DARWIN_KILL_MAX_PIDS:
+                    continue
+                seen.add(child); parents[child] = pid; nxt.append(child)
+        frontier, depth = nxt, depth + 1
+    return _descendants_bottom_up(root_pid, parents)
+
+
 def _pid_alive(pid: int, process: subprocess.Popen) -> bool:
     if pid == process.pid:
         returned = process.poll()  # reaps a zombie root, so None means still running
@@ -325,10 +375,13 @@ def _kill(process: subprocess.Popen) -> bool:
     # grandchildren would survive. Enumerate the /proc parent chain instead
     # and terminate the tree leaves-first: SIGTERM, a bounded wait, SIGKILL.
     parents = _proc_parents()
-    if parents is None:
-        # No /proc to enumerate (macOS and other Unixes): the documented
-        # fallback is the previous direct-child kill -- a killpg attempt (in
-        # case the reviewer somehow is a group leader), then the child itself.
+    pids = _descendants_bottom_up(process.pid, parents) if parents is not None else None
+    if pids is None and sys.platform == "darwin":
+        pids = _darwin_descendants_bottom_up(process.pid)
+    if pids is None:
+        # No /proc (non-darwin Unix) or pgrep missing/failing (darwin): the
+        # documented fallback is the direct-child kill -- killpg attempt
+        # (in case the reviewer somehow is a group leader), then the child.
         try:
             os.killpg(process.pid, signal.SIGKILL)
             return True
@@ -339,7 +392,6 @@ def _kill(process: subprocess.Popen) -> bool:
             return True
         except OSError:
             return False
-    pids = _descendants_bottom_up(process.pid, parents)
     for pid in pids:
         try:
             os.kill(pid, signal.SIGTERM)

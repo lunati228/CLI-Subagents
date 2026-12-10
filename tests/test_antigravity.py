@@ -68,6 +68,42 @@ class ParserTests(unittest.TestCase):
         parser.feed({"event": "result", "result": {"status": "ERROR", "error": "unrelated failure"}})
         self.assertEqual(parser.finish(1, "").outcome, "error")
 
+    def test_denied_action_with_progress_and_empty_response_is_error_not_success(self):
+        # RT-24: progress text must not defeat the denied_actions check.
+        parser = AntigravityParser()
+        parser.feed({"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response",
+                     "text_delta": "I will check files."}})
+        parser.feed({"event": "result", "result": {"status": "SUCCESS", "response": "",
+                     "denied_actions": [{"action": "run_command", "display_name": "RunCommand"}]}})
+        result = parser.finish(0, "")
+        self.assertEqual(result.outcome, "error")
+        self.assertIn("I will check files.", result.text)
+
+    def test_success_with_real_response_and_no_denied_actions(self):
+        parser = AntigravityParser()
+        parser.feed({"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response",
+                     "text_delta": "I will check files."}})
+        parser.feed({"event": "result", "result": {"status": "SUCCESS", "response": "real answer"}})
+        result = parser.finish(0, "")
+        self.assertEqual((result.outcome, result.text), ("success", "real answer"))
+
+    def test_disk_quota_is_not_a_provider_usage_limit(self):
+        # RT-26: OS storage errors must not classify as usage_limit.
+        self.assertNotEqual(AntigravityParser().finish(1, "could not write session: disk quota exceeded").outcome,
+                            "usage_limit")
+        self.assertEqual(AntigravityParser().finish(1, "provider quota exceeded").outcome, "usage_limit")
+
+    def test_windows_cmdline_guard_counts_utf16_units(self):
+        # RT-34: 17,000 emoji pass the 24,000-char guard but exceed 32,000 UTF-16 units quoted.
+        from cli_subagents.runtimes import antigravity as agy
+
+        argv = ["agy", f"--print={'\U0001f600' * 17_000}"]
+        with patch.object(agy, "_on_windows", return_value=True):
+            self.assertTrue(agy.windows_cmdline_too_long(argv))
+            self.assertFalse(agy.windows_cmdline_too_long(["agy", "--print=hi"]))
+        with patch.object(agy, "_on_windows", return_value=False):
+            self.assertFalse(agy.windows_cmdline_too_long(argv))
+
     def test_check_stderr_stops_on_login_prompt(self):
         runtime = AntigravityRuntime()
         extra = Account(name="g2", home=Path("unused"))
@@ -156,6 +192,19 @@ class ConfigAndEnvTests(AgyHome):
         self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", extra)
         if os.name != "nt":
             self.assertTrue(extra["XDG_CONFIG_HOME"].startswith(folder))
+
+    def test_launch_rejects_oversized_windows_command_line_before_start(self):
+        # RT-34, launch level: an emoji-heavy prompt is refused on the win32 branch, a normal one launches.
+        self.write_agy_config()
+        config = self.runtime_config()
+        account = config.primary_account()
+        spec = JobSpec("test-job", "antigravity", "task", str(self.project), access="full")
+        runtime = AntigravityRuntime()
+        with patch("cli_subagents.runtimes.antigravity._on_windows", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "Windows command line"):
+                runtime.launch(config, account, spec, "\U0001f600" * 17_000, {})
+            launch = runtime.launch(config, account, spec, "task", {})
+        self.assertTrue(launch.argv[-1].endswith("task"))
 
     def test_logged_in_check_by_file_name(self):
         self.write_agy_config()

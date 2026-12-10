@@ -15,7 +15,7 @@ from helpers import TempHome
 import re
 
 from cli_subagents import accounts, fsutil, jobs, mcp_server, runner, sync
-from cli_subagents.config import load_config
+from cli_subagents.config import Account, load_config
 from cli_subagents.fsutil import is_link, read_json, write_json
 from cli_subagents.runtimes.base import clean_environment
 from cli_subagents.runtimes.claude import ClaudeParser, ClaudeRuntime
@@ -137,6 +137,63 @@ class ParserTests(unittest.TestCase):
 
     def test_no_result_is_an_error(self):
         self.assertEqual(ClaudeParser().finish(3, "boom").outcome, "error")
+
+    def test_terminal_auth_beats_retry_rate_limit(self):
+        # RT-25: a recoverable rate-limit retry must not mask a terminal 401.
+        parser = self.feed(
+            {"type": "system", "subtype": "api_retry", "error": "You've hit your usage limit"},
+            {"type": "result", "is_error": True, "api_error_status": 401, "result": "401 Unauthorized: Invalid bearer token"},
+        )
+        self.assertEqual(parser.finish(1, "").outcome, "auth")
+
+    def test_quota_only_in_errors_array_is_usage_limit(self):
+        # RT-25: the terminal errors[] array counts for quota (and auth) classification.
+        parser = self.feed({"type": "result", "is_error": True, "errors": ["You've hit your weekly limit"]})
+        self.assertEqual(parser.finish(1, "").outcome, "usage_limit")
+
+    def test_terminal_401_text_beats_retry_rate_limit(self):
+        # RT-25 residual: terminal result text "401 Unauthorized" (no api_error_status)
+        # is an auth diagnosis, ahead of the api_retry quota fallback.
+        parser = self.feed(
+            {"type": "system", "subtype": "api_retry", "error": "You've hit your usage limit"},
+            {"type": "result", "is_error": True, "result": "401 Unauthorized"},
+        )
+        self.assertEqual(parser.finish(1, "").outcome, "auth")
+
+    def test_terminal_unauthorized_in_errors_beats_retry_rate_limit(self):
+        # RT-25 residual: same, with the 401 wording only in the terminal errors[] array.
+        parser = self.feed(
+            {"type": "system", "subtype": "api_retry", "error": "You've hit your usage limit"},
+            {"type": "result", "is_error": True, "errors": ["401 Unauthorized"]},
+        )
+        self.assertEqual(parser.finish(1, "").outcome, "auth")
+
+    def test_retry_quota_is_fallback_when_terminal_has_no_diagnosis(self):
+        # RT-25: with no terminal diagnosis, retry diagnostics still classify.
+        parser = self.feed(
+            {"type": "system", "subtype": "api_retry", "error": "You've hit your usage limit"},
+            {"type": "result", "is_error": True, "api_error_status": 400, "result": "unrelated failure"},
+        )
+        self.assertEqual(parser.finish(1, "").outcome, "usage_limit")
+
+
+class AuthStatusTests(unittest.TestCase):
+    def status(self, streams):
+        runtime = ClaudeRuntime()
+        account = Account("a1", Path("unused"))
+        with patch.object(runtime, "_run_quiet_streams", return_value=streams), \
+                patch.object(runtime, "account_env", return_value={}):
+            return runtime.auth_status(None, account)
+
+    def test_valid_json_on_stdout_with_warning_on_stderr_is_logged_in(self):
+        # RT-32: stderr warnings must not corrupt the stdout JSON parse.
+        payload = json.dumps({"loggedIn": True, "authMethod": "oauth", "subscriptionType": "max"})
+        self.assertTrue(self.status((0, payload, "warning: update available"))["loggedIn"])
+
+    def test_logged_out_json_stays_logged_out(self):
+        payload = json.dumps({"loggedIn": False, "authMethod": None})
+        self.assertFalse(self.status((0, payload, "warning: update available"))["loggedIn"])
+        self.assertFalse(self.status((1, "not json", "boom"))["loggedIn"])
 
 
 class SharedSetupTests(TempHome):

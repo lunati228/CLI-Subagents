@@ -146,6 +146,9 @@ AUTH_RE = re.compile(
     r"oauth token has expired|authentication_error|invalid bearer token",
     re.IGNORECASE,
 )
+# RT-25 residual: a bare terminal "401"/"unauthorized" (result or errors[] text) is an
+# auth diagnosis too, even without api_error_status; trusted on terminal fields only.
+TERMINAL_AUTH_RE = re.compile(r"\b401\b|unauthorized", re.IGNORECASE)
 
 
 def _version_key(path: str) -> tuple[int, ...]:
@@ -262,27 +265,43 @@ class ClaudeParser:
         # Only error text counts here: the model's own words may mention limits.
         is_error = bool(self.result and result.get("is_error"))
         error_text = str(result.get("result") or "") if is_error or not self.result else ""
+        errors_text = "\n".join(str(item) for item in result.get("errors") or [])
         haystack = "\n".join(part for part in (error_text, stderr_tail, self.last_retry_error or "") if part)
-        # api_retry reports the CLI's own backoff. Only terminal diagnostics count here.
-        terminal = "\n".join(part for part in (error_text, "\n".join(result.get("errors") or []), stderr_tail) if part)
+        # RT-25: terminal fields (result text, errors[], stderr, status codes) carry the
+        # diagnosis; api_retry diagnostics are consulted only when they lack one.
+        terminal = "\n".join(part for part in (error_text, errors_text, stderr_tail) if part)
         if result.get("api_error_status") == 529 or CAPACITY_RE.search(terminal):
             return AttemptResult(ERROR, message=_first_line(terminal) or "model at capacity (HTTP 529)",
                                  text=text, error_text=terminal[-4000:], at_capacity=True, **common)
-        not_limit = bool(NOT_LIMIT_RE.search(haystack))
         rejected = bool(self.rate_limit and self.rate_limit.get("status") == "rejected")
         status_429 = result.get("api_error_status") == 429
         # A 429 or a `rejected` rate-limit event alone isn't enough (server throttling,
         # an unrelated failure after a rejected window): it needs an error result that
         # points at a limit as well.
-        names_limit = is_error and (status_429 or bool(LIMIT_HINT_RE.search(error_text)))
-        limited = not not_limit and (bool(LIMIT_RE.search(haystack)) or (rejected and names_limit))
+        names_limit = is_error and (status_429 or bool(LIMIT_HINT_RE.search("\n".join(part for part in (error_text, errors_text) if part))))
+        terminal_limited = not NOT_LIMIT_RE.search(terminal) and (
+            bool(LIMIT_RE.search(terminal)) or (rejected and names_limit))
+        if result.get("api_error_status") == 401:
+            return AttemptResult(AUTH, message=_first_line(terminal) or "authentication failed", text=text, **common)
+        if terminal_limited:
+            resets_at = _timestamp(self.rate_limit.get("resetsAt")) if rejected and self.rate_limit else None
+            return AttemptResult(
+                USAGE_LIMIT, message=_first_line(terminal) or "usage limit reached", text=text, resets_at=resets_at,
+                error_text=terminal[-4000:], **common,
+            )
+        if AUTH_RE.search(terminal) or TERMINAL_AUTH_RE.search(terminal):
+            return AttemptResult(AUTH, message=_first_line(terminal) or "authentication failed", text=text, **common)
+        # Fallback: no terminal diagnosis, so retry diagnostics may still classify.
+        not_limit = bool(NOT_LIMIT_RE.search(haystack))
+        fallback_names_limit = is_error and (status_429 or bool(LIMIT_HINT_RE.search(error_text)))
+        limited = not not_limit and (bool(LIMIT_RE.search(haystack)) or (rejected and fallback_names_limit))
         if limited:
             resets_at = _timestamp(self.rate_limit.get("resetsAt")) if rejected and self.rate_limit else None
             return AttemptResult(
                 USAGE_LIMIT, message=_first_line(haystack) or "usage limit reached", text=text, resets_at=resets_at,
                 error_text=haystack[-4000:], **common,
             )
-        if result.get("api_error_status") == 401 or AUTH_RE.search(haystack):
+        if AUTH_RE.search(haystack):
             return AttemptResult(AUTH, message=_first_line(haystack) or "authentication failed", text=text, **common)
         message = f"claude exited with status {exit_code}"
         detail = _first_line(haystack)
@@ -348,10 +367,14 @@ class ClaudeRuntime:
         candidates += sorted((path for path in bundles if Path(path).is_file()), key=_version_key, reverse=True)
         return [candidates[0]] if candidates else None
 
-    def _run_quiet(self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None) -> tuple[int, str]:
+    def _run_quiet_streams(
+        self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None
+    ) -> tuple[int, str, str]:
+        """Run quietly, keeping stdout and stderr separate (RT-32)."""
+
         command = self.find_binary(config)
         if not command:
-            return 127, "claude binary not found"
+            return 127, "claude binary not found", ""
         try:
             completed = subprocess.run(
                 [*command, *args],
@@ -365,8 +388,12 @@ class ClaudeRuntime:
                 **no_window_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return 1, f"{type(exc).__name__}: {exc}"
-        return completed.returncode, (completed.stdout or "") + (completed.stderr or "")
+            return 1, f"{type(exc).__name__}: {exc}", ""
+        return completed.returncode, completed.stdout or "", completed.stderr or ""
+
+    def _run_quiet(self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None) -> tuple[int, str]:
+        code, stdout, stderr = self._run_quiet_streams(config, args, env)
+        return code, stdout + stderr
 
     def version(self, config: RuntimeConfig) -> str | None:
         code, output = self._run_quiet(config, ["--version"], env=clean_environment())
@@ -381,11 +408,13 @@ class ClaudeRuntime:
     def auth_status(self, config: RuntimeConfig, account: Account) -> dict[str, Any]:
         """`claude auth status --json` for one account. Makes no model request."""
 
-        code, output = self._run_quiet(config, ["auth", "status", "--json"], env=self.account_env(config, account))
+        code, stdout, stderr = self._run_quiet_streams(config, ["auth", "status", "--json"], env=self.account_env(config, account))
         try:
-            data = json.loads(output[output.index("{"):])
+            # RT-32: parse the JSON from stdout only; a warning on stderr must not corrupt it.
+            data, _end = json.JSONDecoder().raw_decode(stdout[stdout.index("{"):])
         except ValueError:
-            return {"loggedIn": False, "error": output.strip()[:300] or f"exit {code}"}
+            detail = (stdout or stderr).strip()[:300] or f"exit {code}"
+            return {"loggedIn": False, "error": detail}
         return {key: data.get(key) for key in ("loggedIn", "authMethod", "subscriptionType", "configDirectory")}
 
     def login_command(self, config: RuntimeConfig, account: Account) -> tuple[list[str], dict[str, str]]:

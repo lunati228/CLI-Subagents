@@ -70,6 +70,21 @@ REVIEW_HOOK_SECONDS = 300
 # v2.1.4 prints "opencode v2.1.4"; without the optional "v", \b would skip to "1.4".
 VERSION_RE = re.compile(r"\bv?(\d+)\.\d+(?:\.\d+)?")
 LIMIT_RE = re.compile(r"rate.?limit|usage limit|quota|too many requests|\b429\b", re.IGNORECASE)
+# RT-26: OS storage failures mention quota too, but they are not provider exhaustion.
+# Typed provider kinds (provider.rate-limit / provider.quota) bypass this text guard.
+STORAGE_RE = re.compile(
+    r"disk quota|storage quota|no space left|\benospc\b|\bedquot\b|disk full"
+    r"|not enough (?:disk )?space|insufficient (?:disk )?space"
+    r"|(?:disk|storage|device)[^\n]{0,40}quota exceeded"
+    r"|quota exceeded[^\n]{0,40}(?:disk|storage|device|enospc|edquot)"
+    r"|(?:could not|couldn't|failed to|cannot|can't|unable to) write[^\n]{0,60}(?:session|disk|storage|file)"
+    r"|write[^\n]{0,40}session[^\n]{0,40}(?:disk|storage|space|quota|failed|error)",
+    re.IGNORECASE,
+)
+
+
+def _without_storage_errors(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not STORAGE_RE.search(line))
 AUTH_RE = re.compile(r"\b401\b|unauthorized|authentication (?:failed|required)|invalid (?:api )?key|not logged in", re.IGNORECASE)
 CAPACITY_RE = re.compile(r"\boverloaded\b|\bat capacity\b|no capacity|high demand|\b503\b.*unavailable", re.IGNORECASE)
 MODEL_UNAVAILABLE_RE = re.compile(r"Model unavailable: (\S+)")
@@ -430,7 +445,7 @@ class OpenCodeParser:
         if kind in ("provider.internal", "unknown", "") and CAPACITY_RE.search(details):
             return AttemptResult(ERROR, message=message or "OpenCode model is at capacity", at_capacity=True,
                                  error_text=details[-4000:], **common)
-        if kind in ("provider.rate-limit", "provider.quota") or LIMIT_RE.search(details):
+        if kind in ("provider.rate-limit", "provider.quota") or LIMIT_RE.search(_without_storage_errors(details)):
             delay = error.get("retryAfterMs")
             reset = time.time() + float(delay) / 1000 if _numeric(delay) and delay > 0 else None
             return AttemptResult(USAGE_LIMIT, message=message or "OpenCode provider usage limit reached", resets_at=reset,

@@ -83,6 +83,12 @@ class ParserTests(unittest.TestCase):
         free = self.error({"name": "APIError", "data": {"message": "Rate limit exceeded", "responseBody": "FreeUsageLimitError"}})
         self.assertTrue(free.no_rotation)
 
+    def test_disk_quota_is_not_a_provider_usage_limit(self):
+        # RT-26: OS storage errors must not classify as usage_limit.
+        self.assertNotEqual(OpenCodeParser().finish(1, "could not write session: disk quota exceeded").outcome,
+                            "usage_limit")
+        self.assertEqual(OpenCodeParser().finish(1, "provider quota exceeded").outcome, "usage_limit")
+
     def test_error_event_is_failure_even_with_zero_exit(self):
         result = self.error({"type": "permission.rejected", "message": "denied"}, 0)
         self.assertEqual(result.outcome, "error")

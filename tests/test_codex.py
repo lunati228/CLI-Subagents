@@ -9,7 +9,7 @@ from unittest.mock import patch
 from helpers import TempHome
 
 from cli_subagents import jobs
-from cli_subagents.config import load_config
+from cli_subagents.config import Account, load_config
 from cli_subagents.runtimes.codex import CodexParser, CodexRuntime, self_server_overrides
 
 FAKE_CODEX = Path(__file__).with_name("fake_codex.py")
@@ -153,6 +153,58 @@ class ParserTests(unittest.TestCase):
         # A failed turn still counts.
         parser.feed({"type": "turn.failed", "error": {"message": "You've hit your usage limit."}})
         self.assertEqual(parser.finish(1, "").outcome, "usage_limit")
+
+    def test_terminal_auth_beats_retry_rate_limit(self):
+        # RT-25: a recoverable rate-limit retry must not mask a terminal 401.
+        parser = CodexParser()
+        parser.feed({"type": "error", "message": "You've hit your usage limit, retrying"})
+        parser.feed({"type": "turn.failed", "error": {"message": "401 Unauthorized"}})
+        self.assertEqual(parser.finish(1, "").outcome, "auth")
+
+    def test_terminal_auth_in_stderr_beats_retry_rate_limit(self):
+        # RT-25 residual: terminal auth present only in stderr_tail beats the retry quota fallback.
+        parser = CodexParser()
+        parser.feed({"type": "error", "message": "You've hit your usage limit, retrying"})
+        parser.feed({"type": "turn.failed", "error": {"message": "request failed"}})
+        self.assertEqual(parser.finish(1, "401 Unauthorized").outcome, "auth")
+
+    def test_disk_quota_stderr_is_neither_auth_nor_usage_limit(self):
+        # RT-25/RT-26 neighbor: disk-quota stderr must classify as neither.
+        self.assertEqual(CodexParser().finish(1, "could not write session: disk quota exceeded").outcome, "error")
+
+    def test_retry_quota_is_fallback_when_terminal_has_no_diagnosis(self):
+        # RT-25: with no terminal diagnosis, retry diagnostics still classify.
+        parser = CodexParser()
+        parser.feed({"type": "error", "message": "You've hit your usage limit, retrying"})
+        parser.feed({"type": "turn.failed", "error": {"message": "something broke"}})
+        self.assertEqual(parser.finish(1, "").outcome, "usage_limit")
+
+    def test_disk_quota_is_not_a_provider_usage_limit(self):
+        # RT-26: OS storage errors must not classify as usage_limit.
+        self.assertNotEqual(CodexParser().finish(1, "could not write session: disk quota exceeded").outcome,
+                            "usage_limit")
+        parser = CodexParser()
+        parser.feed({"type": "turn.failed", "error": {"message": "provider quota exceeded"}})
+        self.assertEqual(parser.finish(1, "").outcome, "usage_limit")
+
+
+class AuthStatusTests(unittest.TestCase):
+    def status(self, streams):
+        runtime = CodexRuntime()
+        account = Account("a1", Path("unused"))
+        with patch.object(runtime, "_run_quiet_streams", return_value=streams), \
+                patch.object(runtime, "account_env", return_value={}):
+            return runtime.auth_status(None, account)
+
+    def test_warning_line_before_status_line_is_logged_in(self):
+        # RT-32: a warning preceding the status line must not hide it.
+        result = self.status((0, "warning: update available\nLogged in using ChatGPT\n", ""))
+        self.assertTrue(result["loggedIn"])
+        self.assertEqual(result["authMethod"], "chatgpt")
+
+    def test_genuinely_logged_out_stays_logged_out(self):
+        self.assertFalse(self.status((1, "Not logged in\n", ""))["loggedIn"])
+        self.assertFalse(self.status((0, "warning only\n", ""))["loggedIn"])
 
 
 class CodexJobTests(TempHome):

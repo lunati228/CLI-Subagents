@@ -57,6 +57,20 @@ WORKER_NOTE = (
 )
 
 LIMIT_RE = re.compile(r"usage limit|rate limit|too many requests|\b429\b|quota|try again at", re.IGNORECASE)
+# RT-26: OS storage failures mention quota too, but they are not provider exhaustion.
+STORAGE_RE = re.compile(
+    r"disk quota|storage quota|no space left|\benospc\b|\bedquot\b|disk full"
+    r"|not enough (?:disk )?space|insufficient (?:disk )?space"
+    r"|(?:disk|storage|device)[^\n]{0,40}quota exceeded"
+    r"|quota exceeded[^\n]{0,40}(?:disk|storage|device|enospc|edquot)"
+    r"|(?:could not|couldn't|failed to|cannot|can't|unable to) write[^\n]{0,60}(?:session|disk|storage|file)"
+    r"|write[^\n]{0,40}session[^\n]{0,40}(?:disk|storage|space|quota|failed|error)",
+    re.IGNORECASE,
+)
+
+
+def _without_storage_errors(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not STORAGE_RE.search(line))
 CAPACITY_RE = re.compile(r"selected model is at capacity|\bserver(?:[ _]is)?[ _]overloaded\b", re.IGNORECASE)
 AUTH_RE = re.compile(r"not logged in|\b401\b|unauthorized|log ?in again|token (has )?expired|refresh token", re.IGNORECASE)
 TOOL_ITEMS = {"command_execution", "file_change", "mcp_tool_call", "web_search"}
@@ -705,10 +719,20 @@ class CodexParser:
         details = "\n".join(part for part in (haystack, *self.error_events, *self.error_items, stderr_tail) if part)
         message = next((line.strip() for line in details.splitlines() if line.strip()), "")[:300]
         terminal = self.failures[-1:] or self.error_events[self._completed_error_count:][-1:]
+        terminal_text = "\n".join(terminal)
         if CAPACITY_RE.search("\n".join([*terminal, stderr_tail])):
             return AttemptResult(ERROR, message=message or "model at capacity", text=self.last_text,
                                  error_text=details[-4000:], at_capacity=True, **common)
-        if LIMIT_RE.search(haystack):
+        # RT-25: the terminal failure carries the diagnosis; earlier retry diagnostics
+        # (recovered error events still in `haystack`) only count as a fallback below.
+        # Terminal auth may live only in stderr; storage lines are stripped first (RT-26).
+        if AUTH_RE.search(terminal_text) or AUTH_RE.search(_without_storage_errors(stderr_tail)):
+            return AttemptResult(AUTH, message=message or "authentication failed", text=self.last_text, **common)
+        if LIMIT_RE.search(_without_storage_errors(terminal_text)):
+            return AttemptResult(
+                USAGE_LIMIT, message=message or "usage limit reached", text=self.last_text, error_text=details[-4000:], **common
+            )
+        if LIMIT_RE.search(_without_storage_errors(haystack)):
             return AttemptResult(
                 USAGE_LIMIT, message=message or "usage limit reached", text=self.last_text, error_text=details[-4000:], **common
             )
@@ -756,18 +780,26 @@ class CodexRuntime:
     def _auth_args(self, account: Account) -> list[str]:
         return [] if account.is_primary else ["-c", FILE_AUTH]
 
-    def _run_quiet(self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None) -> tuple[int, str]:
+    def _run_quiet_streams(
+        self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None
+    ) -> tuple[int, str, str]:
+        """Run quietly, keeping stdout and stderr separate (RT-32)."""
+
         command = self.find_binary(config)
         if not command:
-            return 127, "codex binary not found"
+            return 127, "codex binary not found", ""
         try:
             completed = subprocess.run(
                 [*command, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=60, env=env, stdin=subprocess.DEVNULL, **no_window_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return 1, f"{type(exc).__name__}: {exc}"
-        return completed.returncode, (completed.stdout or "") + (completed.stderr or "")
+            return 1, f"{type(exc).__name__}: {exc}", ""
+        return completed.returncode, completed.stdout or "", completed.stderr or ""
+
+    def _run_quiet(self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None) -> tuple[int, str]:
+        code, stdout, stderr = self._run_quiet_streams(config, args, env)
+        return code, stdout + stderr
 
     def version(self, config: RuntimeConfig) -> str | None:
         code, output = self._run_quiet(config, ["--version"], env=clean_environment())
@@ -776,15 +808,23 @@ class CodexRuntime:
     def auth_status(self, config: RuntimeConfig, account: Account) -> dict[str, Any]:
         """`codex login status` for one account. Makes no model request."""
 
-        code, output = self._run_quiet(config, ["login", "status", *self._auth_args(account)], env=self.account_env(config, account))
-        text = output.strip()
-        logged_in = code == 0 and text.lower().startswith("logged in")
+        code, stdout, stderr = self._run_quiet_streams(
+            config, ["login", "status", *self._auth_args(account)], env=self.account_env(config, account))
+        # RT-32: find the complete status line within stdout (a warning may precede it);
+        # stderr is searched line-wise too, but never glued onto stdout's first line.
+        lines = [line.strip() for line in (stdout or "").splitlines() if line.strip()]
+        logged_in = code == 0 and any(line.lower().startswith("logged in") for line in lines)
+        if not logged_in and code == 0:
+            logged_in = any(line.strip().lower().startswith("logged in")
+                            for line in (stderr or "").splitlines() if line.strip())
+        combined = (stdout or "") + (stderr or "")
         method = None
-        if "chatgpt" in text.lower():
+        if "chatgpt" in combined.lower():
             method = "chatgpt"
-        elif "api key" in text.lower():
+        elif "api key" in combined.lower():
             method = "api_key"
-        return {"loggedIn": logged_in, "authMethod": method, "detail": text.splitlines()[-1][:200] if text else None}
+        detail_lines = lines or [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+        return {"loggedIn": logged_in, "authMethod": method, "detail": detail_lines[-1][:200] if detail_lines else None}
 
     def login_command(self, config: RuntimeConfig, account: Account) -> tuple[list[str], dict[str, str]]:
         command = self.find_binary(config)

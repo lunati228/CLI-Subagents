@@ -64,14 +64,22 @@ def powershell_command(line: str, cwd: str, env: dict[str, str], network: Networ
         "$env:NUGET_USER_SETTINGS_DIRECTORY=Join-Path $csaToolHome 'nuget';"
         "$env:npm_config_cache=Join-Path $csaToolHome 'npm';"
         "$env:PIP_CACHE_DIR=Join-Path $csaToolHome 'pip';"
-        "$ErrorActionPreference='Continue';$global:LASTEXITCODE=0;$csaErr0=$global:Error.Count;\n& {\n"
+        "$ErrorActionPreference='Continue';$global:LASTEXITCODE=0;$csaErr0=$global:Error.Count;"
+        # Preset success defaults: a scriptblock-level `return` skips the capture
+        # at the block's end, and must read as a successful final statement, not
+        # as the fail-closed $null below (SBX-16).
+        "$global:csaInnerOk=$true;$global:csaInnerCode=0;$global:csaInnerCaptured=$false;\ntry { & {\n"
     )
     # SBX-16: capture the final statement's own status inside the block (the
     # scriptblock invocation's $? is always success, and $LASTEXITCODE keeps
     # an earlier handled native failure). A native code counts only when the
-    # final operation failed without writing a PowerShell error.
+    # final operation failed without writing a PowerShell error. The
+    # try/finally captures again when `return` skipped the in-block capture
+    # (finally runs on the way out; a terminating error then still propagates
+    # and exits nonzero). Genuine failures keep failing closed below.
     script = (preamble + line +
-              "\n$global:csaInnerOk=$?;$global:csaInnerCode=$LASTEXITCODE\n};"
+              "\n$global:csaInnerOk=$?;$global:csaInnerCode=$LASTEXITCODE;$global:csaInnerCaptured=$true\n"
+              "} } finally {if(-not $global:csaInnerCaptured){$global:csaInnerOk=$?;$global:csaInnerCode=$LASTEXITCODE}};"
               "if($null -eq $global:csaInnerOk){exit 1};if($global:csaInnerOk){exit 0};"
               "if(($global:Error.Count-$csaErr0) -gt 0){exit 1};"
               "if($global:csaInnerCode){exit $global:csaInnerCode};exit 1\n")

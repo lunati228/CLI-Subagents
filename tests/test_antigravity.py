@@ -14,8 +14,9 @@ from helpers import TempHome
 
 from cli_subagents import accounts, cli, jobs, mcp_translate, setup, tools
 from cli_subagents.config import Account, load_config
-from cli_subagents.fsutil import file_lock, is_link
+from cli_subagents.fsutil import file_lock, find_program, is_link
 from cli_subagents.runner import Runner
+from cli_subagents.runtimes import antigravity as antigravity_runtime
 from cli_subagents.runtimes.antigravity import AUTH_RE, AntigravityParser, AntigravityRuntime, _write_git_config
 from cli_subagents.runtimes.base import WORKER_TOOLS_NOTE, JobSpec
 
@@ -416,6 +417,45 @@ class AntigravityJobTests(AgyHome):
     def test_worker_git_config_malformed_file_yields_no_identity(self):
         (self.user_home / ".gitconfig").write_text("[user\n\tname = Broken\n", encoding="utf-8")
         self.assertEqual(self.write_worker_gitconfig().strip(), "")
+
+    def test_worker_git_config_without_resolved_git_writes_nothing_and_runs_no_subprocess(self):
+        # X-1: git is resolved once via find_program; unresolved means fail-safe
+        # (no identity, and not even a probe subprocess against a bare "git").
+        (self.user_home / ".gitconfig").write_text("[user]\n\tname = Synth Name\n", encoding="utf-8")
+        worker = self.root / "worker-nogit-resolved"
+        worker.mkdir()
+        with patch.dict(os.environ, {"USERPROFILE": str(self.user_home)}), \
+                patch.object(antigravity_runtime, "find_program", return_value=None) as find_git, \
+                patch.object(antigravity_runtime.subprocess, "run") as run:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            _write_git_config(worker)
+        find_git.assert_called_once_with("git")
+        run.assert_not_called()
+        self.assertFalse((worker / ".gitconfig").exists())
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_worker_git_config_resolves_git_once_to_an_absolute_path(self):
+        (self.user_home / ".gitconfig").write_text(
+            "[user]\n\tname = Synth Name\n\temail = synth@example.com\n", encoding="utf-8")
+        worker = self.root / "worker-git-resolved"
+        worker.mkdir()
+        calls = []
+
+        def fake_find(name):
+            calls.append(name)
+            return find_program(name)
+
+        with patch.dict(os.environ, {"USERPROFILE": str(self.user_home)}), \
+                patch.object(antigravity_runtime, "find_program", side_effect=fake_find), \
+                patch.object(antigravity_runtime.subprocess, "run", wraps=subprocess.run) as run:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            _write_git_config(worker)
+        self.assertEqual(calls, ["git"])
+        self.assertIn("Synth Name", (worker / ".gitconfig").read_text(encoding="utf-8"))
+        argv0s = [call.args[0][0] for call in run.call_args_list]
+        self.assertTrue(argv0s)
+        for argv0 in argv0s:  # never a bare name the current folder could plant
+            self.assertTrue(os.path.isabs(argv0), argv0)
 
     def test_worker_git_config_without_git_writes_nothing(self):
         (self.user_home / ".gitconfig").write_text("[user]\n\tname = Synth Name\n", encoding="utf-8")

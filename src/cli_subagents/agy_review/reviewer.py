@@ -223,6 +223,90 @@ def _own_session() -> dict[str, Any]:
     return {}
 
 
+_PROC_ROOT = "/proc"
+_KILL_POLL_SECONDS = 0.05
+
+
+def _proc_parents(proc_root: str | Path | None = None) -> dict[int, int] | None:
+    """{pid: ppid} from /proc/<pid>/stat, or None when /proc cannot be read (e.g. macOS).
+
+    Field 2 (the command name) may contain spaces or ')': split after the last
+    ')', where field 3 is the state and field 4 the parent pid (as in fsutil).
+    """
+
+    root = Path(_PROC_ROOT if proc_root is None else proc_root)
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return None
+    parents: dict[int, int] = {}
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="ascii", errors="replace")
+            parents[int(entry.name)] = int(raw[raw.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+    return parents
+
+
+def _descendants_bottom_up(root_pid: int, parents: dict[int, int]) -> list[int]:
+    """The reviewer and its descendants, leaves first (post-order), root last."""
+
+    children: dict[int, list[int]] = {}
+    for pid, ppid in parents.items():
+        children.setdefault(ppid, []).append(pid)
+    for siblings in children.values():
+        siblings.sort()
+    order: list[int] = []
+    visited: set[int] = set()
+    stack: list[tuple[int, bool]] = [(root_pid, False)]
+    while stack:
+        pid, expanded = stack.pop()
+        if expanded:
+            order.append(pid)
+            continue
+        if pid in visited:
+            continue
+        visited.add(pid)
+        stack.append((pid, True))
+        for child in reversed(children.get(pid, ())):
+            stack.append((child, False))
+    return order
+
+
+def _pid_alive(pid: int, process: subprocess.Popen) -> bool:
+    if pid == process.pid:
+        returned = process.poll()  # reaps a zombie root, so None means still running
+        if isinstance(returned, int):
+            return False
+        if returned is None:
+            return True
+        # A verdict that is neither None nor an int code (a test double): fall
+        # through to the kill(pid, 0) probe below.
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _wait_for_exit(pids: list[int], process: subprocess.Popen) -> list[int]:
+    """Poll until every pid is gone or KILL_WAIT_SECONDS passes; return the survivors."""
+
+    deadline = time.monotonic() + KILL_WAIT_SECONDS
+    while True:
+        alive = [pid for pid in pids if _pid_alive(pid, process)]
+        if not alive or time.monotonic() >= deadline:
+            return alive
+        time.sleep(min(_KILL_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+
+
 def _kill(process: subprocess.Popen) -> bool:
     """Kill the reviewer (its tree on Windows). True only when the kill itself succeeded."""
 
@@ -235,16 +319,41 @@ def _kill(process: subprocess.Popen) -> bool:
         except (OSError, subprocess.TimeoutExpired):
             return False
         return result.returncode == 0
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
+    # POSIX (GATE-24): the reviewer stays in the hook's process group (see
+    # _own_session), so it is not a group leader and killpg(process.pid) names
+    # a group that does not exist; only the direct child would die and its
+    # grandchildren would survive. Enumerate the /proc parent chain instead
+    # and terminate the tree leaves-first: SIGTERM, a bounded wait, SIGKILL.
+    parents = _proc_parents()
+    if parents is None:
+        # No /proc to enumerate (macOS and other Unixes): the documented
+        # fallback is the previous direct-child kill -- a killpg attempt (in
+        # case the reviewer somehow is a group leader), then the child itself.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+            return True
+        except OSError:
+            pass
+        try:
+            process.kill()
+            return True
+        except OSError:
+            return False
+    pids = _descendants_bottom_up(process.pid, parents)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass  # already gone, or the bounded waits below report it as a survivor
+    survivors = _wait_for_exit(pids, process)
+    if not survivors:
         return True
-    except OSError:
-        pass
-    try:
-        process.kill()
-        return True
-    except OSError:
-        return False
+    for pid in survivors:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return not _wait_for_exit(survivors, process)
 
 
 def _run(argv: list[str], *, env: dict[str, str], cwd: str, stdin: str, timeout: float) -> str:

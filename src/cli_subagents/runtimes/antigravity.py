@@ -46,6 +46,7 @@ from cli_subagents.config import Account, RuntimeConfig, home as csa_home, homes
 from cli_subagents.fsutil import (
     copy_exclusive,
     file_lock,
+    find_program,
     is_link,
     link_target,
     locate_program,
@@ -315,44 +316,49 @@ def _link_folder(target: Path, link: Path) -> bool:
 # git's) on this host side, and only the three extracted values cross into the worker.
 GIT_IDENTITY_KEYS = ("name", "email", "signingkey")
 _git_no_includes: list[str] | None = None
+_git_no_includes_program: str | None = None  # the resolved git the cached probe belongs to
 
 
-def _git_no_includes_flag() -> list[str] | None:
+def _git_no_includes_flag(git: str) -> list[str] | None:
     """["--no-includes"] when this git takes it, [] when it doesn't, None when git can't run.
 
-    Probed once against `git config -h`: newer gits spell it `[--includes]`, older ones list
-    `--no-includes` among the options. Without the flag, modern git still doesn't expand
-    includes for `git config --file ... --get`.
+    `git` is the absolute path resolved once by the caller (see _write_git_config),
+    never a bare name a worker folder could plant (X-1). Probed once per resolved
+    program against `git config -h`: newer gits spell it `[--includes]`, older ones
+    list `--no-includes` among the options. Without the flag, modern git still
+    doesn't expand includes for `git config --file ... --get`.
     """
 
-    global _git_no_includes
-    if _git_no_includes is None:
-        try:
-            done = subprocess.run(
-                ["git", "config", "-h"], capture_output=True, timeout=10,
-                stdin=subprocess.DEVNULL, **no_window_kwargs(),
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        text = done.stdout.decode("utf-8", "replace") + done.stderr.decode("utf-8", "replace")
-        _git_no_includes = ["--no-includes"] if "--no-includes" in text or "[--includes]" in text else []
+    global _git_no_includes, _git_no_includes_program
+    if _git_no_includes is not None and _git_no_includes_program == git:
+        return _git_no_includes
+    try:
+        done = subprocess.run(
+            [git, "config", "-h"], capture_output=True, timeout=10,
+            stdin=subprocess.DEVNULL, **no_window_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    text = done.stdout.decode("utf-8", "replace") + done.stderr.decode("utf-8", "replace")
+    _git_no_includes = ["--no-includes"] if "--no-includes" in text or "[--includes]" in text else []
+    _git_no_includes_program = git
     return _git_no_includes
 
 
-def _read_git_identity(path: Path, identity: dict[str, str]) -> bool:
+def _read_git_identity(path: Path, identity: dict[str, str], git: str) -> bool:
     """Read one gitconfig file's identity keys into `identity` via git; later files win.
 
     A present-but-empty value counts (it clears what an earlier file set, as in git). Returns
     False only when git itself can't run; a malformed file simply contributes nothing.
     """
 
-    flag = _git_no_includes_flag()
+    flag = _git_no_includes_flag(git)
     if flag is None:
         return False
     for key in GIT_IDENTITY_KEYS:
         try:
             done = subprocess.run(
-                ["git", "config", *flag, "--file", str(path), "-z", "--get", f"user.{key}"],
+                [git, "config", *flag, "--file", str(path), "-z", "--get", f"user.{key}"],
                 capture_output=True, timeout=10, stdin=subprocess.DEVNULL, **no_window_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired):
@@ -373,8 +379,14 @@ def _write_git_config(worker: Path) -> None:
     sandbox roots (and import every key in them), so just the three identity keys are copied from
     the same files git reads; `git config --global` in the worker writes to this temporary file.
     When git itself can't run here, nothing is written: no identity is better than a guessed one.
+    Git is resolved once, to an absolute path, and that path is used for the probe and
+    every read (X-1); unresolved, nothing is written and no subprocess runs.
     """
 
+    found = find_program("git")
+    if not found:
+        return
+    git = os.path.abspath(found)
     user = Path.home()
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
     # git reads the XDG file first and ~/.gitconfig after it, so the later one wins on a clash
@@ -382,7 +394,7 @@ def _write_git_config(worker: Path) -> None:
     sources = [(Path(xdg).expanduser() if xdg else user / ".config") / "git" / "config", user / ".gitconfig"]
     identity: dict[str, str] = {}
     for source in sources:
-        if source.is_file() and not _read_git_identity(source, identity):
+        if source.is_file() and not _read_git_identity(source, identity, git):
             return
     lines = [
         "[user]",

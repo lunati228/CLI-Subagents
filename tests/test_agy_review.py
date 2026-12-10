@@ -1386,6 +1386,7 @@ class ReviewerKillTests(TempCase):
         process.communicate.side_effect = [subprocess.TimeoutExpired(["reviewer"], 1), (b"", b"")]
         with mock.patch.object(reviewer.signal, "SIGKILL", sigkill, create=True), \
                 mock.patch.object(reviewer.os, "name", "posix"), \
+                mock.patch.object(reviewer, "_proc_parents", return_value=None), \
                 mock.patch.object(reviewer.os, "killpg", create=True) as killpg, \
                 mock.patch.object(reviewer.subprocess, "Popen", return_value=process) as popen:
             with self.assertRaises(ReviewError):
@@ -1396,12 +1397,115 @@ class ReviewerKillTests(TempCase):
         killpg.assert_called_once_with(4321, sigkill)
 
     def test_posix_kill_falls_back_to_the_direct_child(self) -> None:
+        # No /proc (macOS, or a mocked POSIX on a host without one): the documented
+        # fallback is the previous direct-child kill (killpg attempt, then the child).
         process = mock.Mock(pid=5)
         with mock.patch.object(reviewer.signal, "SIGKILL", getattr(signal, "SIGKILL", 9), create=True), \
                 mock.patch.object(reviewer.os, "name", "posix"), \
+                mock.patch.object(reviewer, "_proc_parents", return_value=None), \
                 mock.patch.object(reviewer.os, "killpg", create=True, side_effect=OSError):
             reviewer._kill(process)
         process.kill.assert_called_once()
+
+    def _fake_tree_kill(self, alive_pids, *, term_survivors=(), kill_survivors=()):
+        """(records, fake os.kill): a fake process tree, signalled but never real.
+
+        The root is 100; every pid in `alive_pids` starts alive. SIGTERM kills all
+        but `term_survivors`; SIGKILL kills all but `kill_survivors`. Signal 0 is
+        the liveness probe the bounded wait polls.
+        """
+        sigterm = getattr(signal, "SIGTERM", 15)
+        sigkill = getattr(signal, "SIGKILL", 9)
+        records: list[tuple[int, int]] = []
+        alive = set(alive_pids)
+
+        def fake_kill(pid, sig=0):
+            records.append((pid, int(sig)))
+            if sig == 0:
+                if pid not in alive:
+                    raise ProcessLookupError(pid)
+                return
+            if sig == sigterm:
+                alive.difference_update(set(alive) - set(term_survivors))
+            elif sig == sigkill:
+                alive.difference_update(set(alive) - set(kill_survivors))
+
+        return records, fake_kill, sigterm, sigkill
+
+    def test_proc_parents_reads_a_fake_proc_tree(self) -> None:
+        # The /proc reader itself: ppid is field 4, after a comm that may
+        # contain spaces and ')'; unreadable entries are skipped, and a
+        # missing /proc root is None (the _kill fallback trigger).
+        proc = self.root / "proc"
+        for pid, stat in ((100, "100 (rev iew)er) S 1 100 100 0 -1 4194304\n"),
+                          (101, "101 (child) R 100 100 100 0 -1 4194304\n")):
+            folder = proc / str(pid)
+            folder.mkdir(parents=True)
+            (folder / "stat").write_text(stat, encoding="utf-8")
+        (proc / "self").mkdir()
+        (proc / "102").mkdir()  # no stat file: skipped, not fatal
+        self.assertEqual(reviewer._proc_parents(proc), {100: 1, 101: 100})
+        self.assertIsNone(reviewer._proc_parents(self.root / "no-such-proc"))
+        self.assertEqual(reviewer._descendants_bottom_up(100, {100: 1, 101: 100, 102: 101, 999: 1}),
+                         [102, 101, 100])
+
+    def test_posix_kill_terminates_descendants_bottom_up(self) -> None:
+        # GATE-24: the reviewer is not a session leader, so killpg(its_pid) names
+        # no group; enumerate /proc descendants and TERM them leaves-first, then
+        # KILL only the survivor (102) after a bounded wait.
+        parents = {100: 1, 101: 100, 102: 100, 103: 101, 999: 1}
+        records, fake_kill, sigterm, sigkill = self._fake_tree_kill(
+            {100, 101, 102, 103}, term_survivors=(102,))
+        process = mock.Mock(pid=100)
+        with mock.patch.object(reviewer.signal, "SIGTERM", sigterm, create=True), \
+                mock.patch.object(reviewer.signal, "SIGKILL", sigkill, create=True), \
+                mock.patch.object(reviewer.os, "name", "posix"), \
+                mock.patch.object(reviewer, "_proc_parents", return_value=parents), \
+                mock.patch.object(reviewer, "KILL_WAIT_SECONDS", 0.3), \
+                mock.patch.object(reviewer.os, "killpg", create=True) as killpg, \
+                mock.patch.object(reviewer.os, "kill", side_effect=fake_kill):
+            killed = reviewer._kill(process)
+        self.assertTrue(killed)
+        signals = [(pid, sig) for pid, sig in records if sig != 0]
+        self.assertEqual(
+            signals,
+            [(103, sigterm), (101, sigterm), (102, sigterm), (100, sigterm), (102, sigkill)],
+        )
+        killpg.assert_not_called()
+        process.kill.assert_not_called()
+
+    def test_posix_kill_needs_no_sigkill_when_sigterm_ends_the_tree(self) -> None:
+        parents = {100: 1, 101: 100, 103: 101}
+        records, fake_kill, sigterm, sigkill = self._fake_tree_kill({100, 101, 103})
+        process = mock.Mock(pid=100)
+        with mock.patch.object(reviewer.signal, "SIGTERM", sigterm, create=True), \
+                mock.patch.object(reviewer.signal, "SIGKILL", sigkill, create=True), \
+                mock.patch.object(reviewer.os, "name", "posix"), \
+                mock.patch.object(reviewer, "_proc_parents", return_value=parents), \
+                mock.patch.object(reviewer, "KILL_WAIT_SECONDS", 5), \
+                mock.patch.object(reviewer.os, "kill", side_effect=fake_kill):
+            killed = reviewer._kill(process)
+        self.assertTrue(killed)
+        self.assertEqual([(pid, sig) for pid, sig in records if sig != 0],
+                         [(103, sigterm), (101, sigterm), (100, sigterm)])
+
+    def test_posix_kill_reports_a_survivor_after_sigkill(self) -> None:
+        # Fail closed: a descendant still alive after SIGKILL is a failed kill,
+        # so _run reports the reviewer could not be stopped cleanly.
+        parents = {100: 1, 102: 100}
+        records, fake_kill, sigterm, sigkill = self._fake_tree_kill(
+            {100, 102}, term_survivors=(100, 102), kill_survivors=(102,))
+        process = mock.Mock(pid=100)
+        with mock.patch.object(reviewer.signal, "SIGTERM", sigterm, create=True), \
+                mock.patch.object(reviewer.signal, "SIGKILL", sigkill, create=True), \
+                mock.patch.object(reviewer.os, "name", "posix"), \
+                mock.patch.object(reviewer, "_proc_parents", return_value=parents), \
+                mock.patch.object(reviewer, "KILL_WAIT_SECONDS", 0.2), \
+                mock.patch.object(reviewer.os, "kill", side_effect=fake_kill):
+            killed = reviewer._kill(process)
+        self.assertFalse(killed)
+        self.assertEqual([(pid, sig) for pid, sig in records if sig == sigkill],
+                         [(102, sigkill), (100, sigkill)])
 
     def test_windows_timeout_uses_an_absolute_taskkill(self) -> None:
         process = mock.Mock(pid=99)

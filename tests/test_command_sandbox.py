@@ -64,6 +64,12 @@ class ModelAndBackendTests(TempHome):
             ("cmd /c exit 3; Write-Output 'handled'", 0),
             ("cmd /c exit 7", 7),
             (f"cmd /c exit 3; Get-Item '{missing}' -ErrorAction SilentlyContinue", 1),
+            # SBX-16: a scriptblock-level return skips the capture assignments at
+            # the block's end, so the preset/finally capture must treat it as the
+            # successful final statement instead of failing closed with 1.
+            ("return", 0),
+            ("Write-Output 'hi'; return", 0),
+            ("cmd /c exit 7; return", 0),
         )
         for line, expected in cases:
             with self.subTest(line=line):

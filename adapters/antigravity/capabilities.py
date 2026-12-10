@@ -164,7 +164,7 @@ def detect_capabilities(
             "Windows direct stdout for `agy -p` can be empty; prefer PTY backend."
         )
     if not supports["model_flag"]:
-        warnings.append("`--model` is unavailable; bridge must use settings fallback.")
+        warnings.append("`--model` is unavailable; requests naming a model will be rejected.")
     if supports["run_subcommand"]:
         warnings.append("`agy run` detected; bridge can add a future run backend.")
     if supports["app_server_subcommand"]:

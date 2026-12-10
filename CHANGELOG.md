@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.76
 
 - Relay-start modes removed: `csa run --relay` / `--relay-file`, `csa relay-path`, the `--window` follow mode, the `[relay] worker_text` setting and the plugin's `relay-write` hook are gone, and `csa follow` streams every event again. Proof: `docs/research/2026-12-10-remove-relay-start/README.md`.
 - Review gate round-3 fixes (branch `gate-fix3`, base 0.2.75 + issue-2 gate branch; proof: `docs/research/2026-12-09-issue2-gate-sbx-agy/README.md` round-3 section, verdicts in `verdicts.md` there): abbreviated `git`/`rg` long options (e.g. `git grep --open-files-in-pag=<cmd>`) and short bundles (`git grep -iO<cmd>`, `git log --ext-diff`) no longer auto-approve as sure search/read arguments, and path-qualified programs (`./rg`, `C:/tools/rg`) get no sure lowering; hardlink candidates now derive from the gate's protected-path definitions (incl. `.git/config.worktree`, `~/.claude.json`, `~/.config/git/config`, `~/.gemini/settings.json`, workspace `.vscode`/`.husky`/`.devcontainer`/`.opencode`), with walk truncation failing toward review; log redaction covers `podman login -p` in all positions, `setx` value-flag forms, and all-digit passwords of any `mysql*`/`mariadb*` program; nested command dicts and the scan depth cutoff deny on known-dangerous content instead of routing to the reviewer; reviewer descendant-kill no longer reports success when pid enumeration was truncated by a cap.

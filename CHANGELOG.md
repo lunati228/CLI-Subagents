@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Review gates, Windows sandbox and the standalone Antigravity adapter: fix the verified issue-2 findings (48 real of 49 checked; proof: `docs/research/2026-12-09-issue2-gate-sbx-agy/README.md`). Highlights: sandbox recovery records can't quarantine later host changes and PowerShell wrapper exit codes are truthful; per-root enclosing-`.git` grants and host-discovered Programs/NuGet read access; the agy review gate redacts credentials from summaries, rejects duplicate-key reviewer JSON, sends attached risky build options to review, logs fixed denials, coordinates concurrent identical reviews, classifies broad reads before bounded glob expansion, and exempts only per-statement git revision operands from the DOS-name check; the adapter binds approvals to a per-launch identity, locks approval slots, reads requests without following links and capped, executes approved commands in PowerShell (the shell AGY proposed them for), never re-runs a delegation after a PTY capture failure, and validates prompts including the execution contract. AGY-14's per-launch identity reaches AGY-spawned children via the environment only (unverified live; fails closed if stripped).
+
 ## 0.2.72
 
 - New live feed: `csa peek <job> --json --since <cursor>` returns only what is new since the last read: the worker's thinking, messages, steps, notes and questions, with state, heartbeat, step count and cost. It reads from the cursor's byte offset, so a poll costs about 1 ms of work at any log size (the full snapshot: 57 ms at 5,000 events, 190 ms at 20,000). Shape: `docs/live-feed.md`. Plain `peek --json` is unchanged. Proof: `docs/research/2026-12-08-live-view/README.md`.

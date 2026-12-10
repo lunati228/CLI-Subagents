@@ -50,6 +50,16 @@ WRITE_PROTECTED_DIRS = {".git"} | AGENT_DIRS
 # .mcp.json: Claude Code trusts project MCP servers by name, so a changed command runs in the next session.
 REVIEW_WRITE_NAMES = {"agents.md", "agents.override.md", "claude.md", "gemini.md", "claude.local.md", "hooks.json", "settings.json", ".mcp.json"}
 REVIEW_WRITE_DIRS = {".vscode", ".husky", ".devcontainer"}
+# GATE-20 round 2: workspace files a hard link must not alias, below the workspace root. Claude
+# Code's project settings live in .claude/ (settings.local.json is the per-user, unshared one).
+REVIEW_WRITE_RELPATHS = (".claude/settings.json", ".claude/settings.local.json")
+# GATE-20 round 2: home-level config candidates, checked only when they exist (resolve() by
+# listing misses them otherwise). The canonical set the protection code uses: ~/.gitconfig is
+# named by secret_reason below, ~/.claude/settings.json is the Claude config dir hosts.py uses
+# (home/.claude, its settings.json), and ~/.codex/config.toml is Codex's home config (hosts.py:
+# home/.codex, runtimes/codex.py: home/config.toml). All three also sit under AGENT_DIRS/.gitconfig
+# protection, so a hard link to any of them edits protected configuration from inside the workspace.
+HOME_HARDLINK_RELPATHS = (".gitconfig", ".claude/settings.json", ".codex/config.toml")
 
 
 def _fold(text: str) -> str:
@@ -332,7 +342,7 @@ def _file_identity(path: str) -> tuple[int, int] | None:
 
 
 def hardlink_review_reason(target: str, workspaces: Iterable[str] = (),
-                           gitdirs: Iterable[str] = ()) -> str | None:
+                           gitdirs: Iterable[str] = (), homes: Iterable[str] = ()) -> str | None:
     """GATE-20: why writing `target` should go to the reviewer because it is the same file
     (same device and inode) as an instruction/settings file, or a git hook, in a workspace
     root — even though its own name says nothing. A missing target keeps the old behaviour:
@@ -341,6 +351,12 @@ def hardlink_review_reason(target: str, workspaces: Iterable[str] = (),
     instruction relpath (hosts.INSTRUCTION_RELPATHS: .claude/CLAUDE.md, .agents/rules, …),
     resolved by listing each folder and matching case-insensitively, so AGENTS.md is found
     on case-sensitive filesystems too.
+
+    Round 2 widens the candidate set, still bounded to files that exist (one stat each, and
+    the folder listings already taken for the relpaths): the workspace .claude/settings.json
+    and .claude/settings.local.json (REVIEW_WRITE_RELPATHS), each workspace's .git/config and
+    the config of every gitdir in `gitdirs` (relocated gitdirs included), and the home-level
+    HOME_HARDLINK_RELPATHS under each of `homes` (the job's agent/user homes from Scope).
     """
 
     if not target or network_path(target):
@@ -350,7 +366,11 @@ def hardlink_review_reason(target: str, workspaces: Iterable[str] = (),
         return None
     roots = list(dict.fromkeys(
         os.path.normpath(root) for root in workspaces if root and not network_path(root)))
-    if not roots:
+    home_list = list(dict.fromkeys(
+        os.path.normpath(home) for home in homes if home and not network_path(home)))
+    gitdir_list = list(dict.fromkeys(
+        str(folder) for folder in gitdirs if folder and not network_path(folder)))
+    if not roots and not home_list and not gitdir_list:
         return None
 
     def same_file(candidate: str) -> bool:
@@ -391,11 +411,28 @@ def hardlink_review_reason(target: str, workspaces: Iterable[str] = (),
         candidates = [found for found in (resolve(root, name) for name in sorted(names)) if found]
         candidates += [found for found in (resolve(root, rel) for rel in relpaths if "/" in rel)
                        if found]
+        candidates += [found for found in (resolve(root, rel) for rel in REVIEW_WRITE_RELPATHS)
+                       if found]
         if any(same_file(candidate) for candidate in dict.fromkeys(candidates)):
             return "it edits agent instructions or settings"
+    # Git configuration: each workspace's own .git/config plus the config file of every
+    # gitdir handed in (relocated gitdirs/commondirs from Scope.gitdirs). The gitdir joins
+    # are name-fixed (git always calls it "config"); same_file stats them, so a missing
+    # config costs one stat and never matches.
+    git_config_candidates = [found for found in (resolve(root, ".git/config") for root in roots)
+                             if found]
+    git_config_candidates += [os.path.join(folder, "config") for folder in gitdir_list]
+    if any(same_file(candidate) for candidate in dict.fromkeys(git_config_candidates)):
+        return "it edits git configuration through a hard link"
+    # Home-level config, only where it exists (resolve misses a missing file). Bounded:
+    # one cached listing per home folder (plus its .claude/.codex subfolder when present).
+    for home in home_list:
+        found = [candidate for candidate in
+                 (resolve(home, rel) for rel in HOME_HARDLINK_RELPATHS) if candidate]
+        if any(same_file(candidate) for candidate in dict.fromkeys(found)):
+            return "it edits agent or git configuration through a hard link"
     hook_folders = [os.path.join(root, ".git", "hooks") for root in roots]
-    hook_folders += [os.path.join(folder, "hooks") for folder in gitdirs
-                     if folder and not network_path(folder)]
+    hook_folders += [os.path.join(folder, "hooks") for folder in gitdir_list]
     for folder in dict.fromkeys(hook_folders):
         if any(same_file(os.path.join(folder, entry)) for entry in entries(folder)):
             return "it edits a git hook through a hard link"

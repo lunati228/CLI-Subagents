@@ -341,6 +341,68 @@ class PathsTests(TempCase):
             verdict = self.decide("write_to_file", {"TargetFile": str(self.ws / "notes.md"), "CodeContent": "x"})
         self.assertEqual(verdict.action, "review")
 
+    def test_hardlink_to_git_config_needs_review(self) -> None:
+        # GATE-20 round 2: .git/config is a candidate even under an innocent name.
+        source = self.ws / ".git" / "config"
+        source.parent.mkdir(parents=True)
+        source.write_text("[core]\n", encoding="utf-8")
+        (self.ws / "notes.md").write_text("x", encoding="utf-8")
+        with self._same_file_as(source, self.ws / "notes.md"):
+            verdict = self.decide("write_to_file", {"TargetFile": str(self.ws / "notes.md"), "CodeContent": "x"})
+        self.assertEqual(verdict.action, "review")
+
+    def test_hardlink_to_relocated_gitdir_config_needs_review(self) -> None:
+        # GATE-20 round 2: the config of a relocated gitdir (scope.gitdirs) is a candidate too.
+        gitdir = self.other / "gd"
+        gitdir.mkdir()
+        source = gitdir / "config"
+        source.write_text("[core]\n", encoding="utf-8")
+        (self.ws / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+        (self.ws / "notes.md").write_text("x", encoding="utf-8")
+        with self._same_file_as(source, self.ws / "notes.md"):
+            verdict = self.decide("write_to_file", {"TargetFile": str(self.ws / "notes.md"), "CodeContent": "x"})
+        self.assertEqual(verdict.action, "review")
+
+    def test_hardlink_to_workspace_claude_settings_needs_review(self) -> None:
+        # GATE-20 round 2: .claude/settings.json and .claude/settings.local.json in the workspace.
+        (self.ws / "notes.md").write_text("x", encoding="utf-8")
+        for name in ("settings.json", "settings.local.json"):
+            with self.subTest(name=name):
+                source = self.ws / ".claude" / name
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text("{}", encoding="utf-8")
+                with self._same_file_as(source, self.ws / "notes.md"):
+                    verdict = self.decide("write_to_file",
+                                          {"TargetFile": str(self.ws / "notes.md"), "CodeContent": "x"})
+                self.assertEqual(verdict.action, "review")
+
+    def test_hardlink_to_home_config_needs_review(self) -> None:
+        # GATE-20 round 2: home-level config files (mock home via the job context) must not be
+        # aliasable from inside the workspace either; only these named files, only when they exist.
+        (self.ws / "notes.md").write_text("x", encoding="utf-8")
+        for relative in (".gitconfig", ".claude/settings.json", ".codex/config.toml"):
+            with self.subTest(relative=relative):
+                source = self.user_home / relative
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text("x", encoding="utf-8")
+                with self._same_file_as(source, self.ws / "notes.md"):
+                    verdict = self.decide("write_to_file",
+                                          {"TargetFile": str(self.ws / "notes.md"), "CodeContent": "x"})
+                self.assertEqual(verdict.action, "review")
+
+    def test_hardlink_to_ordinary_files_still_approved(self) -> None:
+        # GATE-20 round 2: the wider candidate set still approves aliases of ordinary files,
+        # in the workspace or in a home.
+        (self.ws / "notes.md").write_text("x", encoding="utf-8")
+        for source in (self.ws / "ordinary.txt", self.user_home / "notes.txt"):
+            with self.subTest(source=str(source)):
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text("x", encoding="utf-8")
+                with self._same_file_as(source, self.ws / "notes.md"):
+                    verdict = self.decide("write_to_file",
+                                          {"TargetFile": str(self.ws / "notes.md"), "CodeContent": "x"})
+                self.assertEqual(verdict.action, "approve")
+
     def test_inside(self) -> None:
         self.assertTrue(paths.inside(str(self.ws / "a" / "b"), str(self.ws)))
         self.assertTrue(paths.inside(str(self.ws), str(self.ws)))
@@ -2068,8 +2130,58 @@ class SummarizeRedactionTests(unittest.TestCase):
         self.assertEqual(self.summary("mkdir -p build"), "mkdir -p build")
         self.assertEqual(self.summary("ssh -p2222 host"), "ssh -p2222 host")
 
+    def test_sshpass_and_docker_login_spaced_password_redacted(self) -> None:
+        # GATE-21 round 2: these programs take the password as the next token after -p; the
+        # tokens after the password (the ssh host, the registry) are innocent and stay.
+        text = self.summary("sshpass -p secret123 ssh host.example")
+        self.assertNotIn("secret123", text)
+        self.assertEqual(text, "sshpass -p *** ssh host.example")
+        text = self.summary("docker login -p secret123 registry.example")
+        self.assertNotIn("secret123", text)
+        self.assertEqual(text, "docker login -p *** registry.example")
+        text = self.summary("docker login -u bob -p secret123 registry.example")
+        self.assertNotIn("secret123", text)
+        self.assertIn("bob", text)
+        self.assertTrue(text.endswith("registry.example"))
+
+    def test_mysql_spaced_p_is_prompt_form_and_stays(self) -> None:
+        # GATE-21 round 2 residual: mysql treats -p<pass> attached only; spaced -p prompts, so
+        # the next word is the database name, not a password, and is left alone.
+        self.assertEqual(self.summary("mysql -p dbname"), "mysql -p dbname")
+
+    def test_setx_sensitive_value_redacted(self) -> None:
+        # GATE-21 round 2: setx NAME VALUE on Windows; only a sensitive NAME masks its value.
+        text = self.summary("setx GITHUB_TOKEN ghp_secretvalue")
+        self.assertNotIn("ghp_secretvalue", text)
+        self.assertEqual(text, "setx GITHUB_TOKEN ***")
+        text = self.summary("setx /M MY_API_SECRET topsecretvalue")
+        self.assertNotIn("topsecretvalue", text)
+        self.assertEqual(self.summary("setx GREETING hello"), "setx GREETING hello")
+        # GATE-21 round 3: a quoted variable name (setx "NAME" value) counts too.
+        text = self.summary('setx "GITHUB_TOKEN" ghp_secretvalue')
+        self.assertNotIn("ghp_secretvalue", text)
+        self.assertEqual(text, 'setx "GITHUB_TOKEN" ***')
+        self.assertEqual(self.summary('setx "GREETING" hello'), 'setx "GREETING" hello')
+
+    def test_json_quoted_sensitive_keys_redacted(self) -> None:
+        # GATE-21 round 2: JSON keys are quoted and camelCase (apiKey splits to api + key).
+        text = self.summary('{"apiKey": "sekrit123", "password": "hunter2", "note": "hello"}')
+        for secret in ("sekrit123", "hunter2"):
+            self.assertNotIn(secret, text)
+        self.assertIn("hello", text)
+
+    def test_query_apikey_param_redacted(self) -> None:
+        # GATE-21 round 2: ?apikey= at the start of the query (and camelCase apiKey) counts.
+        for url in ("https://example.com/?apikey=sekrit123&page=2",
+                    "https://example.com/?apiKey=sekrit123&page=2",
+                    "https://example.com/?page=2&apikey=sekrit123"):
+            with self.subTest(url=url):
+                text = self.summary(url, key="Url")
+                self.assertNotIn("sekrit123", text)
+                self.assertIn("page=2", text)
+
     def test_ordinary_assignments_unchanged(self) -> None:
-        for line in ("MONKEY=banana", "note=hello", "AUTHOR=someone", "path=D:/work"):
+        for line in ("MONKEY=banana", "note=hello", "AUTHOR=someone", "path=D:/work", "PORT=8080"):
             with self.subTest(line=line):
                 self.assertEqual(self.summary(line), line)
 

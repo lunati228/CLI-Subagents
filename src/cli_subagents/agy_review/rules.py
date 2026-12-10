@@ -277,7 +277,7 @@ def _write(name: str, args: dict[str, Any], scope: Scope) -> Verdict:
         # ordinarily named document still goes to the reviewer (and vice versa); a hard link
         # under an innocent name to an instruction/settings file (or git hook) is the same file.
         note = (paths.needs_review_for_write(resolved) or paths.needs_review_for_write(normal)
-                or paths.hardlink_review_reason(resolved, scope.workspaces, scope.gitdirs))
+                or paths.hardlink_review_reason(resolved, scope.workspaces, scope.gitdirs, scope.homes))
         if note and not needs_review:
             needs_review = note
     if needs_review:
@@ -403,6 +403,8 @@ def _bypass(args: dict[str, Any]) -> bool:
 _SENSITIVE_NAME_PARTS = {
     "sig", "signature", "token", "key", "secret", "password", "passwd", "pwd", "auth", "authorization",
     "credential", "credentials", "session", "jwt", "cookie",
+    # GATE-21 round 2: the unseparated composite (?apikey=...); apiKey splits camelCase below.
+    "apikey",
 }
 _URL_USERINFO_RE = re.compile(r"(://)[^/@\s\"']+@")
 _URL_PARAM_RE = re.compile(r"([?&])([^=&\s\"']+)=([^&\s\"']*)")
@@ -410,8 +412,9 @@ _URL_PARAM_RE = re.compile(r"([?&])([^=&\s\"']+)=([^&\s\"']*)")
 # test its parts with _sensitive_param, so AWS_SECRET_ACCESS_KEY and $env:GITHUB_TOKEN redact
 # where a \b before TOKEN/SECRET used to fail. A non-sensitive value is rescanned, so a
 # sensitive assignment quoted inside an ordinary one (msg="password=x") is still caught.
+# Round 2: the key may be quoted (JSON {"apiKey": "…"}), the closing quote mirroring the opening.
 _SENSITIVE_ASSIGN_RE = re.compile(
-    r"(?i)(\$env:|\$)?([A-Za-z_][A-Za-z0-9_-]*)(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
+    r"(?i)(\$env:|\$)?([\"']?)([A-Za-z_][A-Za-z0-9_-]*)(\2)(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
 )
 _SENSITIVE_FLAG_RE = re.compile(
     r"(?i)(-{1,2}[\w-]*(?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?token|refresh[-_]?token"
@@ -426,10 +429,31 @@ _CURL_USER_RE = re.compile(
 # Attached password flags (mysql -pSecret): the value touches the flag, so the following word
 # is never the value. An all-digit attached value is a port-shaped token (ssh -p2222), kept.
 _ATTACHED_PASSWORD_RE = re.compile(r"(?<![\w-])(-p)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)")
+# GATE-21 round 2: two programs whose spaced -p takes the password as the next token (sshpass -p
+# <secret> ssh host, docker login -p <secret> [registry]). Only the token after -p is masked, so
+# the host/registry after it stays. A generic spaced -p is deliberately not touched: mkdir -p,
+# ssh -p <port>, and mysql -p (prompt form — mysql reads -p<pass> attached only, so the next word
+# there is a database name, a documented residual). Intermediate tokens may not cross a command
+# separator, and sshpass stops at its ssh command so an ssh -p <port> after it is never eaten.
+_SSHPASS_P_RE = re.compile(
+    r"(?i)(?<![\w-])(sshpass\b(?:\s+(?!ssh\b)[^\s;&|]+)*?\s+-p\s+)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
+)
+_DOCKER_LOGIN_P_RE = re.compile(
+    r"(?i)(?<![\w-])(docker\s+login\b(?:\s+[^\s;&|]+)*?\s+-p\s+)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
+)
+# GATE-21 round 2: Windows setx NAME VALUE [/M]; the value is masked only for a sensitive NAME.
+# Round 3: the name may be quoted (setx "NAME" value), the closing quote mirroring the opening.
+_SETX_RE = re.compile(
+    r"(?i)(?<![\w-])(setx\b(?:\s+/[a-z]\b)*?\s+)([\"']?)([A-Za-z_][A-Za-z0-9_-]*)(\2)(\s+)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
+)
 
 
 def _sensitive_param(name: str) -> bool:
-    parts = {part for part in re.split(r"[^a-z0-9]+", name.lower()) if part}
+    # GATE-21 round 2: split camelCase too (apiKey -> api, key; APIKey -> API, Key), so quoted
+    # JSON keys and query params redact. All-caps names (MONKEY, AUTHOR) have no boundary and
+    # stay single parts, so ordinary names are not newly flagged.
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", name)
+    parts = {part for part in re.split(r"[^a-z0-9]+", spaced.lower()) if part}
     if parts & _SENSITIVE_NAME_PARTS:
         return True
     return name.lower().replace("-", "_") in {
@@ -448,6 +472,9 @@ def _redact(text: str) -> str:
     text = _URL_PARAM_RE.sub(query_param, text)
     text = _AUTH_SCHEME_RE.sub(r"\1 ***", text)  # before assignments, which would eat only the scheme word
     text = _CURL_USER_RE.sub(_curl_user_repl, text)
+    text = _SSHPASS_P_RE.sub(r"\1***", text)
+    text = _DOCKER_LOGIN_P_RE.sub(r"\1***", text)
+    text = _SETX_RE.sub(_setx_repl, text)
     text = _ATTACHED_PASSWORD_RE.sub(_attached_password_repl, text)
     text = _SENSITIVE_ASSIGN_RE.sub(_assign_repl, text)
     text = _SENSITIVE_FLAG_RE.sub(r"\1***", text)
@@ -475,10 +502,17 @@ def _attached_password_repl(match: re.Match[str]) -> str:
 
 
 def _assign_repl(match: re.Match[str]) -> str:
-    prefix, name, sep, value = match[1] or "", match[2], match[3], match[4]
+    prefix, quote, name, sep, value = match[1] or "", match[2] or "", match[3], match[5], match[6]
     if _sensitive_param(name):
-        return f"{prefix}{name}{sep}***"
-    return f"{prefix}{name}{sep}{_SENSITIVE_ASSIGN_RE.sub(_assign_repl, value)}"
+        return f"{prefix}{quote}{name}{quote}{sep}***"
+    return f"{prefix}{quote}{name}{quote}{sep}{_SENSITIVE_ASSIGN_RE.sub(_assign_repl, value)}"
+
+
+def _setx_repl(match: re.Match[str]) -> str:
+    quote, name, sep = match[2] or "", match[3], match[5]
+    if _sensitive_param(name):
+        return f"{match[1]}{quote}{name}{quote}{sep}***"
+    return match.group(0)
 
 
 def summarize(tool_call: dict[str, Any], limit: int = 160) -> str:

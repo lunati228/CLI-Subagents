@@ -28,7 +28,7 @@ from cli_subagents.follow import (
 )
 from cli_subagents.fsutil import read_json, recorded_process_alive
 from cli_subagents.identity import WorkerRecord, clean
-from cli_subagents.job_cost import JobCost, event_rows
+from cli_subagents.job_cost import COST_EVENTS, JobCost, event_rows
 from cli_subagents.limits import STALE_RUNNER_SECONDS
 from cli_subagents.runtimes.base import CANCELLED, EFFORT_SUFFIX_RE, PAUSED, SUCCESS, USAGE_LIMIT
 
@@ -131,11 +131,16 @@ class ToolLog(Activity):
                 step["error"] = True
 
 
-def _chain(job_id: str, helper_root: str | None = None) -> dict[str, Any]:
-    """The continuation chain around a job, read without touching any status."""
+def _chain(job_id: str, helper_root: str | None = None, status: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The continuation chain around a job, read without touching any status.
+
+    `status` lets a caller that already loaded this job's status (snapshot)
+    pass it in instead of opening status.json a second time.
+    """
 
     chain: dict[str, Any] = {}
-    status = jobs.load_status(jobs.job_dir(job_id), repair=False) or {}
+    if status is None:
+        status = jobs.load_status(jobs.job_dir(job_id), repair=False) or {}
     previous = status.get("continues")
     if previous and jobs.job_visible(previous, helper_root):
         chain["continues"] = previous
@@ -420,7 +425,9 @@ def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | 
                 heartbeat_at = int(events.stat().st_mtime)
             except OSError:
                 pass
-    else:
+    elif (runtime or "") in COST_EVENTS:
+        # Other runtimes have no cost events and JobCost.observe ignores them,
+        # so streaming the whole log would only burn IO for a zero result.
         for _, event in event_rows(events, runtime or ""):
             cost.observe(event)
     started_at = status.get("started_at") or status.get("created_at") or spec.get("created")
@@ -468,7 +475,7 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
         except Exception:
             model = None
     live = _liveness(job_id, status)
-    chain = _chain(job_id, helper_root)
+    chain = _chain(job_id, helper_root, status)
 
     log = ToolLog(runtime, str(spec.get("cwd") or ""))
     record, last_text = _read_activity(folder / "events.jsonl", log)

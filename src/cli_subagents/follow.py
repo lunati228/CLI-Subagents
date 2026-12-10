@@ -39,6 +39,7 @@ from cli_subagents.fsutil import read_json, write_json
 from cli_subagents.runtimes.base import PAUSED, SUCCESS
 
 POLL_SECONDS = 0.5
+MAX_POLL_SECONDS = 2.0
 SUMMARY_CHARS = 200
 RUNTIME_LABELS = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity", "opencode": "OpenCode"}
 RESULT_RULE = "===== RESULT ====="
@@ -1221,9 +1222,18 @@ class Follower:
         self.call_started = time.monotonic()
         deadline = self.call_started + self.max_wait
         self.catch_up()
+        # Back off while nothing changes (0.5s, 1s, then MAX_POLL_SECONDS); a
+        # new event, fresh news or any status field change resets the next
+        # sleep to POLL_SECONDS, so a change is seen within MAX_POLL_SECONDS.
+        delay = POLL_SECONDS
+        previous: dict[str, Any] | None = None
         while True:
             # Status first: once it says done, every event is already in the file.
+            position_before, news_before = self.position, self.news_at
             self.status = jobs.read_status(self.job_id)
+            current = {key: value for key, value in self.status.items() if key != "updated_at"}
+            changed = current != previous
+            previous = current
             done = self.status.get("state") not in jobs.ACTIVE_STATES
             if done:
                 return self.finish()
@@ -1231,13 +1241,18 @@ class Follower:
                 self.queued_shown = True
                 self.emit_worker(f"queued: {self.status['message']}")
             self.read_events(final=False)
+            changed = changed or self.position != position_before or self.news_at != news_before
             self.review_lines()
             question = self.worker_messages(done=False)
             if question is not None:
                 return self.question(question)
+            changed = changed or self.news_at != news_before
             if time.monotonic() >= deadline:
                 return self.still_running()
-            time.sleep(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+            if changed:
+                delay = POLL_SECONDS
+            time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+            delay = min(delay * 2, MAX_POLL_SECONDS)  # the next sleep grows unless that poll sees a change
 
 
 def follow(job_id: str, start: int | None = None, max_wait: float = DEFAULT_MAX_WAIT, out: TextIO | None = None) -> int:

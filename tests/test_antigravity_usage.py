@@ -9,6 +9,7 @@ from helpers import TempHome
 
 from cli_subagents import accounts, limits, usage_view
 from cli_subagents.config import Account, QuotaPool, RuntimeConfig, load_config, save_config
+from cli_subagents.runtimes.base import clear_probe_cache
 
 
 class AntigravityUsageTests(TempHome):
@@ -60,14 +61,22 @@ class AntigravityUsageTests(TempHome):
             return (CompletedProcess(command, 1, b"", b"sign-in required") if primary_calls == 1
                     else CompletedProcess(command, 0, payload))
 
+        # The version probe is cached on the real monotonic clock (60s TTL), so fake
+        # it in step with time.time: the +61s step below must really expire the TTL
+        # and re-spawn the probe, as a real 61s wait would.
+        probe_now = [1000.0]
+        clear_probe_cache()
         with (patch("cli_subagents.runtimes.antigravity.subprocess.run", side_effect=agy) as launch,
-              patch("cli_subagents.usage_view.time.time", return_value=2000) as clock):
+              patch("cli_subagents.usage_view.time.time", return_value=2000) as clock,
+              patch("cli_subagents.runtimes.base.time.monotonic", side_effect=lambda: probe_now[0])):
             usage_view.refresh_antigravity(runtime)
             self.assertFalse(accounts.load_usage("antigravity")["primary"].get("groups"))
             clock.return_value += 59
+            probe_now[0] += 59
             usage_view.refresh_antigravity(runtime)
             self.assertEqual(launch.call_count, 3)
             clock.return_value += 2
+            probe_now[0] += 2
             usage_view.refresh_antigravity(runtime)
         self.assertEqual(launch.call_count, 5)
         records = accounts.load_usage("antigravity")

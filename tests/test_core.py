@@ -769,16 +769,21 @@ class McpTests(TempHome):
         self.assertEqual(server._pending_captures, {})
 
     def test_serve_cancel_between_reused_ids_answers_only_the_reuse(self):
+        # The first incarnation is a tools/call so it dispatches on a pool
+        # worker (ping/initialize are answered inline by the reader); the
+        # reuse stays a ping, answered inline after the cancel was recorded.
         messages = [
-            {"jsonrpc": "2.0", "id": 7, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+             "params": {"name": "subagent_list", "arguments": {}}},
             {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}},
             {"jsonrpc": "2.0", "id": 7, "method": "ping"},
         ]
         stdin = io.BytesIO(b"".join((json.dumps(m) + "\n").encode() for m in messages))
         stdout = io.BytesIO()
-        # Hold the first id-7 dispatch at handle() entry (its spawn capture is
-        # already taken) until the cancel line has been read, so the delayed
-        # thread starts after the cancel and after the reuse was spawned.
+        # Hold the first id-7 dispatch at handle() entry on its worker (its
+        # spawn capture is already taken) until the cancel line has been read,
+        # so the delayed dispatch runs after the cancel and after the reuse
+        # was spawned.
         dispatched = threading.Event()
         recorded = threading.Event()
         release = threading.Event()

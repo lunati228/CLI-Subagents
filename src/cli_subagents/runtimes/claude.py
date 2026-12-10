@@ -59,7 +59,9 @@ from cli_subagents.runtimes.base import (
     AttemptResult,
     JobSpec,
     Launch,
+    cached_probe,
     clean_environment,
+    env_fingerprint,
 )
 
 SYNC_PLAN = sync.SyncPlan(
@@ -396,8 +398,21 @@ class ClaudeRuntime:
         return code, stdout + stderr
 
     def version(self, config: RuntimeConfig) -> str | None:
-        code, output = self._run_quiet(config, ["--version"], env=clean_environment())
-        return output.strip().splitlines()[0] if code == 0 and output.strip() else None
+        try:
+            command = self.find_binary(config)
+            env = clean_environment()
+            key = ("claude", "version", tuple(command), env_fingerprint(env)) if command else None
+        except Exception:
+            key = None  # unkeyable config (e.g. a test double): probe uncached, as before
+        if key is None:
+            code, output = self._run_quiet(config, ["--version"], env=clean_environment())
+            return output.strip().splitlines()[0] if code == 0 and output.strip() else None
+
+        def probe() -> str | None:
+            code, output = self._run_quiet(config, ["--version"], env=env)
+            return output.strip().splitlines()[0] if code == 0 and output.strip() else None
+
+        return cached_probe(key, probe, cacheable=lambda value: value is not None)
 
     def account_env(self, config: RuntimeConfig, account: Account) -> dict[str, str]:
         env = clean_environment()
@@ -408,6 +423,21 @@ class ClaudeRuntime:
     def auth_status(self, config: RuntimeConfig, account: Account) -> dict[str, Any]:
         """`claude auth status --json` for one account. Makes no model request."""
 
+        try:
+            command = self.find_binary(config)
+            env = self.account_env(config, account)
+            # The env carries CLAUDE_CONFIG_DIR when the account has its own folder;
+            # home/is_primary are keyed too, conservatively, for the default-folder case.
+            key = (("claude", "auth", tuple(command), env_fingerprint(env),
+                    str(account.home), account.is_primary) if command else None)
+        except Exception:
+            key = None  # unkeyable config (e.g. a test double): probe uncached, as before
+        if key is None:
+            return self._auth_status_probe(config, account)
+        return cached_probe(key, lambda: self._auth_status_probe(config, account),
+                            cacheable=lambda value: bool(value.get("loggedIn")))
+
+    def _auth_status_probe(self, config: RuntimeConfig, account: Account) -> dict[str, Any]:
         code, stdout, stderr = self._run_quiet_streams(config, ["auth", "status", "--json"], env=self.account_env(config, account))
         try:
             # RT-32: parse the JSON from stdout only; a warning on stderr must not corrupt it.

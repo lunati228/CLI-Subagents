@@ -27,7 +27,7 @@ from cli_subagents.config import Account, RuntimeConfig, home, jobs_dir, state_d
 from cli_subagents.fsutil import find_program, locate_program, make_private_dir, no_window_kwargs, python_executable, write_text
 from cli_subagents.runtimes.base import (
     AUTH, ERROR, PARENT_SERVER, STATUS_NOTE, SUCCESS, USAGE_LIMIT, WORKER_TOOLS_NOTE,
-    AttemptResult, JobSpec, Launch, clean_environment, parent_server, thinks_aloud,
+    AttemptResult, JobSpec, Launch, cached_probe, clean_environment, env_fingerprint, parent_server, thinks_aloud,
 )
 from cli_subagents.runtimes.reviewers import OPENCODE_REVIEW_BUDGET, build_chain
 
@@ -670,13 +670,30 @@ class OpenCodeRuntime:
         return env
 
     def version(self, config: RuntimeConfig) -> str | None:
-        command = self.find_binary(config)
-        if not command:
-            return None
+        try:
+            command = self.find_binary(config)
+            if not command:
+                return None
+            env = self.account_env(config, config.primary_account())
+            # account_env restores OPENCODE_* and provider-referenced variables from
+            # os.environ, so the env fingerprint belongs in the key, conservatively.
+            key = ("opencode", "version", tuple(command), env_fingerprint(env))
+        except Exception:
+            key = None  # unkeyable config (e.g. a test double): probe uncached, as before
+            command = self.find_binary(config) if key is None else command
+            if not command:
+                return None
+        if key is None:
+            return self._version_probe(command, self.account_env(config, config.primary_account()))
+        return cached_probe(key, lambda: self._version_probe(command, env),
+                            cacheable=lambda value: value is not None)
+
+    @staticmethod
+    def _version_probe(command: list[str], env: dict[str, str]) -> str | None:
         try:
             result = subprocess.run([*command, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
                                     text=True, encoding="utf-8", errors="replace", timeout=30,
-                                    env=self.account_env(config, config.primary_account()), **no_window_kwargs())
+                                    env=env, **no_window_kwargs())
         except (OSError, subprocess.TimeoutExpired):
             return None
         output = result.stdout.strip() or result.stderr.strip()

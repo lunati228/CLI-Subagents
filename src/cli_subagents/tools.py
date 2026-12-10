@@ -3,16 +3,96 @@
 from __future__ import annotations
 
 import copy
+import importlib
 import re
+import threading
 import time
+import types
 from typing import Any
 
-from cli_subagents import accounts, jobs, limits, messages, plans, quota, spend, usage_view
-from cli_subagents.config import load_config
 from cli_subagents.errors import ToolError  # noqa: F401  (re-exported)
-from cli_subagents.hosts import detect_host
-from cli_subagents.runtimes import AVAILABLE as RUNTIMES, get_runtime, offered_runtimes
-from cli_subagents.runtimes.base import ACCESS_LEVELS
+
+
+def get_runtime(*args: Any, **kwargs: Any):
+    from cli_subagents.runtimes import get_runtime as _get_runtime
+
+    return _get_runtime(*args, **kwargs)
+
+
+def offered_runtimes(*args: Any, **kwargs: Any):
+    from cli_subagents.runtimes import offered_runtimes as _offered_runtimes
+
+    return _offered_runtimes(*args, **kwargs)
+
+
+def _access_levels():
+    from cli_subagents.runtimes.base import ACCESS_LEVELS
+
+    return ACCESS_LEVELS
+
+
+class _LazyModule(types.ModuleType):
+    """A real module object that imports its target on first attribute access.
+
+    Importing this file (the MCP server's cold start) must not pay for the
+    heavy modules below; each loads the first time a tool actually uses it.
+    Being a ModuleType keeps isinstance, deepcopy (modules are atomic) and
+    pickle (by __name__, resolving to the loaded module) working; identity
+    with sys.modules[name] is the one thing a proxy cannot give.
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.__dict__["_loaded"] = None
+
+    def __getattr__(self, item: str):
+        loaded = self.__dict__.get("_loaded")
+        if loaded is None:
+            loaded = importlib.import_module(self.__name__)
+            self.__dict__["_loaded"] = loaded
+        return getattr(loaded, item)
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce__(self):
+        return (importlib.import_module, (self.__name__,))
+
+
+def __getattr__(name: str):
+    # PEP 562: keep the old tools.RUNTIMES / tools.ACCESS_LEVELS exports lazy.
+    if name == "RUNTIMES":
+        from cli_subagents.runtimes import AVAILABLE
+
+        return AVAILABLE
+    if name == "ACCESS_LEVELS":
+        return _access_levels()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+accounts = _LazyModule("cli_subagents.accounts")
+jobs = _LazyModule("cli_subagents.jobs")
+limits = _LazyModule("cli_subagents.limits")
+messages = _LazyModule("cli_subagents.messages")
+plans = _LazyModule("cli_subagents.plans")
+quota = _LazyModule("cli_subagents.quota")
+spend = _LazyModule("cli_subagents.spend")
+usage_view = _LazyModule("cli_subagents.usage_view")
+
+
+def load_config(*args: Any, **kwargs: Any):
+    from cli_subagents.config import load_config as _load_config
+
+    return _load_config(*args, **kwargs)
+
+
+def detect_host(*args: Any, **kwargs: Any):
+    from cli_subagents.hosts import detect_host as _detect_host
+
+    return _detect_host(*args, **kwargs)
 
 MAX_WAIT_SECONDS = 600
 MAX_LONG_WAIT_SECONDS = 3600
@@ -51,7 +131,7 @@ DEFINITIONS = [
             {
                 "prompt": {"type": "string", "description": "The full task for the subagent."},
                 "cwd": {"type": "string", "description": "Absolute path of the project folder to work in."},
-                "runtime": {"type": "string", "enum": list(RUNTIMES), "default": "claude"},
+                "runtime": {"type": "string", "default": "claude"},
                 "account": {"type": "string", "description": "Run on this account only. Omit to let the pool pick."},
                 "model": {"type": "string", "description": "Model alias or ID, e.g. 'sonnet', 'opus', 'haiku'."},
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
@@ -69,7 +149,6 @@ DEFINITIONS = [
                 },
                 "access": {
                     "type": "string",
-                    "enum": list(ACCESS_LEVELS),
                     "default": "edit",
                     "description": "read: no edits (read-only tools and commands only). edit: edits with the CLI's own safety checks (auto mode). full: skip all permission checks; only when the user asked for it.",
                 },
@@ -121,7 +200,7 @@ DEFINITIONS = [
                     "never on your own judgment.",
                 },
                 "access": {
-                    "type": "string", "enum": list(ACCESS_LEVELS),
+                    "type": "string",
                     "description": "Continue with this access instead of the job's own (up or down). Same rules as "
                     "on subagent_start: full only when the user asked for it; a helper never above its parent.",
                 },
@@ -211,7 +290,7 @@ DEFINITIONS = [
     {
         "name": "subagent_accounts",
         "description": "Installed runtimes, their accounts, login state, last known usage and cooldowns. Makes no model calls.",
-        "inputSchema": _schema({"runtime": {"type": "string", "enum": list(RUNTIMES)}}, []),
+        "inputSchema": _schema({"runtime": {"type": "string"}}, []),
     },
 ]
 
@@ -247,9 +326,13 @@ def definitions(worker_job: str | None = None, *, neutral: bool = False) -> list
     result = copy.deepcopy(DEFINITIONS)
     offered = list(offered_runtimes())
     for definition in result:
-        runtime = definition["inputSchema"]["properties"].get("runtime")
+        properties = definition["inputSchema"]["properties"]
+        runtime = properties.get("runtime")
         if runtime:
             runtime["enum"] = offered
+        access = properties.get("access")
+        if access and "enum" not in access:
+            access["enum"] = list(_access_levels())
         if neutral:
             # A worker has no use for advice on starting jobs from Claude Code's Bash tool.
             definition["description"] = _CLAUDE_CODE_ADVICE.sub("", definition["description"]).strip()
@@ -308,11 +391,33 @@ def neutralize(value: Any) -> Any:
     return value
 
 
-def startup() -> None:
+_startup_lock = threading.Lock()
+_startup_thread: threading.Thread | None = None
+
+
+def _cleanup_old_jobs() -> None:
     try:
         jobs.clean_old_jobs(load_config().job_retention_days)
     except Exception:
         pass
+
+
+def startup() -> threading.Thread:
+    """Run the retention cleanup on a daemon thread, never on the caller's path.
+
+    The MCP server calls this before serving; scanning every job there delayed
+    the first response. The cleanup is idempotent, so if the process exits
+    before the thread runs, the next startup simply does it then.
+    """
+
+    global _startup_thread
+    with _startup_lock:
+        if _startup_thread is not None and _startup_thread.is_alive():
+            return _startup_thread
+        _startup_thread = threading.Thread(target=_cleanup_old_jobs, daemon=True,
+                                           name="csa-startup-cleanup")
+        _startup_thread.start()
+        return _startup_thread
 
 
 def summarize(status: dict[str, Any], *, helper_root: str | None = None) -> dict[str, Any]:
@@ -420,9 +525,19 @@ def progress_message(job_ids: list[str]) -> str:
     return "\n".join(lines) or f"waiting for {len(job_ids)} subagent job(s)"
 
 
+WAIT_ANY_POLL_SECONDS = 1.0
+WAIT_ANY_MAX_POLL_SECONDS = 2.0
+
+
 def wait_any(job_ids: list[str], timeout: float, progress=None, *,
              helper_root: str | None = None, cancelled=None) -> dict[str, Any]:
-    """Block until a job finishes or sends a message; report every job's state."""
+    """Block until a job finishes or sends a message; report every job's state.
+
+    The poll backs off (1s, then 2s) while nothing changes and drops back to 1s
+    on any change (a status field other than `updated_at`, or new host messages),
+    so a finish is still seen within WAIT_ANY_MAX_POLL_SECONDS and the sleep
+    never overshoots the deadline.
+    """
 
     ids = [str(job_id) for job_id in job_ids if job_id]
     if not ids:
@@ -435,19 +550,36 @@ def wait_any(job_ids: list[str], timeout: float, progress=None, *,
     pings = 0
     last_ping = float("-inf")  # the first ping goes out right away
     was_cancelled = False
+    delay = WAIT_ANY_POLL_SECONDS
+    previous: tuple[Any, ...] | None = None
     while True:
         if _was_cancelled(cancelled):
             was_cancelled = True
             break
-        done = [job_id for job_id in ids if jobs.read_status(job_id).get("state") in ("done", "paused")]
+        statuses = {job_id: jobs.read_status(job_id) for job_id in ids}
+        done = [job_id for job_id in ids if statuses[job_id].get("state") in ("done", "paused")]
         talking = [job_id for job_id in ids if messages.has_new_for_host(job_id)]
         if done or talking or time.monotonic() >= deadline:
             break
+        signature = (
+            tuple(
+                (job_id, repr(sorted(
+                    ((key, value) for key, value in statuses[job_id].items() if key != "updated_at"),
+                    key=lambda item: item[0],
+                )))
+                for job_id in ids
+            ),
+            tuple(talking),
+        )
+        if previous is not None:
+            delay = WAIT_ANY_POLL_SECONDS if signature != previous else min(
+                delay * 2, WAIT_ANY_MAX_POLL_SECONDS)
+        previous = signature
         if time.monotonic() - last_ping >= WAIT_PING_SECONDS:
             pings += 1
             last_ping = time.monotonic()
             _ping(progress, pings, progress_message(ids))
-        time.sleep(1.0)
+        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
     if was_cancelled or _was_cancelled(cancelled):
         # The client gave up: claim nothing and take no messages for it, so the
         # finished result's delivery stays pending instead of silently consumed.
@@ -668,9 +800,10 @@ def _switch_note(spec: Any, changed: dict[str, Any]) -> str:
                           for label, value in _changes(changed))
     sentence = f"[csa] {joined[0].upper()}{joined[1:]}"
     old, new = spec.access, changed.get("access", spec.access)
-    if ACCESS_LEVELS.index(new) > ACCESS_LEVELS.index(old):
+    levels = _access_levels()
+    if levels.index(new) > levels.index(old):
         sentence += f"; earlier {'read-only' if old == 'read' else 'permission'} limits no longer apply"
-    elif ACCESS_LEVELS.index(new) < ACCESS_LEVELS.index(old):
+    elif levels.index(new) < levels.index(old):
         sentence += "; make no edits from now on" if new == "read" else "; edits go through the safety checks again"
     if "cwd" in changed:
         sentence += f"; work there, not in {spec.cwd}"

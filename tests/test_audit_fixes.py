@@ -481,7 +481,7 @@ class HostLimitTests(TempHome):
             interactive=lambda *args: (["C:/npm/claude.cmd", "--add-dir", "C:/R&D"], {}),
         )
         err = io.StringIO()
-        with patch.object(cli, "get_runtime", return_value=runtime), \
+        with patch("cli_subagents.runtimes.get_runtime", return_value=runtime), \
                 patch.object(subprocess, "call") as call, \
                 contextlib.redirect_stderr(err):
             code = cli.cmd_launch(argparse.Namespace(runtime="claude", account="primary"), [])
@@ -495,7 +495,7 @@ class HostLimitTests(TempHome):
             prepare=lambda *args: {},
             interactive=lambda *args: (["C:/tools/claude.exe", "--add-dir", "C:/R&D"], {"A": "1"}),
         )
-        with patch.object(cli, "get_runtime", return_value=runtime), \
+        with patch("cli_subagents.runtimes.get_runtime", return_value=runtime), \
                 patch.object(subprocess, "call", return_value=7) as call, \
                 contextlib.redirect_stderr(io.StringIO()):
             code = cli.cmd_launch(argparse.Namespace(runtime="claude", account="primary"), ["--model", "x"])

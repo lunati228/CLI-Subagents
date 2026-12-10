@@ -74,7 +74,9 @@ from cli_subagents.runtimes.base import (
     AttemptResult,
     JobSpec,
     Launch,
+    cached_probe,
     clean_environment,
+    env_fingerprint,
     delegate_server,
     parent_server,
 )
@@ -743,15 +745,31 @@ class AntigravityRuntime:
             return 1, f"{type(exc).__name__}: {exc}"
         return completed.returncode, (completed.stdout or "") + (completed.stderr or "")
 
-    def version(self, config: RuntimeConfig) -> str | None:
-        code, output = self._run_quiet(config, ["--version"])
-        return output.strip().splitlines()[0] if code == 0 and output.strip() else None
+    def version(self, config: RuntimeConfig, timeout: int = 60) -> str | None:
+        try:
+            command = self.find_binary(config)
+            # The timeout is part of the key: a result probed under a 2s bound is
+            # never served to a 60s caller, nor the reverse; each bound caches apart.
+            key = (("antigravity", "version", tuple(command), env_fingerprint(clean_environment()), timeout)
+                   if command else None)
+        except Exception:
+            key = None  # unkeyable config (e.g. a test double): probe uncached, as before
+        if key is None:
+            code, output = self._run_quiet(config, ["--version"], timeout=timeout)
+            return output.strip().splitlines()[0] if code == 0 and output.strip() else None
+
+        def probe() -> str | None:
+            code, output = self._run_quiet(config, ["--version"], timeout=timeout)
+            return output.strip().splitlines()[0] if code == 0 and output.strip() else None
+
+        return cached_probe(key, probe, cacheable=lambda value: value is not None)
 
     def usage_command(self, config: RuntimeConfig) -> list[str] | None:
         # Older versions may interpret a bare positional argument as a prompt.
-        code, output = self._run_quiet(config, ["--version"], timeout=2)
+        # Through version() with its original 2s bound, cached apart from the 60s probe.
+        output = self.version(config, timeout=2) or ""
         version = re.match(r"^v?(\d+)\.(\d+)\.(\d+)\b", output.strip())
-        if code == 0 and version and tuple(map(int, version.groups())) >= (1, 5, 23):
+        if version and tuple(map(int, version.groups())) >= (1, 5, 23):
             command = self.find_binary(config)
             if command:
                 return [*command, "usage", "--json"]
@@ -777,9 +795,22 @@ class AntigravityRuntime:
         """
 
         if not account.is_primary:
+            # A file check, no spawn: never cached, so a login appearing is seen at once.
             if self.logged_in(account):
                 return {"loggedIn": True, "method": "file"}
             return {"loggedIn": False, "method": "file", "error": f"no login file yet. {self.login_hint(account)}"}
+        try:
+            command = self.find_binary(config)
+            key = (("antigravity", "auth", tuple(command), env_fingerprint(clean_environment()))
+                   if command else None)
+        except Exception:
+            key = None  # unkeyable config (e.g. a test double): probe uncached, as before
+        if key is not None:
+            return cached_probe(key, lambda: self._auth_status_probe(config),
+                                cacheable=lambda value: bool(value.get("loggedIn")))
+        return self._auth_status_probe(config)
+
+    def _auth_status_probe(self, config: RuntimeConfig) -> dict[str, Any]:
         code, output = self._run_quiet(config, ["models"], timeout=90)
         models = [line.split()[0] for line in output.splitlines() if re.match(r"^[a-z0-9][a-z0-9._-]*\s", line)]
         if code == 0 and models:

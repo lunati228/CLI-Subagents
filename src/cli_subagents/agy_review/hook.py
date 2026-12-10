@@ -13,15 +13,19 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import platform
 import re
-import secrets
 import sys
 import time
 from typing import Any, Callable
 
-from . import commands, paths, reviewer, rules, store
+from . import commands, paths, rules
 from .context import ContextError, load_context
+
+# Env var names, mirrored from reviewer.py without importing it: this hook is a
+# cold subprocess per tool call and must not load the reviewer (the model-call
+# machinery) unless a call actually needs a model verdict.
+ROLE_ENV = "AGY_REVIEW_ROLE"
+CONTEXT_ENV = "AGY_REVIEW_CONTEXT"
 
 MAX_INPUT = 512 * 1024
 MAX_REASON = 600
@@ -60,6 +64,8 @@ def _recent_calls(log_path: str | None) -> list[dict[str, str]]:
 
     if not log_path:
         return []
+    from . import reviewer, store  # deferred: only a model review reads the recent history
+
     records = [item for item in store.read_log(Path(log_path)) if item.get("tool") and item.get("tool") != "?"]
     return [
         {"tool": str(item["tool"]), "summary": str(item.get("summary") or "")[:120], "decision": str(item.get("decision") or "")}
@@ -156,7 +162,7 @@ def evaluate(
     name = call["name"]
     args = call.get("args") or {}
     record: dict[str, Any] = {
-        "id": secrets.token_hex(4), "time": time.time(), "tool": name, "summary": rules.summarize(call),
+        "id": os.urandom(4).hex(), "time": time.time(), "tool": name, "summary": rules.summarize(call),
         "step": payload.get("stepIdx"),
     }
     verdict = (decide or rules.decide)(call, payload, context)
@@ -178,6 +184,8 @@ def evaluate(
     # A command can execute mutable workspace scripts/manifests. An old verdict
     # must never grant egress to different code, including legacy cache entries
     # and jobs with the OS sandbox turned off. Re-review commands everywhere.
+    from . import store  # deferred: only the cache/reviewer path below needs it
+
     cache_path = Path(context["cache"]) if context.get("cache") and name not in rules.COMMAND_TOOLS else None
     target_ids, resolved_paths = _resolved_targets(args, payload, context) if name not in rules.COMMAND_TOOLS else ({}, {})
     key = store.action_key(name, args, extra=target_ids or None)
@@ -189,6 +197,10 @@ def evaluate(
 
         def review_once() -> dict[str, Any] | None:
             """One reviewer call; fills `record`. Returns a ready deny answer on chain failure."""
+
+            import platform
+
+            from . import reviewer  # deferred until a model verdict is actually required
 
             started = time.monotonic()
             request = {
@@ -269,9 +281,9 @@ def evaluate(
 def run(raw: bytes, env: dict[str, str]) -> dict[str, Any]:
     """The whole hook, minus stdin and stdout. Never raises."""
 
-    if env.get(reviewer.ROLE_ENV) == "reviewer":
+    if env.get(ROLE_ENV) == "reviewer":
         return _deny("the reviewer has no tools; answer with the JSON object only")
-    context_path = env.get(reviewer.CONTEXT_ENV)
+    context_path = env.get(CONTEXT_ENV)
     if not context_path:
         return _answer("allow")
     record: dict[str, Any] | None = None
@@ -282,14 +294,16 @@ def run(raw: bytes, env: dict[str, str]) -> dict[str, Any]:
         answer, record = evaluate(payload, context)
     except (ContextError, ValueError, KeyError, TypeError, OSError) as exc:
         answer = _deny(f"the review gate failed and fails closed ({type(exc).__name__})")
-        record = {"id": secrets.token_hex(4), "time": time.time(), "tool": "?", "decision": "deny", "source": "error",
+        record = {"id": os.urandom(4).hex(), "time": time.time(), "tool": "?", "decision": "deny", "source": "error",
                   "reason": f"{type(exc).__name__}: {exc}"[:300]}
     except Exception as exc:  # anything unexpected still ends in a denial
         answer = _deny(f"the review gate failed and fails closed ({type(exc).__name__})")
-        record = {"id": secrets.token_hex(4), "time": time.time(), "tool": "?", "decision": "deny", "source": "error",
+        record = {"id": os.urandom(4).hex(), "time": time.time(), "tool": "?", "decision": "deny", "source": "error",
                   "reason": f"{type(exc).__name__}: {exc}"[:300]}
     if record is not None and context.get("log"):
         try:
+            from . import store  # deferred: the no-log path never loads it
+
             store.log_append(Path(context["log"]), record)
         except Exception:
             pass

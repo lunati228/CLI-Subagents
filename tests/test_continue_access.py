@@ -254,7 +254,7 @@ class ContinueAccessTests(TempHome):
         self.assertEqual(jobs.read_spec(jobs.latest_continuation(job)).add_dirs, [])
 
     def test_mcp_schema_offers_the_switch(self):
-        definition = next(item for item in tools.DEFINITIONS if item["name"] == "subagent_message")
+        definition = next(item for item in tools.definitions() if item["name"] == "subagent_message")
         properties = definition["inputSchema"]["properties"]
         self.assertEqual(properties["access"]["enum"], ["read", "edit", "full"])
         self.assertIn("cwd", properties)

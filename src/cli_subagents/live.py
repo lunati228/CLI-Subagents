@@ -8,8 +8,11 @@ cursor. The shape is documented in docs/live-feed.md.
 
 The cursor is opaque to callers: base64 JSON with the byte offset, the step count, the last
 heartbeat, a checksum of the bytes before the offset (a truncated or replaced log resets the
-view), the number of manager notes already shown and the few ids a runtime's describer needs to
-avoid repeating a step. Like peek it never writes.
+view), the number of manager notes already shown, the few ids a runtime's describer needs to
+avoid repeating a step, and a snapshot of the cost accumulator (`JobCost.snapshot`), so a poll
+advances the total from the new events only instead of recounting the whole log. Version 1
+cursors (no snapshot) still work: their cost is recounted from the prefix once, then upgraded.
+Like peek it never writes.
 """
 
 from __future__ import annotations
@@ -25,10 +28,10 @@ from cli_subagents import jobs, messages
 from cli_subagents.follow import MESSAGE_CHARS, decode, describer_for, display_text, model_name
 from cli_subagents.fsutil import read_json
 from cli_subagents.identity import clean
-from cli_subagents.job_cost import COST_EVENTS, JobCost, event_rows
+from cli_subagents.job_cost import COST_EVENTS, JobCost, event_rows, valid_cost_snapshot
 from cli_subagents.peek import PanelActivity, _liveness, pane_state
 
-VERSION = 1
+VERSION = 2
 ITEM_CHARS = MESSAGE_CHARS  # one item's text, like any worker text csa shows
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 500
@@ -53,7 +56,7 @@ def decode_cursor(cursor: str | None) -> dict[str, Any] | None:
     except (ValueError, binascii.Error, UnicodeDecodeError):
         raise ValueError("invalid --since cursor: pass the cursor from the previous read, or 0") from None
     numbers = ("o", "n", "c", "m")
-    if (not isinstance(state, dict) or state.get("v") != VERSION
+    if (not isinstance(state, dict) or state.get("v") not in (1, VERSION)
             or any(type(state.get(key)) is not int or state[key] < 0 for key in numbers)):
         raise ValueError("invalid --since cursor: pass the cursor from the previous read, or 0")
     return state
@@ -180,6 +183,7 @@ def feed(job_id: str, cursor: str | None, *, limit: int = DEFAULT_LIMIT) -> dict
     last = None  # "step" or "thinking", whichever came last
     needles = COST_EVENTS.get(runtime, ())
     cost_changed = previous is None or not running
+    cost_events: list[tuple[int, dict]] = []  # suffix cost records, collected before the describer can skip one
     position = 0
     while position < end:
         cut = data.find(b"\n", position, end)
@@ -190,7 +194,9 @@ def feed(job_id: str, cursor: str | None, *, limit: int = DEFAULT_LIMIT) -> dict
         event = decode(raw)
         if event is None:
             continue
-        cost_changed = cost_changed or any(needle in raw for needle in needles)
+        if any(needle in raw for needle in needles):
+            cost_changed = True
+            cost_events.append((offset, event))
         try:
             output = describer.describe(event, offset)
         except Exception:
@@ -237,6 +243,19 @@ def feed(job_id: str, cursor: str | None, *, limit: int = DEFAULT_LIMIT) -> dict
     except OSError:
         heartbeat_at = None
 
+    carried = previous.get("k") if previous else None
+    if not valid_cost_snapshot(carried):
+        carried = None
+    next_cost_state = carried
+    display_cost = None
+    if cost_changed:
+        # Only events before the new cursor advance the snapshot: a still-streaming
+        # reply (pending_offset) is re-read next poll and must not count twice.
+        fresh = [(offset, event) for offset, event in cost_events if offset < new_offset]
+        cost = _advance_cost(job_id, runtime, status, spec, model, carried, start, fresh)
+        next_cost_state = cost.snapshot()  # before finish(): a pending Codex turn stays pending
+        display_cost = cost.finish()
+
     with_check = new_offset
     try:
         with path.open("rb") as stream:
@@ -245,7 +264,9 @@ def feed(job_id: str, cursor: str | None, *, limit: int = DEFAULT_LIMIT) -> dict
         check = 0
     steps = (previous["n"] if previous else 0) + activity.total
     next_state = {"v": VERSION, "o": new_offset, "n": steps, "c": check, "m": len(outbox),
-                  **({"h": heartbeat} if heartbeat else {}), **_save(runtime, describer, previous or {})}
+                  **({"h": heartbeat} if heartbeat else {}),
+                  **({"k": next_cost_state} if next_cost_state is not None else {}),
+                  **_save(runtime, describer, previous or {})}
 
     started = status.get("started_at") or status.get("created_at") or spec.get("created")
     end_time = (status.get("paused_at") or status.get("finished_at")) if live["state"] not in jobs.ACTIVE_STATES else None
@@ -265,7 +286,7 @@ def feed(job_id: str, cursor: str | None, *, limit: int = DEFAULT_LIMIT) -> dict
         "open_questions": [{"id": item.get("id"), "text": item.get("text")} for item in messages.open_questions(job_id)],
     }
     if cost_changed:
-        result["cost"] = _cost(job_id, runtime, status, spec, model)
+        result["cost"] = display_cost
     return result
 
 
@@ -277,8 +298,16 @@ def _checksum(stream: Any, offset: int) -> int:
     return zlib.crc32(stream.read(offset - begin))
 
 
-def _cost(job_id: str, runtime: str, status: dict, spec: dict, model: str | None) -> dict[str, Any]:
-    """The same figure `csa jobs --json` shows. Reads only the usage records of the log."""
+def _advance_cost(job_id: str, runtime: str, status: dict, spec: dict, model: str | None,
+                  carried: dict[str, Any] | None, prefix_end: int,
+                  fresh: list[tuple[int, dict]]) -> JobCost:
+    """The accumulator behind the cost `csa jobs --json` shows, advanced incrementally.
+
+    With a carried snapshot it observes only `fresh` (the cost records already read
+    from the suffix). Without one — a first read needs no prefix (`prefix_end` is
+    0), a truncated log was reset to 0, and a version 1 or damaged cursor falls
+    back to recounting the prefix `[0, prefix_end)` from disk, once.
+    """
 
     from cli_subagents.config import load_config
 
@@ -286,6 +315,17 @@ def _cost(job_id: str, runtime: str, status: dict, spec: dict, model: str | None
     account = status.get("account") or status.get("assigned_account") or spec.get("account")
     runtime_config = config.runtime(runtime) if runtime in config.runtimes else None
     cost = JobCost(runtime, account, model, status, spec, runtime_config)
-    for _, event in event_rows(jobs.job_dir(job_id) / "events.jsonl", runtime):
+    if carried is not None and cost.restore(carried):
+        pass
+    elif prefix_end:
+        rows = event_rows(jobs.job_dir(job_id) / "events.jsonl", runtime)
+        try:
+            for offset, event in rows:
+                if offset >= prefix_end:
+                    break
+                cost.observe(event)
+        finally:
+            rows.close()
+    for _, event in fresh:
         cost.observe(event)
-    return cost.finish()
+    return cost

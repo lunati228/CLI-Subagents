@@ -1,0 +1,177 @@
+csa baseline benchmark — fake runtimes only, isolated temp CSA home, no network
+commit: 3aeb0d82c07bc8560c25d4e35a21e7e24e0b08f7
+date: 2026-12-10 19:09:23 +0100 (local)
+machine: Windows-11-10.0.26300-SP0 | Intel64 Family 6 Model 151 Stepping 2, GenuineIntel | cpu_count=20 | total_ram=34.2 GB
+python: 3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)] (C:\\Users\\me\AppData\Local\Programs\Python\Python312\python.exe)
+reps: 5 | watch window: 20.0s | psutil: NOT available - Win32 GetProcessTimes/GetProcessMemoryInfo used for CPU/RSS
+
+== csa --version (wall, subprocess `python -m cli_subagents --version`) ==
+version wall: median=0.154s worst=0.404s n=5 samples=['0.154s', '0.114s', '0.124s', '0.163s', '0.404s'] out='cli-subagents 0.2.75'
+
+== -X importtime for `python -X importtime -m cli_subagents --version` (top cumulative) ==
+importtime run 1: top cumulative (us):
+         87808 us  cli_subagents.cli
+         50766 us  pathlib
+         30856 us  fnmatch
+         27333 us  re
+         22531 us  subprocess
+         15692 us  json
+         14698 us  enum
+         13723 us  urllib.parse
+         13626 us  __future__
+         11935 us  typing
+         11620 us  argparse
+         10586 us  encodings
+         10493 us  functools
+          9530 us  runpy
+          8696 us  re._compiler
+importtime run 2: top cumulative (us):
+         98633 us  cli_subagents.cli
+         78023 us  pathlib
+         59042 us  fnmatch
+         54101 us  re
+         39464 us  enum
+         30392 us  functools
+         25590 us  collections
+         24082 us  typing
+         21526 us  subprocess
+         19718 us  json
+         17012 us  argparse
+         13615 us  urllib.parse
+         11421 us  gettext
+         11273 us  encodings
+         10147 us  collections.abc
+importtime run 3: top cumulative (us):
+         45630 us  cli_subagents.cli
+         40617 us  pathlib
+         28594 us  fnmatch
+         24623 us  re
+         13215 us  subprocess
+         12603 us  enum
+          9283 us  argparse
+          8574 us  urllib.parse
+          8488 us  runpy
+          8020 us  site
+          7913 us  functools
+          7802 us  encodings
+          7783 us  json
+          7647 us  re._compiler
+          6421 us  typing
+
+seed finished job 20261210-190925-30c511: state=done outcome=success (start wall 0.717s)
+
+== read commands on seeded finished job ==
+jobs --json wall: median=0.874s worst=1.355s n=5 samples=['0.874s', '0.736s', '1.004s', '1.355s', '0.863s'] 
+peek wall: median=0.464s worst=0.941s n=5 samples=['0.941s', '0.503s', '0.423s', '0.464s', '0.280s'] 
+peek --json wall: median=0.245s worst=0.255s n=5 samples=['0.230s', '0.246s', '0.238s', '0.245s', '0.255s'] 
+status wall: median=0.189s worst=0.229s n=5 samples=['0.229s', '0.189s', '0.219s', '0.180s', '0.174s'] 
+
+== csa start: command exit / job running / first runtime output (FAKE_CLAUDE_DELAY=3) ==
+  rep 1: job 20261210-190940-1d91ed exit=0.269s running=0.585s first_output=0.636s
+  rep 2: job 20261210-190942-f137ba exit=0.271s running=0.589s first_output=0.639s
+  rep 3: job 20261210-190943-c6a16a exit=0.247s running=0.561s first_output=0.612s
+  rep 4: job 20261210-190945-ae9e36 exit=0.284s running=0.602s first_output=0.652s
+  rep 5: job 20261210-190946-856d4c exit=0.231s running=0.548s first_output=0.598s
+start -> command exit (job created + runner spawned): median=0.269s worst=0.284s n=5 samples=['0.269s', '0.271s', '0.247s', '0.284s', '0.231s'] 
+start -> state=running: median=0.585s worst=0.602s n=5 samples=['0.585s', '0.589s', '0.561s', '0.602s', '0.548s'] 
+start -> first event in events.jsonl: median=0.636s worst=0.652s n=5 samples=['0.636s', '0.639s', '0.612s', '0.652s', '0.598s'] 
+
+== csa run (sync, FAKE_CLAUDE_DELAY=0): command to completion ==
+run sync wall (fake job, no delay): median=1.417s worst=1.560s n=5 samples=['1.401s', '1.560s', '1.417s', '1.425s', '1.350s'] 
+
+== long-running fake job (FAKE_CLAUDE_DELAY=45): runner CPU/RAM, csa message, csa watch ==
+job 20261210-190955-e46314 runner_pid=23456 child_pid(fake claude)=41052 start_wall=0.265s
+  message rep 1: 0.195s out='{\n  "job_id": "20261210-190955-e46314",\n  "delivered": "queued for the running subagent",\n  "message_id": "b40ab163"\n}'
+  message rep 2: 0.176s out='{\n  "job_id": "20261210-190955-e46314",\n  "delivered": "queued for the running subagent",\n  "message_id": "bc9404e1"\n}'
+  message rep 3: 0.195s out='{\n  "job_id": "20261210-190955-e46314",\n  "delivered": "queued for the running subagent",\n  "message_id": "79aec9f3"\n}'
+  message rep 4: 0.176s out='{\n  "job_id": "20261210-190955-e46314",\n  "delivered": "queued for the running subagent",\n  "message_id": "9cf401be"\n}'
+  message rep 5: 0.181s out='{\n  "job_id": "20261210-190955-e46314",\n  "delivered": "queued for the running subagent",\n  "message_id": "b1fcf058"\n}'
+message -> running job (CLI wall, queued follow-up): median=0.181s worst=0.195s n=5 samples=['0.195s', '0.176s', '0.195s', '0.176s', '0.181s'] 
+watch: pid=17808 window=20.0s samples=40
+watch CPU: 0.172s over 20.0s = 0.86% of one core (8.6 ms CPU/s); extrapolated x10 watchers = 8.6% of one core
+watch RSS: peak sample 25.1 MB, peak working set 29.8 MB (x10 watchers ~298 MB peak)
+runner CPU while fake job sleeps: 0.031s over 20.0s = 0.16% of one core
+runner RSS: peak sample 28.7 MB, peak working set 28.7 MB
+fake claude child RSS at window end: 15.1 MB (peak 15.1 MB)
+watch exited rc=1 after job stopped; first line: '[csa] watching job 20261210-190955-e46314 · Claude Code · default model · account a1'
+
+== MCP server subprocess: spawn -> initialize response, tools/list response ==
+  rep 1: initialize=0.18572149999818066 tools/list=0.16547279999940656
+  rep 2: initialize=0.5153451000005589 tools/list=0.2801787999997032
+  rep 3: initialize=0.5779391999967629 tools/list=0.3081504000001587
+  rep 4: initialize=0.7535792999988189 tools/list=0.3090373000013642
+  rep 5: initialize=0.4737749999985681 tools/list=0.20660239999415353
+mcp spawn -> initialize response: median=0.515s worst=0.754s n=5 samples=['0.186s', '0.515s', '0.578s', '0.754s', '0.474s'] 
+mcp tools/list response (warm): median=0.280s worst=0.309s n=5 samples=['0.165s', '0.280s', '0.308s', '0.309s', '0.207s'] 
+
+== MCP in-process calls (mcp_server.serve over BytesIO, as tests do) ==
+mcp subagent_status (finished job): median=4.7ms worst=6.9ms n=5 samples=['6.9ms', '3.4ms', '5.3ms', '4.7ms', '3.5ms'] 
+tools subagent_start (create + spawn runner): median=0.151s worst=0.355s n=5 samples=['0.355s', '0.115s', '0.151s', '0.125s', '0.174s'] 
+  wait rep: start=1.159s (excluded), wait call=2.021s job=20261210-191030-2680fa
+  wait rep: start=0.100s (excluded), wait call=2.037s job=20261210-191032-cc9000
+  wait rep: start=0.140s (excluded), wait call=2.025s job=20261210-191035-9cc4de
+  wait rep: start=0.106s (excluded), wait call=2.046s job=20261210-191037-5d5652
+  wait rep: start=0.375s (excluded), wait call=2.063s job=20261210-191039-4671ad
+mcp subagent_wait (1s-delay fake job, includes remaining runtime): median=2.037s worst=2.063s n=5 samples=['2.021s', '2.037s', '2.025s', '2.046s', '2.063s'] 
+
+== review gate, no-model path (harmless view_file inside workspace; reviewer off) ==
+gate rules.decide (in-process): median=6.4ms worst=19.8ms n=25 samples=['15.3ms', '9.7ms', '7.5ms', '6.4ms', '5.5ms', '5.1ms', '4.9ms', '5.3ms', '5.2ms', '4.8ms', '6.4ms', '5.8ms', '5.1ms', '6.2ms', '13.1ms', '19.8ms', '19.6ms', '18.2ms', '14.6ms', '12.2ms', '9.4ms', '7.0ms', '5.4ms', '4.6ms', '6.7ms'] 
+gate hook.evaluate (in-process, no model): median=5.4ms worst=6.7ms n=25 samples=['5.5ms', '6.2ms', '4.8ms', '4.2ms', '4.6ms', '5.4ms', '5.7ms', '4.7ms', '5.8ms', '6.3ms', '4.5ms', '6.7ms', '5.0ms', '3.8ms', '5.0ms', '5.5ms', '5.7ms', '5.6ms', '4.4ms', '4.9ms', '6.1ms', '6.2ms', '5.6ms', '5.4ms', '5.4ms'] 
+gate hook subprocess (cold per-command, no model): median=0.201s worst=0.262s n=5 samples=['0.226s', '0.262s', '0.198s', '0.201s', '0.174s'] out=b'{"decision": "auto_approve", "reason": "Review: read inside the workspace or the shared setup"}'
+
+== state files opened per command (audit hook counting `open` under CSA home, subprocess) ==
+jobs --json: rc=0 wall=0.401s total_opens=23 unique_files=23
+       1  config.toml
+       1  jobs\20261210-190925-30c511\status.json
+       1  jobs\20261210-190940-1d91ed\status.json
+       1  jobs\20261210-190942-f137ba\status.json
+       1  jobs\20261210-190943-c6a16a\status.json
+       1  jobs\20261210-190945-ae9e36\status.json
+       1  jobs\20261210-190946-856d4c\status.json
+       1  jobs\20261210-190947-594a32\status.json
+       1  jobs\20261210-190949-6d1760\status.json
+       1  jobs\20261210-190950-57686e\status.json
+       1  jobs\20261210-190952-dd9695\status.json
+       1  jobs\20261210-190953-5c5d11\status.json
+       1  jobs\20261210-190955-e46314\status.json
+       1  jobs\20261210-191021-48808c\status.json
+       1  jobs\20261210-191022-37eeea\status.json
+       1  jobs\20261210-191022-8142b5\status.json
+       1  jobs\20261210-191022-c6ec87\status.json
+       1  jobs\20261210-191022-cd0b67\status.json
+       1  jobs\20261210-191030-2680fa\status.json
+       1  jobs\20261210-191032-cc9000\status.json
+       1  jobs\20261210-191035-9cc4de\status.json
+       1  jobs\20261210-191037-5d5652\status.json
+       1  jobs\20261210-191039-4671ad\status.json
+peek <finished>: rc=0 wall=0.397s total_opens=5 unique_files=5
+       1  config.toml
+       1  jobs\20261210-190925-30c511\continued-by.json
+       1  jobs\20261210-190925-30c511\events.jsonl
+       1  jobs\20261210-190925-30c511\spec.json
+       1  jobs\20261210-190925-30c511\status.json
+status <finished>: rc=0 wall=0.234s total_opens=3 unique_files=3
+       1  jobs\20261210-190925-30c511\channel\outbox-delivered.json
+       1  jobs\20261210-190925-30c511\channel\outbox-delivered.lock
+       1  jobs\20261210-190925-30c511\status.json
+cleanup: temp home removed (True)
+
+== summary (median / worst) ==
+version wall: median=0.154s worst=0.404s n=5
+jobs --json wall: median=0.874s worst=1.355s n=5
+peek wall: median=0.464s worst=0.941s n=5
+peek --json wall: median=0.245s worst=0.255s n=5
+status wall: median=0.189s worst=0.229s n=5
+start -> command exit (job created + runner spawned): median=0.269s worst=0.284s n=5
+start -> state=running: median=0.585s worst=0.602s n=5
+start -> first event in events.jsonl: median=0.636s worst=0.652s n=5
+run sync wall (fake job, no delay): median=1.417s worst=1.560s n=5
+message -> running job (CLI wall, queued follow-up): median=0.181s worst=0.195s n=5
+mcp spawn -> initialize response: median=0.515s worst=0.754s n=5
+mcp tools/list response (warm): median=0.280s worst=0.309s n=5
+mcp subagent_status (finished job): median=4.7ms worst=6.9ms n=5
+tools subagent_start (create + spawn runner): median=0.151s worst=0.355s n=5
+mcp subagent_wait (1s-delay fake job, includes remaining runtime): median=2.037s worst=2.063s n=5
+gate rules.decide (in-process): median=6.4ms worst=19.8ms n=25
+gate hook.evaluate (in-process, no model): median=5.4ms worst=6.7ms n=25
+gate hook subprocess (cold per-command, no model): median=0.201s worst=0.262s n=5

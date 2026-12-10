@@ -1,5 +1,6 @@
 """An optional `effort` per reviewer: parsed and checked in the config, passed to claude and codex."""
 
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,23 @@ class ConfigTests(unittest.TestCase):
     def test_antigravity_reviewers_take_the_level_from_the_model_id(self):
         with self.assertRaisesRegex(ValueError, "model ID"):
             self.entries({"provider": "antigravity", "model": "gemini-4-hydrogen-low", "effort": "medium"})
+
+    def test_agy_alias_with_effort_is_refused_like_antigravity(self):
+        # CLI-24: "agy" is an alias for the antigravity provider; canonicalize before checking effort.
+        for provider in ("agy", "AGY", "antigravity"):
+            with self.subTest(provider=provider):
+                with self.assertRaisesRegex(ValueError, "model ID"):
+                    self.entries({"provider": provider, "model": "gemini-4-hydrogen-low", "effort": "medium"})
+
+    def test_reviewer_model_and_account_keep_their_case(self):
+        # CLI-23: model and account are opaque strings; only effort (an enum) is lowercased.
+        [entry] = self.entries({"provider": "claude", "model": "MyModel", "account": "Work", "effort": "HIGH"})
+        self.assertEqual(entry.model, "MyModel")
+        self.assertEqual(entry.account, "Work")
+        self.assertEqual(entry.effort, "high")
+        runtime = cfg.RuntimeConfig("claude", Path("primary"))
+        runtime.accounts.append(cfg.Account("Work", Path("work-home")))
+        self.assertEqual(runtime.find(entry.account).name, "Work")
 
     def test_unknown_effort_is_refused(self):
         with self.assertRaisesRegex(ValueError, "effort must be one of"):

@@ -596,6 +596,33 @@ class AccountTests(SetupBase):
         self.assertIn("already belongs to claude account 'a'", out.getvalue())
         self.assertEqual([a.name for a in load_config().runtime("claude").accounts], ["a"])
 
+    def test_register_account_refuses_a_folder_used_by_another_runtime(self):
+        # CLI-17: duplicate-folder protection used to cover only the same runtime.
+        folder = self.root / "shared17"
+        folder.mkdir()
+        config = load_config()
+        status, account = setup.register_account(config, "claude", "a", folder)
+        self.assertEqual((status, account.name), ("added", "a"))
+        with self.assertRaisesRegex(ValueError, "already used by claude account 'a'"):
+            setup.register_account(config, "codex", "b", folder)
+        # Same-runtime duplicate still folds onto the existing account.
+        status, again = setup.register_account(config, "claude", "other", folder)
+        self.assertEqual((status, again.name), ("exists", "a"))
+        # A distinct folder under the other runtime is fine.
+        other_folder = self.root / "codex-acct"
+        other_folder.mkdir()
+        status, account = setup.register_account(config, "codex", "b", other_folder)
+        self.assertEqual((status, account.name), ("added", "b"))
+        self.assertEqual([item.name for item in config.runtime("codex").accounts], ["b"])
+
+    def test_register_account_refuses_another_runtimes_primary_folder(self):
+        # CLI-17: an extra account on another runtime's primary folder would share that setup.
+        config = load_config()
+        with self.assertRaisesRegex(ValueError, "primary codex setup"):
+            setup.register_account(config, "claude", "x", config.runtime("codex").primary)
+        with self.assertRaisesRegex(ValueError, "primary antigravity setup"):
+            setup.register_account(config, "codex", "y", config.runtime("antigravity").primary)
+
     def test_concurrent_account_registration_does_not_reenable_disabled_account(self):
         work_dir = self.root / "work-home"
         work_dir.mkdir()

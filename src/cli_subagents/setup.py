@@ -756,8 +756,14 @@ def register_account(config: Config, runtime: str, name: str, home: Path) -> tup
     if not NAME_RE.match(name) or name == "primary":
         raise ValueError("Give the account a short name: letters, digits, dot, dash or underscore ('primary' is reserved).")
     runtime_config = config.runtime(runtime)
-    if same_path(home, runtime_config.primary.expanduser().resolve()):
+    # Compare resolved folders, so a junction/symlink alias of a folder can't slip past.
+    resolved_home = home.expanduser().resolve()
+    if same_path(resolved_home, runtime_config.primary.expanduser().resolve()):
         raise ValueError(f"{home} is the primary {runtime} setup. Extra accounts need their own folder.")
+    # CLI-17: another runtime's primary folder is that runtime's own setup, not an extra account's.
+    for other_runtime, other_config in config.runtimes.items():
+        if other_runtime != runtime and same_path(resolved_home, other_config.primary.expanduser().resolve()):
+            raise ValueError(f"{home} is the primary {other_runtime} setup. Extra accounts need their own folder.")
     if runtime == "antigravity":
         # An Antigravity account folder stands in for a home folder (it gets its own .gemini).
         primary_root = runtime_config.primary.expanduser().resolve()
@@ -771,6 +777,15 @@ def register_account(config: Config, runtime: str, name: str, home: Path) -> tup
     for account in runtime_config.accounts:
         if same_path(account.home, home):
             return "exists", account
+    # CLI-17: the same folder under another runtime would share the synced settings manifest
+    # and files while the runtimes take separate locks.
+    for other_runtime, other_config in config.runtimes.items():
+        if other_runtime == runtime:
+            continue
+        for other_account in other_config.accounts:
+            if same_path(resolved_home, other_account.home.expanduser().resolve()):
+                raise ValueError(f"{home} is already used by {other_runtime} account '{other_account.name}'. "
+                                 "One folder can't hold accounts for two runtimes.")
     account = Account(name=name, home=home)
     runtime_config.accounts.append(account)
     return "added", account

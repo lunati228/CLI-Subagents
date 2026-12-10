@@ -1056,7 +1056,9 @@ def main(argv: list[str] | None = None) -> int:
         print("csa: usage --cached requires --json", file=sys.stderr)
         return 2
     if getattr(args, "csa_home", None):
-        os.environ["CLI_SUBAGENTS_HOME"] = args.csa_home
+        # CLI-22: pin --home to an absolute path now, against the invoking folder, so a later
+        # chdir (or a worker started elsewhere) can't silently move config, jobs and state.
+        os.environ["CLI_SUBAGENTS_HOME"] = str(Path(args.csa_home).expanduser().resolve())
     if args.command == "hook":
         from cli_subagents.hooks import main as run_hook
 

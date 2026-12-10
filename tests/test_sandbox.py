@@ -127,6 +127,62 @@ class PolicyTests(unittest.TestCase):
         # either way the non-ASCII path reached Get-AuthenticodeSignature intact.
         self.assertIn(items[0]["status"], ("Valid", "NotSigned"))
 
+    def _shadow_psmodulepath(self):
+        """Folder holding a fake Microsoft.PowerShell.Security module.
+
+        Its Get-AuthenticodeSignature always reports HashMismatch, so any
+        code path that loads it via PSModulePath autoload is caught.
+        """
+        shadow = self.root / "shadow-modules" / "Microsoft.PowerShell.Security"
+        shadow.mkdir(parents=True)
+        (shadow / "Microsoft.PowerShell.Security.psm1").write_text(
+            "function Get-AuthenticodeSignature { param([string]$LiteralPath) "
+            "[pscustomobject]@{ Status = 'HashMismatch'; SignerCertificate = $null } }\n"
+            "Export-ModuleMember -Function Get-AuthenticodeSignature\n",
+            encoding="utf-8")
+        (shadow / "Microsoft.PowerShell.Security.psd1").write_text(
+            "@{\n"
+            "  RootModule = 'Microsoft.PowerShell.Security.psm1'\n"
+            "  ModuleVersion = '0.0.0.1'\n"
+            "  GUID = '11111111-2222-3333-4444-555555555555'\n"
+            "  FunctionsToExport = 'Get-AuthenticodeSignature'\n"
+            "}\n",
+            encoding="utf-8")
+        return shadow.parent
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell signature script is Windows-only")
+    def test_signature_script_ignores_shadowing_psmodulepath(self):
+        # The script itself (not just signatures()' env strip) must load
+        # Microsoft.PowerShell.Security by full $PSHOME path: this is the
+        # exact path CI hit, where 5.1 autoloaded PowerShell 7's copy.
+        from cli_subagents.sandbox.integrations.command import powershell
+
+        target = self.root / "café-☃.exe"
+        target.write_bytes(Path(sys.executable).read_bytes())  # a real PE
+        env = {key: value for key, value in os.environ.items() if key.lower() != "psmodulepath"}
+        env["PSModulePath"] = str(self._shadow_psmodulepath())
+        done = subprocess.run(
+            [powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-Command", mxc._SIGNATURE_SCRIPT],
+            input=json.dumps([str(target)], ensure_ascii=False).encode("utf-8"),
+            capture_output=True, timeout=60, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", errors="replace"))
+        items = json.loads(done.stdout.decode("utf-8"))
+        self.assertEqual(items[0]["path"], str(target))
+        self.assertIn(items[0]["status"], ("Valid", "NotSigned"))
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell signature script is Windows-only")
+    def test_signatures_ignore_shadowing_psmodulepath(self):
+        # A PSModulePath inherited from PowerShell 7 (or planted earlier) must
+        # not shadow Windows PowerShell's own Microsoft.PowerShell.Security:
+        # 5.1 autoload would fail to load it (CI) or run a fake command.
+        target = self.root / "café-☃.exe"
+        target.write_bytes(Path(sys.executable).read_bytes())  # a real PE
+        with patch.dict(os.environ, {"PSModulePath": str(self._shadow_psmodulepath())}):
+            result = mxc.signatures([target])
+        self.assertEqual(list(result), [str(target)])
+        self.assertIn(result[str(target)]["status"], ("Valid", "NotSigned"))
+
     def test_environment_entries(self):
         data = self.request(env={"PATH": "p", "TMPDIR": "/tmp", "=C:": "C:\\x", "GOOD": "a=b", "BAD\0": "x"})
         self.assertIn("PATH=p", data["process"]["env"])

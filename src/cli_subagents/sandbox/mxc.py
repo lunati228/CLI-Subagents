@@ -195,11 +195,16 @@ _SIGNATURE_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
+# Load the module by its full path under $PSHOME (this host's Windows
+# PowerShell folder), never by autoload through an inherited PSModulePath:
+# a PowerShell 7 PSModulePath would make 5.1 load (and fail on) PS7's copy,
+# and a planted module earlier in the path could shadow the command.
+Import-Module -Name (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -Force
 $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
 $paths = $reader.ReadToEnd() | ConvertFrom-Json
 $result = @()
 foreach ($path in $paths) {
-  $signature = Get-AuthenticodeSignature -LiteralPath $path
+  $signature = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $path
   $subject = $null
   if ($signature.SignerCertificate) { $subject = $signature.SignerCertificate.Subject }
   $result += [pscustomobject]@{ path = $path; status = [string]$signature.Status; subject = $subject }
@@ -221,11 +226,14 @@ def signatures(paths: list[Path], timeout: float = 120) -> dict[str, dict[str, A
         return {}
     system_root = os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT") or r"C:\Windows"
     powershell = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    # Drop any inherited PSModulePath (e.g. PowerShell 7's) so 5.1 rebuilds
+    # its own default instead of autoloading a foreign or planted module.
+    env = {key: value for key, value in os.environ.items() if key.lower() != "psmodulepath"}
     try:
         completed = subprocess.run(
             [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", _SIGNATURE_SCRIPT],
             input=json.dumps([str(path) for path in paths]).encode("utf-8"), capture_output=True, timeout=timeout,
-            **no_window_kwargs(),
+            env=env, **no_window_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise MxcError(f"could not check signatures: {type(exc).__name__}: {exc}") from exc

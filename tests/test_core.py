@@ -547,6 +547,28 @@ class McpTests(TempHome):
         self.assertEqual(server._cancelled, set())
         self.assertEqual(server._cancel_seq, {})
 
+    # Overlapping same-id captures: the first completing must not evict the
+    # seq entry while the second is still in flight with the same capture.
+    # The next cancel then increments from the preserved seq, so the
+    # in-flight second request sees seq > its capture and is dropped.
+    def test_cancel_during_second_of_two_overlapping_same_id_requests(self):
+        writes = []
+        server = mcp_server.Server(writes.append)
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+        first_capture = server._capture_cancel_seq(7)
+        second_capture = server._capture_cancel_seq(7)
+        self.assertEqual((first_capture, second_capture), (1, 1))
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"}, cancel_after_seq=first_capture)
+        self.assertEqual(writes, [{"jsonrpc": "2.0", "id": 7, "result": {}}])  # first answered
+        # Second still pending at seq 1: the entry must survive the first release.
+        self.assertEqual(server._cancel_seq, {7: 1})
+        self.assertEqual(server._cancelled, {7})
+        writes.clear()
+        # Cancel aimed at the in-flight second request.
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"}, cancel_after_seq=second_capture)
+        self.assertEqual(writes, [])  # second honors its cancel: never delivered
+
     def test_serve_cancel_between_reused_ids_answers_only_the_reuse(self):
         messages = [
             {"jsonrpc": "2.0", "id": 7, "method": "ping"},

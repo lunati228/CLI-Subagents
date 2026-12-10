@@ -86,9 +86,11 @@ class Server:
             return None
 
     def _release_cancel_capture(self, request_id: Any, captured: int | None) -> None:
-        # Evict the id's cancel entry only when no in-flight capture predates
-        # the latest cancel (such a dispatch still needs it to be dropped) and
-        # no cancel arrived after this request was spawned.
+        # Evict the id's cancel entry only when no capture remains pending
+        # for the id (any pending capture, equal or older, still needs the
+        # live seq to compare against — evicting resets it to 0 and the next
+        # cancel would recreate a seq the pending request cannot see past)
+        # and no cancel arrived after this request was spawned.
         if request_id is None or captured is None:
             return
         try:
@@ -103,7 +105,7 @@ class Server:
                         self._pending_captures.pop(request_id, None)
                 current = self._cancel_seq.get(request_id)
                 pending = self._pending_captures.get(request_id, {})
-                if current is not None and current == captured and not any(seq < current for seq in pending):
+                if current is not None and current == captured and not pending:
                     self._cancel_seq.pop(request_id, None)
                     self._cancelled.discard(request_id)
         except TypeError:
@@ -129,8 +131,7 @@ class Server:
         try:
             with self._cancelled_lock:
                 pending = self._pending_captures.get(request_id, {})
-                current = self._cancel_seq.get(request_id, 0)
-                if not any(seq < current for seq in pending):
+                if not pending:
                     self._cancel_seq.pop(request_id, None)
                     self._cancelled.discard(request_id)
         except TypeError:

@@ -867,14 +867,31 @@ def _claim_locked(job_id: str, folder: Path) -> bool:
     return True
 
 
+WAIT_FOR_POLL_SECONDS = 1.0
+WAIT_FOR_MAX_POLL_SECONDS = 2.0
+
+
 def wait_for(job_id: str, seconds: float) -> dict[str, Any]:
-    """Block up to `seconds` until the job finishes; return its status."""
+    """Block up to `seconds` until the job finishes; return its status.
+
+    The poll backs off (1s, then 2s) while the status is unchanged and drops
+    back to 1s on any change, so a flip is still seen within
+    WAIT_FOR_MAX_POLL_SECONDS and the sleep never overshoots the deadline.
+    """
 
     deadline = time.monotonic() + max(0.0, seconds)
     status = read_status(job_id)
+    previous = {key: value for key, value in status.items() if key != "updated_at"}
+    delay = WAIT_FOR_POLL_SECONDS
     while status.get("state") in ACTIVE_STATES and time.monotonic() < deadline:
-        time.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
+        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
         status = read_status(job_id)
+        current = {key: value for key, value in status.items() if key != "updated_at"}
+        if current != previous:
+            delay = WAIT_FOR_POLL_SECONDS
+        else:
+            delay = min(delay * 2, WAIT_FOR_MAX_POLL_SECONDS)
+        previous = current
     return status
 
 

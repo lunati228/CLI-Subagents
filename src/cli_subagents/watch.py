@@ -34,6 +34,7 @@ from cli_subagents.fsutil import read_text
 from cli_subagents.runtimes.base import CANCELLED, PAUSED, SUCCESS
 
 POLL_SECONDS = 2.0
+MAX_POLL_SECONDS = 5.0
 DEFAULT_EVERY = 300.0
 RESULT_CHARS = 1500
 QUESTION_CHARS = 1500
@@ -229,12 +230,23 @@ class Watcher:
         self.start_line()
         started = time.monotonic()
         last_beat = started
+        # Back off while nothing changes (2s, 4s, then MAX_POLL_SECONDS); any
+        # status field change or new event resets the next sleep to
+        # POLL_SECONDS, so a finish or question is seen within MAX_POLL_SECONDS.
+        delay = POLL_SECONDS
+        previous = {key: value for key, value in self.status.items() if key != "updated_at"}
         while True:
+            changed = False
             try:
+                position_before = self.position
                 self.status = jobs.read_status(self.job_id)
                 if self.status.get("state") not in jobs.ACTIVE_STATES:
                     return self.finished()
+                current = {key: value for key, value in self.status.items() if key != "updated_at"}
+                changed = current != previous
+                previous = current
                 self.read_events()
+                changed = changed or self.position != position_before
                 questions = self.new_questions()
                 if questions:
                     return self.question(questions)
@@ -246,7 +258,13 @@ class Watcher:
             if self.every and now - last_beat >= self.every:
                 last_beat = now
                 self.heartbeat()
-            time.sleep(POLL_SECONDS)
+            if changed:
+                delay = POLL_SECONDS
+            sleep_for = delay
+            if self.max_wait is not None:
+                sleep_for = min(sleep_for, max(0.0, self.max_wait - (now - started)))
+            time.sleep(sleep_for)
+            delay = min(delay * 2, MAX_POLL_SECONDS)  # the next sleep grows unless that poll sees a change
 
 
 def watch(job_id: str, *, every: float = DEFAULT_EVERY, max_wait: float | None = None,

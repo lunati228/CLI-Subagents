@@ -48,6 +48,7 @@ from cli_subagents.fsutil import read_json, write_json
 from cli_subagents.runtimes.base import PAUSED, SUCCESS, thinks_aloud
 
 POLL_SECONDS = 0.5
+MAX_POLL_SECONDS = 2.0
 # Claude Code moved a background relay's `csa follow` to the background after 180 s although it
 # asked for a 600 s timeout (2026-11-10), and the relay lost the call's status line. No relay
 # call waits longer than this, whatever --window says; the default stays under Bash's 120 s too.
@@ -1562,9 +1563,18 @@ class Follower:
             missed = self.missed_block()
             if missed is not None:
                 return self.reask(missed)
+        # Back off while nothing changes (0.5s, 1s, then MAX_POLL_SECONDS); a
+        # new event, fresh news or any status field change resets the next
+        # sleep to POLL_SECONDS, so a change is seen within MAX_POLL_SECONDS.
+        delay = POLL_SECONDS
+        previous: dict[str, Any] | None = None
         while True:
             # Status first: once it says done, every event is already in the file.
+            position_before, news_before = self.position, self.news_at
             self.status = jobs.read_status(self.job_id)
+            current = {key: value for key, value in self.status.items() if key != "updated_at"}
+            changed = current != previous
+            previous = current
             done = self.status.get("state") not in jobs.ACTIVE_STATES
             if done:
                 return self.finish()
@@ -1572,17 +1582,22 @@ class Follower:
                 self.queued_shown = True
                 self.emit_worker(f"queued: {self.status['message']}")
             self.read_events(final=False)
+            changed = changed or self.position != position_before or self.news_at != news_before
             self.review_lines()
             question = self.worker_messages(done=False)
             if question is not None:
                 return self.question(question)
+            changed = changed or self.news_at != news_before
             if self.relay:
                 self.check_identity()
                 if self.ready():
                     return self.still_running()
             if time.monotonic() >= deadline:
                 return self.still_running()
-            time.sleep(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+            if changed:
+                delay = POLL_SECONDS
+            time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+            delay = min(delay * 2, MAX_POLL_SECONDS)  # the next sleep grows unless that poll sees a change
 
 
 def failed_start(message: str, out: TextIO | None = None, job_id: str | None = None) -> int:

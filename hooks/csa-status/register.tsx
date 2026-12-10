@@ -551,6 +551,10 @@ const startPanelPolling = async ($: EngineInterface) => {
 
 const openPanel = async ($: EngineInterface, id: keyof typeof PANEL_TITLES) => {
   if (id === AGENTS_PANE) await clearJob($)
+  // Back to the main conversation in the same press: with Background tasks shown in this seat,
+  // `focus` alone leaves the pane underneath it, so it does nothing. A refused or failed
+  // return changes nothing — the pane still opens below.
+  await $.ui.view({}).catch(() => undefined)
   // `focus` asks the surface to raise the pane over what is shown in its seat (the app's own
   // Background tasks among them); the surface grants it only over an empty composer.
   const pane = await $.ui.open({ id, title: PANEL_TITLES[id], focus: true, closeOnEscape: true })

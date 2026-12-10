@@ -111,6 +111,19 @@ class OpenRouterCapTests(SpendHome):
             self.assertEqual(openrouter.weekly_usage(self.account, now=1002), 7)
         self.assertEqual(self.calls, ["sk-or-test", "sk-or-other"])
 
+    def test_legacy_cache_entry_without_fingerprint_is_accepted(self):
+        # ACCT-21 migration: pre-fingerprint entries stay usable; fingerprinted
+        # entries still miss when the key is gone or different.
+        path = openrouter.state_dir() / "openrouter-usage.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"paid": {"at": 1000, "usage_weekly": 3.2}}), encoding="utf-8")
+        with patch.object(openrouter, "api_key", return_value=None):
+            self.assertEqual(openrouter.weekly_usage(self.account, now=1000), 3.2)
+            fingerprinted = {"fingerprint": openrouter._fingerprint("sk-or-other"),
+                             "at": 1000, "usage_weekly": 9.9}
+            path.write_text(json.dumps({"paid": fingerprinted}), encoding="utf-8")
+            self.assertIsNone(openrouter.weekly_usage(self.account, now=1000, cached_only=True))
+
     def test_month_and_week_share_one_read_and_keep_their_own_periods(self):
         sunday = datetime(2026, 12, 6, 23, 59, 50, tzinfo=timezone.utc).timestamp()
         with (patch.object(openrouter.time, "time", return_value=sunday) as clock,

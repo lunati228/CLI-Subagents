@@ -94,6 +94,8 @@ def _entry(path: Path, account: Account) -> dict[str, Any]:
     entry = cache.get(account.name) if isinstance(cache, dict) else None
     if not isinstance(entry, dict):
         return {}
+    if "fingerprint" not in entry:
+        return entry  # legacy pre-ACCT-21 entry: accepted as before (migration)
     key = api_key(account)
     if not key or entry.get("fingerprint") != _fingerprint(key):
         return {}  # ACCT-21: no key, or the cached figure belongs to another key

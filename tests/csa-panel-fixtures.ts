@@ -8,7 +8,7 @@ export const job = {
   access: 'edit',
   state: 'running',
   title: 'fix the date parser',
-  cwd: 'C:\\GitHub\\Demo app',
+  cwd: 'C:\\GitHub\\demo-app',
   parent_job: null,
   session_id: null,
   started_at: 1764999000,

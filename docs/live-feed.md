@@ -78,7 +78,7 @@ shows it once it is complete.
 
 ## Which runtimes give thinking
 
-Checked on the 822 job logs on the owner's PC, 2026-12-08 (`docs/research/2026-12-08-live-view/README.md`):
+Checked on the 822 job logs on the test PC, 2026-12-08 (`docs/research/2026-12-08-live-view/README.md`):
 
 | Runtime and model | Thinking in the feed |
 |---|---|

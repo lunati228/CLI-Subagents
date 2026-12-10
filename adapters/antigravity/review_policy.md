@@ -4,7 +4,7 @@ Sources and design basis:
 
 - OpenAI Codex Guardian `policy_template.md` and default `policy.md`.
 - Anthropic Claude Code Auto mode public decision order and default categories.
-- The user's `workspace-build-hardened` Codex permission profile.
+- A hardened Codex permission profile (`workspace-build-hardened`).
 
 This is an independently maintained local policy. It is not Anthropic's unpublished
 classifier prompt and must not be represented as such.

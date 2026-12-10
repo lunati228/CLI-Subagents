@@ -144,7 +144,7 @@ export const tidyLine = (line: string) => line
 
 export const heartbeatLine = (job: Job) => (job.heartbeat ? tidyLine(job.heartbeat) : '') || null
 
-// Model ids as the owner says them: `gpt-6.2-sol` is Sol 6.2, `claude-opus-5-5` Opus 5.5.
+// Model ids in spoken form: `gpt-6.2-sol` is Sol 6.2, `claude-opus-5-5` Opus 5.5.
 export const modelName = (id: string | null | undefined) => {
   if (!id) return null
   const model = id.replace(/^[a-z]+\//, '')

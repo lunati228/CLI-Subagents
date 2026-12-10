@@ -2,7 +2,7 @@
 
 Each read returns only what is new since the cursor (thinking, steps, messages, notes), plus the
 job's state, heartbeat and cost, and a new cursor. The event shapes below are the ones the CLIs
-write, checked against real job logs on the owner's PC (docs/research/2026-12-08-live-view).
+write, checked against real job logs on the test PC (docs/research/2026-12-08-live-view).
 """
 
 import contextlib

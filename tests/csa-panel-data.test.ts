@@ -17,7 +17,7 @@ test('job scoping checks the session first, normalizes Windows cwd only for miss
   const foreign = { ...job, job_id: 'foreign', session_id: 'other' }
   const helper = { ...job, job_id: 'helper', session_id: 'worker-session', parent_job: 'local' }
   const finished = { ...job, job_id: 'finished', state: 'done' }
-  const matched = sessionJobs([job, local, foreign, finished, helper], 'me', 'c:/GitHub/demo-app/')
+  const matched = sessionJobs([job, local, foreign, finished, helper], 'me', 'c:/github/demo-app/')
   expect(matched.filter(activeJob).map(row => row.job_id)).toEqual([job.job_id, 'local', 'helper'])
   expect(sessionJobs([{ ...job, cwd: '/Repo' }], 'me', '/repo')).toEqual([])
 })
@@ -98,7 +98,7 @@ test('usage hides key-only accounts and treats a passed timestamped reset as ref
         checked_at: now - 61, updated_at: now - 61,
         windows: [{ name: '5h', group: null, left_percent: 75, resets_at: now - 60 }] },
     ],
-    spend: [...usage.spend, { account: 'api-key', period: '36500d', used_usd: 12.00, cap_usd: 300 }],
+    spend: [...usage.spend, { account: 'api-key', period: '36500d', used_usd: 12, cap_usd: 100 }],
   }
   const view = usageView(parseUsage(feed), [{ kind: 'five_hour', percent: 6, resetsAt: new Date((now + 3600) * 1000).toISOString() }], now * 1000)
   expect(view.sections.map(s => s.key)).toEqual(['claude', 'codex', 'neon', 'key:DeepSeek (OpenRouter)', 'other'])
@@ -167,7 +167,7 @@ test('usage shows extra subscription seats under the CLI seat with its refresh n
 })
 
 test('spend over its cap stands out, and app windows convert percent used', () => {
-  const view = usageView({ accounts: [], spend: [{ account: 'router', period: 'week', used_usd: 24.50, cap_usd: 20, label: 'router · this week', over_cap: true, source: 'openrouter', section: 'Router key' }] }, [], now * 1000)
+  const view = usageView({ accounts: [], spend: [{ account: 'router', period: 'week', used_usd: 24.5, cap_usd: 20, label: 'router · this week', over_cap: true, source: 'openrouter', section: 'Router key' }] }, [], now * 1000)
   expect(view.sections[1]!.items[0]).toMatchObject({ isOver: true, detail: '$24.50 of $20.00 · $4.50 over' })
   expect(appRow([
     { kind: 'five_hour', percent: 40, resetsAt: new Date((now + 7200) * 1000).toISOString() },

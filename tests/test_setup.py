@@ -254,6 +254,101 @@ class SettingsRouteTests(SetupBase):
         self.assertNotIn("cli-subagents@cli-subagents", data.get("enabledPlugins", {}))
         self.assertEqual(list(self.claude_dir.glob("settings.json.csa-backup-*")), [])
 
+    def _settings_route_with_entry(self, entry):
+        path = self.claude_dir / "settings.json"
+        original = {"extraKnownMarketplaces": {"cli-subagents": entry}, "enabledPlugins": {}}
+        path.write_text(json.dumps(original), encoding="utf-8")
+        with patch.object(ClaudeRuntime, "find_binary", return_value=None):
+            code, out = self.run_cli("--host", "claude", "--claude-route", "settings")
+        return code, out, path, original
+
+    def _fake_local_repo(self, name="local-repo", remote_url=None, config_text=None):
+        repo = self.root / name
+        (repo / ".git").mkdir(parents=True)
+        if config_text is not None:
+            (repo / ".git" / "config").write_text(config_text, encoding="utf-8")
+        elif remote_url is not None:
+            (repo / ".git" / "config").write_text(
+                f'[remote "origin"]\n\turl = {remote_url}\n', encoding="utf-8")
+        return repo
+
+    def test_settings_route_accepts_a_directory_source_for_this_repo(self):
+        # L3: a local checkout registered as a directory marketplace worked on main.
+        for name, repo in (
+            ("by-remote", self._fake_local_repo(
+                "by-remote", "https://github.com/lunati228/CLI-Subagents.git")),
+            ("this-repo", Path(setup.__file__).resolve().parents[2]),
+        ):
+            with self.subTest(name=name):
+                entry = {"source": {"source": "directory", "path": str(repo)}}
+                code, out, _, _ = self._settings_route_with_entry(entry)
+                self.assertEqual(code, 0, out)
+                data = self.settings()
+                self.assertEqual(data["extraKnownMarketplaces"]["cli-subagents"], entry)
+                self.assertIs(data["enabledPlugins"]["cli-subagents@cli-subagents"], True)
+
+    def test_settings_route_accepts_a_git_source_for_this_repo(self):
+        for url in (
+            "https://github.com/lunati228/CLI-Subagents.git",
+            "https://github.com/lunati228/CLI-Subagents",
+            "git@github.com:lunati228/CLI-Subagents.git",
+            "ssh://git@github.com/lunati228/CLI-Subagents.git",
+        ):
+            with self.subTest(url=url):
+                entry = {"source": {"source": "git", "url": url}}
+                code, out, _, _ = self._settings_route_with_entry(entry)
+                self.assertEqual(code, 0, out)
+                data = self.settings()
+                self.assertEqual(data["extraKnownMarketplaces"]["cli-subagents"], entry)
+                self.assertIs(data["enabledPlugins"]["cli-subagents@cli-subagents"], True)
+
+    def test_checkout_root_for_file_requires_both_checkout_markers(self):
+        # An installed layout (parents[2] = the Python dir) must never self-match.
+        site_file = self.root / "python" / "site-packages" / "cli_subagents" / "setup.py"
+        self.assertIsNone(setup._checkout_root_for_file(site_file))
+        for name, markers in (
+            ("both", (True, True)), ("pyproject-only", (True, False)), ("git-only", (False, True)),
+        ):
+            with self.subTest(name=name):
+                root = self.root / f"checkout-{name}"
+                (root / "src" / "cli_subagents").mkdir(parents=True)
+                if markers[0]:
+                    (root / "pyproject.toml").write_text("", encoding="utf-8")
+                if markers[1]:
+                    (root / ".git").mkdir()
+                expected = root if markers == (True, True) else None
+                self.assertEqual(setup._checkout_root_for_file(root / "src" / "cli_subagents" / "setup.py"), expected)
+
+    def test_corrupt_git_file_fails_closed_without_crashing(self):
+        repo = self.root / "corrupt"
+        repo.mkdir()
+        (repo / ".git").write_bytes(b"gitdir: bad\x00path")
+        entry = {"source": {"source": "directory", "path": str(repo)}}
+        self.assertFalse(setup._marketplace_entry_matches(entry))
+
+    def test_settings_route_still_rejects_directory_and_git_sources_for_other_repos(self):
+        clone = self._fake_local_repo("subdir-clone", "https://github.com/lunati228/CLI-Subagents.git")
+        (clone / "sub").mkdir()
+        cases = (
+            ("no-remote", {"source": {"source": "directory", "path": str(self._fake_local_repo("no-remote"))}}),
+            ("wrong-remote", {"source": {"source": "directory", "path": str(self._fake_local_repo(
+                "wrong-remote", "https://github.com/someone/fork.git"))}}),
+            ("subdir-of-clone", {"source": {"source": "directory", "path": str(clone / "sub")}}),
+            ("fork-origin-upstream-repo", {"source": {"source": "directory", "path": str(self._fake_local_repo(
+                "fork-upstream",
+                config_text='[remote "origin"]\n\turl = https://github.com/someone/fork.git\n'
+                            '[remote "upstream"]\n\turl = https://github.com/lunati228/CLI-Subagents.git\n'))}}),
+            ("wrong-git-url", {"source": {"source": "git", "url": "https://github.com/someone/fork.git"}}),
+        )
+        for name, entry in cases:
+            with self.subTest(name=name):
+                code, out, path, original = self._settings_route_with_entry(entry)
+                self.assertEqual(code, 1, out)
+                self.assertIn("different source", out)
+                self.assertEqual(path.read_text(encoding="utf-8"), json.dumps(original))
+                self.assertNotIn("cli-subagents@cli-subagents", self.settings().get("enabledPlugins", {}))
+                self.assertEqual(list(self.claude_dir.glob("settings.json.csa-backup-*")), [])
+
     def test_settings_route_enables_the_plugin_at_the_requested_source(self):
         original = {"extraKnownMarketplaces": {"cli-subagents": {"source": {"source": "github", "repo": "lunati228/CLI-Subagents"}}},
                     "enabledPlugins": {}}
@@ -710,6 +805,10 @@ class UpdateTests(SetupBase):
         self.assertIn("-c", out)
         if os.name == "nt":
             self.assertIn(f'"{sys.executable}"', out)
+        # L7: the exact CLI-27 full-executable rendering as a whole line, next to the substring checks above.
+        shown = setup._shown_command([sys.executable, "-c", "print('reinstalled')"])
+        would_run = [line for line in out.splitlines() if "csa (pip-user install): would run" in line]
+        self.assertEqual(would_run, [f"  - csa (pip-user install): would run `{shown}`"])
         self.assertIn("Antigravity: would register the MCP server", out)
         self.assertTrue(all("list" in c["argv"] for c in self.calls()))
         code, out = self.run_update("--no-package", "--host", "antigravity")

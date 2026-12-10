@@ -231,10 +231,14 @@ class SyncSafetyTests(TempHome):
     def make_internal_dir_link(self):
         """A junction/symlink inside alpha_src pointing at alpha_src/shared, or skip."""
         shared = self.alpha_src / "shared"
-        shared.mkdir(exist_ok=True)
-        (shared / "data.txt").write_text("shared-content", encoding="utf-8")
         link = self.alpha_src / "linked"
-        if make_dir_link(shared, link) == "copy" or not is_link(link):
+        try:
+            shared.mkdir(exist_ok=True)
+            (shared / "data.txt").write_text("shared-content", encoding="utf-8")
+            kind = make_dir_link(shared, link)
+        except OSError as exc:
+            self.skipTest(f"cannot create a directory link here: {exc}")
+        if kind == "copy" or not is_link(link):
             self.skipTest("cannot create a directory link here")
         return link
 

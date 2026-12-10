@@ -178,7 +178,21 @@ class SharedSetupTests(TempHome):
         )
         return plugin
 
+    def require_dir_links(self):
+        """Skip when this host/sandbox refuses directory links (fixture probe only, not the CUT)."""
+        stamp = time.time_ns()
+        source = self.root / f"link-probe-src-{stamp}"
+        link = self.root / f"link-probe-link-{stamp}"
+        try:
+            source.mkdir(parents=True, exist_ok=True)
+            kind = fsutil.make_dir_link(source, link)
+        except OSError as exc:
+            self.skipTest(f"cannot create a directory link here: {exc}")
+        if kind == "copy" or not is_link(link):
+            self.skipTest("cannot create a directory link here")
+
     def prepare(self, name="a1"):
+        self.require_dir_links()
         config = load_config().runtime("claude")
         account = config.find(name)
         spec = jobs.JobSpec(job_id="t", runtime="claude", prompt="", cwd=str(self.project))

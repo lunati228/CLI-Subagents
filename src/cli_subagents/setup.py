@@ -489,30 +489,130 @@ def _register_antigravity_mcp(config: Config, report: Report) -> None:
     report.add_todo(RELOAD["antigravity"])
 
 
+def _normalized_repo_slug(value: str) -> str:
+    slug = value.strip().strip('"').strip()
+    slug = slug.rstrip("/")
+    lowered = slug.lower()
+    for prefix in ("https://github.com/", "http://github.com/", "git@github.com:",
+                   "ssh://git@github.com/", "github.com/"):
+        if lowered.startswith(prefix):
+            slug = slug[len(prefix):]
+            break
+    slug = slug.rstrip("/")
+    if slug.lower().endswith(".git"):
+        slug = slug[:-4]
+    return slug.rstrip("/").lower()
+
+
+def _is_this_repo(value: Any) -> bool:
+    return isinstance(value, str) and _normalized_repo_slug(value) == REPO.lower()
+
+
+def _git_config_origin_urls(config: Path) -> list[str]:
+    """URLs of the `origin` remote only; any other remote proves nothing about this checkout."""
+
+    try:
+        text = config.read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return []
+    urls: list[str] = []
+    is_origin = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("["):
+            header = line[1:].split("]", 1)[0].strip()
+            lowered = header.lower()
+            is_origin = lowered.startswith("remote") and '"origin"' in lowered
+            continue
+        if is_origin and "=" in line:
+            key, _, val = line.partition("=")
+            if key.strip().lower() == "url":
+                urls.append(val.strip().strip('"'))
+    return urls
+
+
+def _repo_config_for(directory: Path) -> Path | None:
+    marker = directory / ".git"
+    try:
+        if marker.is_dir():
+            return marker / "config"
+        if marker.is_file():
+            text = marker.read_text(encoding="utf-8", errors="replace").strip()
+            if text.lower().startswith("gitdir:"):
+                git_dir = Path(text[7:].strip()).expanduser()
+                if not git_dir.is_absolute():
+                    git_dir = directory / git_dir
+                common = git_dir / "commondir"
+                if common.is_file():
+                    common_dir = Path(common.read_text(encoding="utf-8", errors="replace").strip()).expanduser()
+                    if not common_dir.is_absolute():
+                        common_dir = git_dir / common_dir
+                    return common_dir / "config"
+                return git_dir / "config"
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _checkout_root_for_file(file_path: str | Path) -> Path | None:
+    """Repo root for a `src/cli_subagents/setup.py` file, or None outside a checkout.
+
+    An installed copy also sits two levels below some folder (site-packages, then
+    the Python dir), so parents[2] alone proves nothing: only a folder holding
+    both pyproject.toml and .git is treated as this repo's checkout root.
+    """
+
+    try:
+        candidate = Path(file_path).resolve(strict=False).parents[2]
+        if (candidate / "pyproject.toml").is_file() and (candidate / ".git").exists():
+            return candidate
+    except (IndexError, OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
+def _directory_is_this_repo(value: str) -> bool:
+    try:
+        resolved = Path(os.path.expandvars(value)).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    repo_root = _checkout_root_for_file(__file__)
+    if repo_root is not None and same_path(resolved, repo_root):
+        return True
+    config = _repo_config_for(resolved)
+    return config is not None and any(_is_this_repo(url) for url in _git_config_origin_urls(config))
+
+
 def _marketplace_entry_matches(entry: Any) -> bool:
     """True when an existing extraKnownMarketplaces entry is the requested GitHub repo.
 
     The marketplace name alone proves nothing: a fork registered under the same name
-    must not satisfy setup or receive the enabled plugin.
+    must not satisfy setup or receive the enabled plugin. Local-checkout forms that
+    worked before this check (a directory pointing at this repo, or a git URL for
+    it) still match only when they provably name this repo; fail closed otherwise.
     """
 
     if not isinstance(entry, dict):
         return False
     source = entry.get("source")
-    if not isinstance(source, dict) or source.get("source") != "github":
+    if isinstance(source, str):  # flat form: {"source": "directory", "path": ...}
+        source = entry
+    if not isinstance(source, dict):
         return False
-    repo = source.get("repo")
-    if not isinstance(repo, str):
+    kind = source.get("source")
+    if not isinstance(kind, str):
         return False
-    repo = repo.strip()
-    lowered = repo.lower()
-    for prefix in ("https://github.com/", "http://github.com/", "git@github.com:"):
-        if lowered.startswith(prefix):
-            repo = repo[len(prefix):]
-            break
-    if repo.lower().endswith(".git"):
-        repo = repo[:-4]
-    return repo.lower() == REPO.lower()
+    kind = kind.strip().lower()
+    if kind == "github":
+        return _is_this_repo(source.get("repo")) or _is_this_repo(source.get("url"))
+    if kind == "git":
+        return _is_this_repo(source.get("url")) or _is_this_repo(source.get("repo"))
+    if kind == "directory":
+        path = source.get("path")
+        return isinstance(path, str) and bool(path.strip()) and _directory_is_this_repo(path)
+    return False
 
 
 def _declare_in_settings(primary: Path, report: Report, why: str | None) -> None:

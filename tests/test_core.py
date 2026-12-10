@@ -297,6 +297,80 @@ class SharedSetupTests(TempHome):
         self.assertEqual((a_project / session / "tool-results" / "r2.txt").read_text(encoding="utf-8"), "two")
         self.assertEqual((a_project / session / "subagents" / "agent-1.jsonl").read_text(encoding="utf-8"), "child")
 
+    def test_transfer_ignores_dest_sidecar_link_without_source_sidecar(self):
+        # L4(a): a destination sidecar link must not fail a transfer that has
+        # no source sidecar to merge (main returned True).
+        session = "0123456789abcdef"
+        name = _project_dir_name(str(self.project))
+        a = Account("a1", self.root / "homes" / "a1")
+        b = Account("a2", self.root / "homes" / "a2")
+        a_project = a.home / "projects" / name
+        a_project.mkdir(parents=True)
+        (a_project / f"{session}.jsonl").write_text("v1", encoding="utf-8")
+        dest_sidecar = b.home / "projects" / name / session
+        real_is_link = fsutil.is_link
+
+        def fake_is_link(path):
+            return str(path) == str(dest_sidecar) or real_is_link(path)
+
+        with patch("cli_subagents.runtimes.claude.is_link", side_effect=fake_is_link):
+            self.assertTrue(ClaudeRuntime().transfer_session(a, b, session, str(self.project)))
+        b_project = b.home / "projects" / name
+        self.assertEqual((b_project / f"{session}.jsonl").read_text(encoding="utf-8"), "v1")
+
+    def test_transfer_dest_sidecar_link_fails_before_copying_transcript(self):
+        # L4(a): with a source sidecar, a destination sidecar link fails the
+        # transfer pre-flight, so the transcript is not copied either.
+        session = "0123456789abcdef"
+        name = _project_dir_name(str(self.project))
+        a = Account("a1", self.root / "homes" / "a1")
+        b = Account("a2", self.root / "homes" / "a2")
+        a_project = a.home / "projects" / name
+        (a_project / session).mkdir(parents=True)
+        (a_project / f"{session}.jsonl").write_text("v1", encoding="utf-8")
+        (a_project / session / "r1.txt").write_text("one", encoding="utf-8")
+        b_project = b.home / "projects" / name
+        b_project.mkdir(parents=True)
+        (b_project / f"{session}.jsonl").write_text("old", encoding="utf-8")
+        dest_sidecar = b_project / session
+        real_is_link = fsutil.is_link
+
+        def fake_is_link(path):
+            return str(path) == str(dest_sidecar) or real_is_link(path)
+
+        with patch("cli_subagents.runtimes.claude.is_link", side_effect=fake_is_link):
+            self.assertFalse(ClaudeRuntime().transfer_session(a, b, session, str(self.project)))
+        self.assertEqual((b_project / f"{session}.jsonl").read_text(encoding="utf-8"), "old")
+
+    def test_transfer_refuses_linked_entry_inside_dest_sidecar(self):
+        # L4(b): a linked entry inside the destination sidecar would be written
+        # through by copytree/copy2; refuse before copying anything.
+        session = "0123456789abcdef"
+        name = _project_dir_name(str(self.project))
+        a = Account("a1", self.root / "homes" / "a1")
+        b = Account("a2", self.root / "homes" / "a2")
+        a_project = a.home / "projects" / name
+        (a_project / session).mkdir(parents=True)
+        (a_project / f"{session}.jsonl").write_text("v1", encoding="utf-8")
+        (a_project / session / "r1.txt").write_text("one", encoding="utf-8")
+        b_project = b.home / "projects" / name
+        (b_project / session).mkdir(parents=True)
+        (b_project / f"{session}.jsonl").write_text("old", encoding="utf-8")
+        victim = self.root / "victim.txt"
+        victim.write_text("secret-target", encoding="utf-8")
+        linked_entry = b_project / session / "r1.txt"
+        linked_entry.write_text("secret-target", encoding="utf-8")
+        real_is_link = fsutil.is_link
+
+        def fake_is_link(path):
+            return str(path) == str(linked_entry) or real_is_link(path)
+
+        with patch("cli_subagents.runtimes.claude.is_link", side_effect=fake_is_link):
+            self.assertFalse(ClaudeRuntime().transfer_session(a, b, session, str(self.project)))
+        self.assertEqual((b_project / f"{session}.jsonl").read_text(encoding="utf-8"), "old")
+        self.assertEqual(linked_entry.read_text(encoding="utf-8"), "secret-target")
+        self.assertEqual(victim.read_text(encoding="utf-8"), "secret-target")
+
     def test_one_shared_pool_not_copies(self):
         self.write_config()
         self.make_primary()

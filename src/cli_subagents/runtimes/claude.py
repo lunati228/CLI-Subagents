@@ -446,15 +446,32 @@ class ClaudeRuntime:
         destination = target_projects / transcript.parent.name
         if is_link(destination) or is_link(destination / transcript.name):
             return False
+        sidecar = transcript.parent / session_id  # subagent transcripts and tool results
+        destination_sidecar = destination / session_id
+        has_sidecar = sidecar.is_dir() and not is_link(sidecar)
+        if has_sidecar:
+            # L4 pre-flight: check every destination-sidecar link problem before
+            # copying anything, so a refused transfer leaves the destination
+            # untouched. A destination link only matters when there is a source
+            # sidecar to merge; without one the transcript alone transfers.
+            if is_link(destination_sidecar):
+                return False
+            if destination_sidecar.exists() and not destination_sidecar.is_dir():
+                return False
+            if destination_sidecar.is_dir():
+                try:
+                    for root, dirs, files in os.walk(
+                        destination_sidecar, onerror=lambda error: (_ for _ in ()).throw(error)
+                    ):
+                        if any(is_link(Path(root) / name) for name in (*dirs, *files)):
+                            return False
+                except OSError:
+                    return False
         try:
             destination.mkdir(parents=True, exist_ok=True)
             # Fresh temporary file plus rename: never writes through a link or a hard link.
             replace_with_copy(transcript, destination / transcript.name, private=True)
-            sidecar = transcript.parent / session_id  # subagent transcripts and tool results
-            destination_sidecar = destination / session_id
-            if is_link(destination_sidecar):
-                return False
-            if sidecar.is_dir() and not is_link(sidecar):
+            if has_sidecar:
                 # RT-23: merge on every transfer, not only into an absent folder, so a
                 # session returning to a previous account keeps its newer sidecar files.
                 # Success is reported only after both copies above have landed.

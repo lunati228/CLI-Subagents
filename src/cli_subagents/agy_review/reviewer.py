@@ -306,24 +306,57 @@ def _pgrep_children(pid: int) -> list[int] | None:
     return [int(t) for line in str(out or "").splitlines() if (t := line.strip()).isdigit()]
 
 
-def _darwin_descendants_bottom_up(root_pid: int) -> list[int] | None:
-    """Descendants via repeated pgrep -P (bounded depth/count), leaves first; None if pgrep fails."""
+def _darwin_enumerate(root_pid: int, *, probe_unexpanded: bool) -> tuple[list[int] | None, bool]:
+    """(descendants leaves-first, truncated) via repeated pgrep -P; (None, False) if pgrep fails.
+
+    Round 3 (L-4): `truncated` is True when a node was actually skipped at the pid cap,
+    so unseen descendants may still be alive and _kill must not report success.
+    Round 5: truncated iff any node's children were left unenumerated -- a pid-cap skip,
+    a frontier node queued when the cap filled exactly at a level end, or a depth-cap
+    node -- so with `probe_unexpanded` those leftover frontier nodes are probed for
+    children (existence only; nothing past the caps is added) and any unseen child, or
+    a failed probe, sets the flag. Exact-fit leaves probe empty and stay False.
+    """
     parents: dict[int, int] = {}
     seen = {root_pid}
     frontier = [root_pid]
     depth = 0
+    truncated = False
     while frontier and depth < _DARWIN_KILL_MAX_DEPTH and len(parents) < _DARWIN_KILL_MAX_PIDS:
         nxt: list[int] = []
         for pid in frontier:
             children = _pgrep_children(pid)
             if children is None:
-                return None
+                return None, False
             for child in children:
-                if child in seen or child <= 0 or len(parents) >= _DARWIN_KILL_MAX_PIDS:
+                if child in seen or child <= 0:
+                    continue
+                if len(parents) >= _DARWIN_KILL_MAX_PIDS:
+                    truncated = True
                     continue
                 seen.add(child); parents[child] = pid; nxt.append(child)
         frontier, depth = nxt, depth + 1
-    return _descendants_bottom_up(root_pid, parents)
+    if probe_unexpanded:
+        for pid in frontier:
+            children = _pgrep_children(pid)
+            if children is None or any(child not in seen and child > 0 for child in children):
+                truncated = True
+    return _descendants_bottom_up(root_pid, parents), truncated
+
+
+def _darwin_descendants_bottom_up_ex(root_pid: int) -> tuple[list[int] | None, bool]:
+    """The _kill form: leftover frontier nodes are probed, so capped enumeration cannot pass."""
+    return _darwin_enumerate(root_pid, probe_unexpanded=True)
+
+
+def _darwin_descendants_bottom_up(root_pid: int) -> list[int] | None:
+    """Descendants via repeated pgrep -P (bounded depth/count), leaves first; None if pgrep fails.
+
+    Kept as the plain-order wrapper (HEAD behavior: no probing past the caps, depth-cap
+    partial order included) for existing callers/tests; _kill uses the _ex form.
+    """
+    order, _truncated = _darwin_enumerate(root_pid, probe_unexpanded=False)
+    return order
 
 
 def _pid_alive(pid: int, process: subprocess.Popen) -> bool:
@@ -376,8 +409,11 @@ def _kill(process: subprocess.Popen) -> bool:
     # and terminate the tree leaves-first: SIGTERM, a bounded wait, SIGKILL.
     parents = _proc_parents()
     pids = _descendants_bottom_up(process.pid, parents) if parents is not None else None
+    truncated = False
     if pids is None and sys.platform == "darwin":
-        pids = _darwin_descendants_bottom_up(process.pid)
+        # Round 3 (L-4): a pid/depth-capped enumeration may miss live descendants, so
+        # killing every enumerated pid still does not prove the tree is gone.
+        pids, truncated = _darwin_descendants_bottom_up_ex(process.pid)
     if pids is None:
         # No /proc (non-darwin Unix) or pgrep missing/failing (darwin): the
         # documented fallback is the direct-child kill -- killpg attempt
@@ -399,13 +435,13 @@ def _kill(process: subprocess.Popen) -> bool:
             pass  # already gone, or the bounded waits below report it as a survivor
     survivors = _wait_for_exit(pids, process)
     if not survivors:
-        return True
+        return not truncated
     for pid in survivors:
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
-    return not _wait_for_exit(survivors, process)
+    return not _wait_for_exit(survivors, process) and not truncated
 
 
 def _run(argv: list[str], *, env: dict[str, str], cwd: str, stdin: str, timeout: float) -> str:

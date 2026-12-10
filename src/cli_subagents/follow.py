@@ -1227,7 +1227,7 @@ class Follower:
             if any(runtime.max_jobs_by_room or runtime.pools for runtime in config.runtimes.values()):
                 from cli_subagents.tools import room_note
 
-                if line := room_note():
+                if line := room_note(model=model, model_runtime=spec.runtime):
                     self.emit_worker(line)
         except Exception:
             pass  # room is a convenience; never stop following over a report problem

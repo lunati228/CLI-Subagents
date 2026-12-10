@@ -11,6 +11,7 @@ from collections.abc import Callable
 import heapq
 import math
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -198,6 +199,52 @@ def refresh_codex(config: Config) -> None:
             continue  # a convenience: never fail a start over an unreadable file
 
 
+def _check_error_reason(exc: BaseException) -> str:
+    """A short reason safe to persist and show: exception type plus a generic
+    message, with local paths and command flags redacted (they can leak the
+    user's folders and how agy was invoked)."""
+
+    kind = type(exc).__name__
+    if kind in ("TimeoutExpired", "TimeoutError") or isinstance(exc, TimeoutError):
+        return f"{kind}: agy usage timed out"
+    if isinstance(exc, (FileNotFoundError, PermissionError)):
+        return f"{kind}: agy usage could not be run"
+    if isinstance(exc, KeyError):
+        key = exc.args[0] if exc.args else ""
+        if isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_.\-]{1,40}", key):
+            return f"KeyError: agy usage response missing '{key}'"
+        return "KeyError: agy usage returned an unexpected response"
+    if kind == "JSONDecodeError":
+        return "JSONDecodeError: agy usage returned unreadable output"
+    message = str(exc)
+    for secret in (str(Path.home()), str(state_dir())):
+        if secret:
+            message = message.replace(secret, "~").replace(secret.replace("\\", "/"), "~")
+    # Token-level redaction: any path-like token (absolute or relative, quoted
+    # or not), any flag token, and a flag's separate value token never persist.
+    tokens = message.split()
+    clean = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        stripped = token.strip("\"'()[]{}<>")
+        if "/" in token or "\\" in token:
+            clean.append("<path>")
+        elif stripped.startswith("-") and len(stripped) > 1:
+            clean.append("<flag>")
+            if "=" not in stripped and index + 1 < len(tokens):
+                following = tokens[index + 1].strip("\"'()[]{}<>")
+                if not following.startswith("-"):
+                    index += 1  # drop the flag's value token
+        elif stripped.endswith(".exe"):
+            clean.append("<agy>")
+        else:
+            clean.append(token)
+        index += 1
+    message = " ".join(clean)[:160]
+    return f"{kind}: {message}" if message else kind
+
+
 def _agy_refresh_due(record: dict[str, Any], now: float, checked_since: float) -> bool:
     checked_at = record.get("checked_at") or 0
     if not checked_at:
@@ -226,21 +273,24 @@ def refresh_antigravity(config: RuntimeConfig, *, account: Account | None = None
                 return
             command = runtime.usage_command(config)
 
-            def read_groups(item: Account) -> dict:
+            def read_groups(item: Account) -> tuple[dict, str]:
+                if not command:
+                    return {}, "agy usage command unavailable (needs agy 1.5.23 or newer)"
                 try:
-                    return runtime.usage_windows(config, item, command) if command else {}
-                except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
-                    return {}
+                    groups = runtime.usage_windows(config, item, command)
+                    return groups, "" if groups else "agy usage returned no data"
+                except Exception as exc:  # one account's failure must not lose the others' checks
+                    return {}, _check_error_reason(exc)
 
             # Per-account calls have independent environments and run within one timeout budget.
             with ThreadPoolExecutor(max_workers=len(pending)) as pool:
                 requests = {pool.submit(read_groups, item): item for item in pending}
                 for request in as_completed(requests):
-                    item, groups = requests[request], request.result()
+                    item, groups, error = requests[request], *request.result()
                     checked_at = time.time()
                     observation = {"groups": groups, "observed_at": checked_at} if groups else {}
                     accounts.update_usage("antigravity", item.name, checked_at=checked_at,
-                                          check_failed=not groups, **observation)
+                                          check_failed=not groups, check_error=error, **observation)
     except Exception:
         pass  # a refresh must never prevent admission
 
@@ -341,9 +391,15 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
             plan = plan or record.get("plan")
             if plan is None and name == "claude" and account.is_primary and account.plan is None:
                 plan = plans.detect_claude_plan(account.home)
-            ends = [accounts.cooldown_until(record, now)]
-            ends.extend(accounts.cooldown_until(pool, now) for pool in (record.get("pools") or {}).values())
-            until = max((value for value in ends if value is not None), default=None)
+            # A pool cooldown refuses only that pool's jobs, so it never marks the
+            # whole account as cooling down; keep the two apart in the feed.
+            account_until = accounts.cooldown_until(record, now)
+            pool_cooldowns = {}
+            for pool_name, pool_record in (record.get("pools") or {}).items():
+                pool_until = accounts.cooldown_until(pool_record, now)
+                if pool_until is not None:
+                    pool_cooldowns[pool_name] = _epoch(pool_until)
+            until = account_until
             state = "ok"
             if not (runtime.enabled and account.enabled):
                 state = "disabled"
@@ -380,13 +436,17 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
             row = {
                 "runtime": name, "account": account.name, "plan": plan, "state": state,
                 "provider": name, "label": label,
-                "cooldown_until": _epoch(until), "running_jobs": running, "max_jobs": maximum,
+                "cooldown_until": _epoch(until), "pool_cooldowns": pool_cooldowns,
+                "running_jobs": running, "max_jobs": maximum,
                 "source": ("claude /usage" if cli_seat else SOURCES.get(name)) if windows else None,
                 "updated_at": observed_at if windows else None,
                 "windows": windows,
             }
-            if cli_seat:
-                row.update(checked_at=checked_at, check_failed=bool(reading.get("check_failed")))
+            if cli_seat or name == "antigravity":
+                row.update(checked_at=checked_at, check_failed=bool(reading.get("check_failed")),
+                           check_error=reading.get("check_error") or None,
+                           usage_stale=bool(reading.get("check_failed"))
+                           or (observed_at is not None and now - observed_at > STALE_AFTER_SECONDS))
             rows.append(row)
             if spend.configured(account):
                 summary = spend.snapshot(runtime, account, now=now, wait_for_ledger=False)
@@ -457,8 +517,20 @@ def render(snapshot: dict[str, Any]) -> str:
         line += f"  {row['state']}  {row['running_jobs']}/{row['max_jobs']} jobs"
         if row["cooldown_until"]:
             line += f"  cooldown until {reset_text(row['cooldown_until'], now)}"
+        for pool_name, pool_until in sorted((row.get("pool_cooldowns") or {}).items()):
+            line += (f"  {pool_name.capitalize()} cooling down until "
+                     f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(pool_until))}")
+        stale = bool(row.get("check_failed") or row.get("usage_stale")
+                     or (row.get("updated_at") and now - row["updated_at"] > STALE_AFTER_SECONDS))
         if row.get("check_failed"):
-            line += "  usage refresh failed"
+            line += "  usage check failed; figures stale"
+            when = row.get("updated_at") or row.get("checked_at")
+            if when:
+                line += f" since {time.strftime('%Y-%m-%d %H:%M', time.localtime(when))}"
+            if row.get("check_error"):
+                line += f" ({row['check_error']})"
+        elif stale and row.get("updated_at"):
+            line += f"  figures stale since {time.strftime('%Y-%m-%d %H:%M', time.localtime(row['updated_at']))}"
         if row.get("updated_at") and row["source"] == "claude /usage":
             line += f"  observed {datetime.fromtimestamp(row['updated_at'], timezone.utc).isoformat()}"
         lines.append(line)
@@ -468,6 +540,8 @@ def render(snapshot: dict[str, Any]) -> str:
             detail = f"{left:g}% left" if left is not None else "usage unknown"
             if window["resets_at"]:
                 detail += f", resets {reset_text(window['resets_at'], now)}"
+            if stale and left is not None:
+                detail += " (stale)"
             lines.append(f"  {label}  {detail}")
     for cap in snapshot["spend"]:
         used = cap["used_usd"]
@@ -494,7 +568,8 @@ def reset_text(resets_at: float, now: float) -> str:
     return f"{when} (in {hours} h {minutes} min)" if hours else f"{when} (in {minutes} min)"
 
 
-def _account_text(runtime: RuntimeConfig, account: Any, record: dict[str, Any], now: float) -> str | None:
+def _account_text(runtime: RuntimeConfig, account: Any, record: dict[str, Any], now: float,
+                  model: str | None = None) -> str | None:
     cooling = accounts.cooldown_until(record, now)
     tags = []
     if account.fallback:
@@ -515,20 +590,57 @@ def _account_text(runtime: RuntimeConfig, account: Any, record: dict[str, Any], 
     }
     if not open_windows or accounts.cooldown_probe_due(record, now):
         return f"{account.name}{tag}" if tags else None
-    (group, name), window = max(open_windows.items(), key=lambda item: item[1]["utilization"])
+    # The headline leads with the requested model's group; with no model named,
+    # Antigravity leads with Gemini. Other groups follow after it.
+    preferred = None
+    if runtime.runtime == "antigravity":
+        wanted = (model or "").lower()
+        if wanted.startswith(("claude-", "gpt-")):
+            preferred = "Claude and GPT models"
+        else:  # Gemini, no model named, or an unknown prefix: Gemini leads
+            preferred = "Gemini Models"
+    candidates = {key: value for key, value in open_windows.items()
+                  if preferred is None or key[0] == preferred} or open_windows
+    (group, name), window = max(candidates.items(), key=lambda item: item[1]["utilization"])
     left = max(0, round((1 - float(window["utilization"])) * 100))
     detail = [" ".join(filter(None, (group, WINDOW_LABELS.get(name, name))))]
     resets = window.get("resets_at")
     if isinstance(resets, (int, float)):
         detail.append(f"resets {time.strftime('%H:%M', time.localtime(resets))}")
     age = _age(record, now)
-    if age is not None and age > STALE_AFTER_SECONDS:
+    if record.get("check_failed"):
+        detail.append(f"check failed; stale figures as of {_hours(age)} ago" if age is not None
+                      else "check failed; stale figures")
+    elif age is not None and age > STALE_AFTER_SECONDS:
         detail.append(f"as of {_hours(age)} ago")
-    return f"{account.name}{tag} {left}% left ({', '.join(detail)})"
+    text = f"{account.name}{tag} {left}% left ({', '.join(detail)})"
+    if preferred is not None:
+        extras = []
+        for other in dict.fromkeys(item_group for item_group, _ in open_windows):
+            if other == group:
+                continue
+            (_, other_name), other_window = max(
+                ((key, value) for key, value in open_windows.items() if key[0] == other),
+                key=lambda item: item[1]["utilization"])
+            other_left = max(0, round((1 - float(other_window["utilization"])) * 100))
+            extras.append(f"{other} {WINDOW_LABELS.get(other_name, other_name)} {other_left}% left")
+        if extras:
+            text += "; " + "; ".join(extras)
+    return text
 
 
-def room_line(config: Config, runtimes: list[str] | None = None, now: float | None = None) -> str:
-    """One line: the room each runtime's accounts have left, from what is known. Empty if nothing is."""
+def room_line(config: Config, runtimes: list[str] | None = None, now: float | None = None,
+              model: str | None = None, model_runtime: str | None = None) -> str:
+    """One line: the room each runtime's accounts have left, from what is known. Empty if nothing is.
+
+    `model` steers only the Antigravity section, and only when it belongs to an
+    Antigravity job: `model_runtime="antigravity"`, or a single-runtime
+    Antigravity call. A model from any other runtime's job must not make the
+    Antigravity section lead with its group, so other callers pass no steer.
+    """
+
+    steer = model if model_runtime == "antigravity" or (
+        model_runtime is None and runtimes == ["antigravity"]) else None
 
     from cli_subagents import openrouter
     from cli_subagents.limits import _available_runtime, count_active
@@ -544,7 +656,10 @@ def room_line(config: Config, runtimes: list[str] | None = None, now: float | No
         texts = []
         for account in listed:
             record = usage.get(account.name) or {}
-            text = _account_text(runtime, account, record, now)
+            # The requested model only steers the Antigravity groups; other
+            # runtimes keep their prior, model-free headline and room cap.
+            text = _account_text(runtime, account, record, now,
+                                 steer if name == "antigravity" else None)
             if spend.configured(account):
                 text = (text or account.name) + " [" + spend.describe(spend.snapshot(runtime, account, now=now)) + "]"
             if account.openrouter_weekly_cap_usd is not None:
@@ -555,7 +670,7 @@ def room_line(config: Config, runtimes: list[str] | None = None, now: float | No
                 text = (text or account.name) + " [" + "; ".join(pool["state"] for pool in pools) + "]"
             if text:
                 texts.append(text)
-        cap, left = quota.room_cap(runtime, now)
+        cap, left = quota.room_cap(runtime, now, steer if name == "antigravity" else None)
         if cap is not None:
             detail = f"{left:g}% left" if left is not None else "no usage data"
             effective = min(cap, runtime.max_jobs) if runtime.max_jobs is not None else cap

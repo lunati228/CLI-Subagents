@@ -180,6 +180,7 @@ class Room:
     cap: int = 0
     source: str = ""
     cooldown_end: float | None = None
+    pool_cooldown_end: float | None = None  # earliest pool cooldown end, when the refusal is pool-sourced
     ceiling_hit: float | None = None  # highest utilization among accounts held back by the ceiling
     model_blocked: bool = False
     allowed_models: list[str] = field(default_factory=list)
@@ -210,11 +211,21 @@ def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | Non
          now: float, override: str | None = None, exclude: set[str] | None = None) -> Room:
     runtime = config.runtime(runtime_name)
     usage = accounts.load_usage(runtime_name)
-    ranked, earliest = accounts.ranked_accounts(runtime, pinned=pinned, model=model, now=now, check_model=False,
-                                                exclude=exclude)
     pool = quota.pool_for(runtime, model)
+    ranked, earliest = accounts.ranked_accounts(runtime, pinned=pinned, model=model, now=now, check_model=False,
+                                                exclude=exclude, pool=pool)
     state = quota.pool_state(runtime, counts, now)
-    result = Room(cooldown_end=earliest, pool=pool)
+    # The earliest pool cooldown end over the same candidates ranked_accounts
+    # saw, so a refusal can tell a pool-sourced end from an account-wide one.
+    pool_earliest = None
+    if pool:
+        candidates = [runtime.find(pinned)] if pinned else runtime.worker_accounts()
+        pool_earliest = min(
+            (until for candidate in candidates
+             if candidate is not None and candidate.enabled and candidate.name not in (exclude or set())
+             if (until := accounts.pool_cooldown_until(usage.get(candidate.name), pool.name, now)) is not None),
+            default=None)
+    result = Room(cooldown_end=earliest, pool=pool, pool_cooldown_end=pool_earliest)
     if not override and pool and pool.total is not None and state.totals.get(pool.name, 0) >= pool.total:
         result.pool_total_hit = True
     allowed = []
@@ -263,6 +274,7 @@ def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | Non
             until = accounts.pool_cooldown_until(usage.get(account.name), pool.name, now)
             if until:
                 result.cooldown_end = min(result.cooldown_end or until, until)
+                result.pool_cooldown_end = min(result.pool_cooldown_end or until, until)
                 continue
             if not override and pool.per_account is not None and state.running.get((account.name, pool.name), 0) >= pool.per_account:
                 result.pool_full = True
@@ -332,7 +344,8 @@ def _tail(found: list[str], wait: str) -> str:
     return f"{wait[0].upper()}{wait[1:]}."
 
 
-def _refusal(config: Config, message: str, *, overridable: bool = True) -> LimitError:
+def _refusal(config: Config, message: str, *, overridable: bool = True,
+             model: str | None = None, model_runtime: str | None = None) -> LimitError:
     """The refusal with the one-line "Room: ..." summary under it, when usage is known."""
 
     from cli_subagents import usage_view
@@ -340,7 +353,7 @@ def _refusal(config: Config, message: str, *, overridable: bool = True) -> Limit
     if overridable:
         message += " " + OVERRIDE_HINT
     try:
-        line = usage_view.room_line(config)
+        line = usage_view.room_line(config, model=model, model_runtime=model_runtime)
     except Exception:
         line = ""
     return LimitError(f"{message}\n{line}" if line else message)
@@ -454,16 +467,18 @@ def admit(
             waits.append(f"{name} limit, {counts.by_runtime.get(runtime_name, 0)} of {runtime.max_jobs} running")
     elif not queue and not override:
         if config.max_jobs and counts.total >= config.max_jobs:
-            raise _refusal(config, 
+            raise _refusal(config,
                 f"csa is at its global limit: {counts.total} of {config.max_jobs} subagents running "
-                f"(max_jobs in config.toml). {_tail([], WAIT)}"
+                f"(max_jobs in config.toml). {_tail([], WAIT)}",
+                model=model, model_runtime=runtime_name,
             )
         running = counts.by_runtime.get(runtime_name, 0)
         if runtime.max_jobs and running >= runtime.max_jobs:
             found = _alternatives(config, runtime_name, counts, now)
-            raise _refusal(config, 
+            raise _refusal(config,
                 f"{name} is at its limit: {running} of {runtime.max_jobs} subagents running "
-                f"(max_jobs under [{runtime_name}]). {_tail(found, WAIT)}"
+                f"(max_jobs under [{runtime_name}]). {_tail(found, WAIT)}",
+                model=model, model_runtime=runtime_name,
             )
     cap, left = quota.room_cap(runtime, now, model, pinned=account, exclude=exclude or ())
     running = counts.by_runtime.get(runtime_name, 0)
@@ -474,7 +489,8 @@ def admit(
         detail = f"has {left:g}% of its quota left" if left is not None else "has no quota data"
         tail = (f"Run this on {' or '.join(NAMES[other] for other in found)}, or {WAIT}."
                 if found else "Wait for quota to reset or a running job to finish.")
-        raise _refusal(config, f"{name} {detail}, so {cap} jobs at a time (max_jobs_by_room); {running} are running. {tail}")
+        raise _refusal(config, f"{name} {detail}, so {cap} jobs at a time (max_jobs_by_room); {running} are running. {tail}",
+                       model=model, model_runtime=runtime_name)
     current = room(config, runtime_name, counts, pinned=account, model=model, now=now, override=override,
                    exclude=exclude)
     admission = Admission(effort=effort)
@@ -486,7 +502,7 @@ def admit(
         if not compatible:
             first, first_limits = current.accounts[0]
             raise _refusal(config, _suffix_problem(runtime, runtime_name, model, effort, first_limits) or "",
-                           overridable=False)
+                           overridable=False, model=model, model_runtime=runtime_name)
         chosen, limits = compatible[0]
         admission.account = chosen.name
         capped = cap_effort(effort, limits)
@@ -500,28 +516,31 @@ def admit(
     if current.model_blocked:
         found = [] if account else _alternatives(config, runtime_name, counts, now)
         listed = ", ".join(current.allowed_models)
-        raise _refusal(config, 
+        raise _refusal(config,
             f"No {runtime_name} account allows model '{model or runtime.default_model}' "
             f"(allowed: {listed}; from {current.models_source}). {_tail(found, 'use one of those models')}",
-            overridable=False,
+            overridable=False, model=model, model_runtime=runtime_name,
         )
     # ACCT-9: a spend refusal only when no candidate passes the spend checks; a
     # spend-passing but busy account stays eligible to queue on.
     if current.spend_blocked and not current.spend_passing:
         raise _refusal(config, " ".join(spend.refusal(account, summary)
-                                       for account, summary in current.spend_blocked), overridable=False)
+                                       for account, summary in current.spend_blocked),
+                       overridable=False, model=model, model_runtime=runtime_name)
     if current.soft_capped and not current.spend_passing:
         from cli_subagents import openrouter
 
         # Overridable, but with its own wording: the generic hint is about parallel jobs.
         raise _refusal(config, " ".join(openrouter.refusal(account, used)
-                                       for account, used in current.soft_capped), overridable=False)
+                                       for account, used in current.soft_capped),
+                       overridable=False, model=model, model_runtime=runtime_name)
     if current.pool_budget_hit:
         pool = current.pool
         found = [] if account else _alternatives(config, runtime_name, counts, now)
         tail = "Use Opus instead." if "claude" in found else _tail(found, "try again after the weekly budget resets")
         where = f"account '{account}'" if account else "every account"
-        raise _refusal(config, f"{pool.name.capitalize()} budget used up: {current.pool_budget_used} of {pool.weekly_jobs} jobs this week on {where} (weekly_jobs in pool {pool.name}). {tail}")
+        raise _refusal(config, f"{pool.name.capitalize()} budget used up: {current.pool_budget_used} of {pool.weekly_jobs} jobs this week on {where} (weekly_jobs in pool {pool.name}). {tail}",
+                       model=model, model_runtime=runtime_name)
     where = f"{name} account '{account}'" if account else name
     found = [] if account else _alternatives(config, runtime_name, counts, now)
     # ACCT-10: ceiling and cooldown refusals come before any capacity wait, so a pinned
@@ -531,14 +550,18 @@ def admit(
     if current.ceiling_hit is not None and (account or not current.waitable):
         raise _refusal(config,
             f"{where} is at {round(current.ceiling_hit * 100)}% of its usage window "
-            f"(usage_ceiling {round(runtime.usage_ceiling * 100)}%). {_tail(found, 'try again after the window resets')}"
+            f"(usage_ceiling {round(runtime.usage_ceiling * 100)}%). {_tail(found, 'try again after the window resets')}",
+            model=model, model_runtime=runtime_name,
         )
     if current.cooldown_end and (account or not current.waitable):
         if continuation and runtime_name == "antigravity" and not account:
             return admission  # the runner checks the conversation's cache before waiting for its owner
         until = time.strftime("%H:%M", time.localtime(current.cooldown_end))
-        raise _refusal(config, f"{where} is at its usage limit until {until}. {_tail(found, f'try again after {until}')}",
-                       overridable=False)
+        pool_sourced = (current.pool is not None and current.pool_cooldown_end is not None
+                        and current.cooldown_end == current.pool_cooldown_end)
+        pool_part = f" (pool {current.pool.name})" if pool_sourced else ""
+        raise _refusal(config, f"{where}{pool_part} is at its usage limit until {until}. {_tail(found, f'try again after {until}')}",
+                       overridable=False, model=model, model_runtime=runtime_name)
     if queue:
         # ACCT-8: assign the best pool-eligible account so the queued job's weekly
         # start is reserved on it (persisted as assigned_account by jobs.py).
@@ -550,7 +573,7 @@ def admit(
                 first = current.queue_accounts[0]
                 raise _refusal(config, _suffix_problem(runtime, runtime_name, model, effort,
                                                          account_limits(runtime, first)) or "",
-                               overridable=False)
+                               overridable=False, model=model, model_runtime=runtime_name)
             admission.account = assigned.name
         return admission  # the runner waits for a free slot
     if continuing and (waits or current.pool_total_hit or current.pool_full or current.full):
@@ -566,12 +589,14 @@ def admit(
             detail = f"{pool.total} jobs across accounts (total in pool {pool.name})"
         else:
             detail = f"{pool.per_account} jobs per account (per_account in pool {pool.name})"
-        raise _refusal(config, f"{pool.name.capitalize()} is at its limit: {detail}. {_tail(found, WAIT)}")
+        raise _refusal(config, f"{pool.name.capitalize()} is at its limit: {detail}. {_tail(found, WAIT)}",
+                       model=model, model_runtime=runtime_name)
     if current.full:
         tail = _tail(found, WAIT)
         if account:
             tail = "Omit account to let csa pick another, or wait for one to finish."
         raise _refusal(config,
-            f"{where} is at its limit: {current.running} of {current.cap} subagents running ({current.source}). {tail}"
+            f"{where} is at its limit: {current.running} of {current.cap} subagents running ({current.source}). {tail}",
+            model=model, model_runtime=runtime_name,
         )
     return admission  # no accounts at all: the runner reports that as before

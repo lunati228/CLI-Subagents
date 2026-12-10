@@ -67,6 +67,8 @@ export type QuotaReading = Reading<Usage> & { generatedAt: number | null; refres
 
 export type Peek = {
   state: string
+  // The ending as csa reports it (`success`, `paused`, `usage_limit`, ...); null while it runs.
+  outcome: string | null
   model: string | null
   now: string | null
   message: string | null
@@ -84,6 +86,7 @@ export type LiveRead = {
   reset: boolean
   running: boolean
   state: string
+  outcome: string | null
   heartbeat: string | null
   items: LiveItem[]
   skipped: number
@@ -94,6 +97,7 @@ export type Live = {
   cursor: string
   running: boolean
   state: string
+  outcome: string | null
   heartbeat: string | null
   items: (LiveItem & { n: number })[]
   next: number
@@ -106,6 +110,11 @@ export type JobDetail = {
   request: number; id: string; title: string; model?: string | null; loading: boolean; data: Peek | null; failed?: true
   live?: Live | null
 }
+
+export type JobControlVerb = 'pause' | 'resume' | 'cancel'
+// What the open job's detail is doing with a control (`csa pause|resume|cancel`), if anything:
+// which command is running, whether a cancel waits for its Yes, or the last attempt's failure.
+export type JobControl = { id: string; pending: JobControlVerb | null; confirmCancel: boolean; error: string | null }
 
 export type Limit = { kind: string; percent: number; resetsAt: string | null }
 
@@ -163,6 +172,8 @@ declare module 'claude-code' {
       finishedShown: number
       // Why the last press on a row could not show its agent's transcript.
       viewDenied: { id: string; reason: string } | null
+      // The open job's pause/resume/cancel, while it runs or waits for a cancel's Yes.
+      jobControl: JobControl | null
       git: GitState | null
       // Workflow runs by run id, from `agent.spawn` and each agent's own `turn.complete`
       // (`$.agent.list()` leaves workflow agents out): when last touched, finished counts, and the

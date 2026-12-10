@@ -17,6 +17,9 @@ type World = {
   peekFails?: boolean
   // The live feed's answer to `csa peek <job> --json --since <cursor>`; by default nothing new.
   feed?: (cursor: string, id: string) => object | 'unrecognized'
+  // How the next control command (`csa pause|resume|cancel <id>`) ends; without it, it succeeds
+  // and moves this session's job the way the real csa half will.
+  control?: (verb: string, id: string) => { exitCode: number; stdout?: string; stderr?: string }
 }
 
 // The engine beneath the plugin: a desktop session in a clean repo, its agents and limits from `w`.
@@ -501,9 +504,19 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,
       if (answer === 'unrecognized') return { value: { exitCode: 2, stdout: '', stderr: 'csa: error: unrecognized arguments: --since 0\n' } } as never
       return { value: { exitCode: 0, stdout: JSON.stringify(answer) } } as never
     }
-    // A peek answers for the job it names, in that job's state.
-    const peeked = argv[1] === 'peek' && argv[2] !== peek.job_id
-      ? { ...peek, job_id: argv[2], state: [...jobs, ...(w.helpers ?? [])].find(row => row.job_id === argv[2])?.state ?? 'done' }
+    if (argv[1] === 'pause' || argv[1] === 'resume' || argv[1] === 'cancel') {
+      const answer = w.control?.(argv[1], argv[2]!)
+      if (answer) return { value: { exitCode: answer.exitCode, stdout: answer.stdout ?? '', stderr: answer.stderr ?? '' } } as never
+      const current = w.activeJob ?? job
+      w.activeJob = argv[1] === 'pause' ? { ...current, state: 'paused', outcome: 'paused' }
+        : argv[1] === 'cancel' ? { ...current, state: 'cancelled', outcome: 'cancelled' }
+        : { ...current, state: 'running', outcome: null }
+      return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+    }
+    // A peek answers for the job it names, in that job's state and outcome.
+    const peekRow = [...jobs, ...(w.helpers ?? [])].find(row => row.job_id === argv[2])
+    const peeked = argv[1] === 'peek'
+      ? { ...peek, job_id: argv[2], state: peekRow?.state ?? 'done', outcome: peekRow?.outcome ?? null }
       : peek
     const data = argv[1] === 'jobs' ? { generated_at: now, jobs } : argv[1] === 'peek' ? peeked : { ...fullUsage, generated_at: usageAt }
     const failed = failure === 'all' || ((failure === 'peek' || w.peekFails) && argv[1] === 'peek')
@@ -771,6 +784,155 @@ test('clicking a csa job reads one peek and allows refresh and return', async ($
   await pane.press({ key: 'csa-back' })
   expect(await paneText(pane)).toContain('Fix the date parser')
   expect(await paneText(pane)).not.toContain('4 tests passed')
+})
+
+test('pausing a running job of this session shows Pausing…, runs csa pause once after the draw and then offers Resume', async ($, on) => {
+  const { calls, clock } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
+  await attachDesktop($, clock)
+  const { pane } = await openLiveJob($, clock)
+  expect(await pane.find({ key: 'csa-pause-job' })).toBeDefined()
+  expect(await pane.find({ key: 'csa-cancel-job' })).toBeDefined()
+  expect(await pane.find({ key: 'csa-resume-job' })).toBeUndefined()
+  expect(await paneText(pane)).toContain("Pause keeps the agent's conversation so you can resume it. Cancel ends it.")
+  await pane.press({ key: 'csa-pause-job' })
+  // The pending word replaces the buttons at once; the command runs after that draw. A second
+  // press has no button to land on while it runs.
+  expect(await paneText(pane)).toContain('Pausing…')
+  expect(await pane.find({ key: 'csa-pause-job' })).toBeUndefined()
+  expect(await pane.find({ key: 'csa-resume-job' })).toBeUndefined()
+  expect(await pane.find({ key: 'csa-cancel-job' })).toBeUndefined()
+  expect(calls.filter(call => call === `csa pause ${job.job_id}`)).toEqual([])
+  await clock.advance(50)
+  await clock.advance(1)
+  expect(calls.filter(call => call === `csa pause ${job.job_id}`)).toEqual([`csa pause ${job.job_id}`])
+  expect(await paneText(pane)).toContain('paused')
+  expect(await pane.find({ key: 'csa-resume-job' })).toBeDefined()
+  expect(await pane.find({ key: 'csa-cancel-job' })).toBeDefined()
+  expect(await pane.find({ key: 'csa-pause-job' })).toBeUndefined()
+})
+
+test('resuming a paused job runs csa resume and follows its continuation as the same agent', async ($, on) => {
+  const w: World = {
+    agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [],
+    activeJob: { ...job, state: 'paused', outcome: 'paused' },
+  }
+  w.control = (verb, id) => {
+    if (verb !== 'resume') return { exitCode: 1, stderr: `unexpected ${verb}\n` }
+    w.helpers = [{ ...job, job_id: 'resumed-1', title: 'fix the date parser continued', state: 'running',
+      session_id: 'desktop-session', continues: id, started_at: now + 10 }]
+    return { exitCode: 0, stdout: 'resumed resumed-1\n' }
+  }
+  const { calls, clock } = panelWorld(on, w)
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  await clock.advance(1)
+  // A paused job is not running, so it sits in Finished until resumed.
+  await pane.press({ key: 'csa-finished' })
+  await clock.advance(50)
+  await pane.press({ key: `csa-open-job-${job.job_id}` })
+  expect(await paneText(pane)).toContain('paused')
+  expect(await pane.find({ key: 'csa-resume-job' })).toBeDefined()
+  expect(await pane.find({ key: 'csa-cancel-job' })).toBeDefined()
+  expect(await pane.find({ key: 'csa-pause-job' })).toBeUndefined()
+  await pane.press({ key: 'csa-resume-job' })
+  expect(await paneText(pane)).toContain('Resuming…')
+  expect(calls.filter(call => call.startsWith('csa resume'))).toEqual([])
+  await clock.advance(50)
+  await clock.advance(1)
+  expect(calls.filter(call => call === `csa resume ${job.job_id}`)).toEqual([`csa resume ${job.job_id}`])
+  expect(calls.filter(call => call === 'csa peek resumed-1 --json')).toEqual(['csa peek resumed-1 --json'])
+  expect(await paneText(pane)).toContain('Fix the date parser continued')
+  expect(await pane.find({ key: 'csa-pause-job' })).toBeDefined()
+  expect(await pane.find({ key: 'csa-resume-job' })).toBeUndefined()
+})
+
+test('cancelling asks first: No runs nothing, Yes runs csa cancel once and the job offers no controls', async ($, on) => {
+  const { calls, clock } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
+  await attachDesktop($, clock)
+  const { pane } = await openLiveJob($, clock)
+  const cancels = () => calls.filter(call => call === `csa cancel ${job.job_id}`)
+  await pane.press({ key: 'csa-cancel-job' })
+  expect(await paneText(pane)).toContain('Cancel job?')
+  expect(cancels()).toEqual([])
+  await pane.press({ key: 'csa-cancel-dismiss' })
+  expect(await paneText(pane)).not.toContain('Cancel job?')
+  expect(cancels()).toEqual([])
+  expect(await pane.find({ key: 'csa-cancel-job' })).toBeDefined()
+  await pane.press({ key: 'csa-cancel-job' })
+  await pane.press({ key: 'csa-cancel-confirm' })
+  expect(await paneText(pane)).toContain('Cancelling…')
+  expect(cancels()).toEqual([])
+  await clock.advance(50)
+  await clock.advance(1)
+  expect(cancels()).toEqual([`csa cancel ${job.job_id}`])
+  expect(await paneText(pane)).toContain('cancelled')
+  for (const key of ['csa-pause-job', 'csa-resume-job', 'csa-cancel-job']) {
+    expect(await pane.find({ key })).toBeUndefined()
+  }
+})
+
+test('a control that fails shows its reason in the detail and leaves the job as it was', async ($, on) => {
+  const w: World = {
+    agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [],
+    control: () => ({ exitCode: 1, stderr: 'csa: error: job is not running\n' }),
+  }
+  const { calls, clock } = panelWorld(on, w)
+  await attachDesktop($, clock)
+  const { pane } = await openLiveJob($, clock)
+  const peeks = () => calls.filter(call => call === `csa peek ${job.job_id} --json`).length
+  const before = peeks()
+  await pane.press({ key: 'csa-pause-job' })
+  await clock.advance(50)
+  await clock.advance(1)
+  expect(calls.filter(call => call === `csa pause ${job.job_id}`)).toEqual([`csa pause ${job.job_id}`])
+  const text = await paneText(pane)
+  expect(text).toContain("Couldn't pause the job: csa: error: job is not running")
+  expect(text).toContain('running')
+  expect(peeks()).toBe(before)
+  expect(await pane.find({ key: 'csa-pause-job' })).toBeDefined()
+})
+
+test("another session's job and a finished job of this session offer no controls", async ($, on) => {
+  const { clock } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] })
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  await clock.advance(1)
+  await pane.press({ key: 'csa-scope-all' })
+  await pane.press({ key: 'csa-open-job-other' })
+  await clock.advance(1)
+  expect(await paneText(pane)).toContain('Other session job')
+  for (const key of ['csa-pause-job', 'csa-resume-job', 'csa-cancel-job']) {
+    expect(await pane.find({ key })).toBeUndefined()
+  }
+  expect(await paneText(pane)).not.toContain('Pause keeps')
+  await pane.press({ key: 'csa-back' })
+  await pane.press({ key: 'csa-scope-session' })
+  await pane.press({ key: 'csa-finished' })
+  await clock.advance(50)
+  await pane.press({ key: 'csa-open-job-mine-done' })
+  await clock.advance(1)
+  expect(await paneText(pane)).toContain('done')
+  for (const key of ['csa-pause-job', 'csa-resume-job', 'csa-cancel-job']) {
+    expect(await pane.find({ key })).toBeUndefined()
+  }
+})
+
+test('a paused job sits in Finished with its status word in the warning amber', async ($, on) => {
+  const paused: Job = { ...job, job_id: 'paused-1', title: 'Paused job', state: 'paused', outcome: 'paused',
+    session_id: 'desktop-session', started_at: job.started_at! - 100, duration_seconds: 60 }
+  const { clock } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], helpers: [paused] })
+  await attachDesktop($, clock)
+  await clock.advance(1)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  await pane.press({ key: 'csa-finished' })
+  const word = (await pane.findAll({ type: 'Text' })).find(item => item.text === 'paused')
+  expect(word?.props.color).toBe('warning')
 })
 
 test('a failed peek stays in the pane with a route back to the jobs', async ($, on) => {

@@ -2,8 +2,8 @@ import { expect, test } from 'claude-code/testing'
 import type { AgentInfo } from 'claude-code'
 
 import {
-  activeJob, agentRows, ago, appendLive, appRow, cleanTitle, costSummary, endedJobs, modelName, parseFeed, parseJobs,
-  parsePeek, parseUsage, sessionJobs, tidyLine, usageView,
+  activeJob, agentRows, ago, appendLive, appRow, cleanTitle, costSummary, endedJobs, jobControls, modelName, parseFeed,
+  parseJobs, parsePeek, parseUsage, sessionJobs, tidyLine, usageView,
 } from '../hooks/csa-status/data'
 import { fullUsage, job, now, peek, usage } from './csa-panel-fixtures'
 
@@ -179,7 +179,7 @@ test('data readers reject malformed JSON shapes and accept empty CLI lists and o
 
 test('peek projects the selected job details and rejects unrelated or malformed reports', () => {
   expect(parsePeek(peek, job.job_id)).toEqual({
-    state: 'running', model: peek.worker_model, now: peek.now, message: null,
+    state: 'running', outcome: null, model: peek.worker_model, now: peek.now, message: null,
     tools: ['Bash · Run the unit tests · (done) · 4 tests passed'],
     lastNote: peek.last_note, lastMessage: peek.last_message,
   })
@@ -210,7 +210,69 @@ test('a csa job counts as active while queued, running or waiting on an answer, 
   // The feed (peek.py `_job_row`) writes `running` for a worker inside a long command, `starting`
   // included, and `waiting` for one with an open question.
   for (const state of ['queued', 'running', 'waiting']) expect(activeJob({ ...job, state })).toBe(true)
-  for (const state of ['done', 'failed', 'cancelled']) expect(activeJob({ ...job, state })).toBe(false)
+  for (const state of ['done', 'failed', 'cancelled', 'paused']) expect(activeJob({ ...job, state })).toBe(false)
+})
+
+test('controls follow the job\'s state: pause and cancel while it runs, resume a paused, usage-limited or errored job, none once cancelled or done', () => {
+  expect(jobControls('running')).toEqual({ pause: true, resume: false, cancel: true })
+  expect(jobControls('waiting')).toEqual({ pause: true, resume: false, cancel: true })
+  expect(jobControls('queued')).toEqual({ pause: true, resume: false, cancel: true })
+  expect(jobControls('paused', 'paused')).toEqual({ pause: false, resume: true, cancel: true })
+  expect(jobControls('paused')).toEqual({ pause: false, resume: true, cancel: true })
+  expect(jobControls('done', 'usage_limit')).toEqual({ pause: false, resume: true, cancel: false })
+  expect(jobControls('failed', 'failed')).toEqual({ pause: false, resume: true, cancel: false })
+  expect(jobControls('failed')).toEqual({ pause: false, resume: true, cancel: false })
+  expect(jobControls('done', 'timeout')).toEqual({ pause: false, resume: true, cancel: false })
+  expect(jobControls('cancelled', 'cancelled')).toEqual({ pause: false, resume: false, cancel: false })
+  expect(jobControls('done', 'success')).toEqual({ pause: false, resume: false, cancel: false })
+  expect(jobControls('done')).toEqual({ pause: false, resume: false, cancel: false })
+  expect(jobControls(null)).toEqual({ pause: false, resume: false, cancel: false })
+  // The state wins over a stale outcome read beside it: a paused outcome resurrects nothing on a
+  // cancelled, done or active job, and a cancelled outcome does not hide a paused job's controls.
+  const none = { pause: false, resume: false, cancel: false }
+  const resumeOnly = { pause: false, resume: true, cancel: false }
+  expect(jobControls('cancelled', 'paused')).toEqual(none)
+  expect(jobControls('paused', 'cancelled')).toEqual({ pause: false, resume: true, cancel: true })
+  expect(jobControls('running', 'paused')).toEqual({ pause: true, resume: false, cancel: true })
+  expect(jobControls('waiting', 'cancelled')).toEqual({ pause: true, resume: false, cancel: true })
+  expect(jobControls('done', 'paused')).toEqual(none)
+  expect(jobControls('success', 'paused')).toEqual(none)
+  expect(jobControls('failed', 'paused')).toEqual(resumeOnly)
+  // With no known state the outcome decides, as before.
+  expect(jobControls(null, 'paused')).toEqual({ pause: false, resume: true, cancel: true })
+  expect(jobControls(null, 'usage_limit')).toEqual(resumeOnly)
+  expect(jobControls(undefined, 'timeout')).toEqual(resumeOnly)
+  expect(jobControls(null, 'cancelled')).toEqual(none)
+  expect(jobControls(null, 'success')).toEqual(none)
+})
+
+test('a job row follows its state over a stale outcome: cancelled, done, failed and successful jobs are not paused, paused is not cancelled, running is not paused', () => {
+  const row = (state: string, outcome: string, id: string) => ({ ...job, job_id: id, state, outcome, duration_seconds: 60 })
+  const { running, finished } = agentRows([], [
+    row('cancelled', 'paused', 'st-cancelled-paused'),
+    row('paused', 'cancelled', 'st-paused-cancelled'),
+    row('paused', 'paused', 'st-paused'),
+    row('done', 'paused', 'st-done-paused'),
+    row('failed', 'paused', 'st-failed-paused'),
+    row('success', 'paused', 'st-success-paused'),
+    row('failed', 'usage_limit', 'st-failed-limit'),
+    row('running', 'paused', 'st-running-paused'),
+  ], now * 1000)
+  const seen = (key: string) => {
+    const found = finished.find(r => r.key === key)!
+    return [found.status, found.result]
+  }
+  expect(seen('job-st-cancelled-paused')).toEqual(['cancelled', 'cancelled'])
+  expect(seen('job-st-paused-cancelled')).toEqual(['paused', 'paused'])
+  expect(seen('job-st-paused')).toEqual(['paused', 'paused'])
+  expect(seen('job-st-done-paused')).toEqual(['done', 'done'])
+  expect(seen('job-st-failed-paused')).toEqual(['failed', 'failed'])
+  expect(seen('job-st-success-paused')).toEqual(['done', 'done'])
+  // The feed writes a usage-limited job as state `failed` with outcome `usage_limit`; it stays a limit.
+  expect(seen('job-st-failed-limit')).toEqual(['hit usage limit', 'limit'])
+  const live = running.find(r => r.key === 'job-st-running-paused')!
+  expect(live.result).toBe(undefined)
+  expect(live.status).not.toBe('paused')
 })
 
 const feed = {
@@ -227,7 +289,7 @@ const feed = {
 
 test('the live feed reads each item and the cursor, and rejects another job or a malformed read', () => {
   expect(parseFeed(feed, job.job_id)).toEqual({
-    cursor: 'c2', reset: false, running: true, state: 'running', heartbeat: 'DeepSeek: thinking', skipped: 0,
+    cursor: 'c2', reset: false, running: true, state: 'running', outcome: null, heartbeat: 'DeepSeek: thinking', skipped: 0,
     items: [
       { kind: 'thinking', text: 'The parser drops the timezone.' },
       { kind: 'step', text: 'tool: Bash · python -m pytest -q' },

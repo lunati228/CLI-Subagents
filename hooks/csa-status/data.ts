@@ -69,6 +69,7 @@ export const parsePeek = (payload: unknown, id: string): Peek | null => {
   if (!record(payload) || payload.job_id !== id || !text(payload.state) || !Array.isArray(payload.tool_calls)) return null
   return {
     state: payload.state,
+    outcome: present(payload.outcome),
     model: present(payload.worker_model) ?? present(payload.model),
     now: present(payload.now) && tidyLine(payload.now as string),
     message: present(payload.message),
@@ -98,6 +99,7 @@ export const parseFeed = (payload: unknown, id: string): LiveRead | null => {
     reset: payload.reset === true,
     running: payload.running,
     state: payload.state,
+    outcome: present(payload.outcome),
     heartbeat: present(payload.heartbeat),
     skipped: number(payload.skipped) ? payload.skipped : 0,
     items: payload.items.flatMap((item): LiveItem[] => record(item) && present(item.text)
@@ -114,7 +116,7 @@ export const appendLive = (live: Live | null, read: LiveRead): Live => {
     ? [{ kind: 'notice', text: `${read.skipped} earlier item${read.skipped === 1 ? '' : 's'} not shown` }, ...read.items]
     : read.items
   const items = [...kept, ...fresh.map(item => ({ ...item, n: next++ }))].slice(-LIVE_KEPT)
-  return { cursor: read.cursor, running: read.running, state: read.state, heartbeat: read.heartbeat, items, next }
+  return { cursor: read.cursor, running: read.running, state: read.state, outcome: read.outcome, heartbeat: read.heartbeat, items, next }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -240,8 +242,8 @@ export const endedJobs = (before: Job[] | null, after: Job[]) => {
 export type RowOpen = { kind: 'view'; agentId: string } | { kind: 'peek'; jobId: string } | null
 // Amber for running work that waits on the person; a finished row's colour comes from its result.
 export type RowTone = 'warning' | undefined
-// How a finished piece of work ended, which sets its status colour.
-export type RowResult = 'done' | 'failed' | 'limit' | 'cancelled'
+// How a finished piece of work ended, or that it was paused, which sets its status colour.
+export type RowResult = 'done' | 'failed' | 'limit' | 'cancelled' | 'paused'
 export type AgentRow = {
   key: string
   title: string
@@ -269,10 +271,44 @@ const effortText = (effort: string | null | undefined) => effort && effort !== '
 // without its reason (peek.py `_job_row`), which `csa peek` keeps.
 const jobOutcome = (job: Job): { status: string; result: RowResult } => {
   const outcome = job.outcome ?? (job.state === 'done' ? 'success' : job.state)
+  const active = job.state === 'queued' || job.state === 'running' || job.state === 'waiting' || job.state === 'starting'
+  // The state wins over the outcome: the two can disagree when a stale outcome is read beside a
+  // fresher state, and a stale `paused` must not resurrect a cancelled, active, done, failed or
+  // successful job. A failed state with a `usage_limit` outcome still reads as a limit below:
+  // the feed writes exactly that pair for a usage-limited job.
+  if (job.state === 'cancelled') return { status: 'cancelled', result: 'cancelled' }
+  if (job.state === 'paused') return { status: 'paused', result: 'paused' }
+  if (job.state === 'success') return { status: 'done', result: 'done' }
   if (outcome === 'success' || outcome === 'done') return { status: 'done', result: 'done' }
+  if (job.state === 'done' && outcome === 'paused') return { status: 'done', result: 'done' }
+  if (!active && job.state !== 'failed' && outcome === 'paused') return { status: 'paused', result: 'paused' }
   if (outcome === 'cancelled') return { status: 'cancelled', result: 'cancelled' }
   if (outcome === 'usage_limit') return { status: 'hit usage limit', result: 'limit' }
   return { status: 'failed', result: 'failed' }
+}
+
+// Which controls a job's detail offers. The state decides first, because the detail reads the
+// live state beside a peek outcome that can be stale: an active job (queued, running on its
+// worker, or waiting on an answer) can be paused or cancelled whatever the outcome says; a
+// paused one resumed or cancelled; a cancelled or successfully finished one offers none. Peek
+// calls every ending `done` and keeps the real one in `outcome`, so a `done` state still offers
+// Resume for a usage-limit or error outcome — but a stale `paused` outcome on a done job does
+// not resurrect controls. With no known state, the outcome decides as before: paused resumes
+// and cancels, a limit or error resumes, cancelled or success offers none.
+export const jobControls = (state: string | null | undefined, outcome?: string | null) => {
+  if (state === 'queued' || state === 'running' || state === 'waiting' || state === 'starting')
+    return { pause: true, resume: false, cancel: true }
+  if (state === 'paused') return { pause: false, resume: true, cancel: true }
+  if (state === 'cancelled' || state === 'success') return { pause: false, resume: false, cancel: false }
+  if (state === 'done')
+    return outcome && outcome !== 'paused' && outcome !== 'cancelled' && outcome !== 'success' && outcome !== 'done'
+      ? { pause: false, resume: true, cancel: false }
+      : { pause: false, resume: false, cancel: false }
+  if (state === 'failed') return { pause: false, resume: true, cancel: false }
+  if (outcome === 'paused') return { pause: false, resume: true, cancel: true }
+  if (outcome && outcome !== 'cancelled' && outcome !== 'success' && outcome !== 'done')
+    return { pause: false, resume: true, cancel: false }
+  return { pause: false, resume: false, cancel: false }
 }
 
 const continuationNote = (chain: Job[]) => {

@@ -191,6 +191,25 @@ class GateJobTests(AgyHome):
             hooks = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(sorted(hooks), ["cli-subagents-review", "mine"])
 
+    def test_generated_settings_allow_reads_in_job_folders(self):
+        extra = self.root / "extra"
+        extra.mkdir()
+        project = self.project.as_posix()
+        expected = [
+            f"read_file({project}/.git)",
+            f"read_file({extra.as_posix()}/.git)",
+        ]
+        config = self.runtime_config()
+        for access in ("read", "edit", "full"):
+            with self.subTest(access=access):
+                spec = JobSpec("test-read-allow", "antigravity", "task", str(self.project),
+                               access=access, add_dirs=[str(extra)])
+                with AntigravityRuntime().prepare_attempt(config, config.primary_account(), spec):
+                    settings = json.loads((self.managed / ".gemini" / "antigravity-cli" / "settings.json")
+                                          .read_text(encoding="utf-8"))
+                self.assertEqual(settings["toolPermission"], "request-review")
+                self.assertEqual(settings["permissions"]["allow"], expected)
+
     def test_extra_account_runs_behind_the_gate_in_its_folder(self):
         self.write_agy_config(accounts=("a1",))
         self.log_in("a1")

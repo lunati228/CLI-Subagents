@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.74
+
+- Antigravity jobs in a git worktree no longer end when the model reads the worktree's `.git` file: the settings csa generates now allow `read_file` for exactly the `.git` entry of the job's folder and its added folders (nothing else; secrets stay with the review gate). A folder whose path contains parentheses gets no such rule — agy's rule syntax cannot express it.
+
 ## 0.2.73
 
 - OpenCode: sandboxed jobs can run shell commands again. OpenCode 2.4 checks a command's folder after csa's shell hook, and the hook had left approved commands parked in the job folder, so every command was refused in headless runs.

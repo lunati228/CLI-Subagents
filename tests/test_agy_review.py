@@ -1364,6 +1364,73 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(user["toolPermission"], "always-proceed")
         self.assertEqual(install.gated_settings(None), {"toolPermission": "request-review"})
 
+    def test_gated_settings_read_allow_for_job_folders(self) -> None:
+        user = {
+            "toolPermission": "always-proceed",
+            "theme": "dark",
+            "permissions": {
+                "allow": ["read_file(/user/keep)", "command(git status)"],
+                "deny": ["read_file(/secret)"],
+            },
+        }
+        before = json.dumps(user, sort_keys=True)
+        gated = install.gated_settings(user, ["/tmp/ws", "/tmp/extra"])
+        self.assertEqual(json.dumps(user, sort_keys=True), before)  # the user's settings are not mutated
+        self.assertEqual(gated, {
+            "toolPermission": "request-review",
+            "theme": "dark",
+            "permissions": {
+                "allow": [
+                    "read_file(/user/keep)",
+                    "command(git status)",
+                    "read_file(/tmp/ws/.git)",
+                    "read_file(/tmp/extra/.git)",
+                ],
+                "deny": ["read_file(/secret)"],
+            },
+        })
+        allow = gated["permissions"]["allow"]
+        # Nothing beyond reads was added, and no secret path is blanket-allowed.
+        self.assertTrue(all(rule.startswith("read_file(") for rule in allow[2:]))
+        # The folders themselves get no rule: a folder-wide allow could let agy skip the gate for .env.
+        for secret in ("read_file(/tmp/ws)", "read_file(/tmp/extra)",
+                       "read_file(/tmp/ws/.env)", "read_file(/tmp/ws/.git/config)", "read_file(/tmp/extra/.env)"):
+            self.assertNotIn(secret, allow)
+        # Re-running with the same folders adds no duplicates.
+        self.assertEqual(install.gated_settings(gated, ["/tmp/ws", "/tmp/extra"])["permissions"]["allow"], allow)
+        self.assertEqual(
+            install.gated_settings(None, ["/tmp/ws"]),
+            {"toolPermission": "request-review",
+             "permissions": {"allow": ["read_file(/tmp/ws/.git)"]}},
+        )
+
+    def test_gated_settings_root_folder_rules(self) -> None:
+        gated = install.gated_settings(None, ["C:\\", "/"])
+        self.assertEqual(
+            gated["permissions"]["allow"],
+            ["read_file(C:/.git)", "read_file(/.git)"],
+        )
+
+    def test_gated_settings_paren_folder_is_skipped(self) -> None:
+        # agy rule syntax has no documented escaping for parentheses in a path, so such a folder
+        # gets no rule (documented in install.py and the changelog); other folders still do.
+        gated = install.gated_settings(None, ["/tmp/ws (1)", "/tmp/ok"])
+        self.assertEqual(gated["permissions"]["allow"],
+                         ["read_file(/tmp/ok/.git)"])
+
+    def test_gated_settings_malformed_permissions_preserved(self) -> None:
+        for permissions in ("nope", ["read_file(/x)"], {"allow": "read_file(/x)"}, {"allow": None}):
+            with self.subTest(permissions=permissions):
+                user = {"toolPermission": "always-proceed", "permissions": permissions}
+                gated = install.gated_settings(user, ["/tmp/ws"])
+                self.assertEqual(gated["toolPermission"], "request-review")
+                self.assertEqual(gated["permissions"], permissions)  # untouched, no rules forced in
+                self.assertEqual(user["permissions"], permissions)
+        # A list with a non-string entry is kept verbatim, with the new rules appended after it.
+        gated = install.gated_settings({"permissions": {"allow": ["read_file(/keep)", 7]}}, ["/tmp/ws"])
+        self.assertEqual(gated["permissions"]["allow"],
+                         ["read_file(/keep)", 7, "read_file(/tmp/ws/.git)"])
+
 
 class ContextTests(TempCase):
     def test_validate_ok_defaults_reviewer_off(self) -> None:

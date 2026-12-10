@@ -743,7 +743,10 @@ def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
             print(f"No {args.runtime} account named '{args.account}'.")
             return 1
     else:
-        ranked, _ = accounts.ranked_accounts(runtime_config)
+        from cli_subagents import quota
+
+        ranked, _ = accounts.ranked_accounts(runtime_config,
+                                             pool=quota.pool_for(runtime_config, runtime_config.default_model))
         if not ranked:
             print(f"Every {args.runtime} account is cooling down after a usage limit.")
             return 1

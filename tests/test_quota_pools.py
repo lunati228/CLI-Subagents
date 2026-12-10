@@ -424,6 +424,53 @@ class QuotaTests(TempHome):
         self.assertTrue(accounts.clear_cooldown("antigravity", "a1"))
         self.assertEqual(self.admit(account="a1").account, "a1")
 
+    def test_opus_pool_cooldown_on_every_account_refuses_opus_only(self):
+        config = self.configure(pools=True)
+        item = config.runtime("antigravity")
+        item.pools = [*item.pools, QuotaPool("opus", ["claude-opus-4-*"])]
+        save_config(config)
+        for name in ("a1", "a2"):
+            accounts.set_pool_cooldown("antigravity", name, "opus", self.now + 100000, "quota")
+        self.assertIn(self.admit(model=HYDROGEN).account, ("a1", "a2"))
+        self.assertEqual(self.admit(model="gemini-4-flash", account="a1").account, "a1")
+        with self.assertRaises(limits.LimitError) as raised:
+            self.admit(model="claude-opus-4-7")
+        message = str(raised.exception)
+        self.assertIn("usage limit until", message)
+        self.assertIn("opus", message.lower())
+        self.assertIn("(pool opus)", message.splitlines()[0])
+
+        # When the earliest cooldown is account-wide, the refusal must not
+        # blame the pool.
+        for name in ("a1", "a2"):
+            accounts.clear_cooldown("antigravity", name)
+        accounts.set_cooldown("antigravity", "a1", self.now + 50000, "quota")
+        accounts.set_pool_cooldown("antigravity", "a2", "opus", self.now + 100000, "quota")
+        with self.assertRaises(limits.LimitError) as raised:
+            self.admit(model="claude-opus-4-7")
+        head = str(raised.exception).splitlines()[0]
+        self.assertIn("usage limit until", head)
+        self.assertNotIn("(pool opus)", head)
+
+    def test_opus_model_blocked_refusal_room_leads_with_claude_group(self):
+        config = self.configure(pools=True)
+        item = config.runtime("antigravity")
+        for account in item.accounts:
+            account.models = ["gemini-4-neon-high"]
+        save_config(config)
+        groups = {"Gemini Models": {"seven_day": {"utilization": 0.237, "resets_at": self.now + 86400}},
+                  "Claude and GPT models": {"seven_day": {"utilization": 1.0, "resets_at": self.now + 86400}}}
+        for name in ("a1", "a2"):
+            accounts.update_usage("antigravity", name, groups=groups,
+                                  observed_at=self.now, checked_at=self.now)
+        with self.assertRaises(limits.LimitError) as raised:
+            self.admit(model="claude-opus-4-7")
+        message = str(raised.exception)
+        self.assertIn("No antigravity account allows model 'claude-opus-4-7'", message)
+        self.assertIn("a1 0% left (Claude and GPT models week", message)
+        self.assertLess(message.index("a1 0% left (Claude and GPT models"),
+                        message.index("Gemini Models week 76% left"))
+
     def test_pooled_cooldown_is_set_even_with_failover_off(self):
         config = self.configure(pools=True)
         config.runtime("antigravity").failover = "off"

@@ -678,7 +678,13 @@ class AntigravityRuntime:
             command, capture_output=True, timeout=USAGE_TIMEOUT_SECONDS, env=self.account_env(config, account),
             stdin=subprocess.DEVNULL, **no_window_kwargs(),
         )
-        return quota_windows(json.loads(completed.stdout)) if completed.returncode == 0 else {}
+        if completed.returncode == 0:
+            return quota_windows(json.loads(completed.stdout))
+        stderr = completed.stderr
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", "replace")
+        lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+        raise RuntimeError(f"agy usage exited {completed.returncode}: {lines[0][:200] if lines else 'no stderr'}")
 
     def auth_status(self, config: RuntimeConfig, account: Account) -> dict[str, Any]:
         """Primary: lists models, which needs a login but no model request. Extra accounts: the login file.

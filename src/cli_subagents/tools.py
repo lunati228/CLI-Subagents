@@ -469,7 +469,8 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
             if status.get("state") == "done":
                 return _result(status["job_id"], 20000, helper_root=helper_root)
         started = summarize(jobs.read_status(status["job_id"]), helper_root=helper_root)
-        if room := room_note():
+        if room := room_note(model=arguments.get("model") or None,
+                             model_runtime=str(arguments.get("runtime") or "claude")):
             started["room"] = room
         return started
     if name == "subagent_status":
@@ -492,7 +493,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
     if name == "subagent_accounts":
         selected = arguments.get("runtime")
         reports = {"runtimes": [account_report(runtime) for runtime in offered_runtimes() if not selected or runtime == selected]}
-        if room := room_note():
+        if room := room_note(model=arguments.get("model") or None, model_runtime=selected or None):
             reports["room"] = room
         return reports
     raise ToolError(f"unknown tool: {name}")
@@ -736,6 +737,18 @@ def account_report(runtime_name: str) -> dict[str, Any]:
         until = accounts.cooldown_until(record, now)
         if until:
             entry["cooldown_until"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(until))
+        observed = record.get("observed_at")
+        observed = float(observed) if isinstance(observed, (int, float)) and not isinstance(observed, bool) else None
+        if record.get("check_failed") or isinstance(record.get("checked_at"), (int, float)) or observed is not None:
+            entry["check_failed"] = bool(record.get("check_failed"))
+            entry["usage_stale"] = bool(record.get("check_failed")) or (
+                observed is not None and now - observed > usage_view.STALE_AFTER_SECONDS)
+            if isinstance(record.get("checked_at"), (int, float)):
+                entry["usage_checked_at"] = int(record["checked_at"])
+            if observed is not None:
+                entry["usage_observed_at"] = int(observed)
+            if record.get("check_error"):
+                entry["check_error"] = record["check_error"]
         windows = {
             f"{group} / {name}" if group else name: window
             for group, name, window in usage_view.recorded_windows(record)
@@ -762,12 +775,13 @@ def account_report(runtime_name: str) -> dict[str, Any]:
     return report
 
 
-def room_note(runtimes: list[str] | None = None) -> str:
+def room_note(runtimes: list[str] | None = None, model: str | None = None,
+              model_runtime: str | None = None) -> str:
     """The one-line "Room: ..." summary, or "" (it never fails a call)."""
 
     try:
         config = load_config()
         usage_view.refresh_codex(config)
-        return usage_view.room_line(config, runtimes)
+        return usage_view.room_line(config, runtimes, model=model, model_runtime=model_runtime)
     except Exception:
         return ""

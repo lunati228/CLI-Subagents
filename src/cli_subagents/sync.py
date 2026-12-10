@@ -332,6 +332,10 @@ def _refresh_copydir(
     staged = _fresh_sibling(destination)
     try:
         shutil.copytree(source, staged)
+        # Signature of the staged tree, computed before anything is renamed
+        # into place: after the swap only the rename and the manifest save
+        # remain, so no crash window sits between placement and recording.
+        staged_signature = tree_signature(staged)
     except BaseException:
         shutil.rmtree(staged, ignore_errors=True)
         raise
@@ -351,7 +355,7 @@ def _refresh_copydir(
     items[relative] = {
         "kind": "copydir",
         "source": str(source),
-        "signature": tree_signature(destination),
+        "signature": staged_signature,
         "source_signature": signature,
     }
     report["copied"].append(relative)
@@ -380,6 +384,10 @@ def _place_new_dir(
     staged = _fresh_sibling(destination)
     try:
         kind = make_dir_link(source, staged)
+        # Signatures on the staged tree (and the source), computed before the
+        # rename into place: only the rename and the manifest save remain.
+        staged_signature = tree_signature(staged) if kind == "copy" else None
+        source_signature = tree_signature(source) if kind == "copy" else None
         _rename_dir(staged, destination)
     except BaseException:
         _remove_staged(staged)
@@ -388,8 +396,8 @@ def _place_new_dir(
         items[relative] = {
             "kind": "copydir",
             "source": str(source),
-            "signature": tree_signature(destination),
-            "source_signature": tree_signature(source),
+            "signature": staged_signature,
+            "source_signature": source_signature,
         }
         report["copied"].append(relative)
     else:
@@ -397,6 +405,23 @@ def _place_new_dir(
         report["linked"].append(relative)
     if save_manifest is not None:
         save_manifest()
+
+
+def _matching_signatures(source: Path, destination: Path) -> tuple[str, str] | None:
+    """(destination, source) signatures when a placed tree equals the source.
+
+    Repairs a crash between renaming a staged copy into place and saving the
+    manifest: the new tree sits against the old (or no) signature, which the
+    checks below would otherwise report as a permanent conflict. A tree
+    identical to the current source carries no account edits, so adopting it
+    as the managed copy loses nothing; anything else stays a conflict.
+    """
+
+    if not destination.is_dir():
+        return None
+    destination_signature = tree_signature(destination)
+    source_signature = tree_signature(source)
+    return (destination_signature, source_signature) if destination_signature == source_signature else None
 
 
 def _sync_dir(source: Path, destination: Path, relative: str, items: dict, report: dict,
@@ -414,11 +439,21 @@ def _sync_dir(source: Path, destination: Path, relative: str, items: dict, repor
     elif destination.exists():
         if info and info.get("kind") == "copydir" and destination.is_dir():
             if not _copydir_unchanged(destination, info):
-                report["conflicts"].append(f"{relative}: changed in the account folder, left in place")
+                matching = _matching_signatures(source, destination)
+                if matching is None:
+                    report["conflicts"].append(f"{relative}: changed in the account folder, left in place")
+                    return
+                items[relative] = {"kind": "copydir", "source": str(source),
+                                   "signature": matching[0], "source_signature": matching[1]}
                 return
             signature = tree_signature(source)
             if signature != info.get("source_signature"):
                 _refresh_copydir(source, destination, relative, items, report, signature, save_manifest)
+            return
+        matching = _matching_signatures(source, destination)
+        if matching is not None:
+            items[relative] = {"kind": "copydir", "source": str(source),
+                               "signature": matching[0], "source_signature": matching[1]}
             return
         report["conflicts"].append(f"{relative}: account has its own copy, left in place")
         return

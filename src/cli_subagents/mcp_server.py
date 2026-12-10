@@ -96,6 +96,12 @@ class Server:
                     self._record_cancelled(params.get("requestId"))
             return  # notification (initialized, cancelled, ...)
         try:
+            # New request = new intent for this id: discard any stale entry
+            # left by a previous incarnation (a cancel processed after
+            # _forget_cancelled evicted the completed request) before the
+            # pre-dispatch check, so the first reuse is not silently dropped.
+            # A cancel arriving from here on is in flight and still honored.
+            self._forget_cancelled(request_id)
             if self._is_cancelled(request_id):
                 return  # the client already gave up on this request
             params = message.get("params") or {}

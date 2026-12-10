@@ -162,6 +162,72 @@ class SyncSafetyTests(TempHome):
         self.assertEqual(report["warnings"], [])
         self.assertNotIn("skills/alpha", report["copied"])
 
+    # CLI-14 (G1 residual): a crash during the incremental save right after
+    # the staged tree is renamed into place must not strand the new tree
+    # against the old signature. The signature is computed on the staged
+    # tree before the rename; the next sync adopts the placed tree because
+    # it is identical to the source. KeyboardInterrupt stands in for a crash:
+    # it is not caught as OSError, so no end-of-sync save rescues the manifest.
+    def test_crash_at_save_after_copydir_swap_next_sync_adopts_placed_tree(self):
+        self.make_copydir()
+        account_dir = self.target / "skills" / "alpha"
+        (self.alpha_src / "SKILL.md").write_text("v2-new", encoding="utf-8")
+        real_write_json = sync.write_json
+        saves = []
+
+        def crash_first_save(path, value):
+            saves.append(path)
+            if len(saves) == 1:  # the incremental save after the swap: crash inside it
+                raise KeyboardInterrupt("crash after rename, during save")
+            return real_write_json(path, value)
+
+        with patch.object(sync, "write_json", side_effect=crash_first_save):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_sync()
+        self.assertEqual((account_dir / "SKILL.md").read_text(encoding="utf-8"), "v2-new")
+        stranded = self.manifest()["items"]["skills/alpha"]
+        self.assertNotEqual(stranded["signature"], tree_signature(account_dir))  # disk still holds v1
+        report = self.run_sync()
+        self.assertEqual(report["conflicts"], [])
+        self.assertEqual(report["warnings"], [])
+        entry = self.manifest()["items"]["skills/alpha"]
+        self.assertEqual(entry["signature"], tree_signature(account_dir))
+        self.assertEqual(entry["source_signature"], tree_signature(self.alpha_src))
+        self.assertEqual((account_dir / "SKILL.md").read_text(encoding="utf-8"), "v2-new")
+
+    # CLI-14 (G1 residual, initial place): a crash during the save right
+    # after the first staged copy is renamed into place leaves a tree with
+    # no manifest entry. The next sync adopts it (identical to the source)
+    # instead of reporting "account has its own copy" forever.
+    def test_crash_at_save_after_initial_place_next_sync_adopts_placed_tree(self):
+        def copy_fallback(source, destination):
+            shutil.copytree(source, destination)
+            return "copy"
+
+        real_write_json = sync.write_json
+        saves = []
+
+        def crash_first_save(path, value):
+            saves.append(path)
+            if len(saves) == 1:
+                raise KeyboardInterrupt("crash after rename, during save")
+            return real_write_json(path, value)
+
+        with patch.object(sync, "make_dir_link", side_effect=copy_fallback), \
+                patch.object(sync, "write_json", side_effect=crash_first_save):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_sync()
+        account_dir = self.target / "skills" / "alpha"
+        self.assertEqual((account_dir / "SKILL.md").read_text(encoding="utf-8"), "v1")
+        with patch.object(sync, "make_dir_link", side_effect=copy_fallback):
+            report = self.run_sync()
+        self.assertEqual(report["conflicts"], [])
+        self.assertEqual(report["warnings"], [])
+        entry = self.manifest()["items"]["skills/alpha"]
+        self.assertEqual(entry["kind"], "copydir")
+        self.assertEqual(entry["signature"], tree_signature(account_dir))
+        self.assertEqual(entry["source_signature"], tree_signature(self.alpha_src))
+
     # L2: stale staged/backup siblings from a dead refresh (or a failed backup
     # rmtree) are swept at the next refresh; non-matching siblings stay.
     def test_stale_staging_siblings_are_swept_on_next_refresh(self):

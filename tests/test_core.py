@@ -501,14 +501,24 @@ class McpTests(TempHome):
 
     # L1: a cancelled id is evicted when its dispatch completes, so the set
     # stays bounded by in-flight requests and a reused id is answered normally.
+    # A dispatch start discards any stale entry for its id (new request = new
+    # intent): a cancel recorded before dispatch, or a late cancel landing
+    # after _forget_cancelled evicted the completed request, must not drop
+    # the first reuse. Cancels arriving while in flight are still honored
+    # (see test_cancelled_wait_never_claims_delivery_and_next_request_works).
     def test_cancelled_request_id_is_evicted_and_reusable(self):
         writes = []
         server = mcp_server.Server(writes.append)
         server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
-        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"})  # cancelled: no reply
-        self.assertEqual(writes, [])
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"})  # stale entry discarded: answered
+        self.assertEqual(writes, [{"jsonrpc": "2.0", "id": 7, "result": {}}])
         self.assertEqual(server._cancelled, set())
-        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"})  # reused id: answered
+        writes.clear()
+        # Late cancel: recorded after the completed dispatch evicted id 7,
+        # simulating a cancel processed after _forget_cancelled re-added it.
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+        self.assertEqual(server._cancelled, {7})
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"})  # first reuse: answered, not dropped
         self.assertEqual(writes, [{"jsonrpc": "2.0", "id": 7, "result": {}}])
         self.assertEqual(server._cancelled, set())
 

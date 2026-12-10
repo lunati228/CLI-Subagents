@@ -420,8 +420,14 @@ def _matching_signatures(source: Path, destination: Path) -> tuple[str, str] | N
     if not destination.is_dir():
         return None
     destination_signature = tree_signature(destination)
-    source_signature = tree_signature(source)
-    return (destination_signature, source_signature) if destination_signature == source_signature else None
+    # Placed trees are dereferenced copies (copytree follows links), while the
+    # normal source signature hashes links as L+target, so a link-containing
+    # source must be compared dereferenced or it can never be adopted. The
+    # recorded source_signature stays the normal one: later refresh checks
+    # compare it against tree_signature(source).
+    if destination_signature != tree_signature(source, follow_links=True):
+        return None
+    return (destination_signature, tree_signature(source))
 
 
 def _sync_dir(source: Path, destination: Path, relative: str, items: dict, report: dict,

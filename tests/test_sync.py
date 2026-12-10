@@ -10,7 +10,7 @@ from unittest.mock import patch
 from helpers import TempHome
 
 from cli_subagents import sync
-from cli_subagents.fsutil import tree_signature
+from cli_subagents.fsutil import is_link, make_dir_link, tree_signature
 from cli_subagents.runtimes.claude import SYNC_PLAN
 
 
@@ -227,6 +227,71 @@ class SyncSafetyTests(TempHome):
         self.assertEqual(entry["kind"], "copydir")
         self.assertEqual(entry["signature"], tree_signature(account_dir))
         self.assertEqual(entry["source_signature"], tree_signature(self.alpha_src))
+
+    def make_internal_dir_link(self):
+        """A junction/symlink inside alpha_src pointing at alpha_src/shared, or skip."""
+        shared = self.alpha_src / "shared"
+        shared.mkdir(exist_ok=True)
+        (shared / "data.txt").write_text("shared-content", encoding="utf-8")
+        link = self.alpha_src / "linked"
+        if make_dir_link(shared, link) == "copy" or not is_link(link):
+            self.skipTest("cannot create a directory link here")
+        return link
+
+    # Dereferenced signature: a copytree'd copy of a link-containing source
+    # (links followed, contents copied) must hash exactly like the source
+    # hashed with follow_links=True, and unlike the normal signature.
+    # Tampering with the copy must break the equality (exact match only).
+    def test_tree_signature_follow_links_matches_dereferenced_copy(self):
+        self.make_internal_dir_link()
+        (self.alpha_src / "real.txt").write_text("real", encoding="utf-8")
+        try:
+            import os
+            os.symlink(self.alpha_src / "real.txt", self.alpha_src / "linked-file.txt")
+        except OSError:
+            pass  # the directory junction alone exercises the deref path
+        destination = self.root / "deref-copy"
+        shutil.copytree(self.alpha_src, destination)
+        self.assertEqual(tree_signature(destination), tree_signature(self.alpha_src, follow_links=True))
+        self.assertNotEqual(tree_signature(destination), tree_signature(self.alpha_src))
+        (destination / "shared" / "data.txt").write_text("tampered", encoding="utf-8")
+        self.assertNotEqual(tree_signature(destination), tree_signature(self.alpha_src, follow_links=True))
+
+    # Adoption for link trees: placed copies are dereferenced (copytree
+    # follows links) while the normal source signature hashes links as
+    # L+target, so crash-at-save adoption must compare the destination
+    # against the dereferenced source signature.
+    def test_crash_at_save_with_linked_source_next_sync_adopts_placed_tree(self):
+        self.make_internal_dir_link()
+        self.make_copydir()
+        account_dir = self.target / "skills" / "alpha"
+        self.assertEqual((account_dir / "linked" / "data.txt").read_text(encoding="utf-8"), "shared-content")
+        (self.alpha_src / "SKILL.md").write_text("v2-new", encoding="utf-8")
+        real_write_json = sync.write_json
+        saves = []
+
+        def crash_first_save(path, value):
+            saves.append(path)
+            if len(saves) == 1:  # incremental save after the swap: crash inside it
+                raise KeyboardInterrupt("crash after rename, during save")
+            return real_write_json(path, value)
+
+        with patch.object(sync, "write_json", side_effect=crash_first_save):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_sync()
+        self.assertEqual((account_dir / "SKILL.md").read_text(encoding="utf-8"), "v2-new")
+        stranded = self.manifest()["items"]["skills/alpha"]
+        self.assertNotEqual(stranded["signature"], tree_signature(account_dir))  # disk still holds v1
+        report = self.run_sync()
+        self.assertEqual(report["conflicts"], [])
+        self.assertEqual(report["warnings"], [])
+        entry = self.manifest()["items"]["skills/alpha"]
+        self.assertEqual(entry["signature"], tree_signature(account_dir))
+        self.assertEqual(entry["source_signature"], tree_signature(self.alpha_src))
+        self.assertEqual((account_dir / "linked" / "data.txt").read_text(encoding="utf-8"), "shared-content")
+        report = self.run_sync()  # stays clean: no refresh loop, no conflict
+        self.assertEqual(report["conflicts"], [])
+        self.assertNotIn("skills/alpha", report["copied"])
 
     # L2: stale staged/backup siblings from a dead refresh (or a failed backup
     # rmtree) are swept at the next refresh; non-matching siblings stay.

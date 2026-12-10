@@ -280,11 +280,20 @@ def remove_link(path: Path) -> None:
         os.unlink(path)
 
 
-def tree_signature(path: Path) -> str:
-    """Content-verified directory digest covering directory entries, links and file contents."""
+def tree_signature(path: Path, follow_links: bool = False) -> str:
+    """Content-verified directory digest covering directory entries, links and file contents.
+
+    With follow_links, links are dereferenced as a plain copy would be: a link
+    to a file hashes as that file, a link to a directory as a directory with
+    its contents, so the result is directly comparable to the normal signature
+    of a dereferenced copy (see sync._matching_signatures). Plain trees hash
+    identically either way.
+    """
 
     digest = hashlib.sha256()
     root = Path(path)
+    if follow_links:
+        return _deref_tree_digest(root, digest)
     for folder, dirs, files in os.walk(root, followlinks=False):
         folder_path = Path(folder)
         dirs.sort()
@@ -314,6 +323,56 @@ def tree_signature(path: Path) -> str:
 
 
 # Processes -------------------------------------------------------------------
+
+
+def _deref_tree_digest(root: Path, digest: Any) -> str:
+    """tree_signature with links followed; entry order mirrors the os.walk above."""
+
+    def dir_identity(path: Path) -> tuple[int, int] | None:
+        try:
+            st = os.stat(path)  # follows links: a linked dir is its target dir
+        except OSError:
+            return None
+        return (int(st.st_dev), int(st.st_ino))
+
+    def visit(folder: Path, prefix: str, ancestors: frozenset) -> None:
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            return
+        dirs = sorted((e for e in entries if e.is_dir(follow_symlinks=True)), key=lambda e: e.name)
+        files = sorted((e for e in entries if not e.is_dir(follow_symlinks=True)), key=lambda e: e.name)
+        subdirs: list[tuple[Path, str, tuple[int, int] | None]] = []
+        for entry in dirs:
+            rel = f"{prefix}/{entry.name}" if prefix else entry.name
+            identity = dir_identity(Path(entry.path))
+            if identity is not None and identity in ancestors:
+                # A loop back to an ancestor has no finite dereferenced copy;
+                # hash the link form so it can never match one.
+                digest.update(b"L\0" + rel.encode("utf-8") + b"\0" + (link_target(Path(entry.path)) or "").encode("utf-8") + b"\0")
+                continue
+            digest.update(b"D\0" + rel.encode("utf-8") + b"\0")
+            subdirs.append((Path(entry.path), rel, identity))
+        for entry in files:
+            entry_path = Path(entry.path)
+            rel = f"{prefix}/{entry.name}" if prefix else entry.name
+            if is_link(entry_path) and not entry_path.is_file():
+                # Broken (or non-file) link: no content to dereference to.
+                digest.update(b"L\0" + rel.encode("utf-8") + b"\0" + (link_target(entry_path) or "").encode("utf-8") + b"\0")
+                continue
+            file_hash = hashlib.sha256()
+            size = 0
+            with entry_path.open("rb") as handle:
+                while chunk := handle.read(65536):
+                    size += len(chunk)
+                    file_hash.update(chunk)
+            digest.update(b"F\0" + rel.encode("utf-8") + b"\0" + str(size).encode("ascii") + b"\0" + file_hash.digest())
+        for subdir, rel, identity in subdirs:
+            visit(subdir, rel, ancestors | {identity} if identity is not None else ancestors)
+
+    root_identity = dir_identity(root)
+    visit(root, "", frozenset({root_identity}) if root_identity is not None else frozenset())
+    return "v2:" + digest.hexdigest()
 
 
 def pid_alive(pid: int | None) -> bool:

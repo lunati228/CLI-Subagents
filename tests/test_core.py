@@ -522,6 +522,74 @@ class McpTests(TempHome):
         self.assertEqual(writes, [{"jsonrpc": "2.0", "id": 7, "result": {}}])
         self.assertEqual(server._cancelled, set())
 
+    # Ordering race: serve() spawns one thread per line, so a request thread
+    # can start long after its line arrived. The cancel state must be captured
+    # at spawn (arrival order), not when the delayed thread runs: a cancel
+    # recorded before a reuse is spawned must drop the first incarnation and
+    # answer the reuse, whichever thread runs first. Cancels arriving after
+    # spawn are still honored (seq grows past the captured value).
+    def test_delayed_dispatch_honors_spawn_capture_not_thread_start_state(self):
+        writes = []
+        server = mcp_server.Server(writes.append)
+        first_capture = server._capture_cancel_seq(7)  # first id-7 request spawned
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+        reuse_capture = server._capture_cancel_seq(7)  # id 7 reused after the cancel
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"}, cancel_after_seq=reuse_capture)
+        self.assertEqual(writes, [{"jsonrpc": "2.0", "id": 7, "result": {}}])  # reuse answered
+        writes.clear()
+        # The delayed first dispatch runs only now: the pre-spawn cancel drops it.
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"}, cancel_after_seq=first_capture)
+        self.assertEqual(writes, [])
+        # The stale cancel entry survives until a reuse that captured it completes.
+        self.assertEqual(server._cancelled, {7})
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+        self.assertEqual(writes, [{"jsonrpc": "2.0", "id": 7, "result": {}}])
+        self.assertEqual(server._cancelled, set())
+        self.assertEqual(server._cancel_seq, {})
+
+    def test_serve_cancel_between_reused_ids_answers_only_the_reuse(self):
+        messages = [
+            {"jsonrpc": "2.0", "id": 7, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}},
+            {"jsonrpc": "2.0", "id": 7, "method": "ping"},
+        ]
+        stdin = io.BytesIO(b"".join((json.dumps(m) + "\n").encode() for m in messages))
+        stdout = io.BytesIO()
+        # Hold the first id-7 dispatch at handle() entry (its spawn capture is
+        # already taken) until the cancel line has been read, so the delayed
+        # thread starts after the cancel and after the reuse was spawned.
+        dispatched = threading.Event()
+        recorded = threading.Event()
+        release = threading.Event()
+        original_handle = mcp_server.Server.handle
+        original_record = mcp_server.Server._record_cancelled
+        held = []
+
+        def gating_handle(self, message, *, cancel_after_seq=None):
+            if message.get("id") == 7 and not held:
+                held.append(True)
+                dispatched.set()
+                release.wait(10)
+            return original_handle(self, message, cancel_after_seq=cancel_after_seq)
+
+        def recording(self, request_id):
+            original_record(self, request_id)
+            recorded.set()
+
+        with patch.object(mcp_server.Server, "handle", gating_handle), \
+                patch.object(mcp_server.Server, "_record_cancelled", recording):
+            serve_thread = threading.Thread(target=mcp_server.serve, args=(stdin, stdout), daemon=True)
+            serve_thread.start()
+            try:
+                self.assertTrue(dispatched.wait(5))
+                self.assertTrue(recorded.wait(5))
+            finally:
+                release.set()
+            serve_thread.join(15)
+        self.assertFalse(serve_thread.is_alive())
+        replies = [json.loads(line) for line in stdout.getvalue().decode().splitlines()]
+        self.assertEqual(replies, [{"jsonrpc": "2.0", "id": 7, "result": {}}])
+
     # G3/CLI-20: cancelling during ask_parent stops the wait promptly instead
     # of blocking to the timeout; a non-cancelled ask still gets its answer.
     def test_cancelled_ask_parent_returns_promptly(self):

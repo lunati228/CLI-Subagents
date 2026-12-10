@@ -34,12 +34,42 @@ def _linked(info: os.stat_result) -> bool:
     )
 
 
+def _inbox_decision(mode: int, owner_ok: bool, *, posix: bool) -> str:
+    """What to do with an inbox directory: "accept", "tighten" to 0o700, or "reject".
+
+    Factored out so the rule runs on any OS in tests. Off POSIX there are no
+    uid or mode bits to check, so the directory is accepted as before. On
+    POSIX an inbox must be owner-only: another user's directory is rejected,
+    but our own too-open one (0755 included, not just writable-by-others) is
+    tightened and then accepted.
+    """
+
+    if not posix:
+        return "accept"
+    if not owner_ok:
+        return "reject"
+    if stat.S_IMODE(mode) & 0o077:
+        return "tighten"
+    return "accept"
+
+
 def _directory(folder: Path) -> os.stat_result:
     info = folder.lstat()
     if _linked(info) or not stat.S_ISDIR(info.st_mode) or folder.resolve() != folder:
         raise ValueError("relay inbox must be a real directory without links or junctions")
-    if hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o022):
-        raise ValueError("relay inbox must belong to this user and not be writable by others")
+    posix = hasattr(os, "getuid")
+    owner_ok = info.st_uid == os.getuid() if posix else True
+    decision = _inbox_decision(info.st_mode, owner_ok, posix=posix)
+    if decision == "reject":
+        raise ValueError("relay inbox must belong to this user and be owner-only")
+    if decision == "tighten":
+        try:
+            folder.chmod(0o700)
+        except OSError as exc:
+            raise ValueError("relay inbox must belong to this user and be owner-only") from exc
+        info = folder.lstat()
+        if _inbox_decision(info.st_mode, owner_ok, posix=posix) != "accept":
+            raise ValueError("relay inbox must belong to this user and be owner-only")
     return info
 
 

@@ -23,7 +23,6 @@ from typing import Any
 from cli_subagents.fsutil import file_lock, make_private_dir, read_json, write_json
 from cli_subagents.jobs import job_dir
 
-MAX_TEXT = 20_000
 CHANNEL = "channel"
 LEGACY_FILES = ("inbox.jsonl", "outbox.jsonl")
 
@@ -49,7 +48,8 @@ def _read(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     records = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    # Physical lines only: splitlines() would also split on U+2028/U+2029/U+0085 inside a record.
+    for line in path.read_text(encoding="utf-8", errors="replace").split("\n"):
         try:
             value = json.loads(line)
         except json.JSONDecodeError:
@@ -79,10 +79,11 @@ def _mark_seen(job_id: str, seen_file: str, ids: set[str]) -> None:
 
 
 def _record(kind: str, text: str, **extra: Any) -> dict[str, Any]:
-    text = str(text or "").strip()
-    if not text:
+    # Preserve the accepted payload exactly (the relay already caps size); strip() is only the emptiness test.
+    text = str(text or "")
+    if not text.strip():
         raise ValueError("message text is empty")
-    return {"id": secrets.token_hex(4), "time": time.time(), "kind": kind, "text": text[:MAX_TEXT], **extra}
+    return {"id": secrets.token_hex(4), "time": time.time(), "kind": kind, "text": text, **extra}
 
 
 # Worker side ------------------------------------------------------------------

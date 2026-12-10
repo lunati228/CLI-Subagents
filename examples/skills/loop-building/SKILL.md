@@ -27,10 +27,10 @@ Every role runs at `effort=max`.
 
 | Pool | Start with | Context | Limits |
 |---|---|---|---|
-| Free | `cli-subagents:cli-subagents-opencode` with `model=opencode/deepseek-v4.1-flash-free`, `effort=max` | 200K | Small daily limit per IP address, shared by all parallel jobs, reset at UTC midnight |
-| A subscription, for example an OpenCode plan | `cli-subagents:cli-subagents-opencode` with `model=<your-plan-model>` (for example `opencode-go/deepseek-v4.1-flash`), `effort=max` | the plan's | the plan's usage windows |
-| A second account of a CLI you already pay for | the matching relay agent with `account=<your-second-account>` | that model's | that account's own limits |
-| A pay-per-token key run inside Claude Code, for example through OpenRouter | `cli-subagents:cli-subagents-claude` with `account=<your-cheap-model-account>`, `model=<provider/model>`, `effort=max` | the model's full context (DeepSeek V4.1 Flash has 1M) | billed per token: set a weekly cap (`openrouter_weekly_cap_usd` for OpenRouter) and `max_jobs`, for example 8 |
+| Free | `subagent_start` with `runtime=opencode`, `model=opencode/deepseek-v4.1-flash-free`, `effort=max` | 200K | Small daily limit per IP address, shared by all parallel jobs, reset at UTC midnight |
+| A subscription, for example an OpenCode plan | `subagent_start` with `runtime=opencode`, `model=<your-plan-model>` (for example `opencode-go/deepseek-v4.1-flash`), `effort=max` | the plan's | the plan's usage windows |
+| A second account of a CLI you already pay for | `subagent_start` with the matching `runtime` and `account=<your-second-account>` | that model's | that account's own limits |
+| A pay-per-token key run inside Claude Code, for example through OpenRouter | `subagent_start` with `runtime=claude`, `account=<your-cheap-model-account>`, `model=<provider/model>`, `effort=max` | the model's full context (DeepSeek V4.1 Flash has 1M) | billed per token: set a weekly cap (`openrouter_weekly_cap_usd` for OpenRouter) and `max_jobs`, for example 8 |
 
 Only Claude and Codex workers can start helpers. An OpenCode worker builds fine, but a cheap orchestrator must run in Claude Code (the last row) or Codex.
 

@@ -56,6 +56,20 @@ URL_QUERY_RE = re.compile(r"://\S+\?")
 SAFE_ARG_ENV_VARS = {"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TEMP", "TMP", "PWD"}
 # Variables a server's `env` must not set on the Codex process.
 PROTECTED_ENV_PREFIXES = ("CODEX_", "CLI_SUBAGENTS_", "OPENAI_")
+# Windows environment variable names are case-insensitive; a plain dict copy of
+# os.environ loses that, so lookups on Windows fall back to a case-insensitive scan.
+_CASE_INSENSITIVE_ENV = os.name == "nt"
+
+
+def _env_get(environ: dict[str, str], name: str) -> str | None:
+    if name in environ:
+        return environ[name]
+    if _CASE_INSENSITIVE_ENV:
+        lowered = name.lower()
+        for key, value in environ.items():
+            if key.lower() == lowered:
+                return value
+    return None
 
 
 def _norm(path: str) -> str:
@@ -79,9 +93,10 @@ def _expand(
     if isinstance(value, str):
         def replace(match: re.Match[str]) -> str:
             name = match.group(1)
-            if name in extra:
-                return extra[name]
-            found = environ.get(name)
+            extra_found = _env_get(extra, name)
+            if extra_found is not None:
+                return extra_found
+            found = _env_get(environ, name)
             if found is not None:
                 if used_env is not None:
                     used_env.add(name)
@@ -192,6 +207,52 @@ def _project_mcp_files(cwd: str) -> list[Path]:
         if (current / ".git").exists():
             break
     return found
+
+
+def _agy_workspace_mcp_files(cwd: str) -> list[Path]:
+    """Workspace `.agents/mcp_config.json` files: the folder up to the repository root, nearest first.
+
+    Mirrors the Codex project-config walk: with no repository root, only the
+    folder itself applies.
+    """
+
+    folder = Path(cwd)
+    found: list[Path] = []
+    for current in (folder, *folder.parents):
+        candidate = current / ".agents" / "mcp_config.json"
+        if candidate.is_file():
+            found.append(candidate)
+        if (current / ".git").exists():
+            return found
+    own = folder / ".agents" / "mcp_config.json"
+    return [own] if own.is_file() else []
+
+
+def _normalized_workspace(path: str | Path) -> str:
+    return os.path.normcase(str(Path(path).expanduser().resolve()))
+
+
+def _agy_trusted_workspaces(root: Path) -> set[str]:
+    """Normalized roots in agy's `trustedWorkspaces` setting; empty when absent or unreadable.
+
+    The settings file is `<gemini root>/antigravity-cli/settings.json` — the
+    same path the adapter writes (adapters/antigravity/scripts/bootstrap_local.py
+    default `--agy-settings`; settings_guard.py reads/writes the
+    `trustedWorkspaces` list there). Fail closed: any doubt means no trust.
+    """
+
+    data = read_json(root / "antigravity-cli" / "settings.json", {})
+    if not isinstance(data, dict):
+        return set()
+    trusted = data.get("trustedWorkspaces")
+    if not isinstance(trusted, list):
+        return set()
+    return {_normalized_workspace(item) for item in trusted if isinstance(item, str) and item.strip()}
+
+
+def _agy_workspace_trusted(path: Path, trusted: set[str]) -> bool:
+    """True when a `.agents/mcp_config.json` file's project root is trusted."""
+    return _normalized_workspace(path.parent.parent) in trusted
 
 
 def _servers_of(data: Any) -> dict[str, Any]:
@@ -326,7 +387,27 @@ def collect_native_servers(host: str, primary: Path, cwd: str, environ: dict[str
                 result.warnings.append(f"could not read parent MCP settings from {path.name}")
     elif host == "antigravity":
         root = primary.parent if primary.name == "antigravity-cli" else primary
-        candidates = _servers_of(read_json(root / "config" / "mcp_config.json", {}))
+        # Fail closed on workspace files, like Codex trust levels and Claude
+        # approvals: a workspace `.agents/mcp_config.json` is repo-controlled,
+        # so only workspaces listed in agy's `trustedWorkspaces` setting are
+        # shared. Each workspace file is gated by its own project root; the
+        # global file (the user's own config) is always kept.
+        # Global file first, then workspace files farthest to nearest; a nearer
+        # file overrides one field of a server at a time, like the Codex layers.
+        trusted = _agy_trusted_workspaces(root)
+        layers = [root / "config" / "mcp_config.json"]
+        for path in reversed(_agy_workspace_mcp_files(cwd)):
+            if _agy_workspace_trusted(path, trusted):
+                layers.append(path)
+            else:
+                result.warnings.append(
+                    f"workspace MCP settings from {path.parent.parent} not shared: "
+                    "the workspace is not in Antigravity trustedWorkspaces"
+                )
+        for path in layers:
+            for name, entry in _servers_of(read_json(path, {})).items():
+                if isinstance(entry, dict):
+                    candidates[str(name)] = {**candidates.get(str(name), {}), **entry}
     else:
         return result
     for name, original in candidates.items():
@@ -337,8 +418,9 @@ def collect_native_servers(host: str, primary: Path, cwd: str, environ: dict[str
             missing = []
             env = {}
             for key in _string_list(server.get("env_vars")):
-                if key in source_env:
-                    env[key] = source_env[key]
+                found = _env_get(source_env, key)
+                if found is not None:
+                    env[key] = found
                 else:
                     missing.append(key)
             env.update(_string_map(server.get("env")))
@@ -346,14 +428,16 @@ def collect_native_servers(host: str, primary: Path, cwd: str, environ: dict[str
                 server["env"] = env
             headers = _string_map(server.get("http_headers"))
             for header, variable in _string_map(server.get("env_http_headers")).items():
-                if variable in source_env:
-                    headers[header] = source_env[variable]
+                found = _env_get(source_env, variable)
+                if found is not None:
+                    headers[header] = found
                 else:
                     missing.append(variable)
             token = server.get("bearer_token_env_var")
             if token:
-                if str(token) in source_env:
-                    headers["Authorization"] = "Bearer " + source_env[str(token)]
+                found = _env_get(source_env, str(token))
+                if found is not None:
+                    headers["Authorization"] = "Bearer " + found
                 else:
                     missing.append(str(token))
             if missing:
@@ -557,6 +641,9 @@ def to_agy(servers: dict[str, dict[str, Any]]) -> tuple[dict[str, dict[str, Any]
             if server.get("cwd"):
                 entry["cwd"] = str(server["cwd"])  # agy's mcp_config.json takes cwd (antigravity.google/docs/mcp)
         elif transport in ("http", "sse") and server.get("url"):
+            if server.get("headersHelper"):
+                warnings.append(f"MCP server '{name}' not shared with Antigravity: it uses headersHelper")
+                continue
             entry = {"serverUrl": str(server["url"])}
             if server.get("headers"):
                 entry["headers"] = _string_map(server["headers"])

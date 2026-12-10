@@ -132,6 +132,31 @@ class MessageTests(TempHome):
         final = next(line for line in lines if line.get("id") == 2)
         self.assertIn("finished", json.loads(final["result"]["content"][0]["text"]))
 
+    def test_jsonl_records_survive_unicode_line_separators(self):
+        job = self.start(start=False)
+        text = "line 1 line 2 line 3\x85line 4"
+        messages.post_from_worker(job, text)
+        self.assertEqual([record["text"] for record in messages.outbox(job)], [text])
+
+    def test_message_text_is_preserved_not_stripped_or_truncated(self):
+        job = self.start(start=False)
+        long_text = "a" * 20_000 + "Z"
+        messages.post_from_worker(job, long_text)
+        records = messages.outbox(job)
+        self.assertEqual(records[0]["text"], long_text)
+        self.assertEqual(len(records[0]["text"]), 20_001)
+        self.assertEqual(records[0]["text"][-1], "Z")
+
+        indented = "    indented first\n\tsecond line  "
+        record = messages.post_to_worker(job, indented)
+        self.assertEqual(record["text"], indented)
+        self.assertEqual([item["text"] for item in messages.take_for_worker(job)], [indented])
+
+    def test_whitespace_only_message_still_rejected(self):
+        job = self.start(start=False)
+        with self.assertRaises(ValueError):
+            messages.post_from_worker(job, "  \n\t ")
+
     def tearDown(self):
         os.environ.pop("FAKE_CLAUDE_DELAY", None)
         super().tearDown()

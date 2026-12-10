@@ -344,12 +344,16 @@ def _wait(arguments: dict[str, Any], client: str | None = None) -> float:
     return float(min(limit, max(0, int(arguments.get("wait_seconds") or 0))))
 
 
+def _was_cancelled(cancelled) -> bool:
+    return bool(cancelled and cancelled())
+
+
 def call(name: str, arguments: dict[str, Any], progress=None, worker_job: str | None = None,
-         client: str | None = None, *, helper_root: str | None = None) -> Any:
+         client: str | None = None, *, helper_root: str | None = None, cancelled=None) -> Any:
     try:
         if worker_job:
-            return _call_worker(worker_job, name, arguments, progress)
-        return _call(name, arguments, progress, client, helper_root=helper_root)
+            return _call_worker(worker_job, name, arguments, progress, cancelled=cancelled)
+        return _call(name, arguments, progress, client, helper_root=helper_root, cancelled=cancelled)
     except ToolError:
         raise
     except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
@@ -391,7 +395,7 @@ def progress_message(job_ids: list[str]) -> str:
 
 
 def wait_any(job_ids: list[str], timeout: float, progress=None, *,
-             helper_root: str | None = None) -> dict[str, Any]:
+             helper_root: str | None = None, cancelled=None) -> dict[str, Any]:
     """Block until a job finishes or sends a message; report every job's state."""
 
     ids = [str(job_id) for job_id in job_ids if job_id]
@@ -404,7 +408,11 @@ def wait_any(job_ids: list[str], timeout: float, progress=None, *,
     deadline = time.monotonic() + max(1.0, float(timeout))
     pings = 0
     last_ping = float("-inf")  # the first ping goes out right away
+    was_cancelled = False
     while True:
+        if _was_cancelled(cancelled):
+            was_cancelled = True
+            break
         done = [job_id for job_id in ids if jobs.read_status(job_id).get("state") == "done"]
         talking = [job_id for job_id in ids if messages.has_new_for_host(job_id)]
         if done or talking or time.monotonic() >= deadline:
@@ -414,10 +422,16 @@ def wait_any(job_ids: list[str], timeout: float, progress=None, *,
             last_ping = time.monotonic()
             _ping(progress, pings, progress_message(ids))
         time.sleep(1.0)
+    if was_cancelled or _was_cancelled(cancelled):
+        # The client gave up: claim nothing and take no messages for it, so the
+        # finished result's delivery stays pending instead of silently consumed.
+        return {"finished": [], "updates": [], "still_running": list(ids),
+                "note": "The request was cancelled before its result was delivered."}
     report: dict[str, Any] = {"finished": [], "updates": [], "still_running": []}
     for job_id in ids:
         if job_id in done:
-            report["finished"].append(_result(job_id, 20000, helper_root=helper_root))
+            extra = {"cancelled": cancelled} if cancelled is not None else {}
+            report["finished"].append(_result(job_id, 20000, helper_root=helper_root, **extra))
         elif job_id in talking:
             report["updates"].append(summarize(jobs.read_status(job_id), helper_root=helper_root))
         else:
@@ -428,12 +442,13 @@ def wait_any(job_ids: list[str], timeout: float, progress=None, *,
 
 
 def _call(name: str, arguments: dict[str, Any], progress=None, client: str | None = None, *,
-          helper_root: str | None = None) -> Any:
+          helper_root: str | None = None, cancelled=None) -> Any:
     if name == "subagent_wait":
         job_ids = arguments.get("job_ids") or ([arguments["job_id"]] if arguments.get("job_id") else [])
         limit = CODEX_MAX_WAIT_SECONDS if _is_codex(client) else MAX_LONG_WAIT_SECONDS
         timeout = min(limit, max(1, int(arguments.get("timeout_seconds") or 1800)))
-        return wait_any(list(job_ids), timeout, progress, helper_root=helper_root)
+        extra = {"cancelled": cancelled} if cancelled is not None else {}
+        return wait_any(list(job_ids), timeout, progress, helper_root=helper_root, **extra)
     if name == "subagent_message":
         add_dirs = arguments.get("add_dirs")
         return continue_job(
@@ -467,7 +482,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
         if wait:
             status = jobs.wait_for(status["job_id"], wait)
             if status.get("state") == "done":
-                return _result(status["job_id"], 20000, helper_root=helper_root)
+                return _result(status["job_id"], 20000, helper_root=helper_root, cancelled=cancelled)
         started = summarize(jobs.read_status(status["job_id"]), helper_root=helper_root)
         if room := room_note(model=arguments.get("model") or None,
                              model_runtime=str(arguments.get("runtime") or "claude")):
@@ -478,7 +493,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
                          helper_root=helper_root)
     if name == "subagent_result":
         return _result(_job_id(arguments, helper_root), int(arguments.get("max_chars") or 20000),
-                       helper_root=helper_root)
+                       helper_root=helper_root, cancelled=cancelled)
     if name == "subagent_peek":
         from cli_subagents import peek
 
@@ -625,21 +640,37 @@ def resume_hint(status: dict[str, Any]) -> str | None:
             "is watched or messaged, never resumed. Never start a new job for the same work.")
 
 
-def _call_worker(job_id: str, name: str, arguments: dict[str, Any], progress=None) -> Any:
+def _call_worker(job_id: str, name: str, arguments: dict[str, Any], progress=None, *, cancelled=None) -> Any:
     if name == "message_parent":
         record = messages.post_from_worker(job_id, str(arguments.get("text") or ""))
         return {"sent": True, "id": record["id"]}
     if name == "ask_parent":
+        cancelled_note = {"answer": None, "note": "The request was cancelled while waiting for an answer."}
+        if _was_cancelled(cancelled):
+            return cancelled_note
         record = messages.post_from_worker(job_id, str(arguments.get("question") or ""), kind="question")
         timeout = min(1800, max(10, int(arguments.get("timeout_seconds") or 600)))
         deadline = time.monotonic() + timeout
         pings = 0
+        last_ping = float("-inf")
         while time.monotonic() < deadline:
-            reply = messages.wait_for_reply(job_id, record["id"], min(PING_SECONDS, deadline - time.monotonic()))
+            if _was_cancelled(cancelled):
+                return cancelled_note  # claim nothing: the answer, if any, stays undelivered
+            # Short slices when a cancellation can arrive, so the wait stops
+            # promptly instead of only at the next 15-second ping.
+            slice_seconds = 1.0 if cancelled is not None else PING_SECONDS
+            reply = messages.wait_for_reply(
+                job_id, record["id"], min(slice_seconds, deadline - time.monotonic()))
+            if _was_cancelled(cancelled):
+                if reply:  # wait_for_reply marked it read; give the claim back
+                    messages.unmark_read_for_worker(job_id, {reply["id"]})
+                return cancelled_note
             if reply:
                 return {"answer": reply["text"]}
-            pings += 1
-            _ping(progress, pings, "waiting for the main session to answer")
+            if time.monotonic() - last_ping >= PING_SECONDS:
+                pings += 1
+                last_ping = time.monotonic()
+                _ping(progress, pings, "waiting for the main session to answer")
         return {"answer": None, "note": f"No answer within {timeout} seconds. Continue with your best judgment and say what you assumed."}
     if name == "check_parent_messages":
         new = messages.take_for_worker(job_id)
@@ -655,12 +686,12 @@ def _job_id(arguments: dict[str, Any], helper_root: str | None = None) -> str:
     return job_id
 
 
-def _result(job_id: str, max_chars: int, *, helper_root: str | None = None) -> dict[str, Any]:
+def _result(job_id: str, max_chars: int, *, helper_root: str | None = None, cancelled=None) -> dict[str, Any]:
     data = jobs.read_result(job_id, max(500, min(MAX_RESULT_CHARS, max_chars)))
     summary = summarize(data, helper_root=helper_root)
     if data.get("state") != "done":
         summary["note"] = "The job is still running; this is not a final result."
-    else:
+    elif not _was_cancelled(cancelled):
         jobs.claim_delivery(job_id)  # the model has the result now: the wake-up hook stays silent
     summary["result"] = data.get("result")
     if data.get("result_truncated"):

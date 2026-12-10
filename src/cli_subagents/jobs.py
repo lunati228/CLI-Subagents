@@ -50,6 +50,11 @@ from cli_subagents.runtimes.base import ACCESS_LEVELS, CANCELLED, ERROR, LOST, S
 from cli_subagents.worktrees import repository_checkouts
 
 ACTIVE_STATES = ("queued", "starting", "running")
+# A queued job with no runner pid is a launcher that died between writing status.json
+# and recording the spawned runner's pid, an immediate next step; a runner waiting for
+# a slot already has its pid. 120s is far past that immediate spawn, so older pid-less
+# queued jobs are recovered as lost instead of staying queued forever.
+QUEUED_LAUNCH_GRACE_SECONDS = 120
 JOB_ID_CHARS = set("0123456789abcdefghijklmnopqrstuvwxyz-")
 NOTIFY_PENDING = "notify.pending"
 NOTIFY_CLAIMED = "notify.claimed"
@@ -193,6 +198,8 @@ def _create_job(
     timeout_seconds = int(timeout_seconds)
     if not 30 <= timeout_seconds <= 6 * 3600:
         raise ValueError("timeout_seconds must be between 30 and 21600")
+    if max_turns is not None and (type(max_turns) is not int or max_turns < 1):
+        raise ValueError("max_turns must be a positive integer")
     path, directories = _checked_access(access, cwd, add_dirs, depth, parent_job)
     resolved_cwd = path.resolve()
 
@@ -298,7 +305,7 @@ def _create_job(
         effort=effort or None,
         override=override,
         access=access,
-        max_turns=int(max_turns) if max_turns else None,
+        max_turns=int(max_turns) if max_turns is not None else None,
         timeout_seconds=timeout_seconds,
         add_dirs=directories,
         resume_session=resume_session,
@@ -336,6 +343,11 @@ def _create_job(
         "limit_notes": [note for note in admission.warnings if not note.startswith("effort lowered from")]
         if admission else [],
     }
+    if not start:
+        # An unstarted stub (start=False) never had a runner to lose: mark it so the
+        # queued-launch grace in read_status() never reaps it as lost. Production
+        # (start=True) records carry no marker and keep the grace recovery.
+        status["stub"] = True
     write_json(folder / "status.json", status)
     if start:
         try:
@@ -382,7 +394,7 @@ def _checked_access(access: str, cwd: str, add_dirs: list[str] | None, depth: in
     if not path.is_absolute() or not path.is_dir():
         raise ValueError("cwd must be an existing absolute directory")
     resolved_cwd = path.resolve()
-    if resolved_cwd == Path(path.anchor).resolve() or resolved_cwd == Path.home().resolve():
+    if resolved_cwd == Path(resolved_cwd.anchor).resolve() or resolved_cwd == Path.home().resolve():
         raise ValueError("cwd cannot be a drive root or your home folder; use a project folder")
     directories = []
     resolved_dirs: list[Path] = []
@@ -498,21 +510,54 @@ def resume_point(job_id: str) -> tuple[str, str | None] | None:
     folder = job_dir(job_id)
     status = load_status(folder) or {}
     closed = read_json(folder / "inbox-closed.json", {}) or {}
+    spec = read_json(folder / "spec.json", {}) or {}
+    inherited = spec.get("resume_session")
     attempts = [item for item in status.get("attempts") or [] if isinstance(item, dict)]
+
+    def usable(item: dict[str, Any]) -> bool:
+        # A worker that never started may carry an id allocated for it before launch
+        # (Claude allocates one before Popen); that conversation was never created.
+        # An id inherited from this job's own spec is genuine and stays usable.
+        session_id = item.get("session_id")
+        return bool(session_id) and not (item.get("before_start") is True and session_id != inherited)
+
+    phantom = {item["session_id"] for item in attempts
+               if item.get("before_start") is True and item.get("session_id") and item.get("session_id") != inherited}
     last_account = next((item.get("account") for item in reversed(attempts) if item.get("account")), None)
     account = closed.get("account") or status.get("account") or last_account
-    session = closed.get("session_id") or status.get("session_id")
+    closed_session = closed.get("session_id")
+    session = closed_session or status.get("session_id")
+    if session in phantom:
+        session = None
     if not session:
         for item in reversed(attempts):
-            if item.get("session_id"):
+            if usable(item):
                 session, account = item["session_id"], item.get("account") or account
                 break
+    if not closed_session or closed_session in phantom:
+        # No final inbox-closed record: the runner may have died after the latest
+        # worker announced its session but before the next heartbeat persisted it.
+        # Prefer that announcement over an older attempt's stored session. A closed
+        # record stays authoritative (it also preserves a resume point on purpose).
+        event_session = _session_from_events(folder, str(status.get("runtime") or ""))
+        if event_session and event_session != session:
+            stored = {item["session_id"] for item in attempts if usable(item)}
+            if event_session not in stored:
+                session = event_session
+                account = last_account or account
+            else:
+                latest_usable = max((i for i, item in enumerate(attempts) if usable(item)), default=None)
+                event_attempt = max((i for i, item in enumerate(attempts)
+                                       if usable(item) and item.get("session_id") == event_session), default=None)
+                current_attempt = max((i for i, item in enumerate(attempts)
+                                         if usable(item) and item.get("session_id") == session), default=-1)
+                if (event_attempt is not None and event_attempt >= (latest_usable or 0)
+                        and event_attempt > current_attempt):
+                    session = event_session
+                    account = attempts[event_attempt].get("account") or account
     if not session:
-        session = _session_from_events(folder, str(status.get("runtime") or ""))
-    if not session:
-        spec = read_json(folder / "spec.json", {}) or {}
-        if spec.get("resume_session"):
-            return str(spec["resume_session"]), spec.get("resume_account") or account
+        if inherited:
+            return str(inherited), spec.get("resume_account") or account
         return None
     return str(session), account
 
@@ -555,7 +600,12 @@ def _never_ran(status: dict[str, Any]) -> bool:
     """No attempt ever started a worker process (queued, cancelled or refused before it ran)."""
 
     attempts = [item for item in status.get("attempts") or [] if isinstance(item, dict)]
-    return all(item.get("before_start", True) for item in attempts)
+    for item in attempts:
+        if item.get("exit_code") is not None or item.get("before_start") is False or item.get("started_at"):
+            return False  # a worker process ran: it exited, started, or is marked started
+        if "before_start" not in item:
+            return False  # legacy record without explicit evidence: stay neutral, claim nothing
+    return True
 
 
 def read_spec(job_id: str) -> JobSpec:
@@ -659,13 +709,28 @@ def read_status(job_id: str) -> dict[str, Any]:
     if status.get("state") in ACTIVE_STATES:
         pid = status.get("runner_pid") or _runner_pid(folder)
         stale = time.time() - float(status.get("updated_at") or 0) > 15
+        message = None
         if pid and stale and not _runner_alive(status, pid):
+            message = "the runner process stopped unexpectedly"
+        elif status.get("state") == "queued" and not pid and not status.get("stub"):
+            # The launcher died after writing the queued record but before recording
+            # the runner's pid (or the spawn itself never happened): no runner exists
+            # to ever move this job on. Fresh records are left alone (the spawn is the
+            # launcher's immediate next step); past the grace period it is lost.
+            # Marked stubs (start=False) are exempt: no runner was ever meant to exist.
+            try:
+                created = float(status.get("created_at") or 0)
+            except (TypeError, ValueError):
+                created = 0.0
+            if created and time.time() - created > QUEUED_LAUNCH_GRACE_SECONDS:
+                message = "the runner never started: no runner pid was recorded within the launch grace period"
+        if message:
             _stop_orphan(status)
             finished = time.time()
             recovery = {
                 "state": "done",
                 "outcome": LOST,
-                "message": "the runner process stopped unexpectedly",
+                "message": message,
                 "finished_at": finished,
                 "child_pid": None,
                 "child_started": None,
@@ -780,14 +845,41 @@ def wait_for(job_id: str, seconds: float) -> dict[str, Any]:
     return status
 
 
-def read_result(job_id: str, max_chars: int = 20000) -> dict[str, Any]:
+def _read_prefix(path: Path, max_chars: int | None) -> str:
+    """At most `max_chars + 1` characters of a file (all of it when `max_chars` is None).
+
+    The extra character is how truncation is detected without reading the rest.
+    """
+
+    if not path.exists():
+        return ""
+    if max_chars is None:
+        return read_text(path)
+    attempt = 0
+    while True:
+        try:
+            with path.open(encoding="utf-8") as handle:
+                return handle.read(max_chars + 1)
+        except PermissionError:
+            # Windows refuses to open a file for a moment while os.replace swaps it.
+            attempt += 1
+            if os.name != "nt" or attempt == 20:
+                raise
+            time.sleep(0.05)
+
+
+def read_result(job_id: str, max_chars: int | None = 20000) -> dict[str, Any]:
+    if max_chars is not None:
+        max_chars = max(0, max_chars)  # a negative limit is an empty preview, never "read all"
     status = read_status(job_id)
     path = job_dir(job_id) / "result.md"
-    text = read_text(path) if path.exists() else ""
-    truncated = len(text) > max_chars
+    text = _read_prefix(path, max_chars)
+    truncated = max_chars is not None and len(text) > max_chars
+    if truncated:
+        text = text[:max_chars]
     return {
         **status,
-        "result": text[:max_chars],
+        "result": text,
         "result_truncated": truncated,
         "result_path": str(path) if path.exists() else None,
         "events_path": str(job_dir(job_id) / "events.jsonl"),
@@ -821,6 +913,26 @@ def cancel(job_id: str) -> dict[str, Any]:
     return update_status(job_id, state="done", outcome=CANCELLED, message="cancelled", finished_at=time.time())
 
 
+def _job_created_at(folder: Path, job_id: str) -> float:
+    """A job's stored creation time, for ordering: status.json, then spec.json, then
+    the timestamp prefix of the job id (older records), else 0."""
+
+    for name, key in (("status.json", "created_at"), ("spec.json", "created")):
+        try:
+            record = read_json(folder / job_id / name, {})
+            if not isinstance(record, dict):
+                continue  # valid JSON of the wrong type: no fields to read, try the next source
+            created = float(record.get(key) or 0)
+        except (ValueError, TypeError, OSError):
+            continue
+        if created:
+            return created
+    try:
+        return time.mktime(time.strptime(job_id[:15], "%Y%m%d-%H%M%S"))
+    except (ValueError, OverflowError, OSError):
+        return 0.0
+
+
 def list_jobs(limit: int = 20, *, resumable_only: bool = False,
               helper_root: str | None = None) -> list[dict[str, Any]]:
     """Recent jobs, newest first, with what a caller needs to continue one.
@@ -834,8 +946,11 @@ def list_jobs(limit: int = 20, *, resumable_only: bool = False,
     folder = jobs_dir()
     if not folder.is_dir():
         return []
+    # Newest first by the stored numeric created_at; jobs created within the same
+    # second (1s timestamp plus a random suffix in the id) must not order by suffix.
     every = sorted((path.name for path in folder.iterdir()
-                    if path.is_dir() and job_visible(path.name, helper_root)), reverse=True)
+                    if path.is_dir() and job_visible(path.name, helper_root)),
+                   key=lambda job_id: (_job_created_at(folder, job_id), job_id), reverse=True)
     visible = set(every) if helper_root is not None else None
     continued_by: dict[str, str] = {}
     for job_id in reversed(every):  # oldest first, so the newest continuation wins

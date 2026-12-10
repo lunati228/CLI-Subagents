@@ -238,6 +238,130 @@ class SettingsRouteTests(SetupBase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.settings()["enabledPlugins"], {"cli-subagents@cli-subagents": True})
 
+    def test_settings_route_rejects_a_different_source_for_the_same_marketplace_name(self):
+        original = {"extraKnownMarketplaces": {"cli-subagents": {"source": {"source": "github", "repo": "someone/fork"}}},
+                    "enabledPlugins": {}}
+        path = self.claude_dir / "settings.json"
+        path.write_text(json.dumps(original), encoding="utf-8")
+        with patch.object(ClaudeRuntime, "find_binary", return_value=None):
+            code, out = self.run_cli("--host", "claude", "--claude-route", "settings")
+        self.assertEqual(code, 1, out)
+        self.assertIn("different source", out)
+        self.assertEqual(path.read_text(encoding="utf-8"), json.dumps(original))
+        data = self.settings()
+        self.assertEqual(data["extraKnownMarketplaces"]["cli-subagents"],
+                         {"source": {"source": "github", "repo": "someone/fork"}})
+        self.assertNotIn("cli-subagents@cli-subagents", data.get("enabledPlugins", {}))
+        self.assertEqual(list(self.claude_dir.glob("settings.json.csa-backup-*")), [])
+
+    def _settings_route_with_entry(self, entry):
+        path = self.claude_dir / "settings.json"
+        original = {"extraKnownMarketplaces": {"cli-subagents": entry}, "enabledPlugins": {}}
+        path.write_text(json.dumps(original), encoding="utf-8")
+        with patch.object(ClaudeRuntime, "find_binary", return_value=None):
+            code, out = self.run_cli("--host", "claude", "--claude-route", "settings")
+        return code, out, path, original
+
+    def _fake_local_repo(self, name="local-repo", remote_url=None, config_text=None):
+        repo = self.root / name
+        (repo / ".git").mkdir(parents=True)
+        if config_text is not None:
+            (repo / ".git" / "config").write_text(config_text, encoding="utf-8")
+        elif remote_url is not None:
+            (repo / ".git" / "config").write_text(
+                f'[remote "origin"]\n\turl = {remote_url}\n', encoding="utf-8")
+        return repo
+
+    def test_settings_route_accepts_a_directory_source_for_this_repo(self):
+        # L3: a local checkout registered as a directory marketplace worked on main.
+        for name, repo in (
+            ("by-remote", self._fake_local_repo(
+                "by-remote", "https://github.com/lunati228/CLI-Subagents.git")),
+            ("this-repo", Path(setup.__file__).resolve().parents[2]),
+        ):
+            with self.subTest(name=name):
+                entry = {"source": {"source": "directory", "path": str(repo)}}
+                code, out, _, _ = self._settings_route_with_entry(entry)
+                self.assertEqual(code, 0, out)
+                data = self.settings()
+                self.assertEqual(data["extraKnownMarketplaces"]["cli-subagents"], entry)
+                self.assertIs(data["enabledPlugins"]["cli-subagents@cli-subagents"], True)
+
+    def test_settings_route_accepts_a_git_source_for_this_repo(self):
+        for url in (
+            "https://github.com/lunati228/CLI-Subagents.git",
+            "https://github.com/lunati228/CLI-Subagents",
+            "git@github.com:lunati228/CLI-Subagents.git",
+            "ssh://git@github.com/lunati228/CLI-Subagents.git",
+        ):
+            with self.subTest(url=url):
+                entry = {"source": {"source": "git", "url": url}}
+                code, out, _, _ = self._settings_route_with_entry(entry)
+                self.assertEqual(code, 0, out)
+                data = self.settings()
+                self.assertEqual(data["extraKnownMarketplaces"]["cli-subagents"], entry)
+                self.assertIs(data["enabledPlugins"]["cli-subagents@cli-subagents"], True)
+
+    def test_checkout_root_for_file_requires_both_checkout_markers(self):
+        # An installed layout (parents[2] = the Python dir) must never self-match.
+        site_file = self.root / "python" / "site-packages" / "cli_subagents" / "setup.py"
+        self.assertIsNone(setup._checkout_root_for_file(site_file))
+        for name, markers in (
+            ("both", (True, True)), ("pyproject-only", (True, False)), ("git-only", (False, True)),
+        ):
+            with self.subTest(name=name):
+                root = self.root / f"checkout-{name}"
+                (root / "src" / "cli_subagents").mkdir(parents=True)
+                if markers[0]:
+                    (root / "pyproject.toml").write_text("", encoding="utf-8")
+                if markers[1]:
+                    (root / ".git").mkdir()
+                expected = root if markers == (True, True) else None
+                self.assertEqual(setup._checkout_root_for_file(root / "src" / "cli_subagents" / "setup.py"), expected)
+
+    def test_corrupt_git_file_fails_closed_without_crashing(self):
+        repo = self.root / "corrupt"
+        repo.mkdir()
+        (repo / ".git").write_bytes(b"gitdir: bad\x00path")
+        entry = {"source": {"source": "directory", "path": str(repo)}}
+        self.assertFalse(setup._marketplace_entry_matches(entry))
+
+    def test_settings_route_still_rejects_directory_and_git_sources_for_other_repos(self):
+        clone = self._fake_local_repo("subdir-clone", "https://github.com/lunati228/CLI-Subagents.git")
+        (clone / "sub").mkdir()
+        cases = (
+            ("no-remote", {"source": {"source": "directory", "path": str(self._fake_local_repo("no-remote"))}}),
+            ("wrong-remote", {"source": {"source": "directory", "path": str(self._fake_local_repo(
+                "wrong-remote", "https://github.com/someone/fork.git"))}}),
+            ("subdir-of-clone", {"source": {"source": "directory", "path": str(clone / "sub")}}),
+            ("fork-origin-upstream-repo", {"source": {"source": "directory", "path": str(self._fake_local_repo(
+                "fork-upstream",
+                config_text='[remote "origin"]\n\turl = https://github.com/someone/fork.git\n'
+                            '[remote "upstream"]\n\turl = https://github.com/lunati228/CLI-Subagents.git\n'))}}),
+            ("wrong-git-url", {"source": {"source": "git", "url": "https://github.com/someone/fork.git"}}),
+        )
+        for name, entry in cases:
+            with self.subTest(name=name):
+                code, out, path, original = self._settings_route_with_entry(entry)
+                self.assertEqual(code, 1, out)
+                self.assertIn("different source", out)
+                self.assertEqual(path.read_text(encoding="utf-8"), json.dumps(original))
+                self.assertNotIn("cli-subagents@cli-subagents", self.settings().get("enabledPlugins", {}))
+                self.assertEqual(list(self.claude_dir.glob("settings.json.csa-backup-*")), [])
+
+    def test_settings_route_enables_the_plugin_at_the_requested_source(self):
+        original = {"extraKnownMarketplaces": {"cli-subagents": {"source": {"source": "github", "repo": "lunati228/CLI-Subagents"}}},
+                    "enabledPlugins": {}}
+        path = self.claude_dir / "settings.json"
+        path.write_text(json.dumps(original), encoding="utf-8")
+        with patch.object(ClaudeRuntime, "find_binary", return_value=None):
+            code, out = self.run_cli("--host", "claude", "--claude-route", "settings")
+        self.assertEqual(code, 0, out)
+        data = self.settings()
+        self.assertEqual(data["extraKnownMarketplaces"]["cli-subagents"],
+                         {"source": {"source": "github", "repo": "lunati228/CLI-Subagents"}})
+        self.assertIs(data["enabledPlugins"]["cli-subagents@cli-subagents"], True)
+
     def test_failed_cli_install_falls_back_to_settings(self):
         os.environ["FAKE_HOST_FAIL"] = "install"
         code, out = self.run_cli("--host", "claude")
@@ -596,6 +720,33 @@ class AccountTests(SetupBase):
         self.assertIn("already belongs to claude account 'a'", out.getvalue())
         self.assertEqual([a.name for a in load_config().runtime("claude").accounts], ["a"])
 
+    def test_register_account_refuses_a_folder_used_by_another_runtime(self):
+        # CLI-17: duplicate-folder protection used to cover only the same runtime.
+        folder = self.root / "shared17"
+        folder.mkdir()
+        config = load_config()
+        status, account = setup.register_account(config, "claude", "a", folder)
+        self.assertEqual((status, account.name), ("added", "a"))
+        with self.assertRaisesRegex(ValueError, "already used by claude account 'a'"):
+            setup.register_account(config, "codex", "b", folder)
+        # Same-runtime duplicate still folds onto the existing account.
+        status, again = setup.register_account(config, "claude", "other", folder)
+        self.assertEqual((status, again.name), ("exists", "a"))
+        # A distinct folder under the other runtime is fine.
+        other_folder = self.root / "codex-acct"
+        other_folder.mkdir()
+        status, account = setup.register_account(config, "codex", "b", other_folder)
+        self.assertEqual((status, account.name), ("added", "b"))
+        self.assertEqual([item.name for item in config.runtime("codex").accounts], ["b"])
+
+    def test_register_account_refuses_another_runtimes_primary_folder(self):
+        # CLI-17: an extra account on another runtime's primary folder would share that setup.
+        config = load_config()
+        with self.assertRaisesRegex(ValueError, "primary codex setup"):
+            setup.register_account(config, "claude", "x", config.runtime("codex").primary)
+        with self.assertRaisesRegex(ValueError, "primary antigravity setup"):
+            setup.register_account(config, "codex", "y", config.runtime("antigravity").primary)
+
     def test_concurrent_account_registration_does_not_reenable_disabled_account(self):
         work_dir = self.root / "work-home"
         work_dir.mkdir()
@@ -650,7 +801,14 @@ class UpdateTests(SetupBase):
 
     def test_dry_run_and_no_package(self):
         code, out = self.run_update("--dry-run")
-        self.assertIn("would run `python -c print('reinstalled')`", out.replace(Path(sys.executable).stem, "python"))
+        self.assertIn(sys.executable, out)
+        self.assertIn("-c", out)
+        if os.name == "nt":
+            self.assertIn(f'"{sys.executable}"', out)
+        # L7: the exact CLI-27 full-executable rendering as a whole line, next to the substring checks above.
+        shown = setup._shown_command([sys.executable, "-c", "print('reinstalled')"])
+        would_run = [line for line in out.splitlines() if "csa (pip-user install): would run" in line]
+        self.assertEqual(would_run, [f"  - csa (pip-user install): would run `{shown}`"])
         self.assertIn("Antigravity: would register the MCP server", out)
         self.assertTrue(all("list" in c["argv"] for c in self.calls()))
         code, out = self.run_update("--no-package", "--host", "antigravity")
@@ -707,6 +865,74 @@ class UpdateTests(SetupBase):
         editable = json.dumps({"url": "file:///src", "dir_info": {"editable": True}})
         self.assertEqual(setup.detect_install("/usr", "/usr/lib/site", editable, None, "py"), ("editable", None))
         self.assertEqual(setup.detect_install("/usr", None, None, None, "py"), ("unknown", None))
+
+    @unittest.skipUnless(os.name == "nt", "Windows shell quoting")
+    def test_manual_package_command_shows_the_full_quoted_executable(self):
+        venv_python = str(self.root / "venv" / "Scripts" / "python.exe")
+        code, out = self.run_update("--dry-run", info=("pip", [venv_python, "-m", "pip", "install", "pkg"]))
+        self.assertEqual(code, 0, out)
+        self.assertIn(f'`"{venv_python}" -m pip install pkg`', out)
+
+    def test_update_without_claude_creates_no_claude_settings(self):
+        config = load_config()
+        config.sandbox.claude.mode = "powershell"
+        save_config(config)
+        with patch.object(ClaudeRuntime, "find_binary", return_value=None):
+            code, out = self.run_update("--no-package")
+        self.assertEqual(code, 0, out)
+        self.assertFalse((self.claude_dir / "settings.json").exists(), out)
+
+    def test_update_without_claude_still_removes_managed_sandbox_hooks(self):
+        config = load_config()
+        config.sandbox.claude.mode = "off"
+        save_config(config)
+        (self.claude_dir / "settings.json").write_text(
+            json.dumps({"model": "fixture", "hooks": setup.claude_sandbox_hooks()}), encoding="utf-8")
+        with patch.object(ClaudeRuntime, "find_binary", return_value=None):
+            code, out = self.run_update("--no-package")
+        self.assertEqual(code, 0, out)
+        data = json.loads((self.claude_dir / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["model"], "fixture")
+        self.assertEqual(data.get("hooks", {}), {})
+
+    def test_deferred_windows_package_skips_antigravity_plugin_from_the_old_package(self):
+        config = load_config()
+        with patch.object(setup, "_install_info", return_value=("pip", [sys.executable, "-c", "pass"])), \
+             patch.object(setup, "_replaces_running_program", return_value=True):
+            code, report = setup.run_update(config, ["antigravity"], package=True, sandbox=False)
+        self.assertEqual(code, 0, setup.format_report(report, "update"))
+        plugin = self.agy_dir / "config" / "plugins" / setup.ANTIGRAVITY_RELAYS / "plugin.json"
+        self.assertFalse(plugin.exists(), setup.format_report(report, "update"))
+        self.assertFalse((self.agy_dir / "config" / "mcp_config.json").exists())
+        todo = " ".join(report.todo)
+        self.assertIn("Windows can't replace csa while it's running", todo)
+        self.assertIn("csa update --no-package --host antigravity", todo)
+
+    def test_unknown_plugin_state_is_an_update_failure_not_an_absence(self):
+        config = load_config()
+        os.environ["FAKE_HOST_FAIL"] = "list"
+        report = setup.Report()
+        self.assertFalse(setup.update_plugin(config, "codex", report))
+        self.assertTrue(report.failed, report.failed)
+        self.assertIn("couldn't check", report.failed[0])
+        code, report = setup.run_update(config, ["codex"], package=False, sandbox=False)
+        self.assertEqual(code, 1, setup.format_report(report, "update"))
+        self.assertTrue(any("couldn't check" in line for line in report.failed), report.failed)
+        with patch.object(setup, "_antigravity_installed", return_value=False):
+            code, report = setup.run_update(config, [], package=False, sandbox=False)
+        self.assertEqual(code, 1, setup.format_report(report, "update"))
+        self.assertTrue(any("couldn't check" in line for line in report.failed), report.failed)
+        self.assertFalse(any("No host has the cli-subagents plugin installed" in line
+                             for line in report.unchanged), report.unchanged)
+
+    def test_confirmed_absent_plugin_is_skipped_without_failure(self):
+        os.environ.pop("FAKE_HOST_FAIL", None)
+        config = load_config()
+        report = setup.Report()
+        self.assertFalse(setup.update_plugin(config, "codex", report))
+        self.assertEqual(report.failed, [])
+        code, report = setup.run_update(config, ["codex"], package=False, sandbox=False)
+        self.assertEqual(code, 0, setup.format_report(report, "update"))
 
     def test_a_checkout_is_never_reinstalled(self):
         # The tests run from src/ in this repository, so this must say "checkout" and run nothing.

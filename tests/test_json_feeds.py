@@ -6,7 +6,7 @@ import time
 from unittest.mock import patch
 
 from helpers import TempHome
-from test_watch_peek import JobFiles, claude_tool, folder_state
+from test_watch_peek import JobFiles, claude_result, claude_tool, folder_state
 
 from cli_subagents import accounts, cli, jobs, messages, openrouter, peek, spend, tools
 from cli_subagents.config import state_dir
@@ -173,6 +173,102 @@ class JobsFeedTests(JobFiles):
         self.assertEqual(len(json_command("jobs", "--all", "--limit", "2")["jobs"]), 2)
         messages.post_to_worker(active, "Use the default.", reply_to=question["id"])
         self.assertEqual(json_command("jobs")["jobs"][0]["state"], "running")
+
+    def test_jobs_feed_keeps_verbatim_outcome_and_message(self):
+        # X-2: the pane state word stays collapsed, but the JSON row's outcome is
+        # the status outcome verbatim, with the status message when one was written.
+        timeout = self.make_job()
+        self.finish(timeout, "", outcome="timeout", message="deadline passed")
+        error = self.make_job()
+        self.finish(error, "", outcome="error", message="worker exited early")
+        lost = self.make_job()
+        self.finish(lost, "", outcome="lost", message="the runner never started")
+        success = self.make_job()
+        self.finish(success)
+        rows = {row["job_id"]: row for row in json_command("jobs", "--all")["jobs"]}
+        for job, outcome, message in (
+            (timeout, "timeout", "deadline passed"),
+            (error, "error", "worker exited early"),
+            (lost, "lost", "the runner never started"),
+        ):
+            with self.subTest(outcome=outcome):
+                self.assertEqual(rows[job]["state"], "failed")  # pane word unchanged
+                self.assertEqual(rows[job]["outcome"], outcome)
+                self.assertEqual(rows[job]["message"], message)
+        self.assertEqual(rows[success]["state"], "done")
+        self.assertEqual(rows[success]["outcome"], "success")
+        self.assertNotIn("message", rows[success])
+
+    def test_large_active_log_streams_with_identical_heartbeat_and_cost(self):
+        # X-1: a multi-MB events.jsonl is read in one streaming pass; the row's
+        # heartbeat and cost match a hand-computed expectation from the last
+        # step event and the single cost event.
+        from pathlib import Path
+
+        events = [{"type": "system", "subtype": "init", "session_id": "s-1", "model": "claude-haiku-5-5"}]
+        for index in range(12000):
+            events.append(claude_tool(f"t{index}", "Read", {"file_path": str(self.project / "app.py")}))
+            events.append(claude_result(f"t{index}", "ok"))
+        events.append(claude_tool("tlast", "Bash", {"command": "python -m pytest -q"}))
+        events.append({"type": "result", "session_id": "s-1",
+                       "usage": {"input_tokens": 1000, "output_tokens": 200,
+                                 "cache_read_input_tokens": 4000, "cache_creation_input_tokens": 2000},
+                       "total_cost_usd": 0.14})
+        job = self.make_job(events=events)
+        events_path = jobs.job_dir(job) / "events.jsonl"
+        self.assertGreater(events_path.stat().st_size, 2_000_000)
+
+        # Bounded memory: the streaming helper keeps only the latest step
+        # (and its pending call), however long the log is.
+        activity = peek.PanelActivity("claude", "")
+        record = peek._stream_activity(events_path, activity, None)
+        self.assertEqual(record.model, "claude-haiku-5-5")
+        self.assertEqual(activity.total, 12001)
+        self.assertLessEqual(len(activity.steps), 1)
+        self.assertLessEqual(len(activity._calls), 1)
+
+        # The events file is never slurped whole through Path.read_text.
+        folder = jobs.job_dir(job)
+        status = jobs.load_status(folder, repair=False)
+        original = Path.read_text
+
+        def guard(self_path, *args, **kwargs):
+            if self_path.name == "events.jsonl":
+                raise AssertionError("events.jsonl read whole via Path.read_text")
+            return original(self_path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", guard):
+            row = peek._job_row(folder, status, peek._feed_spec(folder), "running", "claude", None, time.time())
+        self.assertEqual(row["heartbeat"], "Haiku: running tests")
+        self.assertEqual(row["cost"], {"usd": 0.14, "kind": "api_estimate", "tokens": {
+            "input": 1000, "output": 200, "cache_read": 4000, "cache_write": 2000,
+        }})
+
+    # L4: parallel calls. A second call starting must not drop the first
+    # call's pending entry: its later result still sets the test counts,
+    # exactly as in the non-streaming `_read_activity` pass.
+    def test_stream_activity_keeps_parallel_pending_call_result(self):
+        events = [
+            claude_tool("call1", "Bash", {"command": "python -m pytest -q"}),
+            claude_tool("call2", "Read", {"file_path": str(self.project / "app.py")}),
+            claude_result("call1", "5 passed in 0.10s"),
+        ]
+        job = self.make_job(events=events)
+        events_path = jobs.job_dir(job) / "events.jsonl"
+
+        streamed = peek.PanelActivity("claude", "")
+        peek._stream_activity(events_path, streamed, None)
+        self.assertEqual(streamed.tests, "5 passed")
+        self.assertEqual(streamed.total, 2)
+        self.assertLessEqual(len(streamed.steps), 1)  # steps stay pruned to the latest
+        self.assertEqual(set(streamed._calls), {"call2"})  # call1 popped by its result
+
+        whole = peek.PanelActivity("claude", "")
+        peek._read_activity(events_path, whole, include_text=False)
+        self.assertEqual(streamed.title("Haiku"), whole.title("Haiku"))
+        self.assertEqual(streamed.tests, whole.tests)
+        self.assertEqual(streamed.errors, whole.errors)
+        self.assertEqual(streamed.total, whole.total)
 
     def test_nested_job_identifies_its_parent(self):
         config = self.home / "config.toml"

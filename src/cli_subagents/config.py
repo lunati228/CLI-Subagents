@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import tomllib
 from typing import Any, Iterator
 
@@ -37,11 +38,26 @@ SPEND_PERIODS = ("day", "week", "month", "total")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
+# A relative CLI_SUBAGENTS_HOME binds to the folder the process started in: resolving it on
+# every call would let a later chdir silently move config, jobs and state to another folder.
+# One pin per relative folder, keyed by its normalized spelling, so "state", "./state" and
+# "state/" share the binding made at first use.
+_RELATIVE_HOME_CACHE: dict[str, Path] = {}
+
+
 def home() -> Path:
-    """Root folder for config, job records and per-account homes."""
+    """Root folder for config, job records and per-account homes (always absolute)."""
 
     override = os.environ.get("CLI_SUBAGENTS_HOME")
-    return Path(override).expanduser() if override else Path.home() / ".cli-subagents"
+    if not override:
+        return Path.home() / ".cli-subagents"
+    path = Path(override).expanduser()
+    if path.is_absolute():
+        return path.resolve()
+    key = os.path.normcase(os.path.normpath(override))
+    if key not in _RELATIVE_HOME_CACHE:
+        _RELATIVE_HOME_CACHE[key] = path.resolve()
+    return _RELATIVE_HOME_CACHE[key]
 
 
 def config_path() -> Path:
@@ -266,6 +282,9 @@ class Config:
     # [relay] worker_text: whether relays get the worker's own messages while it runs. "auto": not for
     # DeepSeek (csa writes neutral progress lines instead), "always": every worker's, "never": no worker's.
     relay_worker_text: str = "auto"
+    # Load-time warnings (M1): shared account homes warn here and on stderr in load_config
+    # instead of raising, so repair commands (`csa accounts ...`) stay usable. Derived, not saved.
+    warnings: list[str] = field(default_factory=list, compare=False)
 
     def runtime(self, name: str) -> RuntimeConfig:
         if name not in self.runtimes:
@@ -284,7 +303,13 @@ def _opt_int(value: Any, minimum: int = 1) -> int | None:
 
 
 def _opt_text(value: Any) -> str | None:
+    """A config keyword (an effort or plan name): trimmed and lowercased."""
     return str(value).strip().lower() or None if value is not None else None
+
+
+def _opt_trimmed(value: Any) -> str | None:
+    """An opaque string (a model or account name): trimmed, case kept — account lookup is case-sensitive."""
+    return str(value).strip() or None if value is not None else None
 
 
 def _opt_models(value: Any) -> list[str] | None:
@@ -422,16 +447,18 @@ def _reviewer_entries(section: str, value: Any) -> list[ReviewerEntry]:
         timeout = item.get("timeout")
         if timeout is not None and (type(timeout) is not int or timeout < 10):
             raise ValueError(f"[{section}] reviewer {index}: timeout must be a whole number of seconds, at least 10")
+        # Canonicalize the provider first ("agy" -> the antigravity kind), so the effort check
+        # and the serializer (which writes "antigravity") agree on every entry that loads.
+        kind = REVIEW_PROVIDERS[provider]
         effort = _opt_text(item.get("effort"))
         if effort is not None:
-            effort = effort.lower()
-            if provider == "antigravity":
+            if kind == "agy":
                 raise ValueError(f"[{section}] reviewer {index}: antigravity reviewers take their level from the "
                                  "model ID (for example gemini-4-hydrogen-medium), not from effort")
             if effort not in REVIEW_EFFORTS:
                 raise ValueError(f"[{section}] reviewer {index}: effort must be one of {', '.join(REVIEW_EFFORTS)}")
-        entries.append(ReviewerEntry(REVIEW_PROVIDERS[provider], _opt_text(item.get("model")),
-                                     _opt_text(item.get("account")), timeout, effort))
+        entries.append(ReviewerEntry(kind, _opt_trimmed(item.get("model")),
+                                     _opt_trimmed(item.get("account")), timeout, effort))
     return entries
 
 
@@ -590,6 +617,48 @@ def _sandbox_from(data: Any) -> SandboxSettings:
                            claude=ClaudeSandboxSettings(mode, [Path(p) for p in directories], timeout))
 
 
+def _check_account_homes(runtimes: dict[str, RuntimeConfig], explicit_primaries: set[str]) -> list[str]:
+    """Warnings for a folder serving two runtimes: not as two primaries, not as an extra account
+    on a primary folder (its own runtime's included), and not as extra accounts under two runtimes.
+    They'd share a settings manifest and synced files while using separate locks. Folders are
+    compared resolved (case-normalized on Windows), so a junction or symlink alias in
+    hand-edited TOML can't slip past. Two primaries collide only when both are written in the
+    config (`explicit_primaries`): the built-in defaults are distinct folders by construction,
+    and env-derived primaries are the environment's own business.
+
+    M1: at load time these are warnings, not errors — raising here bricked every command,
+    including `csa accounts` (list/remove), the repair path. Registration (`setup.register_account`)
+    still refuses new collisions."""
+
+    def key(folder: Path) -> str:
+        return os.path.normcase(str(Path(folder).resolve()))
+
+    warnings: list[str] = []
+    seen: list[tuple[str, str, str]] = []  # (runtime, account name or "primary", resolved key)
+    for name in RUNTIMES:
+        primary = runtimes[name].primary
+        for other_name, other_label, other_key in seen:
+            if other_label == "primary" and other_name in explicit_primaries and name in explicit_primaries \
+                    and other_key == key(primary):
+                warnings.append(f"[{name}] primary {primary} is also used as the primary folder of "
+                                f"[{other_name}]; one folder can't be the primary setup of two runtimes")
+        seen.append((name, "primary", key(primary)))
+    for name in RUNTIMES:
+        for account in runtimes[name].accounts:
+            for other_name, other_label, other_key in seen:
+                if other_key != key(account.home):
+                    continue
+                if other_label == "primary":
+                    warnings.append(f"[{name}] account '{account.name}' home {account.home} is also used by "
+                                    f"the [{other_name}] primary folder; an extra account needs its own folder")
+                elif other_name != name:
+                    warnings.append(f"[{name}] account '{account.name}' home {account.home} is also used by "
+                                    f"[{other_name}] account '{other_label}'; "
+                                    "one folder can't be registered under two runtimes")
+            seen.append((name, account.name, key(account.home)))
+    return warnings
+
+
 def load_config(path: Path | None = None) -> Config:
     path = path or config_path()
     data: dict[str, Any] = {}
@@ -597,6 +666,11 @@ def load_config(path: Path | None = None) -> Config:
         # PowerShell 5.1 and some editors save UTF-8 with a byte order mark, which TOML doesn't allow.
         data = tomllib.loads(path.read_bytes().removeprefix(b"\xef\xbb\xbf").decode("utf-8"))
     runtimes = {name: _runtime_from(name, data.get(name, {}) or {}) for name in RUNTIMES}
+    explicit_primaries = {name for name in RUNTIMES
+                          if isinstance(data.get(name), dict) and "primary" in data[name]}
+    warnings = _check_account_homes(runtimes, explicit_primaries)
+    for warning in warnings:
+        print(f"csa: warning: {warning}", file=sys.stderr)
     review = data.get("review", {}) or {}
     if not isinstance(review, dict) or set(review) - {"reviewers"}:
         raise ValueError("[review] takes only reviewers ([[review.reviewers]])")
@@ -611,6 +685,7 @@ def load_config(path: Path | None = None) -> Config:
         sandbox=_sandbox_from(data.get("sandbox")),
         reviewers=shared,
         relay_worker_text=_relay_from(data.get("relay")),
+        warnings=warnings,
     )
 
 

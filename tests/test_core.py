@@ -14,7 +14,8 @@ from helpers import TempHome
 
 import re
 
-from cli_subagents import accounts, fsutil, jobs, mcp_server, runner, sync
+from cli_subagents import accounts, fsutil, jobs, mcp_server, runner, sync, tools
+from cli_subagents import messages as worker_messages
 from cli_subagents.config import Account, load_config
 from cli_subagents.fsutil import is_link, read_json, write_json
 from cli_subagents.runtimes.base import clean_environment
@@ -234,7 +235,21 @@ class SharedSetupTests(TempHome):
         )
         return plugin
 
+    def require_dir_links(self):
+        """Skip when this host/sandbox refuses directory links (fixture probe only, not the CUT)."""
+        stamp = time.time_ns()
+        source = self.root / f"link-probe-src-{stamp}"
+        link = self.root / f"link-probe-link-{stamp}"
+        try:
+            source.mkdir(parents=True, exist_ok=True)
+            kind = fsutil.make_dir_link(source, link)
+        except OSError as exc:
+            self.skipTest(f"cannot create a directory link here: {exc}")
+        if kind == "copy" or not is_link(link):
+            self.skipTest("cannot create a directory link here")
+
     def prepare(self, name="a1"):
+        self.require_dir_links()
         config = load_config().runtime("claude")
         account = config.find(name)
         spec = jobs.JobSpec(job_id="t", runtime="claude", prompt="", cwd=str(self.project))
@@ -632,6 +647,213 @@ class McpTests(TempHome):
         self.assertFalse(replies[3]["result"]["isError"])
         self.assertTrue(replies[4]["result"]["isError"])
         self.assertEqual(replies[5]["error"]["code"], -32601)
+
+    def test_invalid_utf8_frame_is_a_parse_error_and_serve_survives(self):
+        self.write_config()
+        ping = (json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}) + "\n").encode()
+        stdin = io.BytesIO(b"\x80\x81 not utf-8\n" + ping)
+        stdout = io.BytesIO()
+        mcp_server.serve(stdin, stdout)
+        replies = [json.loads(line) for line in stdout.getvalue().decode().splitlines()]
+        self.assertEqual(replies[0]["error"]["code"], -32700)
+        self.assertIsNone(replies[0]["id"])
+        self.assertEqual(replies[1]["id"], 9)
+        self.assertEqual(replies[1]["result"], {})
+
+    def test_cancelled_wait_never_claims_delivery_and_next_request_works(self):
+        self.write_config()
+        os.environ["FAKE_CLAUDE_DELAY"] = "6"
+        job = jobs.create_job(runtime="claude", prompt="x", cwd=str(self.project), account="a1")["job_id"]
+        messages = [
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+             "params": {"name": "subagent_wait", "arguments": {"job_ids": [job], "timeout_seconds": 30}}},
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}},
+            {"jsonrpc": "2.0", "id": 8, "method": "ping"},
+        ]
+        stdin = io.BytesIO(b"".join((json.dumps(m) + "\n").encode() for m in messages))
+        stdout = io.BytesIO()
+        with patch.object(mcp_server, "SHUTDOWN_JOIN_SECONDS", 30):
+            mcp_server.serve(stdin, stdout)
+        replies = [json.loads(line) for line in stdout.getvalue().decode().splitlines()]
+        ids = [reply.get("id") for reply in replies]
+        self.assertNotIn(7, ids)
+        self.assertIn(8, ids)
+        self.assertFalse((jobs.job_dir(job) / jobs.NOTIFY_CLAIMED).exists())
+
+    # L1: a cancelled id is evicted when its dispatch completes, so the set
+    # stays bounded by in-flight requests and a reused id is answered normally.
+    # A dispatch start discards any stale entry for its id (new request = new
+    # intent): a cancel recorded before dispatch, or a late cancel landing
+    # after _forget_cancelled evicted the completed request, must not drop
+    # the first reuse. Cancels arriving while in flight are still honored
+    # (see test_cancelled_wait_never_claims_delivery_and_next_request_works).
+    def test_cancelled_request_id_is_evicted_and_reusable(self):
+        writes = []
+        server = mcp_server.Server(writes.append)
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"})  # stale entry discarded: answered
+        self.assertEqual(writes, [{"jsonrpc": "2.0", "id": 7, "result": {}}])
+        self.assertEqual(server._cancelled, set())
+        writes.clear()
+        # Late cancel: recorded after the completed dispatch evicted id 7,
+        # simulating a cancel processed after _forget_cancelled re-added it.
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+        self.assertEqual(server._cancelled, {7})
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"})  # first reuse: answered, not dropped
+        self.assertEqual(writes, [{"jsonrpc": "2.0", "id": 7, "result": {}}])
+        self.assertEqual(server._cancelled, set())
+
+    # Ordering race: serve() spawns one thread per line, so a request thread
+    # can start long after its line arrived. The cancel state must be captured
+    # at spawn (arrival order), not when the delayed thread runs: a cancel
+    # recorded before a reuse is spawned must drop the first incarnation and
+    # answer the reuse, whichever thread runs first. Cancels arriving after
+    # spawn are still honored (seq grows past the captured value).
+    def test_delayed_dispatch_honors_spawn_capture_not_thread_start_state(self):
+        writes = []
+        server = mcp_server.Server(writes.append)
+        first_capture = server._capture_cancel_seq(7)  # first id-7 request spawned
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+        reuse_capture = server._capture_cancel_seq(7)  # id 7 reused after the cancel
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"}, cancel_after_seq=reuse_capture)
+        self.assertEqual(writes, [{"jsonrpc": "2.0", "id": 7, "result": {}}])  # reuse answered
+        writes.clear()
+        # The delayed first dispatch runs only now: the pre-spawn cancel drops it.
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"}, cancel_after_seq=first_capture)
+        self.assertEqual(writes, [])
+        # The stale cancel entry survives until a reuse that captured it completes.
+        self.assertEqual(server._cancelled, {7})
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+        self.assertEqual(writes, [{"jsonrpc": "2.0", "id": 7, "result": {}}])
+        self.assertEqual(server._cancelled, set())
+        self.assertEqual(server._cancel_seq, {})
+
+    # Overlapping same-id captures: the first completing must not evict the
+    # seq entry while the second is still in flight with the same capture.
+    # The next cancel then increments from the preserved seq, so the
+    # in-flight second request sees seq > its capture and is dropped.
+    def test_cancel_during_second_of_two_overlapping_same_id_requests(self):
+        writes = []
+        server = mcp_server.Server(writes.append)
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+        first_capture = server._capture_cancel_seq(7)
+        second_capture = server._capture_cancel_seq(7)
+        self.assertEqual((first_capture, second_capture), (1, 1))
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"}, cancel_after_seq=first_capture)
+        self.assertEqual(writes, [{"jsonrpc": "2.0", "id": 7, "result": {}}])  # first answered
+        # Second still pending at seq 1: the entry must survive the first release.
+        self.assertEqual(server._cancel_seq, {7: 1})
+        self.assertEqual(server._cancelled, {7})
+        writes.clear()
+        # Cancel aimed at the in-flight second request.
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"}, cancel_after_seq=second_capture)
+        self.assertEqual(writes, [])  # second honors its cancel: never delivered
+
+    # L6: a method-less frame carrying an id (a response to something we never
+    # send) must not leak its spawn capture: serve() registers one for every
+    # dict item, and handle()'s early return used to skip the release, so the
+    # pending capture blocked eviction of that id's cancel entry forever.
+    def test_methodless_frame_with_id_does_not_leak_pending_capture(self):
+        writes = []
+        server = mcp_server.Server(writes.append)
+        captured = server._capture_cancel_seq(7)  # what serve() does at spawn
+        server.handle({"jsonrpc": "2.0", "id": 7}, cancel_after_seq=captured)
+        self.assertEqual(writes, [])
+        self.assertEqual(server._pending_captures, {})
+        self.assertEqual(server._cancel_seq, {})
+        self.assertEqual(server._cancelled, set())
+        # The id stays fully reusable: a ping is answered and evicts cleanly.
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+        self.assertEqual(writes, [{"jsonrpc": "2.0", "id": 7, "result": {}}])
+        self.assertEqual(server._pending_captures, {})
+
+    def test_serve_cancel_between_reused_ids_answers_only_the_reuse(self):
+        messages = [
+            {"jsonrpc": "2.0", "id": 7, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}},
+            {"jsonrpc": "2.0", "id": 7, "method": "ping"},
+        ]
+        stdin = io.BytesIO(b"".join((json.dumps(m) + "\n").encode() for m in messages))
+        stdout = io.BytesIO()
+        # Hold the first id-7 dispatch at handle() entry (its spawn capture is
+        # already taken) until the cancel line has been read, so the delayed
+        # thread starts after the cancel and after the reuse was spawned.
+        dispatched = threading.Event()
+        recorded = threading.Event()
+        release = threading.Event()
+        original_handle = mcp_server.Server.handle
+        original_record = mcp_server.Server._record_cancelled
+        held = []
+
+        def gating_handle(self, message, *, cancel_after_seq=None):
+            if message.get("id") == 7 and not held:
+                held.append(True)
+                dispatched.set()
+                release.wait(10)
+            return original_handle(self, message, cancel_after_seq=cancel_after_seq)
+
+        def recording(self, request_id):
+            original_record(self, request_id)
+            recorded.set()
+
+        with patch.object(mcp_server.Server, "handle", gating_handle), \
+                patch.object(mcp_server.Server, "_record_cancelled", recording):
+            serve_thread = threading.Thread(target=mcp_server.serve, args=(stdin, stdout), daemon=True)
+            serve_thread.start()
+            try:
+                self.assertTrue(dispatched.wait(5))
+                self.assertTrue(recorded.wait(5))
+            finally:
+                release.set()
+            serve_thread.join(15)
+        self.assertFalse(serve_thread.is_alive())
+        replies = [json.loads(line) for line in stdout.getvalue().decode().splitlines()]
+        self.assertEqual(replies, [{"jsonrpc": "2.0", "id": 7, "result": {}}])
+
+    # G3/CLI-20: cancelling during ask_parent stops the wait promptly instead
+    # of blocking to the timeout; a non-cancelled ask still gets its answer.
+    def test_cancelled_ask_parent_returns_promptly(self):
+        self.write_config()
+        job = jobs.create_job(runtime="claude", prompt="x", cwd=str(self.project), start=False)["job_id"]
+        cancelled = threading.Event()
+        timer = threading.Timer(0.3, cancelled.set)
+        started = time.monotonic()
+        timer.start()
+        try:
+            result = tools.call("ask_parent", {"question": "which branch?", "timeout_seconds": 10},
+                                worker_job=job, cancelled=cancelled.is_set)
+        finally:
+            timer.cancel()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 8)  # nowhere near the 10s ask timeout
+        self.assertIsNone(result["answer"])
+        self.assertIn("cancelled", result["note"])
+
+    def test_uncancelled_ask_parent_still_returns_the_answer(self):
+        self.write_config()
+        job = jobs.create_job(runtime="claude", prompt="x", cwd=str(self.project), start=False)["job_id"]
+
+        def answer_when_asked():
+            for _ in range(100):
+                questions = [r for r in worker_messages.outbox(job) if r.get("kind") == "question"]
+                if questions:
+                    worker_messages.post_to_worker(job, "branch x", reply_to=questions[-1]["id"])
+                    return
+                time.sleep(0.05)
+
+        threading.Thread(target=answer_when_asked, daemon=True).start()
+        result = tools.call("ask_parent", {"question": "which branch?", "timeout_seconds": 30},
+                            worker_job=job, cancelled=lambda: False)
+        self.assertEqual(result, {"answer": "branch x"})
+
+    def test_cancel_of_unknown_id_is_harmless(self):
+        self.write_config()
+        replies = self.exchange(
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 999}},
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        )
+        self.assertEqual(replies[1]["result"], {})
 
 
 if __name__ == "__main__":

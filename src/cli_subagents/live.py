@@ -150,7 +150,8 @@ def feed(job_id: str, cursor: str | None, *, limit: int = DEFAULT_LIMIT) -> dict
     runtime = str(spec.get("runtime") or status.get("runtime") or "")
     live = _liveness(job_id, status)
     running = bool(live["running"])
-    state, outcome = pane_state(job_id, status, live["state"])
+    state, _collapsed = pane_state(job_id, status, live["state"])
+    outcome = status.get("outcome")  # verbatim (X-2/G2), like peek._job_row; "state" keeps the pane word
 
     path = folder / "events.jsonl"
     start = previous["o"] if previous else 0

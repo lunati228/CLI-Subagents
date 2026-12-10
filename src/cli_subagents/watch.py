@@ -185,8 +185,11 @@ class Watcher:
         elif jobs.resume_point(job) is not None:
             lines.append(f"Continue it (it keeps its conversation; never start a new job for the same work): "
                          f"csa message {job} --watch \"<follow-up>\" (in the background). Peek first: csa peek {job}")
-        else:
+        elif jobs._never_ran(self.status):
             lines.append("Its worker never started a conversation, so nothing ran: start the task again as a new job.")
+        else:
+            lines.append("Its worker stopped before reporting a session to continue, so work may already have happened: "
+                         f"peek first (`csa peek {job}`) before starting the task again as a new job.")
         self.emit(*lines)
         return 0 if outcome == SUCCESS else 1
 

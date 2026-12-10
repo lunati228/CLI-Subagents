@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -188,6 +189,23 @@ class RelayRunTests(TempHome):
                 self.assertEqual(create.call_args.kwargs["timeout_seconds"], 300)
                 self.assertEqual(follow.call_args.kwargs["window"], 120)
                 self.assertFalse(path.exists())
+
+
+class RelayInboxDecisionTests(unittest.TestCase):
+    def test_inbox_decision_posix(self):
+        decide = relay_input._inbox_decision
+        self.assertEqual(decide(0o40700, True, posix=True), "accept")
+        self.assertEqual(decide(0o40600, True, posix=True), "accept")
+        self.assertEqual(decide(0o40755, True, posix=True), "tighten")
+        self.assertEqual(decide(0o40750, True, posix=True), "tighten")
+        self.assertEqual(decide(0o40777, True, posix=True), "tighten")
+        self.assertEqual(decide(0o40755, False, posix=True), "reject")
+        self.assertEqual(decide(0o40700, False, posix=True), "reject")
+
+    def test_inbox_decision_non_posix_accepts(self):
+        for owner_ok in (True, False):
+            for mode in (0o40700, 0o40777):
+                self.assertEqual(relay_input._inbox_decision(mode, owner_ok, posix=False), "accept")
 
 
 class RelayInboxBase(TempHome):
@@ -425,6 +443,13 @@ class RelayInboxTests(RelayInboxBase):
         relay_input.cleanup(path.parent)
         self.assertFalse(path.exists())
         self.assertEqual(ignore.read_bytes(), b"*\n")
+
+    @unittest.skipUnless(os.name != "nt", "POSIX directory modes")
+    def test_open_inbox_is_tightened_to_owner_only_on_consume(self):
+        path = self.payload("Task")
+        path.parent.chmod(0o755)
+        self.assertEqual(relay_input.consume(str(path)), "Task")
+        self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
 
     def test_workspace_ignore_is_repaired_without_writing_through_a_hardlink(self):
         path = relay_input.fresh_path(workspace=True)

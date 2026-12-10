@@ -23,7 +23,7 @@ from typing import Any
 from cli_subagents import jobs, messages
 from cli_subagents.config import RuntimeConfig, jobs_dir, load_config
 from cli_subagents.follow import (
-    RUNTIME_LABELS, _SHELL_TOOLS, Activity, describer_for, duration, first_line, model_name, plural, said,
+    RUNTIME_LABELS, _SHELL_TOOLS, Activity, decode, describer_for, duration, first_line, model_name, plural, said,
     short,
 )
 from cli_subagents.fsutil import read_json, recorded_process_alive
@@ -223,6 +223,44 @@ def _read_activity(path: Path, log: Activity, *, include_text: bool = True,
     return record, last_text
 
 
+def _stream_activity(path: Path, activity: Activity, cost: JobCost | None = None) -> WorkerRecord:
+    """One streaming pass over a job log for an active row (X-1).
+
+    Every decoded event still feeds the cost account and the describer exactly
+    as `_read_activity` feeds them, so heartbeat and cost are unchanged; but
+    only the latest step is kept, so the step list stays flat however long the
+    log grows. `title()` reads the latest step and `_lines` touches only the
+    last one, so superseded steps are safe to drop. Pending calls are NOT
+    pruned with them: a call can still be in flight when a later one starts
+    (parallel tool calls), and its result must still attach (test counts,
+    errors) exactly as in `_read_activity`. `_calls` entries remove
+    themselves as results arrive, so the map holds only calls in flight.
+    """
+
+    describer = describer_for(activity.runtime)
+    record = WorkerRecord(activity.runtime)
+    offset = 0
+    try:
+        stream = path.open("rb")
+    except OSError:
+        return record
+    with stream:
+        for raw in stream:
+            line_offset, offset = offset, offset + len(raw)
+            event = decode(raw)
+            if event is None:
+                continue
+            if cost:
+                cost.observe(event)
+            try:
+                record.observe(event)
+                activity.observe(event, describer.describe(event, line_offset))
+            except Exception:
+                continue
+            del activity.steps[:-1]
+    return record
+
+
 def _feed_spec(folder: Path) -> dict:
     spec = read_json(folder / "spec.json", {})
     return spec if isinstance(spec, dict) else {}
@@ -353,7 +391,8 @@ def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | 
              config: RuntimeConfig | None, now: float) -> dict[str, Any]:
     job_id = folder.name
     active = state in jobs.ACTIVE_STATES
-    state, outcome = pane_state(job_id, status, state)
+    state, _collapsed = pane_state(job_id, status, state)
+    outcome = status.get("outcome")  # verbatim (X-2); the pane word stays in "state"
 
     heartbeat = heartbeat_at = None
     events = folder / "events.jsonl"
@@ -367,7 +406,7 @@ def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | 
     cost = JobCost(runtime or "", account, reported_model, status, spec, config)
     if active:
         activity = PanelActivity(runtime or "", spec.get("cwd") or "")
-        worker, _ = _read_activity(events, activity, include_text=False, cost=cost)
+        worker = _stream_activity(events, activity, cost)
         if activity.total:
             heartbeat = activity.title(model_name(worker.model or reported_model, runtime or ""))
             try:
@@ -382,7 +421,7 @@ def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | 
     ended_at = now if active else status.get("finished_at") or updated_at
     elapsed = round(max(0, float(ended_at) - float(started_at)), 1) if started_at and ended_at else None
     previous = status.get("continues")
-    return {
+    row = {
         "job_id": job_id, "runtime": runtime,
         "account": account,
         "model": model, "effort": effort, "access": spec.get("access"),
@@ -395,6 +434,11 @@ def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | 
         "heartbeat": heartbeat, "heartbeat_at": heartbeat_at,
         "outcome": outcome, "duration_seconds": elapsed, "cost": cost.finish(),
     }
+    message = next((status[key] for key in ("message", "error", "reason")
+                    if isinstance(status.get(key), str) and status[key]), None)
+    if message:
+        row["message"] = message
+    return row
 
 
 def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = True,

@@ -18,6 +18,7 @@ from importlib.resources import files
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -488,6 +489,132 @@ def _register_antigravity_mcp(config: Config, report: Report) -> None:
     report.add_todo(RELOAD["antigravity"])
 
 
+def _normalized_repo_slug(value: str) -> str:
+    slug = value.strip().strip('"').strip()
+    slug = slug.rstrip("/")
+    lowered = slug.lower()
+    for prefix in ("https://github.com/", "http://github.com/", "git@github.com:",
+                   "ssh://git@github.com/", "github.com/"):
+        if lowered.startswith(prefix):
+            slug = slug[len(prefix):]
+            break
+    slug = slug.rstrip("/")
+    if slug.lower().endswith(".git"):
+        slug = slug[:-4]
+    return slug.rstrip("/").lower()
+
+
+def _is_this_repo(value: Any) -> bool:
+    return isinstance(value, str) and _normalized_repo_slug(value) == REPO.lower()
+
+
+def _git_config_origin_urls(config: Path) -> list[str]:
+    """URLs of the `origin` remote only; any other remote proves nothing about this checkout."""
+
+    try:
+        text = config.read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return []
+    urls: list[str] = []
+    is_origin = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("["):
+            header = line[1:].split("]", 1)[0].strip()
+            lowered = header.lower()
+            is_origin = lowered.startswith("remote") and '"origin"' in lowered
+            continue
+        if is_origin and "=" in line:
+            key, _, val = line.partition("=")
+            if key.strip().lower() == "url":
+                urls.append(val.strip().strip('"'))
+    return urls
+
+
+def _repo_config_for(directory: Path) -> Path | None:
+    marker = directory / ".git"
+    try:
+        if marker.is_dir():
+            return marker / "config"
+        if marker.is_file():
+            text = marker.read_text(encoding="utf-8", errors="replace").strip()
+            if text.lower().startswith("gitdir:"):
+                git_dir = Path(text[7:].strip()).expanduser()
+                if not git_dir.is_absolute():
+                    git_dir = directory / git_dir
+                common = git_dir / "commondir"
+                if common.is_file():
+                    common_dir = Path(common.read_text(encoding="utf-8", errors="replace").strip()).expanduser()
+                    if not common_dir.is_absolute():
+                        common_dir = git_dir / common_dir
+                    return common_dir / "config"
+                return git_dir / "config"
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _checkout_root_for_file(file_path: str | Path) -> Path | None:
+    """Repo root for a `src/cli_subagents/setup.py` file, or None outside a checkout.
+
+    An installed copy also sits two levels below some folder (site-packages, then
+    the Python dir), so parents[2] alone proves nothing: only a folder holding
+    both pyproject.toml and .git is treated as this repo's checkout root.
+    """
+
+    try:
+        candidate = Path(file_path).resolve(strict=False).parents[2]
+        if (candidate / "pyproject.toml").is_file() and (candidate / ".git").exists():
+            return candidate
+    except (IndexError, OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
+def _directory_is_this_repo(value: str) -> bool:
+    try:
+        resolved = Path(os.path.expandvars(value)).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    repo_root = _checkout_root_for_file(__file__)
+    if repo_root is not None and same_path(resolved, repo_root):
+        return True
+    config = _repo_config_for(resolved)
+    return config is not None and any(_is_this_repo(url) for url in _git_config_origin_urls(config))
+
+
+def _marketplace_entry_matches(entry: Any) -> bool:
+    """True when an existing extraKnownMarketplaces entry is the requested GitHub repo.
+
+    The marketplace name alone proves nothing: a fork registered under the same name
+    must not satisfy setup or receive the enabled plugin. Local-checkout forms that
+    worked before this check (a directory pointing at this repo, or a git URL for
+    it) still match only when they provably name this repo; fail closed otherwise.
+    """
+
+    if not isinstance(entry, dict):
+        return False
+    source = entry.get("source")
+    if isinstance(source, str):  # flat form: {"source": "directory", "path": ...}
+        source = entry
+    if not isinstance(source, dict):
+        return False
+    kind = source.get("source")
+    if not isinstance(kind, str):
+        return False
+    kind = kind.strip().lower()
+    if kind == "github":
+        return _is_this_repo(source.get("repo")) or _is_this_repo(source.get("url"))
+    if kind == "git":
+        return _is_this_repo(source.get("url")) or _is_this_repo(source.get("repo"))
+    if kind == "directory":
+        path = source.get("path")
+        return isinstance(path, str) and bool(path.strip()) and _directory_is_this_repo(path)
+    return False
+
+
 def _declare_in_settings(primary: Path, report: Report, why: str | None) -> None:
     """Declare the marketplace and enable the plugin in Claude Code's user settings.
 
@@ -499,6 +626,7 @@ def _declare_in_settings(primary: Path, report: Report, why: str | None) -> None
     label = LABELS["claude"]
     reason = f" ({why})" if why else ""
     invalid_shape: list[str] = []
+    conflicting: list[Any] = []
 
     def merge(data: dict[str, Any]) -> dict[str, Any] | None:
         markets = data.get("extraKnownMarketplaces")
@@ -506,7 +634,11 @@ def _declare_in_settings(primary: Path, report: Report, why: str | None) -> None
         if (markets is not None and not isinstance(markets, dict)) or (plugins is not None and not isinstance(plugins, dict)):
             invalid_shape.append("bad")
             return None
-        has_market = isinstance(markets, dict) and MARKETPLACE in markets
+        existing = markets.get(MARKETPLACE) if isinstance(markets, dict) else None
+        if existing is not None and not _marketplace_entry_matches(existing):
+            conflicting.append(existing)
+            return None
+        has_market = existing is not None
         enabled = isinstance(plugins, dict) and plugins.get(PLUGIN_ID) is True
         if has_market and enabled:
             return None
@@ -525,6 +657,15 @@ def _declare_in_settings(primary: Path, report: Report, why: str | None) -> None
         return
     if invalid_shape:
         report.failed.append(f"{label}: unexpected extraKnownMarketplaces or enabledPlugins in {path}; it was left unchanged.")
+        return
+    if conflicting:
+        shown = json.dumps(conflicting[0], ensure_ascii=False)[:200]
+        report.failed.append(
+            f"{label}: {path} already has a marketplace named {MARKETPLACE} from a different source ({shown}), "
+            f"not {REPO}; nothing was enabled there and the file was left unchanged.")
+        report.add_todo(
+            f"{label}: point the {MARKETPLACE} entry in {path} at {REPO} (or remove it), then run `csa setup` again; "
+            f"or install the plugin by hand with `claude plugin install {PLUGIN} --marketplace {REPO}`.")
         return
     if not changed:
         report.unchanged.append(f"{label}: {path} already declares the marketplace and enables {PLUGIN_ID}.")
@@ -756,8 +897,14 @@ def register_account(config: Config, runtime: str, name: str, home: Path) -> tup
     if not NAME_RE.match(name) or name == "primary":
         raise ValueError("Give the account a short name: letters, digits, dot, dash or underscore ('primary' is reserved).")
     runtime_config = config.runtime(runtime)
-    if same_path(home, runtime_config.primary.expanduser().resolve()):
+    # Compare resolved folders, so a junction/symlink alias of a folder can't slip past.
+    resolved_home = home.expanduser().resolve()
+    if same_path(resolved_home, runtime_config.primary.expanduser().resolve()):
         raise ValueError(f"{home} is the primary {runtime} setup. Extra accounts need their own folder.")
+    # CLI-17: another runtime's primary folder is that runtime's own setup, not an extra account's.
+    for other_runtime, other_config in config.runtimes.items():
+        if other_runtime != runtime and same_path(resolved_home, other_config.primary.expanduser().resolve()):
+            raise ValueError(f"{home} is the primary {other_runtime} setup. Extra accounts need their own folder.")
     if runtime == "antigravity":
         # An Antigravity account folder stands in for a home folder (it gets its own .gemini).
         primary_root = runtime_config.primary.expanduser().resolve()
@@ -771,6 +918,15 @@ def register_account(config: Config, runtime: str, name: str, home: Path) -> tup
     for account in runtime_config.accounts:
         if same_path(account.home, home):
             return "exists", account
+    # CLI-17: the same folder under another runtime would share the synced settings manifest
+    # and files while the runtimes take separate locks.
+    for other_runtime, other_config in config.runtimes.items():
+        if other_runtime == runtime:
+            continue
+        for other_account in other_config.accounts:
+            if same_path(resolved_home, other_account.home.expanduser().resolve()):
+                raise ValueError(f"{home} is already used by {other_runtime} account '{other_account.name}'. "
+                                 "One folder can't hold accounts for two runtimes.")
     account = Account(name=name, home=home)
     runtime_config.accounts.append(account)
     return "added", account
@@ -874,6 +1030,22 @@ def setup_accounts(config: Config, values: list[str], report: Report) -> None:
 # Main ------------------------------------------------------------------------
 
 
+def primary_login_hint(host: str) -> str:
+    """How to sign in to a host's primary account.
+
+    The reserved name `primary` can't go through `csa accounts login`, so setup and
+    doctor both point at the host CLI's own login instead.
+    """
+
+    if host == "claude":
+        return "run `claude` and use /login"
+    if host == "antigravity":
+        return "run agy in a terminal and sign in"
+    if host == "codex":
+        return "run `codex login`"
+    return "run `opencode auth login`"
+
+
 def _check_primary_login(config: Config, host: str, report: Report) -> None:
     if host == "antigravity":
         return
@@ -883,8 +1055,7 @@ def _check_primary_login(config: Config, host: str, report: Report) -> None:
         return
     status = adapter.auth_status(runtime_config, runtime_config.primary_account()) or {}
     if not status.get("loggedIn"):
-        how = "run `claude` and use /login" if host == "claude" else "run `codex login`"
-        report.add_todo(f"{LABELS[host]} reports no login for {runtime_config.primary}. If you use it there, {how}.")
+        report.add_todo(f"{LABELS[host]} reports no login for {runtime_config.primary}. If you use it there, {primary_login_hint(host)}.")
 
 
 def _check_csa_on_path(report: Report) -> None:
@@ -1055,27 +1226,45 @@ def _replaces_running_program(method: str) -> bool:
     return method in ("pipx", "uv") or Path(sys.argv[0]).stem.lower() == "csa"
 
 
-def update_package(report: Report) -> None:
+def _shown_command(argv: list[str]) -> str:
+    """A command as the user should type it: the full detected executable, not its stem.
+
+    On Windows the executable is always quoted (venv paths hold spaces) and the rest
+    is rendered the way cmd.exe/PowerShell receive it; elsewhere, POSIX quoting.
+    """
+
+    if os.name == "nt":
+        executable = str(argv[0]).replace('"', '\\"')
+        rest = subprocess.list2cmdline([str(item) for item in argv[1:]])
+        return f'"{executable}"' + (f" {rest}" if rest else "")
+    return shlex.join(str(item) for item in argv)
+
+
+def update_package(report: Report) -> bool:
+    """Reinstall the package, or defer it on Windows. Returns True when deferred to the user."""
+
     method, argv = _install_info()
     if method in ("editable", "checkout"):
         report.unchanged.append("csa: runs from a checkout of the repository; update it with `git pull` there.")
-        return
+        return False
     if argv is None:
         report.failed.append(f"csa: couldn't tell how the package was installed. Reinstall it with {MANUAL_PACKAGE}.")
-        return
-    shown = " ".join([Path(argv[0]).stem, *argv[1:]])
+        return False
+    shown = _shown_command(argv)
+    deferred = _replaces_running_program(method)
     if report.dry_run:
         report.done.append(f"csa ({method} install): would run `{shown}`")
-        return
-    if _replaces_running_program(method):
+        return deferred
+    if deferred:
         report.add_todo(f"Update the csa package now with `{shown}` (Windows can't replace csa while it's running).")
-        return
+        return True
     print(f"$ {shown}", flush=True)
     code, stdout, stderr = run_command(argv, None, timeout=600)
     if code != 0:
         report.failed.append(f"csa: `{shown}` failed (exit {code}): {_last_line(stdout, stderr)}")
-        return
+        return False
     report.done.append(f"csa: reinstalled from GitHub with `{shown}`")
+    return False
 
 
 def _update_steps(host: str) -> list[list[str]]:
@@ -1111,6 +1300,16 @@ def update_plugin(config: Config, host: str, report: Report) -> bool:
         return False
     env = _host_env(config, host)
     state = _plugin_state(command, env)
+    if state["installed"] is None:
+        # Unknown is not absent: the list command timed out or gave no usable JSON, so
+        # this host couldn't be inspected. Report that instead of skipping it silently.
+        if host == "claude" and _settings_declare_plugin(runtime_config.primary):
+            report.unchanged.append(f"{label}: the plugin is declared in {runtime_config.primary / 'settings.json'}; a restart refreshes it.")
+            report.add_todo("Restart Claude Code so it refreshes the cli-subagents plugin.")
+            return True
+        report.failed.append(
+            f"{label}: couldn't check whether {PLUGIN} is installed (`{SHORT[host]} plugin list` gave no usable answer), so it wasn't updated.")
+        return False
     if not state["installed"]:
         if host == "claude" and _settings_declare_plugin(runtime_config.primary):
             report.unchanged.append(f"{label}: the plugin is declared in settings.json but not installed yet; a restart installs it.")
@@ -1134,14 +1333,45 @@ def update_plugin(config: Config, host: str, report: Report) -> bool:
     return True
 
 
+def _claude_settings_need_cleanup(config: Config) -> bool:
+    """Managed Claude settings exist that a sync should repair or remove, even with no Claude found.
+
+    A sandbox-hook block csa installed earlier is the managed part: with the mode off
+    it needs removal, with a mode on it needs repair. A settings file without it is
+    not evidence of a Claude installation this update should write to.
+    """
+
+    primary = config.runtime("claude").primary
+    if not (primary / "settings.json").is_file():
+        return False
+    try:
+        _, owned = _split_claude_sandbox_hooks(_read_claude_settings(primary))
+    except (OSError, ValueError):
+        return False
+    return bool(owned)
+
+
 def run_update(config: Config, hosts: list[str], dry_run: bool = False, package: bool = True,
                sandbox: bool = True) -> tuple[int, Report]:
     report = Report(dry_run=dry_run)
-    if package:
-        update_package(report)
+    deferred = update_package(report) if package else False
     candidates = HOSTS if not hosts or "auto" in hosts else [host for host in HOSTS if host in hosts]
-    found = [host for host in candidates if update_plugin(config, host, report)]
-    if "claude" in candidates:
+    found = []
+    for host in candidates:
+        if host == "antigravity" and deferred:
+            # The Antigravity plugin is copied from the running package, which the
+            # deferred Windows reinstall is about to replace; installing it now would
+            # pair the new executable with the old plugin files. Defer the whole step
+            # to the post-reinstall `--no-package` run instead.
+            if _antigravity_installed(config):
+                found.append(host)
+                report.add_todo(
+                    "Antigravity: after reinstalling the csa package above, run `csa update --no-package --host antigravity` "
+                    "so its plugin is installed from the new package, not this running one.")
+            continue
+        if update_plugin(config, host, report):
+            found.append(host)
+    if "claude" in candidates and ("claude" in found or _claude_settings_need_cleanup(config)):
         sync_claude_sandbox_hooks(config, report)
         sync_relay_inbox_rule(config, report)
     if not dry_run:
@@ -1149,7 +1379,9 @@ def run_update(config: Config, hosts: list[str], dry_run: bool = False, package:
             report.done += shared_context.refresh(config)
         except (OSError, ValueError) as exc:
             report.failed.append(f"Shared context: {exc}")
-    if not found:
+    if not found and not any("couldn't check whether" in line for line in report.failed):
+        # With an unknown-check failure the plugin may well be installed; saying no
+        # host has it (beside that failure) would contradict the failure line.
         report.unchanged.append("No host has the cli-subagents plugin installed. Run `csa setup` to install it.")
     ensure_sandbox(config, report, sandbox)
     return (1 if report.failed else 0), report

@@ -93,6 +93,10 @@ class Runner:
         self._spend_error: str | None = None
         self.follow_ups = 0  # follow-up turns taken from the inbox
         self._pending_follow_up_ids: set[str] = set()
+        # What the current fallback prompt actually contains, for truthful warnings:
+        # (has the original task text, has a non-empty previous-output tail).
+        self._fallback_parts: tuple[bool, bool] = (False, False)
+        self._fallback_rich = False  # a composed continuation fallback, preserved across hops
 
     # Helpers ---------------------------------------------------------------
 
@@ -156,7 +160,8 @@ class Runner:
             text = f"{text}\n\n{dropped}" if text else dropped
         if text:
             write_text(self.folder / "result.md", text)
-        total_cost = sum(float(item.get("cost_usd") or 0) for item in self.attempts) or None
+        reported = [float(item["cost_usd"]) for item in self.attempts if item.get("cost_usd") is not None]
+        total_cost = sum(reported) if reported else None
         fields = dict(
             state="done",
             outcome=outcome,
@@ -230,6 +235,14 @@ class Runner:
         session = self.spec.resume_session
         owner = self.spec.resume_account
         fallback = self.spec.prompt
+        if session:
+            # An explicit continuation whose session cannot be moved starts fresh: give it
+            # the original task text and the previous job's output tail, not just the follow-up.
+            context = self._continuation_fallback()
+            if context:
+                fallback, has_task, has_tail = context
+                self._fallback_rich = True
+                self._fallback_parts = (has_task, has_tail)
 
         while True:
             if self.cancelled():
@@ -253,6 +266,8 @@ class Runner:
                     return self.finish(last.outcome, last.message, last)
                 return self.finish(NO_ACCOUNT, self._no_account_message(excluded))
             try:
+                if self.cancelled():
+                    return self.finish(CANCELLED, "cancelled", last)
                 if (not cache_owner and session and owner and lease.account.name != owner
                         and self.spec.runtime == "antigravity"):
                     reason = "account selected"
@@ -262,8 +277,22 @@ class Runner:
                         reason = "account setup is busy"
                     self._log_resume_decision(f"moving to {lease.account.name}: {reason}")
                 if last and last.outcome != NO_ACCOUNT:
-                    fallback = handoff_prompt(task, last)
+                    if self._fallback_rich:
+                        # Keep the composed continuation fallback (root task included);
+                        # fold in this attempt's output when it produced new text.
+                        partial = (last.text or "").strip()
+                        if partial and partial[-4000:] not in fallback:
+                            fallback += (f"\n\nIts last output was:\n\n<previous_output>\n"
+                                         f"{partial[-4000:]}\n</previous_output>")
+                            self._fallback_parts = (self._fallback_parts[0], True)
+                    else:
+                        fallback = handoff_prompt(task, last)
+                        self._fallback_parts = (True, bool((last.text or "").strip()))
                 last = self._attempt_with_capacity_retries(lease, prompt, session, owner, fallback)
+                if last.outcome == USAGE_LIMIT:
+                    # Publish the cooldown before the lease is released, so no other
+                    # starter can take the account in between seeing it free.
+                    self._publish_cooldown(lease, last)
             finally:
                 lease.release()
             if self._pending_follow_up_ids and not last.before_start:
@@ -294,6 +323,8 @@ class Runner:
                         "if you already handled it, just confirm briefly):\n\n" + follow_up
                     )
                     task += "\n\nFollow-up from the main session:\n\n" + follow_up
+                    if self._fallback_rich and follow_up not in fallback:
+                        fallback += f"\n\nFollow-up from the main session:\n\n{follow_up}"
                     self.status(follow_up_turns=self.follow_ups)
                     continue
             if last.outcome in (AUTH, NO_ACCOUNT) and failover and last.before_start:
@@ -303,38 +334,6 @@ class Runner:
                 continue
             if last.outcome != USAGE_LIMIT:
                 return self.finish(last.outcome, last.message, last)
-            # A model pool's cooldown is scoped to its models; an account-wide one is skipped when
-            # the limit covers only some models (OpenCode's free tier), so paid models keep working.
-            if self.pool or (last.account_cooldown and (
-                    self.spec.runtime not in OPT_IN_FAILOVER or self.runtime_config.failover == "on-limit")):
-                # Unpooled opt-in runtimes keep their old behaviour; pool cooldowns always apply.
-                minutes = (self.pool.cooldown_minutes if self.pool else None) or self.runtime_config.cooldown_minutes
-                now = time.time()
-                error = "\n".join(part for part in (last.message, last.error_text) if part)
-                reset = last.resets_at
-                is_agy = self.spec.runtime == "antigravity"
-                if is_agy and not (reset and reset > now):
-                    from cli_subagents.usage_view import refresh_antigravity
-
-                    checked_since = (self.attempts[-1].get("started_at") or 0) if self.attempts else 0
-                    refresh_antigravity(self.runtime_config, account=lease.account, checked_since=checked_since)
-                    reset = accounts.antigravity_reset(
-                        lease.account.name, self.spec.model or self.runtime_config.default_model, now,
-                    ) or accounts.stated_reset(error, now)
-                until = accounts.cooldown_end(
-                    "" if reset and (self.pool or is_agy) else error,
-                    reset,
-                    minutes,
-                    now,
-                )
-                # Other runtimes may probe early. agy gives a reset for the depleted model group.
-                probe = now + minutes * 60
-                probe_at = probe if until > probe and not (is_agy and reset and reset > now) else None
-                if self.pool:
-                    accounts.set_pool_cooldown(self.spec.runtime, lease.account.name, self.pool.name, until,
-                                               last.message or USAGE_LIMIT, probe_at)
-                else:
-                    accounts.set_cooldown(self.spec.runtime, lease.account.name, until, last.message or USAGE_LIMIT, probe_at)
             if not failover or last.no_rotation:
                 return self.finish(USAGE_LIMIT, f"{lease.account.name}: {last.message}", last)
             excluded.add(lease.account.name)
@@ -343,8 +342,55 @@ class Runner:
                 session, owner, prompt = last.session_id, lease.account.name, CONTINUE_NOTE
             else:
                 session, owner = None, None
-                prompt = handoff_prompt(task, last)
+                if self._fallback_rich:
+                    # No session to fall back on: the composed fallback (root task,
+                    # previous output, follow-up) becomes the launched prompt itself,
+                    # with this attempt's partial output folded in.
+                    prompt = fallback
+                    partial = (last.text or "").strip()
+                    if partial and partial[-4000:] not in prompt:
+                        prompt += (f"\n\nIts last output was:\n\n<previous_output>\n"
+                                   f"{partial[-4000:]}\n</previous_output>")
+                        self._fallback_parts = (self._fallback_parts[0], True)
+                    fallback = prompt
+                else:
+                    prompt = handoff_prompt(task, last)
             self.warnings.append(f"{lease.account.name} hit its usage limit; continuing on another account")
+
+    def _publish_cooldown(self, lease: accounts.Lease, last: AttemptResult) -> None:
+        # A model pool's cooldown is scoped to its models; an account-wide one is skipped when
+        # the limit covers only some models (OpenCode's free tier), so paid models keep working.
+        if not (self.pool or (last.account_cooldown and (
+                self.spec.runtime not in OPT_IN_FAILOVER or self.runtime_config.failover == "on-limit"))):
+            return
+        # Unpooled opt-in runtimes keep their old behaviour; pool cooldowns always apply.
+        minutes = (self.pool.cooldown_minutes if self.pool else None) or self.runtime_config.cooldown_minutes
+        now = time.time()
+        error = "\n".join(part for part in (last.message, last.error_text) if part)
+        reset = last.resets_at
+        is_agy = self.spec.runtime == "antigravity"
+        if is_agy and not (reset and reset > now):
+            from cli_subagents.usage_view import refresh_antigravity
+
+            checked_since = (self.attempts[-1].get("started_at") or 0) if self.attempts else 0
+            refresh_antigravity(self.runtime_config, account=lease.account, checked_since=checked_since)
+            reset = accounts.antigravity_reset(
+                lease.account.name, self.spec.model or self.runtime_config.default_model, now,
+            ) or accounts.stated_reset(error, now)
+        until = accounts.cooldown_end(
+            "" if reset and (self.pool or is_agy) else error,
+            reset,
+            minutes,
+            now,
+        )
+        # Other runtimes may probe early. agy gives a reset for the depleted model group.
+        probe = now + minutes * 60
+        probe_at = probe if until > probe and not (is_agy and reset and reset > now) else None
+        if self.pool:
+            accounts.set_pool_cooldown(self.spec.runtime, lease.account.name, self.pool.name, until,
+                                       last.message or USAGE_LIMIT, probe_at)
+        else:
+            accounts.set_cooldown(self.spec.runtime, lease.account.name, until, last.message or USAGE_LIMIT, probe_at)
 
     def _attempt_with_capacity_retries(
         self, lease: accounts.Lease, prompt: str, session: str | None,
@@ -398,6 +444,50 @@ class Runner:
                 last_status = time.monotonic()
             time.sleep(min(0.2, retry_at - now, self.deadline - now))
 
+    def _continuation_fallback(self) -> tuple[str, bool, bool] | None:
+        """Recovery prompt from the job this one continues: (text, has root task, has previous output).
+
+        Built from whatever parts exist: the root task text always when the chain has it,
+        the previous job's output tail only when that job actually wrote a result.
+        """
+
+        def continues_of(job_id: str) -> Any:
+            try:
+                return (read_json(job_dir(job_id) / "status.json", {}) or {}).get("continues")
+            except (ValueError, OSError):
+                return None
+
+        chain: list[str] = []
+        seen: set[str] = set()
+        current = continues_of(self.job_id)
+        while isinstance(current, str) and current and current not in seen:
+            seen.add(current)
+            chain.append(current)
+            current = continues_of(current)
+        if not chain:
+            return None
+        try:
+            original = (read_json(job_dir(chain[-1]) / "spec.json", {}) or {}).get("prompt")
+        except (ValueError, OSError):
+            original = None
+        # result.md exists only when the previous job produced text; its absence
+        # must not discard the root task. Read only the tail (CORE-28's _read_tail),
+        # never the whole file: the allowance covers trailing whitespace that the
+        # strip() below removes, so the last 4000 chars of the stripped text survive.
+        tail = _read_tail(job_dir(chain[0]) / "result.md", 4032)
+        parts: list[str] = []
+        has_task = isinstance(original, str) and bool(original.strip()) and original != self.spec.prompt
+        if has_task:
+            parts.append(original)
+        has_tail = isinstance(tail, str) and bool(tail.strip())
+        if has_tail:
+            parts.append(f"Its last output was:\n\n<previous_output>\n{tail.strip()[-4000:]}\n</previous_output>")
+        if not parts:
+            return None
+        note = "An earlier job at this task stopped before finishing."
+        text = f"{note}\n\n" + "\n\n".join(parts) + f"\n\nFollow-up from the main session:\n\n{self.spec.prompt}"
+        return text, has_task, has_tail
+
     def _no_account_message(self, excluded: set[str]) -> str:
         usage = accounts.load_usage(self.spec.runtime)
         ends = [
@@ -447,6 +537,8 @@ class Runner:
         last_wait: tuple[str, float] | None = None
         selection = dict(model=self.spec.model, job_id=self.job_id, override=self.spec.override)
         while True:
+            if self.cancelled():
+                return None
             slots = limits.acquire_execution_slots(self.config, self.spec.runtime, self.spec.model,
                                                    override=self.spec.override, pinned=self.spec.account,
                                                    exclude=self.spec.excluded_accounts)
@@ -478,7 +570,7 @@ class Runner:
                 for handle, _path in slots or []:
                     unlock(handle)
             if lease is not None:
-                if time.time() >= self.deadline:
+                if self.cancelled() or time.time() >= self.deadline:
                     lease.release()
                     return None
                 if cache_owner:
@@ -562,7 +654,18 @@ class Runner:
                 attempt.update(ended_at=time.time(), outcome=ERROR, message=message)
                 return AttemptResult(ERROR, message=message, session_id=session, before_start=True)
             else:
-                self.warnings.append(f"could not move the session from {owner}; starting a new one with a summary")
+                claims: list[str] = []
+                if fallback_prompt and fallback_prompt != prompt:
+                    has_task, has_tail = self._fallback_parts
+                    if has_task:
+                        claims.append("the original task")
+                    if has_tail:
+                        claims.append("previous output")
+                if claims:
+                    self.warnings.append(f"could not move the session from {owner}; starting a new one "
+                                         f"with {' and '.join(claims)}")
+                else:
+                    self.warnings.append(f"could not move the session from {owner}; starting a new one")
                 session, prompt = None, fallback_prompt or prompt
         spec = dataclasses.replace(self.spec, resume_session=session, max_budget_usd=budget)
         limits = plans.account_limits(self.runtime_config, account)
@@ -669,6 +772,12 @@ class Runner:
         exit_code: int | None = None
         sandbox_failure: str | None = None
         with open_private(events_path) as events, open_private(stderr_path, append=False) as stderr:
+            if self.cancelled():
+                # Cancelled during prep/launch construction: abort before spawning the
+                # worker. The caller releases the lease (run()'s finally).
+                result = AttemptResult(CANCELLED, message="cancelled", session_id=session, before_start=True)
+                attempt.update(ended_at=time.time(), outcome=result.outcome, message=result.message)
+                return result
             try:
                 with worker_process(
                     argv, cwd=self.spec.cwd, env=env, stdin=subprocess.PIPE,
@@ -687,9 +796,14 @@ class Runner:
                         state="running", account=account.name, child_pid=process.pid, child_started=started,
                         session_id=launch.session_id, message=None,
                     )
+                    pump_started = time.monotonic()
                     stop_reason = self._pump(process, launch.stdin, parser, account, events, time_limit, stderr_path)
+                    # The wait left is bounded by the same time limit: after a timeout or
+                    # cancellation stop the worker was already killed, and an exited one
+                    # waits instantly, so no fixed extra grace period applies.
+                    remaining = time_limit - (time.monotonic() - pump_started)
                     try:
-                        exit_code = process.wait(timeout=30)
+                        exit_code = process.wait(timeout=max(0.0, min(30.0, remaining)))
                     except subprocess.TimeoutExpired:
                         kill_tree(process.pid)
                         exit_code = None
@@ -716,7 +830,7 @@ class Runner:
                         for pending in (self.folder / "sandbox").glob(pattern):
                             pending.unlink(missing_ok=True)
 
-        stderr_tail = stderr_path.read_text(encoding="utf-8", errors="replace")[-4000:] if stderr_path.exists() else ""
+        stderr_tail = _read_tail(stderr_path, 4000)
         if sandbox_failure:
             result = AttemptResult(ERROR, message=sandbox_failure, text=parser.last_text, session_id=parser.session_id)
         elif stop_reason == CANCELLED:
@@ -803,11 +917,22 @@ class Runner:
         check_stderr = getattr(self.runtime, "check_stderr", None) if stderr_path is not None else None
         stderr_offset = 0
         stderr_recent = ""
+        eof = False
         while True:
-            try:
-                raw = lines.get(timeout=0.5)
-            except queue.Empty:
+            if eof:
                 raw = b""
+                time.sleep(0.05)
+            else:
+                try:
+                    raw = lines.get(timeout=0.5)
+                except queue.Empty:
+                    raw = b""
+                if raw is None:
+                    # Stdout closed while the process may still run (a worker that closes
+                    # its output and keeps going). EOF alone ends nothing: keep watching
+                    # the exit, the deadline and cancellation below.
+                    eof = True
+                    raw = b""
             if check_stderr is not None:
                 # Some CLIs print a problem on stderr and then wait (agy asks for a login code
                 # until its timeout). The runtime decides from the new stderr text whether to stop.
@@ -823,19 +948,23 @@ class Runner:
                         kill_tree(process.pid)
                         # Output the worker already wrote must still reach the parser.
                         pending = [raw] if raw else []
-                        self._drain(lines, pending, parser, account, events)
+                        remaining = time_limit - (time.monotonic() - started)
+                        self._drain(lines, pending, parser, account, events,
+                                    min(EARLY_DRAIN_SECONDS, max(0.0, remaining)))
                         return EARLY_STOP
-            if raw is None:
-                return None
             if raw:
                 events.write(raw if raw.endswith(b"\n") else raw + b"\n")
                 events.flush()
                 self._handle_line(raw, parser, account)
-            elif process.poll() is not None:
-                # A descendant can inherit stdout after the CLI exits. Do not wait
-                # for it to close the pipe before the process-group cleanup runs,
-                # but parse what the reader thread is still passing on (bounded).
-                self._drain(lines, [], parser, account, events)
+            if process.poll() is not None:
+                # The worker exited, whatever stdout is doing (a descendant can inherit
+                # the pipe and keep it busy). Polling is independent of stdout traffic:
+                # parse what is already queued, bounded by the time left, and let the
+                # caller judge the worker's own exit code.
+                remaining = time_limit - (time.monotonic() - started)
+                if remaining > 0:
+                    self._drain(lines, [], parser, account, events,
+                                min(EARLY_DRAIN_SECONDS, remaining))
                 return None
             if time.monotonic() - last_status > STATUS_INTERVAL:
                 last_status = time.monotonic()
@@ -855,16 +984,21 @@ class Runner:
                 kill_tree(process.pid)
                 return TIMEOUT
 
-    def _drain(self, lines: "queue.Queue[bytes | None]", pending: list[bytes], parser: Any, account: Account, events) -> None:
-        """Parse `pending` and what is queued, until the pipe closes or EARLY_DRAIN_SECONDS pass."""
+    def _drain(self, lines: "queue.Queue[bytes | None]", pending: list[bytes], parser: Any, account: Account, events,
+               seconds: float | None = None) -> None:
+        """Parse `pending` and what is queued, until the pipe closes or `seconds` pass (default EARLY_DRAIN_SECONDS)."""
 
-        deadline = time.monotonic() + EARLY_DRAIN_SECONDS
+        deadline = time.monotonic() + max(0.0, EARLY_DRAIN_SECONDS if seconds is None else seconds)
         while True:
             for raw in pending:
                 events.write(raw if raw.endswith(b"\n") else raw + b"\n")
                 events.flush()
                 self._handle_line(raw, parser, account)
             pending = []
+            if time.monotonic() >= deadline:
+                # A producer that never pauses would otherwise keep this loop fed past
+                # the cap: a ready item makes every queue wait return at once.
+                return
             try:
                 raw = lines.get(timeout=max(0.0, deadline - time.monotonic()))
             except queue.Empty:
@@ -885,6 +1019,23 @@ class Runner:
         except Exception:
             # One malformed event must not end the job or orphan the worker.
             return
+
+
+def _read_tail(path: Any, max_chars: int) -> str:
+    """The last `max_chars` characters of a file, read from the end without loading it all."""
+
+    if max_chars <= 0:
+        return ""  # [-0:] would be the whole text, not an empty tail
+    try:
+        size = os.path.getsize(path)
+        # A UTF-8 character is at most 4 bytes; the extra 4 cover a character cut at the boundary.
+        start = max(0, size - (max_chars * 4 + 4))
+        with open(path, "rb") as handle:
+            handle.seek(start)
+            data = handle.read()
+    except OSError:
+        return ""
+    return data.decode("utf-8", errors="replace")[-max_chars:]
 
 
 def _read_from(path: Any, offset: int) -> tuple[int, str]:

@@ -1,6 +1,7 @@
 import io
 import os
 from pathlib import Path
+import stat
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -195,6 +196,27 @@ class RulesTests(unittest.TestCase):
         rules.update_file(self.path, None)
         self.assertEqual(self.backup().read_bytes(), original)
         self.assertEqual(len(list(self.root.glob("*.csa-rules-backup"))), 1)
+
+    def test_replacement_mode_selection(self):
+        self.assertEqual(rules._replacement_mode(False, 0o100640), 0o600)
+        self.assertEqual(rules._replacement_mode(True, None), 0o600)
+        self.assertEqual(rules._replacement_mode(True, 0o100640), 0o640)
+        self.assertEqual(rules._replacement_mode(True, 0o100755), 0o755)
+        self.assertEqual(rules._replacement_mode(True, 0o104640), 0o640)
+
+    @unittest.skipUnless(os.name != "nt", "POSIX file modes")
+    def test_replace_preserves_existing_mode_and_backup_is_private(self):
+        self.path.write_bytes(b"Own text\r\n")
+        self.path.chmod(0o640)
+        rules.update_file(self.path, rules.render(self.args()))
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o640)
+        self.assertEqual(stat.S_IMODE(self.backup().stat().st_mode), 0o600)
+        self.assertEqual(self.backup().read_bytes(), b"Own text\r\n")
+
+    @unittest.skipUnless(os.name != "nt", "POSIX file modes")
+    def test_new_file_is_owner_only(self):
+        rules.update_file(self.path, rules.render(self.args()))
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
 
     def test_symlinked_file_is_written_through(self):
         dotfiles = self.root / "dotfiles"

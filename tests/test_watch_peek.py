@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 import sys
 import threading
 import time
@@ -127,6 +128,27 @@ class WatchTests(JobFiles):
         self.assertIn("[csa] FAILED · usage_limit", text)
         self.assertIn(f"csa message {job} --watch", text)
         self.assertIn(f"csa peek {job}", text)
+
+    def test_failed_legacy_job_without_session_does_not_claim_nothing_ran(self):
+        # CORE-13 in the watch frame: a legacy attempt with a recorded exit ran,
+        # so the final frame must stay neutral instead of saying nothing ran.
+        job = self.make_job()
+        self.finish(job, "", outcome="error", message="worker exited",
+                    attempts=[{"account": "a1", "exit_code": 1, "outcome": "error"}])
+        out = io.StringIO()
+        self.assertEqual(watch_module.watch(job, every=0, out=out), 1)
+        text = out.getvalue()
+        self.assertNotIn("nothing ran", text)
+        self.assertIn("work may already have happened", text)
+        self.assertIn(f"csa peek {job}", text)
+
+    def test_failed_never_started_job_says_nothing_ran(self):
+        job = self.make_job()
+        self.finish(job, "", outcome="error", message="refused before launch",
+                    attempts=[{"account": "a1", "before_start": True, "outcome": "error"}])
+        out = io.StringIO()
+        self.assertEqual(watch_module.watch(job, every=0, out=out), 1)
+        self.assertIn("nothing ran", out.getvalue())
 
     def test_cancelled(self):
         job = self.make_job()
@@ -389,6 +411,43 @@ class CommandLineTests(TempHome):
         jobs.wait_for(job, 30)
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cli.main(["start", "--cwd", str(self.project)]), 2)  # neither prompt nor file
+
+    def test_foreground_run_announces_truncated_result_before_claiming(self):
+        # CLI-42: a result cut at the read cap must say so (with the full path)
+        # on stdout before delivery is claimed, not pass as if complete.
+        args = SimpleNamespace(watch=False, follow=False, relay=False, relay_file=None)
+        base = {"job_id": "job1", "state": "done", "outcome": "success", "result": "x" * 10}
+
+        def run(truncated):
+            result = {**base, "result_truncated": truncated, "result_path": "/fake/result.md"}
+            seen_at_claim = []
+            out, err = io.StringIO(), io.StringIO()
+
+            def claim(job_id):
+                seen_at_claim.append(out.getvalue())
+                return True
+
+            with (patch.object(cli, "_start", return_value={"job_id": "job1"}),
+                  patch.object(cli, "_sync_wait_seconds", return_value=1),
+                  patch.object(jobs, "wait_for", return_value={"job_id": "job1"}),
+                  patch.object(jobs, "read_result", return_value=result),
+                  patch.object(jobs, "claim_delivery", side_effect=claim),
+                  contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
+                code = cli.cmd_run(args)
+            return code, out.getvalue(), seen_at_claim
+
+        code, text, seen = run(True)
+        self.assertEqual(code, 0)
+        self.assertIn("truncated", text)
+        self.assertIn("/fake/result.md", text)
+        self.assertIn("x" * 10, text)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("truncated", seen[0])  # notice already printed when delivery was claimed
+
+        code, text, seen = run(False)
+        self.assertEqual(code, 0)
+        self.assertEqual(text, "x" * 10 + "\n")  # non-truncated output unchanged
+        self.assertEqual(len(seen), 1)
 
     def test_peek_json_and_flag_conflicts(self):
         code, text = self.run_cli("run", "--watch", "--every", "0", "--cwd", str(self.project), "a task")

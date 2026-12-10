@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,7 +18,7 @@ from cli_subagents import __version__, context, rules
 from cli_subagents.constants import DEFAULT_MAX_WAIT, DEFAULT_WINDOW
 from cli_subagents.errors import ToolError
 from cli_subagents.config import NAME_RE, Account, config_lock, homes_dir, load_config, save_config
-from cli_subagents.fsutil import make_private_dir
+from cli_subagents.fsutil import batch_argument_problem, make_private_dir
 from cli_subagents.runtimes import AVAILABLE as RUNTIMES, get_runtime
 from cli_subagents.runtimes.base import ACCESS_LEVELS, JobSpec
 
@@ -347,7 +348,7 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    from cli_subagents import jobs, setup, spend, sync, tools
+    from cli_subagents import jobs, limits, setup, spend, sync, tools
 
     config = load_config()
     runtime_config = config.runtime(args.runtime)
@@ -423,8 +424,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             problems += 1
             flag = "" if args.runtime == "claude" else f" --runtime {args.runtime}"
             how = f"run: csa accounts login {entry['name']}{flag}"
-            if args.runtime == "antigravity" and entry["name"] == "primary":
-                how = "run agy in a terminal and sign in"
+            if entry["name"] == "primary" and args.runtime in ("claude", "codex", "antigravity", "opencode"):
+                # 'primary' is reserved, so `csa accounts login primary` would be refused;
+                # sign in with the host CLI itself instead (the same hints setup uses).
+                how = setup.primary_login_hint(args.runtime)
             print(f"Problem: account '{entry['name']}' is not logged in. To fix it, {how}")
     if not args.live:
         print("\nAdd --live to start one tiny job per account and compare what each one loads.")
@@ -435,16 +438,23 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     model = args.model or ("haiku" if args.runtime == "claude" else None)
     started = []
     for account in runtime_config.pool_accounts():
-        status = jobs.create_job(
-            runtime=args.runtime,
-            prompt="Reply with exactly: OK",
-            cwd=cwd,
-            account=account.name,
-            model=model,
-            access="read",
-            max_turns=1,
-            timeout_seconds=180,
-        )
+        try:
+            status = jobs.create_job(
+                runtime=args.runtime,
+                prompt="Reply with exactly: OK",
+                cwd=cwd,
+                account=account.name,
+                model=model,
+                access="read",
+                max_turns=1,
+                timeout_seconds=180,
+            )
+        except (limits.LimitError, spend.SpendLimitError) as exc:
+            # One probe can fill the job cap and refuse the next; record it and keep
+            # collecting the probes that did start instead of aborting the whole doctor.
+            problems += 1
+            print(f"\n[{account.name}] couldn't start a live probe: {exc}")
+            continue
         started.append((account.name, status["job_id"]))
     loaded: dict[str, dict[str, Any]] = {}
     for name, job_id in started:
@@ -512,8 +522,11 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         return follow(status["job_id"], None, _follow_wait(args), window=args.window, marker=_relay_marker(args))
     print(f"Started {status['job_id']}", file=sys.stderr)
-    status = jobs.wait_for(status["job_id"], args.timeout + 960)
+    status = jobs.wait_for(status["job_id"], _sync_wait_seconds(status["job_id"]))
     result = jobs.read_result(status["job_id"], 1_000_000)
+    if result.get("result_truncated"):
+        print(f"[csa] result truncated (result_truncated=true): showing the first "
+              f"{len(result.get('result') or '')} characters; the full result is at {result.get('result_path')}")
     if result.get("state") == "done":
         jobs.claim_delivery(status["job_id"])
     if result.get("result"):
@@ -524,6 +537,43 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def _follow_wait(args: argparse.Namespace) -> float:
     return DEFAULT_MAX_WAIT if args.max_wait is None else args.max_wait
+
+
+def _runner_deadline(spec: Any) -> float:
+    """The runner's effective deadline for a job: created + timeout + queue wait (runner.Runner)."""
+
+    from cli_subagents.runner import CONTINUATION_QUEUE_SECONDS, QUEUE_TIMEOUT_SECONDS
+
+    queue = CONTINUATION_QUEUE_SECONDS if getattr(spec, "resume_session", None) else QUEUE_TIMEOUT_SECONDS
+    deadline = spec.created + spec.timeout_seconds + queue
+    # An Antigravity continuation may wait to the end of its resume cache window (runner).
+    if (getattr(spec, "runtime", None) == "antigravity" and getattr(spec, "resume_session", None)
+            and getattr(spec, "resume_account", None) and not getattr(spec, "account", None)
+            and getattr(spec, "resume_activity_at", None) is not None
+            and getattr(spec, "resume_from_model", None) is None):
+        try:
+            config = load_config().runtime(spec.runtime)
+            if config.failover == "on-limit":
+                model = (getattr(spec, "model", None) or config.default_model or "").lower()
+                minutes = (config.opus_resume_cache_minutes if model.startswith("claude-opus-")
+                           else config.resume_cache_minutes)
+                # Mirror runner.Runner: the cache window extends the queue wait itself, so the
+                # deadline is created + timeout + max(queue, ceil(cache_until - created)).
+                cache_until = spec.resume_activity_at + minutes * 60
+                queue = max(queue, math.ceil(cache_until - spec.created))
+                deadline = spec.created + spec.timeout_seconds + queue
+        except Exception:
+            pass  # a config problem keeps the plain queue bound
+    return deadline
+
+
+def _sync_wait_seconds(job_id: str) -> float:
+    """How long a synchronous `csa run` waits: to the runner's deadline, plus a grace minute for
+    the final status write. The old timeout+960 cut a queued continuation (45 min queue) short."""
+
+    from cli_subagents import jobs
+
+    return max(0.0, _runner_deadline(jobs.read_spec(job_id)) - time.time()) + 60
 
 
 def _relay_marker(args: argparse.Namespace) -> str | None:
@@ -569,7 +619,7 @@ def cmd_message(args: argparse.Namespace) -> int:
             raise
         from cli_subagents.follow import failed_start
 
-        return failed_start(str(exc))
+        return failed_start(str(exc), job_id=args.job_id)
 
 
 def _message(args: argparse.Namespace) -> int:
@@ -753,8 +803,17 @@ def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
         account = ranked[0]
     setup = runtime.prepare(runtime_config, account, _probe_spec(args.runtime))
     argv, env = runtime.interactive(runtime_config, account, setup)
+    full_argv = [*argv, *extra]
+    # The same guard workers get in fsutil.worker_process: a .cmd/.bat shim runs through
+    # cmd.exe, which would reinterpret unquoted &, |, %, ... in these arguments.
+    problem = batch_argument_problem(full_argv) if os.name == "nt" else None
+    if problem:
+        print(f"csa: {Path(str(full_argv[0])).name} is a batch file run by cmd.exe and {problem}; "
+              "point the runtime's binary setting at the program itself (an .exe, or node with its script)",
+              file=sys.stderr)
+        return 2
     print(f"Starting {args.runtime} on account '{account.name}'", file=sys.stderr)
-    return subprocess.call([*argv, *extra], env=env)
+    return subprocess.call(full_argv, env=env)
 
 
 # Entry point -----------------------------------------------------------------
@@ -1003,16 +1062,38 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return args
 
 
+def _split_launch_passthrough(argv: list[str]) -> tuple[list[str], list[str]]:
+    """Split `csa [global options] launch [options] -- <args for the launched CLI>`.
+
+    The subcommand is the first non-option token once the global options before it
+    (`--home <folder>`, `--home=<folder>`, flag-only options) are skipped, so
+    `csa --home state launch -- --model x` passes `--model x` through like
+    `csa launch -- --model x` does.
+    """
+
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--home":
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        break
+    if index >= len(argv) or argv[index] != "launch" or "--" not in argv[index + 1 :]:
+        return argv, []
+    cut = argv.index("--", index + 1)
+    return argv[:cut], argv[cut + 1 :]
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     # Everything after `csa launch [options] --` goes to the launched CLI.
-    extra: list[str] = []
-    if argv[:1] == ["launch"] and "--" in argv:
-        index = argv.index("--")
-        argv, extra = argv[:index], argv[index + 1 :]
+    argv, extra = _split_launch_passthrough(argv)
     args = parse_args(argv)
     if args.command == "jobs" and args.session is not None and not args.json:
         print("csa: jobs --session requires --json", file=sys.stderr)
@@ -1021,7 +1102,9 @@ def main(argv: list[str] | None = None) -> int:
         print("csa: usage --cached requires --json", file=sys.stderr)
         return 2
     if getattr(args, "csa_home", None):
-        os.environ["CLI_SUBAGENTS_HOME"] = args.csa_home
+        # CLI-22: pin --home to an absolute path now, against the invoking folder, so a later
+        # chdir (or a worker started elsewhere) can't silently move config, jobs and state.
+        os.environ["CLI_SUBAGENTS_HOME"] = str(Path(args.csa_home).expanduser().resolve())
     if args.command == "hook":
         from cli_subagents.hooks import main as run_hook
 

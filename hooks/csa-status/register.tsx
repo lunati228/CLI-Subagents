@@ -309,8 +309,9 @@ const readPeek = async ($: EngineInterface, id: string, request: number, follow 
 // The open job's live feed (`csa peek <job> --json --since <cursor>`, docs/live-feed.md): read
 // every LIVE_MS while the job runs and its details are open, skipped while another pane shows,
 // and stopped when the job ends, the view goes back or the pane closes. While reads keep coming
-// back with nothing new the gap backs off through the LIVE_MS ticks — 2.5s, 5s, then 10s at the
-// cap — and a read with new items puts the next one back to a single tick.
+// back with nothing new the gap backs off through the LIVE_MS ticks — the first empty read
+// leaves it at 2.5s, then 5s, then 10s at the cap — and a read with new items puts the next
+// one back to a single tick.
 const LIVE_MS = 2_500
 const LIVE_MAX_MS = 10_000
 let liveTimer: Timer | null = null

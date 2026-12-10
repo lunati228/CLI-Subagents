@@ -4,6 +4,8 @@ from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import patch
 
+import threading
+
 from helpers import TempHome
 from cli_subagents import accounts, claude_usage, usage_view
 from cli_subagents.config import load_config
@@ -14,6 +16,132 @@ NOW = datetime(2026, 12, 7, 4, tzinfo=timezone.utc).timestamp()
 
 
 class ClaudeUsageTests(TempHome):
+    def setUp(self):
+        super().setUp()
+        self._oauth(self.primary, "default_claude_max_5x")
+
+    @staticmethod
+    def _oauth(home, tier):
+        home.mkdir(parents=True, exist_ok=True)
+        (home / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {"userRateLimitTier": tier}}), encoding="utf-8")
+
+    @staticmethod
+    def _api_settings(home):
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "settings.json").write_text(json.dumps({"env": {
+            "ANTHROPIC_BASE_URL": "https://example.invalid", "ANTHROPIC_API_KEY": "test-key",
+        }}), encoding="utf-8")
+
+    def test_subscription_seats_are_read_and_api_accounts_are_not(self):
+        self.write_config(accounts=("personal", "api-key", "deepseek", "ember"),
+                          extra="include_primary = true")
+        personal = self.root / "homes" / "personal"
+        self._oauth(personal, "default_claude_pro")
+        for name in ("api-key", "deepseek", "ember"):
+            home = self.root / "homes" / name
+            self._oauth(home, "default_claude_pro")
+            self._api_settings(home)
+        calls = []
+
+        def fake(argv, **kwargs):
+            calls.append((argv, kwargs))
+            self.assertLessEqual(kwargs["timeout"], 15)
+            if argv[-1] == "--version":
+                return CompletedProcess(argv, 0, "2.1.332 (Claude Code)\n", "")
+            self.assertEqual(argv[argv.index("--model") + 1], "claude-haiku-5-5")
+            self.assertEqual(argv[argv.index("--effort") + 1], "low")
+            return CompletedProcess(argv, 0, json.dumps({
+                "is_error": False, "num_turns": 0, "total_cost_usd": 0, "result": FIXTURE,
+            }), "")
+
+        config = load_config()
+        with (patch.object(claude_usage.subprocess, "run", side_effect=fake),
+              patch.object(claude_usage.time, "time", return_value=NOW),
+              patch.object(usage_view, "refresh_antigravity")):
+            rows = {row["account"]: row for row in usage_view.snapshot(config)["accounts"]
+                    if row["runtime"] == "claude"}
+        homes_read = {kwargs["env"]["CLAUDE_CONFIG_DIR"] for argv, kwargs in calls if "-p" in argv}
+        self.assertEqual(homes_read, {str(self.primary), str(personal)})
+        for name in ("primary", "personal"):
+            self.assertEqual(rows[name]["source"], "claude /usage")
+            self.assertEqual((rows[name]["updated_at"], rows[name]["checked_at"]), (NOW, NOW))
+            self.assertEqual([(w["group"], w["name"], w["left_percent"]) for w in rows[name]["windows"]],
+                             [(None, "5h", 100), (None, "week", 0), ("Fable", "week", 66)])
+        self.assertEqual(rows["personal"]["plan"], "pro")
+        for name in ("api-key", "deepseek", "ember"):
+            self.assertIsNone(rows[name]["source"])
+            self.assertEqual(rows[name]["windows"], [])
+            self.assertNotIn("checked_at", rows[name])
+
+    def test_a_model_turn_on_one_seat_does_not_back_off_another(self):
+        self.write_config(accounts=("personal",))
+        personal_home = self.root / "homes" / "personal"
+        self._oauth(personal_home, "default_claude_pro")
+        runtime = load_config().runtime("claude")
+        personal = runtime.find("personal")
+        prompts = []
+
+        def fake(argv, **kwargs):
+            if argv[-1] == "--version":
+                return CompletedProcess(argv, 0, "2.1.332 (Claude Code)\n", "")
+            home = kwargs["env"]["CLAUDE_CONFIG_DIR"]
+            prompts.append(home)
+            if home == str(personal.home):
+                return CompletedProcess(argv, 0, json.dumps({
+                    "is_error": False, "num_turns": 1, "total_cost_usd": 0.0001,
+                    "result": "a model's answer", "modelUsage": {"claude-haiku-5-5": {}},
+                }), "")
+            return CompletedProcess(argv, 0, json.dumps({
+                "is_error": False, "num_turns": 0, "total_cost_usd": 0, "result": FIXTURE,
+            }), "")
+
+        with (patch.object(claude_usage.subprocess, "run", side_effect=fake),
+              patch.object(claude_usage.time, "time", return_value=NOW)):
+            record = claude_usage.observation(runtime, refresh=True, account=personal)
+            self.assertTrue(record["model_turn"])
+            self.assertTrue(record["check_failed"])
+            primary = claude_usage.observation(runtime, refresh=True, force=True)
+            self.assertEqual(primary["windows"]["seven_day"]["utilization"], 1.0)
+            prompts_so_far = len(prompts)
+            claude_usage.observation(runtime, refresh=True, force=True, account=personal)
+            self.assertEqual(len(prompts), prompts_so_far)
+
+    def test_seats_read_together_behind_one_version_probe(self):
+        self.write_config(accounts=("personal",), extra="include_primary = true")
+        self._oauth(self.root / "homes" / "personal", "default_claude_pro")
+        runtime = load_config().runtime("claude")
+        barrier = threading.Barrier(2)
+        versions = []
+
+        def fake(argv, **kwargs):
+            if argv[-1] == "--version":
+                versions.append(argv)
+                return CompletedProcess(argv, 0, "2.1.332 (Claude Code)\n", "")
+            # Both seats must be in flight together; a sequential read times out here.
+            barrier.wait(timeout=10)
+            return CompletedProcess(argv, 0, json.dumps({
+                "is_error": False, "num_turns": 0, "total_cost_usd": 0, "result": FIXTURE,
+            }), "")
+
+        with (patch.object(claude_usage.subprocess, "run", side_effect=fake),
+              patch.object(claude_usage.time, "time", return_value=NOW)):
+            readings = claude_usage.observations(runtime, refresh=True)
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(readings["primary"]["windows"]["seven_day"]["utilization"], 1.0)
+        self.assertEqual(readings["personal"]["windows"]["seven_day"]["utilization"], 1.0)
+
+    def test_an_unusable_cli_probes_once_and_reads_no_seat(self):
+        self.write_config(accounts=("personal",), extra="include_primary = true")
+        self._oauth(self.root / "homes" / "personal", "default_claude_pro")
+        runtime = load_config().runtime("claude")
+        with patch.object(claude_usage.subprocess, "run",
+                          return_value=CompletedProcess([], 0, "2.1.117 (Claude Code)", "")) as run:
+            readings = claude_usage.observations(runtime, refresh=True)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual({name: row["check_failed"] for name, row in readings.items()},
+                         {"primary": True, "personal": True})
+
     def test_usage_wins_over_the_job_event_and_observations_are_cached(self):
         accounts.record_rate_limit_event("claude", "primary", {
             "rateLimitType": "seven_day", "utilization": 0.9,

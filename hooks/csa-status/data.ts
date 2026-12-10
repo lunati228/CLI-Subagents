@@ -497,9 +497,11 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
   add('claude', appRow(limits, nowMs))
   for (const account of usage?.accounts ?? []) {
     const provider = account.provider ?? account.runtime
-    const cliSeat = provider === 'claude' && account.account === 'primary'
+    // A seat csa read with /usage carries checked_at (possibly null); the primary is one even in
+    // older feeds that predate the field.
+    const planSeat = provider === 'claude' && (account.account === 'primary' || account.checked_at !== undefined)
     const spendOnly = ['deepseek', 'api-key'].includes(account.account) || account.windows.length === 0
-    if (!cliSeat && provider === 'claude' && spendOnly && spendAccounts.has(account.account)) continue
+    if (!planSeat && provider === 'claude' && spendOnly && spendAccounts.has(account.account)) continue
     if (provider === 'opencode') continue
     const name = accountName(account)
     const plan = planBadge(account.plan)
@@ -509,14 +511,17 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
       note: status.note, noteTone: status.tone, nested: false,
       five: gauge(pick(windows, '5-hour'), now), week: gauge(pick(windows, 'Weekly'), now), ...options,
     })
-    if (cliSeat) {
+    if (planSeat) {
       const observed = account.checked_at != null && account.updated_at !== null
       const fresh = observed && now - account.updated_at! <= STALE_AFTER_SECONDS
       const checked = account.checked_at == null ? null : `checked ${ago((now - account.checked_at) * 1000)} ago`
       const lastReading = fresh && account.check_failed ? `figures from ${ago((now - account.updated_at!) * 1000)} ago` : null
       const note = [checked, account.check_failed ? 'refresh failed' : observed && !fresh ? 'figures expired' : status.note, lastReading]
         .filter(Boolean).join(' · ') || null
-      add('claude', row(name, fresh ? account.windows.filter(w => w.group === null) : [], { note }))
+      // Seats after the CLI seat are named by their plan when it is known ("Pro", "Max").
+      const seatName = account.account === 'primary' ? name : plan ?? name
+      add('claude', row(seatName, fresh ? account.windows.filter(w => w.group === null) : [],
+        { note, ...(plan && account.account !== 'primary' ? { plan: null } : {}) }))
       const fable = fresh ? account.windows.filter(w => w.group === 'Fable') : []
       if (fable.length) add('claude', row('Fable', fable, { plan: null, nested: true, note: null, noteTone: undefined }))
     } else if (provider === 'codex' && account.account === 'primary' && plan !== 'Free') {

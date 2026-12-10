@@ -130,6 +130,42 @@ test('usage puts important pools first and leaves muted pools out of the closest
   expect(untimestamped.tightest).toBe(null)
 })
 
+test('usage shows extra subscription seats under the CLI seat with its refresh notes', () => {
+  const seat = (account: string, plan: string, extra: Record<string, unknown>) => ({
+    runtime: 'claude', account, plan, state: 'ok', cooldown_until: null, running_jobs: 0, max_jobs: 2,
+    source: 'claude /usage', label: account, check_failed: false,
+    windows: [
+      { name: '5h', group: null, left_percent: 80, resets_at: now + 7200 },
+      { name: 'week', group: null, left_percent: 40, resets_at: now + 300000 },
+    ],
+    ...extra,
+  })
+  const view = usageView({ accounts: [
+    { ...fullUsage.accounts[0]! },
+    seat('personal', 'pro', { checked_at: now - 10, updated_at: now - 10 }),
+    seat('maxseat', 'max', { checked_at: now - 4000, updated_at: now - 4000, check_failed: true }),
+    seat('teamseat', 'team', { checked_at: now - 4000, updated_at: now - 4000 }),
+  ], spend: [] }, [], now * 1000)
+  const claude = view.sections.find(section => section.key === 'claude')!
+  // Right under the CLI seat (and its nested Fable row), named by plan.
+  expect(claude.items.map(item => item.kind === 'row' ? item.name : item.label))
+    .toEqual(['This app', 'CLI seat', 'Fable', 'Pro', 'Max', 'Team'])
+  const pro = claude.items.find(item => item.kind === 'row' && item.name === 'Pro')!
+  expect(pro.kind === 'row' && pro.plan).toBe(null)
+  expect(pro.kind === 'row' && pro.five).toEqual({ left: 80, reset: '2h' })
+  expect(pro.kind === 'row' && pro.week?.left).toBe(40)
+  expect(pro.kind === 'row' && pro.note).toContain('checked <1m ago')
+  expect(pro.kind === 'row' && pro.note).not.toContain('refresh failed')
+  const expired = claude.items.find(item => item.kind === 'row' && item.name === 'Max')!
+  expect(expired.kind === 'row' && expired.note).toContain('refresh failed')
+  expect(expired.kind === 'row' && expired.five).toBeNull()
+  const stale = claude.items.find(item => item.kind === 'row' && item.name === 'Team')!
+  expect(stale.kind === 'row' && stale.note).toContain('figures expired')
+  expect(stale.kind === 'row' && stale.five).toBeNull()
+  // The extra seats are not filed under Other accounts.
+  expect(view.sections.find(section => section.key === 'other')?.items ?? []).toEqual([])
+})
+
 test('spend over its cap stands out, and app windows convert percent used', () => {
   const view = usageView({ accounts: [], spend: [{ account: 'deepseek', period: 'week', used_usd: 24.50, cap_usd: 20, label: 'DeepSeek · this week', over_cap: true }] }, [], now * 1000)
   expect(view.sections[1]!.items[0]).toMatchObject({ isOver: true, detail: '$24.50 of $20.00 · $4.50 over' })

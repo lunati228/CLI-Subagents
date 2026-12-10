@@ -67,6 +67,31 @@ class UsageFeedTests(TempHome):
         self.assertEqual(data["spend"], [{"account": "api-key", "period": "week", "used_usd": 0.0,
                                           "cap_usd": 20.0, "label": "api-key · this week", "over_cap": False}])
 
+    def test_spend_reads_overlap_the_refresh_instead_of_trailing_it(self):
+        import threading
+
+        from cli_subagents import usage_view
+        from cli_subagents.config import load_config
+
+        self.write_config(accounts=("a1", "a2"))
+        path = self.home / "config.toml"
+        text = path.read_text(encoding="utf-8")
+        for name in ("a1", "a2"):
+            home = f'home = {json.dumps(str(self.root / "homes" / name))}'
+            text = text.replace(home, f'{home}\nspend_cap_usd = 20\nspend_period = "week"')
+        path.write_text(text, encoding="utf-8")
+        barrier = threading.Barrier(2)
+
+        def fake_spend(runtime, account, now=None, wait_for_ledger=True):
+            # Both spend reads must be in flight together; a trailing serial read times out here.
+            barrier.wait(timeout=5)
+            return {"spend_caps": []}
+
+        with patch.object(spend, "snapshot", side_effect=fake_spend):
+            data = usage_view.snapshot(load_config(), refresh=False)
+        accounts = {row["account"] for row in data["accounts"] if row["runtime"] == "claude"}
+        self.assertEqual({"a1", "a2"} <= accounts, True)
+
     def test_usage_feed_shape_and_cached_spend(self):
         self.write_config(accounts=("deepseek",))
         with (self.home / "config.toml").open("a", encoding="utf-8") as config:

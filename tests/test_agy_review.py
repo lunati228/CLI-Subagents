@@ -1856,6 +1856,30 @@ class HookTests(TempCase):
         record = store.read_log(self.log)[-1]
         self.assertEqual((record["decision"], record["source"], record["tool"]), ("approve", "rule", "view_file"))
 
+    def test_cold_subprocess_no_model_path_skips_reviewer_import(self) -> None:
+        # The hook runs as a cold subprocess per tool call: a call the fixed
+        # rules settle must give the same verdict without importing the model
+        # reviewer machinery at all.
+        env = self.write_ctx()
+        raw = self.raw("view_file", self.read_args(self.ws / "a.py"))
+        expected = hook.run(raw, env)
+        self.assertEqual(expected["decision"], "auto_approve")
+        code = (
+            "import json, sys\n"
+            "from cli_subagents.agy_review import hook\n"
+            f"raw = {raw!r}\n"
+            f"answer = hook.run(raw, {{'AGY_REVIEW_CONTEXT': {str(self.context_path)!r}}})\n"
+            "print(json.dumps(answer))\n"
+            "print('reviewer-loaded' if 'cli_subagents.agy_review.reviewer' in sys.modules else 'reviewer-absent')\n"
+        )
+        src = str(Path(hook.__file__).resolve().parents[2])
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                                env={**os.environ, "PYTHONPATH": src})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(json.loads(lines[0]), expected)
+        self.assertEqual(lines[1], "reviewer-absent")
+
     def test_rule_denial(self) -> None:
         env = self.write_ctx()
         args = {"TargetFile": str(self.ws / ".git" / "config"), "CodeContent": "x"}

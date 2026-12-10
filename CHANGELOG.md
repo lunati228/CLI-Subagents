@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Faster review-gate cold start: a per-command hook call the fixed rules settle no longer imports the model reviewer or the install helpers (the decision store loads only when a verdict must be logged or cached; same verdicts). Interleaved before/after on one loaded machine, n=7: median 0.210s → 0.157s, worst 0.294s → 0.214s per cold hook invocation.
 - Faster cold start: `csa --version` and `--help` no longer import the config, context, rules and runtime modules just to print the version or usage (median wall 0.316s → 0.209s for `--version` on the owner's PC, 2026-12-10; proof: `docs/research/2026-12-10-perf-cli/README.md`).
 - Pause and resume a running job: `csa pause <JOB>` (or `subagent_pause`) stops the worker but keeps its conversation; the job reads `paused` and counts against no limit while paused. `csa resume <JOB> [text]` (or `subagent_resume`) continues it as a new job in the same conversation, and also works on a cancelled job. `csa cancel <JOB>` on a paused job cancels it for good. The job feeds show `paused`, and `csa watch` and `csa follow` end with a PAUSED line instead of FAILED.
 - Verified and fixed the open core/cli review findings (54 real of 59 checked; proof: `docs/research/2026-12-09-issue2-core-cli/README.md`). Highlights:

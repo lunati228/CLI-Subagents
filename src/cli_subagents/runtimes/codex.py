@@ -744,6 +744,16 @@ class CodexParser:
         # RT-25: the terminal failure carries the diagnosis; earlier retry diagnostics
         # (recovered error events still in `haystack`) only count as a fallback below.
         # Terminal auth may live only in stderr; storage lines are stripped first (RT-26).
+        # L3: a turn.failed usage-limit diagnosis beats a stderr 401. Only the
+        # turn.failed text pre-empts stderr auth, so a retry quota that merely
+        # fell back into `terminal_text` still loses to a stderr-only 401.
+        failure_text = "\n".join(self.failures[-1:])
+        if AUTH_RE.search(failure_text):
+            return AttemptResult(AUTH, message=message or "authentication failed", text=self.last_text, **common)
+        if LIMIT_RE.search(_without_storage_errors(failure_text)):
+            return AttemptResult(
+                USAGE_LIMIT, message=message or "usage limit reached", text=self.last_text, error_text=details[-4000:], **common
+            )
         if AUTH_RE.search(terminal_text) or AUTH_RE.search(_without_storage_errors(stderr_tail)):
             return AttemptResult(AUTH, message=message or "authentication failed", text=self.last_text, **common)
         if LIMIT_RE.search(_without_storage_errors(terminal_text)):

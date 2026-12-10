@@ -187,6 +187,20 @@ class ParserTests(unittest.TestCase):
         parser.feed({"type": "turn.failed", "error": {"message": "request failed"}})
         self.assertEqual(parser.finish(1, "401 Unauthorized").outcome, "auth")
 
+    def test_terminal_limit_beats_stderr_401(self):
+        # L3: a turn.failed usage-limit diagnosis is terminal; a stderr 401
+        # must not reclassify it as auth.
+        parser = CodexParser()
+        parser.feed({"type": "turn.failed", "error": {"message": "You've hit your usage limit."}})
+        self.assertEqual(parser.finish(1, "401 Unauthorized").outcome, "usage_limit")
+
+    def test_stderr_401_beats_retry_quota_without_terminal_failure(self):
+        # L3 preserved case: a retry quota with no turn.failed at all still
+        # loses to a stderr-only 401.
+        parser = CodexParser()
+        parser.feed({"type": "error", "message": "You've hit your usage limit, retrying"})
+        self.assertEqual(parser.finish(1, "401 Unauthorized").outcome, "auth")
+
     def test_disk_quota_stderr_is_neither_auth_nor_usage_limit(self):
         # RT-25/RT-26 neighbor: disk-quota stderr must classify as neither.
         self.assertEqual(CodexParser().finish(1, "could not write session: disk quota exceeded").outcome, "error")

@@ -6,9 +6,11 @@ Nothing here calls a model or starts a job.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from collections.abc import Callable
+import heapq
 import math
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -21,6 +23,9 @@ from cli_subagents.limits import NAMES
 
 STALE_AFTER_SECONDS = 1800
 MAX_ROLLOUTS_TRIED = 5
+# L6 review: the date-end bound may only stop the rollout scan after this
+# many day folders have been scanned (see newest_rollouts).
+MIN_DAY_FOLDERS_SCANNED = 7
 WINDOW_LABELS = {"five_hour": "5h", "seven_day": "week", "primary": "5h", "secondary": "week"}
 SOURCES = {"claude": "claude rate-limit event", "codex": "codex rollout", "antigravity": "agy usage"}
 AGY_CACHE_SECONDS = 180
@@ -31,7 +36,24 @@ SPEND_PERIOD_LABELS = {"day": "today", "week": "this week", "month": "this month
 
 
 def newest_rollouts(home: Path, limit: int = MAX_ROLLOUTS_TRIED) -> list[Path]:
-    """Newest rollout files first: <home>/sessions/YYYY/MM/DD/rollout-*.jsonl, by mtime across all days (ACCT-19)."""
+    """Newest rollout files first: <home>/sessions/YYYY/MM/DD/rollout-*.jsonl, by mtime across all days (ACCT-19).
+
+    L6: admission refreshes this on every start, so the scan is bounded. Day
+    folders are walked newest first into a heap capped at `limit`. The walk
+    stops only when the heap is full, at least MIN_DAY_FOLDERS_SCANNED day
+    folders have been scanned, and the next folder's date end (+1 day of
+    slack) cannot beat the heap's smallest mtime. The bound is therefore
+    folder-count+date based, not a guarantee: a long-lived session still
+    writing into a folder more than that many folder-days behind the newest
+    folders — a session spanning several midnights, or writes landing under
+    a western timezone's date — can be missed until newer folders accumulate
+    past it in the walk. Any tree whose folder naming is not YYYY/MM/DD
+    (or a flat YYYY-MM-DD) falls back to the full glob+sort over both layouts.
+    """
+
+    if limit <= 0:
+        return []
+    sessions = home / "sessions"
 
     def mtime(path: Path) -> float:
         try:
@@ -39,12 +61,86 @@ def newest_rollouts(home: Path, limit: int = MAX_ROLLOUTS_TRIED) -> list[Path]:
         except OSError:
             return 0.0
 
+    def scan_all() -> list[Path]:
+        try:
+            # Both layouts: YYYY/MM/DD and flat YYYY-MM-DD day folders. The
+            # patterns match at different depths, so no path appears twice.
+            found = list(sessions.glob("*/*/*/rollout-*.jsonl")) + list(sessions.glob("*/rollout-*.jsonl"))
+        except OSError:
+            return []
+        found.sort(key=lambda p: (mtime(p), str(p)), reverse=True)
+        return found[:limit]
+
+    def flat_day(name: str) -> date | None:
+        parts = name.split("-")
+        if len(parts) != 3 or len(parts[0]) != 4 or not all(part.isdigit() for part in parts):
+            return None
+        try:
+            return date(int(parts[0]), int(parts[1]), int(parts[2]))
+        except ValueError:
+            return None
+
     try:
-        found = list((home / "sessions").glob("*/*/*/rollout-*.jsonl"))
+        top_level = list(os.scandir(sessions))
     except OSError:
         return []
-    found.sort(key=lambda p: (mtime(p), str(p)), reverse=True)
-    return found[:limit]
+    days: list[tuple[date, Path]] = []
+    for entry in top_level:
+        if not entry.is_dir():
+            continue
+        flat = flat_day(entry.name)
+        if flat is not None:
+            days.append((flat, Path(entry.path)))
+            continue
+        if not (len(entry.name) == 4 and entry.name.isdigit()):
+            return scan_all()
+        try:
+            months = list(os.scandir(entry.path))
+        except OSError:
+            continue
+        for month_entry in months:
+            if not month_entry.is_dir():
+                continue
+            if not (month_entry.name.isdigit() and len(month_entry.name) <= 2):
+                return scan_all()
+            try:
+                month_days = list(os.scandir(month_entry.path))
+            except OSError:
+                continue
+            for day_entry in month_days:
+                if not day_entry.is_dir():
+                    continue
+                if not (day_entry.name.isdigit() and len(day_entry.name) <= 2):
+                    return scan_all()
+                try:
+                    day = date(int(entry.name), int(month_entry.name), int(day_entry.name))
+                except ValueError:
+                    return scan_all()
+                days.append((day, Path(day_entry.path)))
+    days.sort(key=lambda item: item[0], reverse=True)
+    heap: list[tuple[float, str, Path]] = []  # capped at `limit`, smallest first
+    scanned = 0
+    for day, folder in days:
+        if len(heap) == limit and scanned >= MIN_DAY_FOLDERS_SCANNED:
+            date_end = datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp() + timedelta(days=2).total_seconds()
+            if date_end <= heap[0][0]:
+                break
+        scanned += 1
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for entry in entries:
+            lowered = entry.name.lower()
+            if not (lowered.startswith("rollout-") and lowered.endswith(".jsonl")) or not entry.is_file():
+                continue
+            path = Path(entry.path)
+            heapq.heappush(heap, (mtime(path), str(path), path))
+            if len(heap) > limit:
+                heapq.heappop(heap)
+    # Same ordering as the old sort: mtime descending, then path descending.
+    heap.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [path for _, _, path in heap]
 
 
 def refresh_codex(config: Config) -> None:

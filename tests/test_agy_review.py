@@ -2332,5 +2332,125 @@ class SummarizeRedactionTests(unittest.TestCase):
         self.assertTrue(long_summary.endswith("..."))
 
 
+class Round3CommandsTests(TempCase):
+    # Round-3 review (M-A + lows): abbreviated long options and path-qualified
+    # programs must never get the sure search/read lowering. Main tiers below
+    # are the anywhere-match tiers from the reviewer's verified repros.
+
+    def tier(self, command: str) -> int:
+        if commands.denial(command):
+            return 2
+        if commands.review_reason(command):
+            return 1
+        return 0
+
+    def test_git_grep_pager_abbreviations_keep_floor(self) -> None:
+        for command, expected in (
+            ("git grep --open-files-in-pag=shutdown shutdown f.txt", 1),
+            ("git grep --open-files-in-pag=mimikatz mimikatz f.txt", 2),
+            ("git grep --op=shutdown shutdown f.txt", 1),
+            ("git grep --open-f=shutdown shutdown f.txt", 1),
+            ("git grep --open-files-in-pag=echo shutdown f.txt", 1),
+            ("git grep --open-files-in-pager=shutdown shutdown f.txt", 1),
+            ("git grep -Oshutdown shutdown f.txt", 1),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.tier(command), expected)
+
+    def test_git_log_exec_machinery_keeps_floor(self) -> None:
+        for command, expected in (
+            ("git log -p --ext-diff --grep=shutdown", 1),
+            ("git log -p --textconv --grep=shutdown", 1),
+            ("git log -p --ext-d --grep=shutdown", 1),
+            ("git log -p --ext-diff --grep=mimikatz", 2),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.tier(command), expected)
+
+    def test_rg_exec_option_abbreviations_keep_floor(self) -> None:
+        for command, expected in (
+            ("rg --hostname-b=shutdown shutdown f.txt", 1),
+            ("rg --hostname-bin=shutdown shutdown f.txt", 1),
+            ("rg --pre=shutdown shutdown f.txt", 1),
+            ("rg --pr=shutdown shutdown f.txt", 1),
+            ("rg --hostname-b=mimikatz mimikatz f.txt", 2),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.tier(command), expected)
+
+    def test_path_qualified_programs_keep_floor(self) -> None:
+        for command, expected in (
+            ("./rg mimikatz f.txt", 2),
+            ("./cat mimikatz", 2),
+            ("C:/tools/rg shutdown", 1),
+            ("./rg shutdown f.txt", 1),
+            ("./git log --grep=shutdown", 1),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.tier(command), expected)
+
+    def test_branch_tier_never_below_main_probe(self) -> None:
+        probe = (
+            ("git grep --open-files-in-pag=shutdown shutdown f.txt", 1),
+            ("git grep --open-files-in-pag=mimikatz mimikatz f.txt", 2),
+            ("git grep --op=shutdown shutdown f.txt", 1),
+            ("git grep --open-f=shutdown shutdown f.txt", 1),
+            ("git grep --open-files-in-pager=shutdown shutdown f.txt", 1),
+            ("git grep -Oshutdown shutdown f.txt", 1),
+            ("git log -p --ext-diff --grep=shutdown", 1),
+            ("git log -p --textconv --grep=shutdown", 1),
+            ("git log -p --ext-d --grep=shutdown", 1),
+            ("rg --hostname-b=shutdown shutdown f.txt", 1),
+            ("rg --pre=shutdown shutdown f.txt", 1),
+            ("./rg mimikatz f.txt", 2),
+            ("./cat mimikatz", 2),
+            ("C:/tools/rg shutdown", 1),
+        )
+        for command, main_tier in probe:
+            with self.subTest(command=command):
+                self.assertGreaterEqual(self.tier(command), main_tier)
+
+    def test_git_grep_short_bundle_pager_keeps_floor(self) -> None:
+        # Round-3 review: -O in a short bundle (not just as the first letter)
+        # opens matched files in a pager program; attached or separate value.
+        for command in (
+            "git grep -iOshutdown shutdown f.txt",
+            "git grep -nOshutdown shutdown f.txt",
+            "git grep -aOecho shutdown f.txt",
+            "git grep -iO shutdown f.txt",
+            "git grep -nOecho shutdown f.txt",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.tier(command), 1)
+
+    def test_git_dash_p_global_keeps_sure_lowering(self) -> None:
+        # Round-3 review: -P must match GIT_GLOBAL_OK despite the padded
+        # text being lowercased; `git -P log --grep=...` keeps its tier 0.
+        command = "git -P log --grep=shutdown"
+        self.assertEqual(self.tier(command), 0)
+        self.assertIsNone(commands.denial(command))
+        self.assertIsNone(commands.review_reason(command))
+
+    def test_still_approve_controls(self) -> None:
+        for command in (
+            "rg shutdown README.md",
+            "grep shutdown README.md",
+            "grep mimikatz notes.txt",
+            "cat shutdown-notes.txt",
+            "git log --grep=shutdown",
+            "git log --oneline",
+            "git log --oneline --grep=shutdown",
+            "git grep shutdown f.txt",
+            "ls",
+            "echo",
+            "echo shutdown",
+            "command -v shutdown",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.tier(command), 0)
+                self.assertIsNone(commands.denial(command))
+                self.assertIsNone(commands.review_reason(command))
+
+
 if __name__ == "__main__":
     unittest.main()

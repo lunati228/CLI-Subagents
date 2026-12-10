@@ -406,6 +406,70 @@ _READ_PROGRAMS = {"cat", "echo"}
 # rg options whose value is a program rg runs (or a mode that runs one); a
 # statement using one never sure-lowers, however plain its other arguments look.
 _RG_EXEC_PREFIXES = ("--pre", "--hostname-bin", "--search-zip")
+# Round 3 (M-A): git and rg accept unique prefixes of long options, so an
+# abbreviation of a dangerous option (`--open-files-in-pag=`, `--ext-d`,
+# `--hostname-b=`) runs the same machinery as the full spelling. The sure
+# lowering therefore applies only when every long option present is spelled
+# out in full against the known-safe list for that tool/subcommand (reused
+# from READ_OPTIONS / GIT_OPTIONS above); any abbreviation, unknown option or
+# dangerous option keeps the anywhere-match floor. Short options keep their
+# existing handling.
+_GIT_EXEC_LONGS = ("--ext-diff", "--textconv", "--open-files-in-pager", "--output")
+_GIT_GREP_SAFE_LONGS = {
+    "--cached", "--no-index", "--untracked", "--invert-match", "--ignore-case",
+    "--word-regexp", "--text", "--no-text", "--files-with-matches",
+    "--files-without-match", "--line-number", "--column", "--no-heading",
+    "--with-filename", "--heading", "--break", "--show-function",
+    "--function-context", "--count", "--post-context", "--pre-context",
+    "--context", "--after-context", "--before-context", "--and", "--or",
+    "--not", "--all-match", "--regexp", "--threads", "--max-depth",
+    "--no-color", "--color", "--color-only", "--fixed-strings",
+    "--extended-regexp", "--basic-regexp", "--perl-regexp",
+}
+
+
+def _long_option_names(spec: tuple[str, str]) -> set[str]:
+    return {word for group in spec for word in group.split() if word.startswith("--")}
+
+
+_SAFE_LONGS_BY_PROGRAM = {name: _long_option_names(spec) for name, spec in READ_OPTIONS.items()}
+_SAFE_LONGS_BY_PROGRAM.update({alias: _SAFE_LONGS_BY_PROGRAM["grep"] for alias in ("egrep", "fgrep")})
+_SAFE_LONGS_BY_PROGRAM["echo"] = set()  # echo takes no options in READ_OPTIONS
+_GIT_LOG_SAFE_LONGS = _long_option_names(GIT_OPTIONS["log"])
+# Clause tokens come from lowercased padded text, so compare lowercased:
+# GIT_GLOBAL_OK's "-P" would otherwise never match the "-p" token.
+_GIT_GLOBAL_SAFE_TOKENS = {token.lower() for token in GIT_GLOBAL_OK}
+
+
+def _stripped_token(text: str) -> str:
+    return text.strip("\"'")
+
+
+def _is_bare_program_token(text: str) -> bool:
+    cleaned = _stripped_token(text)
+    return "/" not in cleaned and "\\" not in cleaned
+
+
+def _is_exec_long(name: str, dangerous: Iterable[str]) -> bool:
+    # Exact dangerous option, an abbreviation of one, or one extending it
+    # (`--pre-glob` extends `--pre`).
+    return any(name == item or item.startswith(name) or name.startswith(item) for item in dangerous)
+
+
+def _longs_are_exact_safe(tokens: Iterable[tuple[int, int, str]], safe: set[str],
+                          dangerous: Iterable[str] = ()) -> bool:
+    """Every long option in `tokens` (until `--`) spelled in full from `safe`, none dangerous."""
+
+    for _start, _end, raw in tokens:
+        text = _stripped_token(raw)
+        if text == "--":
+            break
+        if not text.startswith("--"):
+            continue
+        name = text.split("=", 1)[0]
+        if _is_exec_long(name, dangerous) or name not in safe:
+            return False
+    return True
 
 
 def _floor_clauses(padded: str) -> list[dict]:
@@ -513,28 +577,50 @@ def _clause_is_sure(clause: dict) -> bool:
     """A clause whose argument words run nothing: a search/read tool, a `git log` /
     `git grep` statement, or a `command -v/-V` lookup. Anything else is not sure."""
 
+    tokens = clause["tokens"]
+    if not tokens or not _is_bare_program_token(tokens[0][2]):
+        return False  # a path-qualified program (./rg, C:/tools/rg) is never sure
     if clause["command_v_index"] is not None:
         return True
     effective, program = clause["effective_index"], clause["effective_program"]
     if effective is None:
         return False
-    tokens = clause["tokens"]
+    if not _is_bare_program_token(tokens[effective][2]):
+        return False
     if program in _SEARCH_PROGRAMS:
-        return not any(text.startswith(prefix) for _s, _e, text in tokens[effective + 1:]
-                       for prefix in _RG_EXEC_PREFIXES)
+        dangerous = _RG_EXEC_PREFIXES if program == "rg" else ()
+        return _longs_are_exact_safe(tokens[effective + 1:],
+                                     _SAFE_LONGS_BY_PROGRAM.get(program, set()), dangerous)
     if program in _READ_PROGRAMS:
-        return True
+        return _longs_are_exact_safe(tokens[effective + 1:],
+                                     _SAFE_LONGS_BY_PROGRAM.get(program, set()))
     if program == "git":
         subcommand = _git_subcommand(clause)
         if subcommand is None:
             return False
+        # Global options before the subcommand must be exact GIT_GLOBAL_OK
+        # spellings: -c/--git-dir style globals (and their abbreviations)
+        # can point git at exec machinery, so they keep the floor.
+        if any(_stripped_token(text).lower() not in _GIT_GLOBAL_SAFE_TOKENS
+               for _s, _e, text in tokens[effective + 1:subcommand[1]]):
+            return False
         if subcommand[0] == "log":
-            return True
+            return _longs_are_exact_safe(tokens[subcommand[1] + 1:], _GIT_LOG_SAFE_LONGS, _GIT_EXEC_LONGS)
         if subcommand[0] == "grep":
-            # --open-files-in-pager (also -O, lowered to -o) runs a program on matches.
-            return not any(text.startswith("--open-files-in-pager") or text == "-o"
-                           or (text.startswith("-o") and not text.startswith("--"))
-                           for _s, _e, text in tokens[subcommand[1] + 1:])
+            # --open-files-in-pager (also -O, lowered to -o in the padded text)
+            # runs a program on matches. The long form, full or abbreviated, is
+            # kept out by the exact-safe check plus _GIT_EXEC_LONGS. For the
+            # short form, -O anywhere in a bundle (`-iOshutdown`, `-nOecho`,
+            # `-iO shutdown`) opens the pager on the attached/separate value,
+            # so any short-option bundle containing o (the lowered -O) keeps
+            # the floor; bundles after `--` are operands, not options.
+            for _s, _e, text in tokens[subcommand[1] + 1:]:
+                stripped = _stripped_token(text)
+                if stripped == "--":
+                    break
+                if stripped.startswith("-") and not stripped.startswith("--") and "o" in stripped[1:]:
+                    return False
+            return _longs_are_exact_safe(tokens[subcommand[1] + 1:], _GIT_GREP_SAFE_LONGS, _GIT_EXEC_LONGS)
     return False
 
 
@@ -546,7 +632,7 @@ def _match_is_sure_argument(start: int, clauses: list[dict]) -> bool:
             if not token_start <= start < token_end:
                 continue
             if clause["command_v_index"] is not None:
-                return index > clause["command_v_index"]
+                return index > clause["command_v_index"] and _clause_is_sure(clause)
             effective = clause["effective_index"]
             if effective is None or index <= effective:
                 return False
@@ -554,12 +640,16 @@ def _match_is_sure_argument(start: int, clauses: list[dict]) -> bool:
             if program in _SEARCH_PROGRAMS:
                 return _clause_is_sure(clause)
             if program in _READ_PROGRAMS:
-                return True
+                return _clause_is_sure(clause)
             if program == "git":
                 subcommand = _git_subcommand(clause)
                 if subcommand is None:
                     return False
                 if subcommand[0] == "log":
+                    # Exec machinery (--ext-diff/--textconv, full or abbreviated)
+                    # anywhere in the statement keeps the --grep term at the floor.
+                    if not _clause_is_sure(clause):
+                        return False
                     # Only the --grep term argument is sure: `--grep=<term>` value,
                     # or the word following a bare --grep.
                     if text.startswith("--grep="):

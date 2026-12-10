@@ -23,4 +23,6 @@ class PluginHookTests(unittest.TestCase):
         config = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(config["modules"], ["./csa-status/register.tsx"])
         self.assertTrue((path.parent / config["modules"][0]).is_file())
-        self.assertLessEqual({"PreToolUse", "PostToolUse", "SessionStart"}, set(config["hooks"]))
+        self.assertLessEqual({"PostToolUse", "SessionStart"}, set(config["hooks"]))
+        # The relay-inbox write hook went with the relay-start modes (X-4); nothing else may call it.
+        self.assertNotIn("relay-write", path.read_text(encoding="utf-8"))

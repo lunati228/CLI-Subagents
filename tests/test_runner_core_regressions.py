@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from helpers import TempHome
@@ -316,6 +317,38 @@ class TransferRecoveryTests(TempHome):
         self.assertNotIn("with a summary", warnings)
         self.assertIn("original task", warnings)
 
+
+    def test_huge_previous_output_is_tail_read_not_whole_read(self):
+        # L1: the fallback tail must come from _read_tail, not a whole-file read_text
+        # of a potentially huge result.md; the resulting text stays strip()[-4000:].
+        original = jobs.create_job(runtime="codex", prompt="ORIGINAL TASK: paint the fence green",
+                                     cwd=str(self.project), account="a1", access="read", start=False)
+        jobs.update_status(original["job_id"], state="done", outcome="success", finished_at=time.time(),
+                           session_id="sess-orig",
+                           attempts=[{"account": "a1", "before_start": False, "session_id": "sess-orig",
+                                      "outcome": "success", "ended_at": time.time()}])
+        body = "a" * 200_000 + "0123456789" * 10 + "ENDMARKER"
+        write_text(jobs.job_dir(original["job_id"]) / "result.md", body + "\n")
+        expected_tail = (body + "\n").strip()[-4000:]
+
+        continuation = jobs.create_job(runtime="codex", prompt="follow up: now paint the gate",
+                                         cwd=str(self.project), access="read",
+                                         resume_job=original["job_id"], start=False)
+        runner = Runner(continuation["job_id"])
+        real_read_text = Path.read_text
+
+        def guard(self, *args, **kwargs):
+            if self.name == "result.md":
+                raise OSError("whole-file read of result.md is forbidden")
+            return real_read_text(self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", guard):
+            fallback = runner._continuation_fallback()
+        self.assertIsNotNone(fallback)
+        text, has_task, has_tail = fallback
+        self.assertTrue(has_task)
+        self.assertTrue(has_tail)
+        self.assertIn(f"<previous_output>\n{expected_tail}\n</previous_output>", text)
 
     def test_no_previous_output_still_recovers_original_task(self):
         # CORE-10a: no result.md (the previous job produced no text) must not lose the task.

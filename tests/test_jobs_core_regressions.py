@@ -244,9 +244,28 @@ class QueuedLaunchRecoveryTests(TempHome):
     is recovered as lost after the grace period, not queued forever."""
 
     def queued_job(self, age_seconds):
+        # A production-shaped record: written by a launcher that meant to start a runner
+        # (start=True records carry no stub marker), or by a build before the marker existed.
         status = jobs.create_job(runtime="codex", prompt="task", cwd=str(self.project), start=False)
+        path = jobs.job_dir(status["job_id"]) / "status.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record.pop("stub", None)
+        write_text(path, json.dumps(record))
         jobs.update_status(status["job_id"], created_at=time.time() - age_seconds)
         return status["job_id"]
+
+    def test_old_unstarted_stub_stays_queued(self):
+        # A start=False stub never had a runner to lose: the launch grace must not reap it.
+        status = jobs.create_job(runtime="codex", prompt="task", cwd=str(self.project), start=False)
+        job = status["job_id"]
+        self.assertTrue(status.get("stub"))
+        jobs.update_status(job, created_at=time.time() - 3600)
+        # The marker survives a persist/reload round trip.
+        self.assertTrue(jobs.load_status(jobs.job_dir(job)).get("stub"))
+        aged = jobs.read_status(job)
+        self.assertEqual(aged["state"], "queued")
+        self.assertIsNone(aged["outcome"])
+        self.assertTrue(aged.get("stub"))
 
     def test_old_queued_without_pid_is_lost(self):
         job = self.queued_job(3600)

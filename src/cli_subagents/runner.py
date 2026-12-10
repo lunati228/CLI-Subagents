@@ -470,12 +470,11 @@ class Runner:
             original = (read_json(job_dir(chain[-1]) / "spec.json", {}) or {}).get("prompt")
         except (ValueError, OSError):
             original = None
-        try:
-            # result.md exists only when the previous job produced text; its absence
-            # must not discard the root task.
-            tail = (job_dir(chain[0]) / "result.md").read_text(encoding="utf-8", errors="replace")
-        except (ValueError, OSError):
-            tail = ""
+        # result.md exists only when the previous job produced text; its absence
+        # must not discard the root task. Read only the tail (CORE-28's _read_tail),
+        # never the whole file: the allowance covers trailing whitespace that the
+        # strip() below removes, so the last 4000 chars of the stripped text survive.
+        tail = _read_tail(job_dir(chain[0]) / "result.md", 4032)
         parts: list[str] = []
         has_task = isinstance(original, str) and bool(original.strip()) and original != self.spec.prompt
         if has_task:

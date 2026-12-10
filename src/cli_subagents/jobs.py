@@ -341,6 +341,11 @@ def _create_job(
         # The runner rewrites "warnings"; this key survives, and summarize() shows it with them.
         "limit_notes": list(admission.warnings) if admission else [],
     }
+    if not start:
+        # An unstarted stub (start=False) never had a runner to lose: mark it so the
+        # queued-launch grace in read_status() never reaps it as lost. Production
+        # (start=True) records carry no marker and keep the grace recovery.
+        status["stub"] = True
     write_json(folder / "status.json", status)
     if start:
         try:
@@ -705,11 +710,12 @@ def read_status(job_id: str) -> dict[str, Any]:
         message = None
         if pid and stale and not _runner_alive(status, pid):
             message = "the runner process stopped unexpectedly"
-        elif status.get("state") == "queued" and not pid:
+        elif status.get("state") == "queued" and not pid and not status.get("stub"):
             # The launcher died after writing the queued record but before recording
             # the runner's pid (or the spawn itself never happened): no runner exists
             # to ever move this job on. Fresh records are left alone (the spawn is the
             # launcher's immediate next step); past the grace period it is lost.
+            # Marked stubs (start=False) are exempt: no runner was ever meant to exist.
             try:
                 created = float(status.get("created_at") or 0)
             except (TypeError, ValueError):

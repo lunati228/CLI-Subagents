@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.75
+
+- A Claude seat signed in to the calling session's own account is now always refused, with a message naming the account, and `--allow-same-account` can no longer start a job there: the same account is never a second seat. csa now reads the desktop app session's account from the variables the app sets (`CLAUDE_CODE_ACCOUNT_UUID`, `CLAUDE_CODE_ORGANIZATION_UUID`) instead of `~/.claude.json`, which holds the CLI seat's own login, and a seat is the account and organization together, so one person's Team seat and personal Pro plan count as two seats.
+- The CLI seat's usage check (`claude -p /usage`) is pinned to Haiku 5.5 at low effort, gets 15 s instead of 7 s, and waits 30 minutes after any reply that came from a model instead of from Claude Code itself (even on a forced refresh). Before, a failing check could send `/usage` to the default model (Fable) about once a minute. Proof: `docs/research/2026-12-10-cli-seat-identity/README.md`.
+
 ## 0.2.74
 
 - Antigravity jobs in a git worktree no longer end when the model reads the worktree's `.git` file: the settings csa generates now allow `read_file` for exactly the `.git` entry of the job's folder and its added folders (nothing else; secrets stay with the review gate). A folder whose path contains parentheses gets no such rule — agy's rule syntax cannot express it.

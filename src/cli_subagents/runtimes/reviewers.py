@@ -60,6 +60,24 @@ def _canonical_command(command: list[str]) -> list[str]:
     return result
 
 
+def _find_account(config: Any, entry: ReviewerEntry, provider: str) -> Any:
+    """The named reviewer account, or Unavailable when unknown or disabled (RT-27).
+
+    Mirrors RuntimeConfig.worker_accounts(): a disabled account is never selected,
+    and the shared _resolve path lets doctor and build_chain report/skip it alike.
+    `provider` is the account noun phrase ("Claude account", "Antigravity account", ...).
+    """
+
+    name = entry.account or "primary"
+    article = "an" if provider[:1].upper() in "AEIOU" else "a"
+    account = config.find(name)
+    if account is None:
+        raise Unavailable(f"'{entry.account}' is not {article} {provider}")
+    if not account.enabled:
+        raise Unavailable(f"'{name}' is {article} {provider} but it is disabled")
+    return account
+
+
 def label(entry: ReviewerEntry) -> str:
     text = entry.provider + (f" {entry.model}" if entry.model else "")
     return text + (f" (account {entry.account})" if entry.account else "")
@@ -70,9 +88,7 @@ def _claude(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, uns
     from cli_subagents.runtimes.claude import ClaudeRuntime
 
     claude_config = load_config().runtime("claude")
-    account = claude_config.find(entry.account or "primary")
-    if account is None:
-        raise Unavailable(f"'{entry.account}' is not a Claude account")
+    account = _find_account(claude_config, entry, "Claude account")
     runtime = ClaudeRuntime()
     command = runtime.find_binary(claude_config)
     if not command:
@@ -106,9 +122,7 @@ def _agy(entry: ReviewerEntry, base: dict[str, Any], *, own: OwnAgy | None, dry:
     from cli_subagents.runtimes.antigravity import AntigravityRuntime, GOOGLE_LOGIN_ENV, SSH_ENV, XDG_ENV, file_login_env
 
     agy_config = load_config().runtime("antigravity")
-    account = agy_config.find(entry.account or "primary")
-    if account is None:
-        raise Unavailable(f"'{entry.account}' is not an Antigravity account")
+    account = _find_account(agy_config, entry, "Antigravity account")
     runtime = AntigravityRuntime()
     command = runtime.find_binary(agy_config)
     if not command:
@@ -127,12 +141,10 @@ def _agy(entry: ReviewerEntry, base: dict[str, Any], *, own: OwnAgy | None, dry:
 
 def _codex(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unset_env: Iterable[str],
            dry: bool) -> dict[str, Any]:
-    from cli_subagents.runtimes.codex import CodexRuntime
+    from cli_subagents.runtimes.codex import CodexRuntime, codex_effort
 
     codex_config = load_config().runtime("codex")
-    account = codex_config.find(entry.account or "primary")
-    if account is None:
-        raise Unavailable(f"'{entry.account}' is not a Codex account")
+    account = _find_account(codex_config, entry, "Codex account")
     runtime = CodexRuntime()
     command = runtime.find_binary(codex_config)
     if not command:
@@ -148,7 +160,7 @@ def _codex(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unse
     if entry.model:
         result["model"] = entry.model
     if entry.effort:
-        result["effort"] = entry.effort
+        result["effort"] = codex_effort(entry.effort)  # RT-31: Codex has no "max", only "xhigh"
     unset = [key for key in unset_env if key != "CODEX_HOME"]
     if unset:
         result["unset_env"] = unset
@@ -184,7 +196,10 @@ def build_chain(config: RuntimeConfig, job: Path, warnings: list[str], *, own_ag
             base["account"] = entry.account
         try:
             chain.append(_resolve(entry, base, own_agy=own_agy, home=home, unset_env=unset, dry=False, warnings=warnings))
-        except Unavailable as exc:
+        except (Unavailable, OSError) as exc:
+            # RT-28: one reviewer's preparation failure (a read-only folder, a lock
+            # timeout) leaves that entry out instead of discarding the whole chain.
+            # describe_chain already reports the same reason per entry.
             if not defaults:
                 warnings.append(f"reviewer {label(entry)} is left out: {exc}")
     if not chain:

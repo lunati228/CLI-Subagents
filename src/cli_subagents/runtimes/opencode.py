@@ -132,6 +132,52 @@ def _loads_jsonc(text: str) -> Any:
         return json.loads(re.sub(r",(\s*[}\]])", r"\1", stripped))
 
 
+ENV_REF_RE = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _collect_env_refs(value: Any, found: set[str]) -> None:
+    if isinstance(value, str):
+        found.update(ENV_REF_RE.findall(value))
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _collect_env_refs(key, found)
+            _collect_env_refs(item, found)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_env_refs(item, found)
+
+
+def referenced_provider_env(config: RuntimeConfig) -> set[str]:
+    """Env names the user's OpenCode provider config references as {env:NAME} (RT-29).
+
+    Reuses native_default_model's sources: the host OPENCODE_CONFIG_CONTENT and the
+    user config files under the runtime primary. Only the `provider` subtree is
+    scanned (options/apiKey-style fields), recursively.
+    """
+
+    found: set[str] = set()
+    data_items: list[Any] = []
+    content = os.environ.get("OPENCODE_CONFIG_CONTENT")
+    if content:
+        try:
+            data_items.append(_loads_jsonc(content))
+        except ValueError:
+            pass
+    for name in ("opencode.json", "opencode.jsonc"):
+        try:
+            text = (config.primary / name).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        try:
+            data_items.append(_loads_jsonc(text))
+        except ValueError:
+            continue
+    for data in data_items:
+        if isinstance(data, dict):
+            _collect_env_refs(data.get("provider"), found)
+    return found
+
+
 def native_default_model(config: RuntimeConfig, generated: dict[str, Any] | None = None) -> str | None:
     """OpenCode's own model choice as the adapter/follow can read it, or None.
 
@@ -607,6 +653,20 @@ class OpenCodeRuntime:
         # This runtime deliberately uses the user's own providers/config and XDG state.
         # Other runtimes scrub these variables; restore them only for OpenCode.
         env.update({key: value for key, value in os.environ.items() if key.upper().startswith("OPENCODE_")})
+        # RT-29: also restore variables the user's provider config explicitly
+        # references as {env:NAME} (e.g. OPENAI_API_KEY for a native provider),
+        # which clean_environment scrubbed. OpenCode only: the shared scrub for
+        # every other runtime/account is unchanged. Missing vars stay missing.
+        for name in referenced_provider_env(config):
+            if name in env:
+                continue
+            if name in os.environ:
+                env[name] = os.environ[name]
+                continue
+            for key, value in os.environ.items():
+                if key.upper() == name.upper():
+                    env[name] = value
+                    break
         return env
 
     def version(self, config: RuntimeConfig) -> str | None:

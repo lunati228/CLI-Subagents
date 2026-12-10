@@ -44,6 +44,12 @@ from cli_subagents.runtimes.base import (
 
 SYNC_PLAN = sync.SyncPlan(folders=("skills", "plugins"), files=("AGENTS.md",))  # entries linked, file hard-linked
 FILE_AUTH = "cli_auth_credentials_store=file"
+
+
+def codex_effort(effort: str) -> str:
+    """Codex has no "max"; its highest level is "xhigh" (shared by workers and reviewers, RT-31)."""
+
+    return "xhigh" if effort == "max" else effort
 # RT-17: native spawning features, as named in the reviewer's CODEX_OFF_FEATURES
 # (agy_review/reviewer.py). Only these two: the reviewer's full list also turns
 # off shell/tools, which a worker needs.
@@ -954,9 +960,7 @@ class CodexRuntime:
         if model:
             argv += ["-m", model]
         if spec.effort:
-            # Codex has no "max"; its highest level is "xhigh".
-            effort = "xhigh" if spec.effort == "max" else spec.effort
-            argv += ["-c", f"model_reasoning_effort={effort}"]
+            argv += ["-c", f"model_reasoning_effort={codex_effort(spec.effort)}"]
         if config.web_search is not None:
             argv += ["-c", f"web_search={_toml_value(config.web_search)}"]  # RT-33
         argv += reasoning_summary_args(config, files)

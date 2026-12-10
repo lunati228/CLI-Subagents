@@ -736,6 +736,31 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pause(args: argparse.Namespace) -> int:
+    from cli_subagents import jobs, tools
+
+    _print(tools.summarize(jobs.pause(args.job_id)))
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    from cli_subagents import tools
+
+    text = " ".join(args.text or []).strip() or None
+    if text == "-":
+        text = _read_stdin()
+    result = tools.resume_job(args.job_id, text, override=args.override or None)
+    if args.watch:
+        from cli_subagents.watch import watch
+
+        new_job = result.get("new_job")
+        print(f"[csa] job {args.job_id} resumed as job {new_job['job_id']}")
+        sys.stdout.flush()
+        return watch(new_job["job_id"], every=args.every, max_wait=args.max_wait, result_chars=args.result_chars)
+    _print(result)
+    return 0
+
+
 def cmd_usage(args: argparse.Namespace) -> int:
     from cli_subagents import usage_view
 
@@ -934,6 +959,26 @@ def build_parser() -> argparse.ArgumentParser:
     result.add_argument("--max-chars", type=int, default=20000)
     cancel = sub.add_parser("cancel", help="Stop a job.")
     cancel.add_argument("job_id")
+    pause_parser = sub.add_parser("pause", help="Pause a running job: stop its worker, keep its conversation.")
+    pause_parser.add_argument("job_id")
+    resume_parser = sub.add_parser(
+        "resume", help="Resume a stopped job (paused, cancelled, or stopped another way).",
+        description="Continues the job's conversation as a new job, with optional follow-up text. "
+        "A job that still runs is refused; watch or message it instead.",
+    )
+    resume_parser.add_argument("job_id")
+    resume_parser.add_argument("text", nargs="*", help="Optional follow-up text for the resumed worker ('-' reads stdin).")
+    resume_parser.add_argument("--override", metavar="USER_WORDS",
+                               help="The user's own words authorizing this start beyond csa's caps "
+                               "(replaces the original job's override). Never on your own judgment.")
+    resume_parser.add_argument("--watch", action="store_true",
+                               help="Then wait for the resumed job like `csa watch` (run the command in the background).")
+    resume_parser.add_argument("--every", type=float, default=300,
+                               help="Watching: one progress line every this many seconds (default 300; 0 for none).")
+    resume_parser.add_argument("--result-chars", type=int, default=1500,
+                               help="Watching: how much of the result to print at the end (default 1500).")
+    resume_parser.add_argument("--max-wait", type=float,
+                               help="Exit with STILL RUNNING after this many seconds (default: no limit).")
     wait = sub.add_parser("wait", help="Wait until a job finishes or sends a message.")
     wait.add_argument("job_ids", nargs="+")
     wait.add_argument("--timeout", type=int, default=1800)
@@ -1127,6 +1172,8 @@ def main(argv: list[str] | None = None) -> int:
             "status": cmd_status,
             "result": cmd_result,
             "cancel": cmd_cancel,
+            "pause": cmd_pause,
+            "resume": cmd_resume,
             "jobs": cmd_jobs,
             "usage": cmd_usage,
             "wait": cmd_wait,

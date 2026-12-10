@@ -5,7 +5,7 @@ what they print is what the user sees when they open the agent's view. Every
 line is flushed at once. Worker-controlled output always has a ``| `` prefix;
 terminal controls are rendered as visible escapes. Results and questions have
 fixed opening and closing delimiters. The last line is the authoritative
-DONE, FAILED, STILL RUNNING or QUESTION marker, after all worker text and
+DONE, PAUSED, FAILED, STILL RUNNING or QUESTION marker, after all worker text and
 continuation commands. The header, capacity retry notices and end marker start with ``[csa]``.
 
 With ``--window`` (relay agents), a call prints only the worker's messages, the
@@ -45,7 +45,7 @@ from cli_subagents import identity, jobs, messages
 from cli_subagents.config import load_config
 from cli_subagents.constants import DEFAULT_MAX_WAIT
 from cli_subagents.fsutil import read_json, write_json
-from cli_subagents.runtimes.base import SUCCESS, thinks_aloud
+from cli_subagents.runtimes.base import PAUSED, SUCCESS, thinks_aloud
 
 POLL_SECONDS = 0.5
 # Claude Code moved a background relay's `csa follow` to the background after 180 s although it
@@ -1455,6 +1455,9 @@ class Follower:
                 f"· account {account}"
             )
             code = 0
+        elif outcome == PAUSED:
+            self.control(f"PAUSED · paused · {duration(self.elapsed())}")
+            code = 1
         else:
             message = first_line(status.get("message") or "", 500)
             self.control(f"FAILED · {outcome}" + (f" · {message}" if message else ""))

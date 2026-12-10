@@ -31,7 +31,7 @@ from cli_subagents.follow import (
     RUNTIME_LABELS, Activity, decode, describer_for, duration, first_line, model_name, read_lines, short,
 )
 from cli_subagents.fsutil import read_text
-from cli_subagents.runtimes.base import CANCELLED, SUCCESS
+from cli_subagents.runtimes.base import CANCELLED, PAUSED, SUCCESS
 
 POLL_SECONDS = 2.0
 DEFAULT_EVERY = 300.0
@@ -166,6 +166,8 @@ class Watcher:
             account = self.status.get("account") or "-"
             head = (f"[csa] DONE · success · job {job} · {self.elapsed()} · {steps} step{'s' if steps != 1 else ''}"
                     f" · account {account}")
+        elif outcome == PAUSED:
+            head = f"[csa] PAUSED · job {job} · {self.elapsed()}"
         elif outcome == CANCELLED:
             head = f"[csa] CANCELLED · job {job} · {self.elapsed()}"
         else:
@@ -182,6 +184,9 @@ class Watcher:
             if result.get("result_truncated"):
                 lines.append(f"Read it all: csa result {job} --max-chars 80000")
             lines.append(f"Follow up in the same conversation: csa message {job} --watch \"<text>\" (in the background)")
+        elif outcome == PAUSED:
+            lines.append(f"Resume it (it keeps its conversation): csa resume {job} --watch (in the background). "
+                         f"Afterwards csa watch {job} re-attaches to the newest job of its chain.")
         elif jobs.resume_point(job) is not None:
             lines.append(f"Continue it (it keeps its conversation; never start a new job for the same work): "
                          f"csa message {job} --watch \"<follow-up>\" (in the background). Peek first: csa peek {job}")

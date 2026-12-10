@@ -8,6 +8,7 @@ One folder per job under `~/.cli-subagents/jobs/<job_id>/`:
     result.md      final answer text
     runner.log     runner stdout/stderr (diagnostics)
     cancel         marker file; its presence asks the runner to stop
+    pause          marker file; its presence asks the runner to stop and keep the conversation
     notify.pending the result waits for delivery; renamed to notify.claimed
                    by whoever delivers it first (hook, subagent_wait, subagent_result)
     notify.lock    held while either marker changes
@@ -46,7 +47,7 @@ from cli_subagents.fsutil import (
 from cli_subagents import context as shared_context
 from cli_subagents.hosts import NATIVE_SUBAGENTS, detect_host, host_context
 from cli_subagents.runtimes import get_runtime
-from cli_subagents.runtimes.base import ACCESS_LEVELS, CANCELLED, ERROR, LOST, SUCCESS, JobSpec
+from cli_subagents.runtimes.base import ACCESS_LEVELS, CANCELLED, ERROR, LOST, PAUSED, SUCCESS, JobSpec
 from cli_subagents.worktrees import repository_checkouts
 
 ACTIVE_STATES = ("queued", "starting", "running")
@@ -878,8 +879,63 @@ def read_result(job_id: str, max_chars: int | None = 20000) -> dict[str, Any]:
     }
 
 
+def _paused_fields(message: str) -> dict[str, Any]:
+    now = time.time()
+    return {"state": "paused", "outcome": PAUSED, "message": message, "paused_at": now, "finished_at": now}
+
+
+def pause(job_id: str) -> dict[str, Any]:
+    """Stop a running job's worker and keep its conversation, resumable later as a new job.
+
+    Mirrors cancel(): the runner stops itself on the pause marker and records
+    the paused state. A job that has no session yet cannot be paused (there is
+    no conversation to keep); a finished job is left unchanged.
+    """
+
+    status = read_status(job_id)
+    if status.get("outcome") == LOST:
+        # The runner is gone; read_status already stopped its worker. Record the pause only
+        # when a conversation survives to resume; without a session the job stays lost, so
+        # feeds never advise resuming a job that cannot be resumed.
+        _stop_orphan(status)
+        if resume_point(job_id) is None:
+            return update_status(
+                job_id, state="done", outcome=LOST,
+                message="lost (the runner had stopped; no session to pause or resume)",
+                paused_at=None, finished_at=time.time(), child_pid=None,
+            )
+        return update_status(job_id, **_paused_fields("paused (the runner had stopped)"), child_pid=None)
+    if status.get("state") not in ACTIVE_STATES:
+        return status
+    folder = job_dir(job_id)
+    if resume_point(job_id) is None:
+        raise ValueError(
+            f"job {job_id} has no session yet, so it can't be paused: there is no conversation to keep. "
+            f"Wait until it has started (`csa peek {job_id}`), or cancel it and start the task again.")
+    write_text(folder / "pause", str(time.time()))
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        status = read_status(job_id)
+        if status.get("state") not in ACTIVE_STATES:
+            return status
+        time.sleep(0.3)
+    # The runner didn't react; stop everything ourselves.
+    _stop_orphan(status)
+    runner_pid = status.get("runner_pid") or _runner_pid(folder)
+    if runner_pid and _runner_alive(status, runner_pid):
+        kill_tree(int(runner_pid))
+    return update_status(job_id, **_paused_fields("paused"), child_pid=None)
+
+
 def cancel(job_id: str) -> dict[str, Any]:
     status = read_status(job_id)
+    if status.get("state") == "paused":
+        # Pausing only stopped the worker; cancelling ends the job for good.
+        (job_dir(job_id) / "pause").unlink(missing_ok=True)
+        return update_status(
+            job_id, state="done", outcome=CANCELLED, message="cancelled", paused_at=None,
+            finished_at=time.time(), child_pid=None,
+        )
     if status.get("outcome") == LOST:
         # The runner is gone; read_status already stopped its worker. Record the cancel.
         _stop_orphan(status)

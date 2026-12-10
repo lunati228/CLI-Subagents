@@ -30,7 +30,7 @@ from cli_subagents.fsutil import read_json, recorded_process_alive
 from cli_subagents.identity import WorkerRecord, clean
 from cli_subagents.job_cost import JobCost, event_rows
 from cli_subagents.limits import STALE_RUNNER_SECONDS
-from cli_subagents.runtimes.base import CANCELLED, EFFORT_SUFFIX_RE, SUCCESS, USAGE_LIMIT
+from cli_subagents.runtimes.base import CANCELLED, EFFORT_SUFFIX_RE, PAUSED, SUCCESS, USAGE_LIMIT
 
 DEFAULT_TOOL_CALLS = 8
 MAX_TOOL_CALLS = 50
@@ -60,6 +60,8 @@ _CSA_ACTIVITY = {
     "subagent_status": "checking a helper's status",
     "subagent_list": "listing helpers",
     "subagent_cancel": "stopping a helper",
+    "subagent_pause": "pausing a helper",
+    "subagent_resume": "resuming a helper",
 }
 
 
@@ -189,6 +191,9 @@ def verdict(job_id: str, live: dict[str, Any], status: dict[str, Any], chain: di
                     f"cancel it (csa cancel {job_id}) or wait.")
         return (f"Still running: watch it (csa watch {job_id}) or message it (csa message {job_id} <text>); "
                 "don't resume it.")
+    if live["state"] == "paused" or status.get("outcome") == PAUSED:
+        return (f"Paused: resume it with csa resume {job_id} (it keeps its conversation), "
+                f"or csa message {job_id} --watch \"<text>\"; csa cancel {job_id} stops it for good.")
     outcome = status.get("outcome")
     if live["state"] == "lost" or (outcome and outcome != "success"):
         return (f"Stopped ({outcome or 'lost'}): continue it with csa message {job_id} --watch \"<follow-up>\"; "
@@ -380,6 +385,8 @@ def pane_state(job_id: str, status: dict, state: str) -> tuple[str, str | None]:
             return "waiting", None
         return ("running" if state == "starting" else state), None
     outcome = status.get("outcome")
+    if state == "paused" or outcome == PAUSED:
+        return "paused", PAUSED
     state = "cancelled" if outcome == CANCELLED else "done" if outcome == SUCCESS else "failed"
     if outcome not in (CANCELLED, SUCCESS, USAGE_LIMIT):
         outcome = "failed"
@@ -417,7 +424,7 @@ def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | 
             cost.observe(event)
     started_at = status.get("started_at") or status.get("created_at") or spec.get("created")
     updated_at = status.get("updated_at")
-    ended_at = now if active else status.get("finished_at") or updated_at
+    ended_at = now if active else status.get("paused_at") or status.get("finished_at") or updated_at
     elapsed = round(max(0, float(ended_at) - float(started_at)), 1) if started_at and ended_at else None
     previous = status.get("continues")
     row = {
@@ -467,7 +474,7 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
 
     init = status.get("init") if isinstance(status.get("init"), dict) else {}
     started = status.get("started_at") or status.get("created_at") or spec.get("created")
-    end = status.get("finished_at") if live["state"] not in jobs.ACTIVE_STATES else None
+    end = (status.get("paused_at") or status.get("finished_at")) if live["state"] not in jobs.ACTIVE_STATES else None
     count = max(1, min(MAX_TOOL_CALLS, int(tool_calls or DEFAULT_TOOL_CALLS)))
     name = model_name(record.model or clean(init.get("model")) or model, runtime)
     data: dict[str, Any] = {
@@ -524,7 +531,7 @@ def render(data: dict[str, Any]) -> str:
     if data.get("access"):
         head.append(f"access {data['access']}")
     lines = [" · ".join(head)]
-    state = data["state"] + (f" · {data['outcome']}" if data.get("outcome") and data["state"] == "done" else "")
+    state = data["state"] + (f" · {data['outcome']}" if data.get("outcome") and data["state"] in ("done", "paused") else "")
     if data.get("elapsed_seconds") is not None:
         state += f" · {duration(data['elapsed_seconds'])}"
     for key in ("runner", "worker"):

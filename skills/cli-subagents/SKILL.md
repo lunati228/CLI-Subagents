@@ -23,7 +23,7 @@ In Claude Code, or any host whose shell runs commands in the background:
 
    The first output line is `[csa] started job <JOB>`; read the output file once for JOB. The command makes no model calls and stays quiet: one neutral line every 5 minutes (`--every 0` for none). You are told when it exits: the job finished, failed, was cancelled, or asks you a question. Its last lines give the outcome, the question or the start of the result, and the exact command to run next. Start independent jobs one after another, one background command each, then keep working.
 2. Check on it whenever you like with `csa peek <JOB>`. It only reads: state, whether the runner and worker still run, model and account, elapsed time, current step, the last tool calls with short results, files edited, open questions, the last message (`--no-text` leaves the worker's words out) and the path of the full event log.
-3. Talk to it directly, in the background: `csa message <JOB> --watch "<text>"` sends a follow-up and waits again; add `--reply-to <ID>` to answer a question. Long text goes in a file: `--text-file PATH`. `csa cancel <JOB>` stops it, `csa result <JOB>` prints the whole result.
+3. Talk to it directly, in the background: `csa message <JOB> --watch "<text>"` sends a follow-up and waits again; add `--reply-to <ID>` to answer a question. Long text goes in a file: `--text-file PATH`. `csa pause <JOB>` stops its worker but keeps its conversation (it counts against no limit while paused); `csa resume <JOB>` continues it later as a new job. `csa cancel <JOB>` stops it for good and also cancels a paused job; `csa resume <JOB>` works on a cancelled job too. `csa result <JOB>` prints the whole result.
 4. Check the work before relying on it: read the diff, run the tests, confirm the files exist.
 
 Options: `--runtime` (`claude` by default, `codex`, `antigravity`, `opencode`), `--model`, `--effort`, `--access read|edit` (`full` only when the user asked), `--account NAME` only when needed, `--timeout SECONDS` (default 1800), `--override "<user's words>"` under the Limits rule below. In a `-p` run, background commands stop after 30 minutes: add `--max-wait 1700` and run `csa watch <JOB>` again after its STILL RUNNING line.
@@ -36,10 +36,10 @@ The user watches jobs in the Agents pane: one card per job with its model, state
 
 ## Continuing a stopped job
 
-A job that stopped before it finished (usage limit, cancel, timeout, error, or `lost` because the PC, the app or its runner died) keeps its worker conversation. Always continue it, like resuming a native subagent; never start a new job for the same work. A new job re-reads everything the old one already read and spends the quota twice.
+A job that stopped before it finished (pause, usage limit, cancel, timeout, error, or `lost` because the PC, the app or its runner died) keeps its worker conversation. Always continue it, like resuming a native subagent; never start a new job for the same work. A new job re-reads everything the old one already read and spends the quota twice.
 
 1. Peek first: `csa peek <JOB>` (`subagent_peek` elsewhere). Its verdict line says whether the job, or the newest job of its continuation chain, still runs. Antigravity workers often keep running after a restart of the PC or the app. A job that still runs is watched (`csa watch <JOB>` in the background) or messaged, never resumed; csa refuses to resume it.
-2. Continue it: `csa message <JOB> --watch "The usage limit reset. Continue where you stopped."` in the background (`subagent_message` elsewhere). It continues the conversation as a new job and watches that one.
+2. Continue it: `csa resume <JOB> --watch` in the background (add follow-up text after the job id if there is any), or `csa message <JOB> --watch "The usage limit reset. Continue where you stopped."` (`subagent_resume` or `subagent_message` elsewhere). It continues the conversation as a new job and watches that one.
 3. Find the job with `csa jobs --resumable` (`subagent_list` with `resumable_only: true`): stopped jobs nobody continued yet, with their task. Continue the newest job of a chain (`continued_by` names the next one).
 
 A continuation keeps the original job's override, so work the user already authorized beyond the caps goes on without asking again. A follow-up can carry a new one under the Limits rule: `override` on `subagent_message` or `--override` on `csa message`. Without an override, a continuation that only meets a full cap waits for a free slot instead of being refused. A cooldown, the usage ceiling or a budget can still refuse it; then continue it later the same way. Only a job that never started its worker has nothing to continue; start that one again.
@@ -57,7 +57,7 @@ Use these where you can't run a background shell command (Codex and Antigravity 
 3. Look without disturbing: `subagent_peek` shows the same read-only snapshot as `csa peek`. Peek before you continue a stopped job.
 4. Answer: if a result shows `open_questions`, reply with `subagent_message` and `reply_to` set to the question id. To give a running subagent new instructions, send `subagent_message` without `reply_to`. In Claude Code a hook also wakes an idle session when a job finishes or asks something, so you can end your turn after starting jobs.
 5. Collect and check: finished jobs come back with `outcome` and `result`. `success` means the subagent finished. Collecting a result claims it and suppresses later automatic notifications. Explicit `subagent_result` or `csa result` calls can return it again. Still read the diff, run the tests and confirm the files exist before relying on it.
-6. Follow up: `subagent_message` to a finished or stopped job continues the same conversation as a new job. Do this instead of starting a new job for the same work; see [Continuing a stopped job](#continuing-a-stopped-job).
+6. Follow up: `subagent_message` to a finished or stopped job continues the same conversation as a new job. Do this instead of starting a new job for the same work; see [Continuing a stopped job](#continuing-a-stopped-job). `subagent_pause` pauses a running job (its worker stops, its conversation is kept, and it counts against no limit); `subagent_resume` resumes a paused or cancelled job.
 
 ## Writing the task
 
@@ -92,6 +92,7 @@ Put the user's own words in `override`, for example `--override "user asked for 
 | outcome | What to do |
 |---|---|
 | `success` | Check the work |
+| `paused` | The worker stopped on purpose and the conversation is kept; the job counts against no limit. Resume it with `csa resume <JOB>` (or `subagent_resume`), or cancel it for good with `csa cancel <JOB>` |
 | `usage_limit` | The selected account hit a limit. Unpinned jobs try other accounts when failover is enabled. OpenCode free limits never rotate accounts; check the UTC reset time. Continue the job after the reset. |
 | `no_account` | All accounts are busy or cooling down; continue the job later, or tell the user |
 | `auth` | For an extra account, ask the user to run `csa accounts login <name>`; add `--runtime codex` or `--runtime antigravity` for non-Claude accounts. For a primary login, use the vendor CLI (`claude auth login`, `codex login`, `agy` or `opencode auth login`). OpenCode has no extra account folders in this version. |

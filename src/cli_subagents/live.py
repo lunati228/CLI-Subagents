@@ -248,7 +248,7 @@ def feed(job_id: str, cursor: str | None, *, limit: int = DEFAULT_LIMIT) -> dict
                   **({"h": heartbeat} if heartbeat else {}), **_save(runtime, describer, previous or {})}
 
     started = status.get("started_at") or status.get("created_at") or spec.get("created")
-    end_time = status.get("finished_at") if live["state"] not in jobs.ACTIVE_STATES else None
+    end_time = (status.get("paused_at") or status.get("finished_at")) if live["state"] not in jobs.ACTIVE_STATES else None
     result: dict[str, Any] = {
         "job_id": job_id,
         "cursor": encode_cursor(next_state),

@@ -80,9 +80,9 @@ The main session (the manager) runs every job itself, the same way for every mod
      --access edit --cwd /path/to/project --prompt-file /path/to/task.md
    ```
 
-   The first output line is `[csa] started job <JOB>`. The command makes no model calls. While the job runs it prints one short line every 5 minutes (`--every SECONDS`, 0 for none), built from tool events and never from the worker's words, for example `[csa] 12m 5s · DeepSeek: 42 steps, running tests`. It exits when the job finishes, fails, is cancelled or asks you a question, and Claude Code then tells the session. Its last lines are a short summary: the outcome, the question or the first 1,500 characters of the result (`--result-chars`), and the exact command to answer, read the rest or continue. In an interactive session, background commands have no time limit, so it waits for hours. In a `-p` run they stop after 30 minutes (2 hours at most with a `timeout`); give `--max-wait SECONDS` there, and run `csa watch <JOB>` again after its STILL RUNNING line.
+   The first output line is `[csa] started job <JOB>`. The command makes no model calls. While the job runs it prints one short line every 5 minutes (`--every SECONDS`, 0 for none), built from tool events and never from the worker's words, for example `[csa] 12m 5s · DeepSeek: 42 steps, running tests`. It exits when the job finishes, fails, is cancelled or paused, or asks you a question, and Claude Code then tells the session. Its last lines are a short summary: the outcome, the question or the first 1,500 characters of the result (`--result-chars`), and the exact command to answer, read the rest or continue. In an interactive session, background commands have no time limit, so it waits for hours. In a `-p` run they stop after 30 minutes (2 hours at most with a `timeout`); give `--max-wait SECONDS` there, and run `csa watch <JOB>` again after its STILL RUNNING line.
 2. Check on it any time with `csa peek <JOB>`. Peek only reads: it shows the state, whether the runner and worker processes are alive, the model, account and elapsed time, the current step, the last tool calls with short results (`--tools N`), the files the worker edited, open questions, its last message (`--no-text` leaves the worker's words out) and the path of the full event log. It writes nothing, takes no lock and marks nothing delivered.
-3. Talk to it directly: `csa message <JOB> --watch "<text>"` (or `--text-file PATH`) in the background sends a follow-up and waits again. An answer to a question adds `--reply-to <ID>`. A stopped job (usage limit, cancel, timeout, error, or `lost` after a restart) continues its conversation as a new job the same way, and the watch follows the new job. `csa cancel <JOB>` stops it; `csa result <JOB>` prints the whole result.
+3. Talk to it directly: `csa message <JOB> --watch "<text>"` (or `--text-file PATH`) in the background sends a follow-up and waits again. An answer to a question adds `--reply-to <ID>`. A stopped job (pause, usage limit, cancel, timeout, error, or `lost` after a restart) continues its conversation as a new job the same way, and the watch follows the new job. `csa pause <JOB>` stops its worker but keeps its conversation (a paused job counts against no limit); `csa resume <JOB>` continues it later, and also works on a cancelled job. `csa cancel <JOB>` stops it for good, including a paused job; `csa result <JOB>` prints the whole result.
 
 Peek before you continue a stopped job. A job whose runner or worker still runs is watched or messaged, never resumed: `csa peek` says so in one line, and a resume of such a job is refused with "still running: watch it or message it instead". After a restart of the PC or the app, an Antigravity worker can still be running; peek shows it, and the newest job of a continuation chain too.
 
@@ -110,11 +110,13 @@ The commands above work on the same jobs as the MCP tools, which work in every h
 | `subagent_status` | Progress, with an efficient wait; hands you new messages once |
 | `subagent_peek` | Read-only look at a job, like `csa peek`: liveness, current step, last tool calls, files edited, last message; changes nothing |
 | `subagent_result` | Final answer, outcome, account, session, cost (`max_chars` up to 80000, default 20000) |
-| `subagent_cancel` | Stop a job and everything it started |
+| `subagent_cancel` | Stop a job and everything it started (a paused job too) |
+| `subagent_pause` | Pause a running job: stop its worker, keep its conversation; it counts against no limit while paused |
+| `subagent_resume` | Resume a paused or cancelled job: continue its conversation as a new job |
 | `subagent_list` | Recent jobs |
 | `subagent_accounts` | Accounts, logins, usage with reset times, and cooldowns |
 
-From a terminal, the same jobs are available through `csa run` (add `--watch` for the heartbeat, `--follow` to watch each step), `csa start`, `csa watch`, `csa peek`, `csa follow`, `csa status`, `csa result`, `csa cancel`, `csa jobs`, `csa wait` and `csa message`. `csa --home <folder>` uses a different CLI Subagents folder for one command.
+From a terminal, the same jobs are available through `csa run` (add `--watch` for the heartbeat, `--follow` to watch each step), `csa start`, `csa watch`, `csa peek`, `csa follow`, `csa status`, `csa result`, `csa cancel`, `csa pause`, `csa resume`, `csa jobs`, `csa wait` and `csa message`. `csa --home <folder>` uses a different CLI Subagents folder for one command.
 
 `access` controls permissions:
 

@@ -39,6 +39,18 @@
             "timeout": 7200
           }
         ]
+      },
+      {
+        "matcher": "mcp__plugin_cli-subagents_cli-subagents__subagent_resume|mcp__cli-subagents__subagent_resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "csa hook await",
+            "async": true,
+            "asyncRewake": true,
+            "timeout": 7200
+          }
+        ]
       }
     ],
     "SessionStart": [

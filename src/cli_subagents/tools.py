@@ -168,8 +168,33 @@ DEFINITIONS = [
     },
     {
         "name": "subagent_cancel",
-        "description": "Stop a running job and every process it started.",
+        "description": "Stop a running job and every process it started. A paused job can also be cancelled this way.",
         "inputSchema": _schema({"job_id": JOB_ID}, ["job_id"]),
+    },
+    {
+        "name": "subagent_pause",
+        "description": (
+            "Pause a running job: stop its worker but keep its conversation. The job stops counting against "
+            "the limits. Resume it later with subagent_resume, which continues the same conversation as a new job."
+        ),
+        "inputSchema": _schema({"job_id": JOB_ID}, ["job_id"]),
+    },
+    {
+        "name": "subagent_resume",
+        "description": (
+            "Resume a stopped job (paused, cancelled, or stopped for a usage limit, timeout or error): continue "
+            "its conversation as a new job and return that job. A job that still runs is refused; watch or "
+            "message those instead."
+        ),
+        "inputSchema": _schema({
+            "job_id": JOB_ID,
+            "text": {"type": "string", "description": "Optional follow-up for the resumed worker."},
+            "override": {
+                "type": "string", "minLength": 1, "pattern": "\\S",
+                "description": "Only when the user authorized this start beyond csa's caps, replacing the original "
+                "job's override. Same rules as on subagent_start; never on your own judgment.",
+            },
+        }, ["job_id"]),
     },
     {
         "name": "subagent_list",
@@ -238,6 +263,7 @@ def definitions(worker_job: str | None = None, *, neutral: bool = False) -> list
 _COMMAND_TOOLS = {
     "watch": "subagent_wait", "wait": "subagent_wait", "follow": "subagent_wait", "peek": "subagent_peek",
     "message": "subagent_message", "result": "subagent_result", "cancel": "subagent_cancel",
+    "pause": "subagent_pause", "resume": "subagent_resume",
     "status": "subagent_status", "run": "subagent_start", "start": "subagent_start", "jobs": "subagent_list",
     "accounts": "subagent_accounts",
 }
@@ -413,7 +439,7 @@ def wait_any(job_ids: list[str], timeout: float, progress=None, *,
         if _was_cancelled(cancelled):
             was_cancelled = True
             break
-        done = [job_id for job_id in ids if jobs.read_status(job_id).get("state") == "done"]
+        done = [job_id for job_id in ids if jobs.read_status(job_id).get("state") in ("done", "paused")]
         talking = [job_id for job_id in ids if messages.has_new_for_host(job_id)]
         if done or talking or time.monotonic() >= deadline:
             break
@@ -481,7 +507,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
         wait = _wait(arguments, client)
         if wait:
             status = jobs.wait_for(status["job_id"], wait)
-            if status.get("state") == "done":
+            if status.get("state") in ("done", "paused"):
                 return _result(status["job_id"], 20000, helper_root=helper_root, cancelled=cancelled)
         started = summarize(jobs.read_status(status["job_id"]), helper_root=helper_root)
         if room := room_note():
@@ -501,6 +527,11 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
                              text=True if include is None else bool(include), helper_root=helper_root)
     if name == "subagent_cancel":
         return summarize(jobs.cancel(_job_id(arguments, helper_root)), helper_root=helper_root)
+    if name == "subagent_pause":
+        return summarize(jobs.pause(_job_id(arguments, helper_root)), helper_root=helper_root)
+    if name == "subagent_resume":
+        return resume_job(_job_id(arguments, helper_root), arguments.get("text") or None,
+                          override=arguments.get("override") or None, helper_root=helper_root)
     if name == "subagent_list":
         return {"jobs": jobs.list_jobs(int(arguments.get("limit") or 20),
                                        resumable_only=bool(arguments.get("resumable_only")), helper_root=helper_root)}
@@ -522,7 +553,7 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
     The continuation keeps everything the original job was started with (runtime, folder,
     account pin, model, effort, access) and its override. A stopped Antigravity job can take an explicit model.
     `access`, `cwd` and `add_dirs` replace the job's own values, checked as for a new job; a job that
-    still runs is paused first (cancelled with its session kept), then continued with them.
+    still runs is paused first (its worker stops, its conversation is kept), then continued with them.
     """
 
     target = jobs.latest_continuation(job_id, helper_root=helper_root)
@@ -542,8 +573,8 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
                     f"job {target} has no session yet, so it can't be paused and continued with other settings. "
                     f"Wait until it has started (`csa peek {target}`), or cancel it and start the task again.")
             # The safest pause csa has: the runner stops the worker and records its session.
-            status = jobs.cancel(target)
-            paused = status.get("state") not in jobs.ACTIVE_STATES and status.get("outcome") != "success"
+            status = jobs.pause(target)
+            paused = status.get("state") == "paused" and status.get("outcome") == "paused"
         note = _switch_note(spec, changed)
         text = f"{neutral_text(note) if spec.runtime == 'antigravity' else note}\n\n{text}"
     elif status.get("state") in jobs.ACTIVE_STATES:
@@ -563,19 +594,41 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
         if not paused:
             raise
         raise ValueError(f"{exc} (job {target} was paused first and keeps its conversation: continue it later with "
-                         f"`csa message {target} ...` or subagent_message)") from None
+                         f"`csa resume {target}`, `csa message {target} ...` or subagent_message)") from None
     reply: dict[str, Any] = {"job_id": target, "new_job": summarize(follow_up, helper_root=helper_root)}
     if changed:
         reply["changed"] = changed
     if paused:
         jobs.update_status(target, message=f"paused to continue as job {follow_up['job_id']} with "
                                            f"{_describe(changed)}")
-        jobs.claim_delivery(target)  # the caller paused it: no wake-up for its "cancelled" result
+        jobs.claim_delivery(target)  # the caller paused it: no wake-up for its "paused" result
         reply.update(paused=True, delivered=f"paused the running job and continued it as a new job with "
                                             f"{_describe(changed)}")
     else:
         reply["delivered"] = "continued the stopped conversation as a new job" + (
             f" with {_describe(changed)}" if changed else "")
+    return reply
+
+
+def resume_job(job_id: str, text: str | None = None, *, override: str | None = None,
+               host: str | None = None, helper_root: str | None = None) -> dict[str, Any]:
+    """Continue a stopped job's conversation as a new job, with an optional follow-up text.
+
+    Works on paused, cancelled and otherwise stopped jobs, like subagent_message on a stopped
+    job: a paused job stops counting against the caps, so a resume at a full cap queues for a
+    free slot instead of being refused. A job that still runs, or whose worker process survived
+    its runner, is refused: watch or message those instead.
+    """
+
+    target = jobs.latest_continuation(job_id, helper_root=helper_root)
+    status = jobs.read_status(target)
+    if status.get("state") in jobs.ACTIVE_STATES:
+        raise ValueError(jobs.still_running(target))
+    if jobs.worker_alive(status):
+        raise ValueError(jobs.still_running(target, f"its worker process {status.get('child_pid')} is still alive"))
+    reply = continue_job(target, text or "Continue the task from where you stopped.",
+                         override=override, host=host, helper_root=helper_root)
+    jobs.claim_delivery(target)  # the caller resumed it: no SessionStart pending listing for the old job
     return reply
 
 
@@ -627,15 +680,16 @@ def resume_hint(status: dict[str, Any]) -> str | None:
     """For a job that stopped before finishing: how to continue it instead of starting anew."""
 
     job_id = status.get("job_id")
-    if not job_id or status.get("state") != "done" or status.get("outcome") == "success":
+    if not job_id or status.get("state") not in ("done", "paused") or status.get("outcome") == "success":
         return None
     try:
         if jobs.resume_point(str(job_id)) is None:
             return None
     except ValueError:
         return None
-    return (f"Continue job {job_id} (it keeps its conversation): `csa message {job_id} --watch \"<follow-up>\"` in the "
-            f"background, or subagent_message. Peek first (`csa peek {job_id}`, subagent_peek): a job that still runs "
+    return (f"Continue job {job_id} (it keeps its conversation): `csa resume {job_id}`, or "
+            f"`csa message {job_id} --watch \"<follow-up>\"` in the background, or subagent_message. "
+            f"Peek first (`csa peek {job_id}`, subagent_peek): a job that still runs "
             "is watched or messaged, never resumed. Never start a new job for the same work.")
 
 
@@ -688,7 +742,7 @@ def _job_id(arguments: dict[str, Any], helper_root: str | None = None) -> str:
 def _result(job_id: str, max_chars: int, *, helper_root: str | None = None, cancelled=None) -> dict[str, Any]:
     data = jobs.read_result(job_id, max(500, min(MAX_RESULT_CHARS, max_chars)))
     summary = summarize(data, helper_root=helper_root)
-    if data.get("state") != "done":
+    if data.get("state") not in ("done", "paused"):
         summary["note"] = "The job is still running; this is not a final result."
     elif not _was_cancelled(cancelled):
         jobs.claim_delivery(job_id)  # the model has the result now: the wake-up hook stays silent

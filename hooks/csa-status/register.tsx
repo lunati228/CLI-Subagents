@@ -172,9 +172,26 @@ const json = (result: ProcessRunResult | null): unknown => {
 
 const payload = async (command: () => Promise<ProcessRunResult>) => json(await run(command))
 
-// What a read that failed leaves: the last good figures, marked, never null or empty in their place.
-const kept = <T,>(prev: Reading<T> | null, data: T | null, now: number): Reading<T> =>
-  data !== null || !prev?.data ? { at: now, data } : { ...prev, at: now, failed: true }
+// Last attempt time per jobs list, whatever it answered. The atom's `at` stays put when a
+// poll's figures are unchanged (no redraw), so staleness is judged from these instead.
+let ownJobsCheckedAt = 0
+let allJobsCheckedAt = 0
+const jobsCheckedAt = (all: boolean) => all ? allJobsCheckedAt : ownJobsCheckedAt
+const jobsStale = (all: boolean, now: number, interval: number) => now - jobsCheckedAt(all) >= interval
+
+// What a jobs read leaves: changed figures, or the last good ones when the read failed.
+// Identical figures keep the atom as it is; only clearing a failed mark counts as a change.
+const keptJobs = (prev: Reading<Job[]> | null, data: Job[] | null, now: number, all: boolean): Reading<Job[]> => {
+  const gap = now - jobsCheckedAt(all)
+  if (all) allJobsCheckedAt = now; else ownJobsCheckedAt = now
+  if (data === null) return prev?.data ? { ...prev, at: now, failed: true } : { at: now, data }
+  if (prev?.data && JSON.stringify(prev.data) === JSON.stringify(data)) {
+    // Unchanged figures skip the redraw, except once when this poll ends a stale stretch the
+    // pane was showing as Updating…, or clears a failed mark: then the pane must redraw.
+    return prev.failed || gap >= 2 * JOBS_PANE_MS ? { at: now, data: prev.data } : prev
+  }
+  return { at: now, data }
+}
 
 // git's answer, null when it ran and failed (no repository), undefined when it never answered.
 const output = async (command: () => Promise<ProcessRunResult>) => {
@@ -324,8 +341,6 @@ const clearJob = async ($: EngineInterface) => {
   await update($, jobControl, () => null)
 }
 
-const stale = (reading: Reading<unknown> | null, now: number, interval: number) => !reading || now - reading.at >= interval
-
 // Every session's newest jobs. Its own guard: a session read in flight never makes a switch to
 // All wait for the next poll.
 const readAllJobs = async ($: EngineInterface, now: number) => {
@@ -333,7 +348,9 @@ const readAllJobs = async ($: EngineInterface, now: number) => {
   readingAll = true
   try {
     const data = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: COMMAND_TIMEOUT_MS })))
-    await update($, jobs, prev => kept(prev, data, now))
+    const prev = await read($, jobs)
+    const next = keptJobs(prev, data, now, true)
+    if (next !== prev) await update($, jobs, () => next)
   } finally {
     readingAll = false
   }
@@ -341,7 +358,7 @@ const readAllJobs = async ($: EngineInterface, now: number) => {
 
 // Stamped with the time the pane opened, as a poll is with its tick's: the two keep one cadence.
 const prefetchAllJobs = async ($: EngineInterface, opened: number) => {
-  if (stale(await read($, jobs), opened, JOBS_PANE_MS)) await readAllJobs($, opened)
+  if (jobsStale(true, opened, JOBS_PANE_MS)) await readAllJobs($, opened)
 }
 
 // A job this session started has stopped: a system notification where the person's channel
@@ -360,16 +377,18 @@ const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, s
   if (pollingJobs) return
   pollingJobs = true
   try {
-    const [own, all, showAll] = await Promise.all([read($, ownJobs), read($, jobs), read($, allJobs)])
+    const [own, showAll] = await Promise.all([read($, ownJobs), read($, allJobs)])
     const reads: Promise<unknown>[] = []
     // The session's list at the pane's pace only while a pane shows it; else at the band's.
-    if (stale(own, now, (agentsShown && !showAll) || spendShown ? JOBS_PANE_MS : BAND_MS)) {
+    if (jobsStale(false, now, (agentsShown && !showAll) || spendShown ? JOBS_PANE_MS : BAND_MS)) {
       reads.push(readSessionJobs($).then(async data => {
-        await update($, ownJobs, prev => kept(prev, data, now))
+        const prev = await read($, ownJobs)
+        const next = keptJobs(prev, data, now, false)
+        if (next !== prev) await update($, ownJobs, () => next)
         if (data) await announceEnded($, own?.data ?? null, data, now)
       }))
     }
-    if (agentsShown && showAll && stale(all, now, JOBS_PANE_MS)) reads.push(readAllJobs($, now))
+    if (agentsShown && showAll && jobsStale(true, now, JOBS_PANE_MS)) reads.push(readAllJobs($, now))
     await Promise.all(reads)
   } finally {
     pollingJobs = false
@@ -386,7 +405,9 @@ const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, s
 const refreshJobLists = async ($: EngineInterface) => {
   const now = await $.clock.now()
   const data = await readSessionJobs($)
-  await update($, ownJobs, prev => kept(prev, data, now))
+  const prev = await read($, ownJobs)
+  const next = keptJobs(prev, data, now, false)
+  if (next !== prev) await update($, ownJobs, () => next)
   if (await read($, allJobs)) await readAllJobs($, now)
   return data
 }
@@ -564,7 +585,9 @@ const openPanel = async ($: EngineInterface, id: keyof typeof PANEL_TITLES) => {
     const opened = await $.clock.now()
     $.clock.after(1, () => void prefetchAllJobs($, opened).catch(() => undefined))
   }
-  await startPanelPolling($)
+  // The press draws first, like a scope switch: the tick runs after that draw, so a slow
+  // read never holds the press. It also starts the polling interval on first use.
+  $.clock.after(AFTER_DRAW_MS, () => void startPanelPolling($).catch(() => undefined))
 }
 
 // A row's press: a native agent's transcript in the main view, else the csa job's details here.
@@ -644,7 +667,7 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
     csaState: reading === null ? 'reading' : reading.data === null ? 'missing' : 'ready',
     // A list kept from an earlier look while its fresh read runs, or from before a read that failed;
     // a regular poll never shows it.
-    isUpdating: reading !== null && (reading.failed === true || now - reading.at >= 2 * JOBS_PANE_MS),
+    isUpdating: reading !== null && (reading.failed === true || now - jobsCheckedAt(showAll) >= 2 * JOBS_PANE_MS),
   }, {
     // The switch draws from the kept list at once; the fresh read runs after that redraw.
     scope: value => async () => {

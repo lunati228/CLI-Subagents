@@ -1397,3 +1397,71 @@ test('a failed return to the main conversation does not stop the pane opening', 
   expect(focused).toEqual(['csa-agents'])
   expect(opened()).toBe('csa-agents')
 })
+
+// A press must not wait for a full data tick: with every csa read hanging, the press still
+// returns after view->open, spawns nothing yet, and the tick's spawns happen after the draw.
+test('pressing Agents opens the pane without waiting for the data tick', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], csaHangs: true }
+  const { calls, clock, sequence, opened } = panelWorld(on, w)
+  const band = await mountBand($)
+  const pressed = await Promise.race([
+    band.press({ key: 'csa-agents' }).then(() => 'pressed'),
+    new Promise(resolve => (globalThis as unknown as { setTimeout: (f: () => void, ms: number) => void })
+      .setTimeout(() => resolve('held'), 2000)),
+  ])
+  expect(pressed).toBe('pressed')
+  expect(sequence).toEqual(['view:{}', 'open:csa-agents'])
+  expect(opened()).toBe('csa-agents')
+  expect(calls).toEqual([])
+  // The reads still start after the draw: the deferred tick and the All prefetch spawn.
+  await clock.advance(50)
+  expect(calls.filter(call => call === 'csa jobs --json --all --session desktop-session')).toHaveLength(1)
+  expect(calls.filter(call => call === 'csa jobs --json --all')).toHaveLength(1)
+})
+
+// An identical jobs payload must not update the atom (no redraw); a changed one must.
+test('an identical jobs poll does not redraw the pane, a changed poll does, and a failed poll keeps the figures', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
+  // The band's handler calls next(e) on every render, so this wrap (registered before the
+  // engine stand-in beneath it) counts the band's redraws; the band reads the jobs atom.
+  let renders = 0
+  on('ui.render', { component: 'AbovePrompt' }, (_$, e, next) => {
+    renders++
+    return next(e)
+  })
+  const { calls, clock } = panelWorld(on, w)
+  const sessionCalls = () => calls.filter(call => call === 'csa jobs --json --all --session desktop-session').length
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  // Flush the press's deferred tick and the All prefetch, then take the baseline.
+  await clock.advance(50)
+  expect(await paneText(pane)).toContain('Fix the date parser')
+  const baseline = renders
+  const readsAtBaseline = sessionCalls()
+  // Two identical polls: each still reads (cadence kept) but neither updates the atom.
+  await clock.advance(10_000)
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAtBaseline + 2)
+  expect(renders - baseline).toBe(0)
+  expect(await paneText(pane)).not.toContain('Updating…')
+  // A changed payload updates once and redraws.
+  w.activeJob = { ...job, title: 'Changed parser title' }
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAtBaseline + 3)
+  expect(renders - baseline).toBe(1)
+  expect(await paneText(pane)).toContain('Changed parser title')
+  // A failed poll keeps the last figures, marked, and the next tick retries and clears the mark.
+  w.sessionRead = 'timeout'
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAtBaseline + 4)
+  const keptText = await paneText(pane)
+  expect(keptText).toContain('Changed parser title')
+  expect(keptText).toContain('Updating…')
+  w.sessionRead = undefined
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAtBaseline + 5)
+  expect(await paneText(pane)).not.toContain('Updating…')
+  await pane.unmount()
+})

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- OpenCode: sandboxed jobs can run shell commands again. OpenCode 2.4 checks a command's folder after csa's shell hook, and the hook had left approved commands parked in the job folder, so every command was refused in headless runs.
+
 ## 0.2.72
 
 - New live feed: `csa peek <job> --json --since <cursor>` returns only what is new since the last read: the worker's thinking, messages, steps, notes and questions, with state, heartbeat, step count and cost. It reads from the cursor's byte offset, so a poll costs about 1 ms of work at any log size (the full snapshot: 57 ms at 5,000 events, 190 ms at 20,000). Shape: `docs/live-feed.md`. Plain `peek --json` is unchanged. Proof: `docs/research/2026-12-08-live-view/README.md`.

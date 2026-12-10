@@ -92,9 +92,9 @@ def prepare(event: dict[str, Any], context_path: Path) -> dict[str, str]:
     wrapper = (f"& {literal(python_executable())} '-I' {literal(str(launcher))} '--request' {literal(str(request))} "
                "'--parent-pid' $PID; exit $LASTEXITCODE")
     if os.name == "nt":
-        return {"shell": powershell(), "command": wrapper}
+        return {"shell": powershell(), "command": wrapper, "approved": True}
     wrapper = shlex.join(["exec", python_executable(), "-I", str(launcher), "--request", str(request), "--parent-pid"])
-    return {"shell": "/bin/sh", "command": wrapper + " $$"}
+    return {"shell": "/bin/sh", "command": wrapper + " $$", "approved": True}
 
 
 def hook_source() -> str:
@@ -131,6 +131,12 @@ def hook_source() -> str:
         if (!answer || typeof answer.shell !== "string" || typeof answer.command !== "string") return;
         invocation.shell = answer.shell;
         invocation.command = answer.command;
+        // prepare() checked this folder is inside a workspace; the launcher's paths are
+        // absolute and it runs the command there anyway. OpenCode 2.4 checks the folder
+        // after this hook, and the job folder it was parked in sits outside the project,
+        // so a headless run rejected every approved command. Only an approved launch gets
+        // it back: a refusal also answers with a (failing) command.
+        if (answer.approved === true) invocation.cwd = original.cwd;
         } catch (error) {
           // shell.create.before has no failure channel. Keep its trusted failure
           // command rather than rejecting a hook and risking plugin disposal.

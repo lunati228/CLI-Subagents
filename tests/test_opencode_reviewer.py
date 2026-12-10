@@ -786,5 +786,53 @@ await run("python build.py", { later: 60000 });                                 
         self.assertEqual(self.calls(), 2)
 
 
+@unittest.skipUnless(shutil.which("node"), "Node is needed to execute the generated JS plugin")
+class SandboxShellCwdTests(GateBase):
+    """Sandboxed jobs: an approved command keeps its own folder.
+
+    OpenCode 2.4 checks the shell invocation's folder after create.before. The hook parks
+    it in the job folder while it checks; if the approved command stayed there, OpenCode
+    asked for external_directory and a headless run rejected every command.
+    """
+
+    run_js = PluginCheckTests.run_js
+    STEPS = ShellApprovalReuseTests.STEPS
+
+    def plugin_with(self, answer):
+        folder = self.root / "plugin"
+        folder.mkdir(exist_ok=True)
+        fake = self.root / "fake_sandbox.py"
+        fake.write_text(f"import json, sys\nsys.stdin.read()\nprint(json.dumps({answer!r}))\n", encoding="utf-8")
+        source = opencode_review.plugin_source(sys.executable, Path(opencode_review.__file__).with_name("__main__.py"),
+                                               self.context, review_seconds=60, sandbox=True)
+        real = str(Path(opencode_review.__file__).resolve().parents[1] / "sandbox" / "integrations" / "opencode.py")
+        assert json.dumps(real)[1:-1] in source
+        source = source.replace(json.dumps(real)[1:-1], json.dumps(str(fake))[1:-1])
+        (folder / "package.json").write_text('{"type":"module","main":"server.js"}', encoding="utf-8")
+        (folder / "server.js").write_text(source, encoding="utf-8")
+        return folder / "server.js"
+
+    def cwd_after(self, answer):
+        script = self.STEPS.replace("CWD", json.dumps(str(self.project))) + (
+            'const inv = { command: "echo hi", cwd: HERE, shell: "ORIGINAL_SHELL", env: {}, timeout: 1000 };\n'
+            'await ctx.hooks["shell:create.before"](inv);\n'
+            'console.log(JSON.stringify({ cwd: inv.cwd, command: inv.command }));\n'
+        ).replace("HERE", json.dumps(str(self.project)))
+        return json.loads(self.run_js(self.plugin_with(answer), script)[-1])
+
+    def test_an_approved_sandboxed_command_runs_in_its_own_folder(self):
+        got = self.cwd_after({"shell": "SANDBOX_SHELL", "command": "launch", "approved": True})
+        self.assertEqual(got["command"], "launch")
+        self.assertEqual(os.path.normcase(got["cwd"]), os.path.normcase(str(self.project)))
+
+    def test_a_failed_sandbox_check_keeps_the_job_folder(self):
+        for answer in ({"no": "answer"}, {"shell": "SANDBOX_SHELL", "command": "throw 'refused'"}):
+            with self.subTest(answer=answer):
+                got = self.cwd_after(answer)
+                self.assertNotEqual(os.path.normcase(got["cwd"]), os.path.normcase(str(self.project)))
+        self.assertIn("failed closed", self.cwd_after({"no": "answer"})["command"])
+        self.assertNotEqual(os.path.normcase(got["cwd"]), os.path.normcase(str(self.project)))
+
+
 if __name__ == "__main__":
     unittest.main()

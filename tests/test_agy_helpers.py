@@ -267,7 +267,7 @@ class AgyHelperTests(AgyHome):
         self.assertIn("error", results[1], results[1])
         self.assertIn("1 of 1", results[1]["error"])
         self.assertEqual(results[2]["state"], "done", results[2])
-        self.assertEqual(results[2]["resume"].split(":")[1].strip()[:16], "subagent_message")
+        self.assertEqual(results[2]["resume"].split(":")[1].strip()[:16], "subagent_resume,")
         self.assertEqual((results[3]["outcome"], results[3]["cost_usd"]), ("success", 0.5), results[3])
         self.assertIn("error", results[4], results[4])
         self.assertIn("spend cap", results[4]["error"])

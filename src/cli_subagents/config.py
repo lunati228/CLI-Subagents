@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import tomllib
 from typing import Any, Iterator
 
@@ -281,6 +282,9 @@ class Config:
     # [relay] worker_text: whether relays get the worker's own messages while it runs. "auto": not for
     # DeepSeek (csa writes neutral progress lines instead), "always": every worker's, "never": no worker's.
     relay_worker_text: str = "auto"
+    # Load-time warnings (M1): shared account homes warn here and on stderr in load_config
+    # instead of raising, so repair commands (`csa accounts ...`) stay usable. Derived, not saved.
+    warnings: list[str] = field(default_factory=list, compare=False)
 
     def runtime(self, name: str) -> RuntimeConfig:
         if name not in self.runtimes:
@@ -613,26 +617,31 @@ def _sandbox_from(data: Any) -> SandboxSettings:
                            claude=ClaudeSandboxSettings(mode, [Path(p) for p in directories], timeout))
 
 
-def _check_account_homes(runtimes: dict[str, RuntimeConfig], explicit_primaries: set[str]) -> None:
-    """No folder may serve two runtimes: not as two primaries, not as an extra account on a
-    primary folder (its own runtime's included), and not as extra accounts under two runtimes.
+def _check_account_homes(runtimes: dict[str, RuntimeConfig], explicit_primaries: set[str]) -> list[str]:
+    """Warnings for a folder serving two runtimes: not as two primaries, not as an extra account
+    on a primary folder (its own runtime's included), and not as extra accounts under two runtimes.
     They'd share a settings manifest and synced files while using separate locks. Folders are
     compared resolved (case-normalized on Windows), so a junction or symlink alias in
     hand-edited TOML can't slip past. Two primaries collide only when both are written in the
     config (`explicit_primaries`): the built-in defaults are distinct folders by construction,
-    and env-derived primaries are the environment's own business."""
+    and env-derived primaries are the environment's own business.
+
+    M1: at load time these are warnings, not errors — raising here bricked every command,
+    including `csa accounts` (list/remove), the repair path. Registration (`setup.register_account`)
+    still refuses new collisions."""
 
     def key(folder: Path) -> str:
         return os.path.normcase(str(Path(folder).resolve()))
 
+    warnings: list[str] = []
     seen: list[tuple[str, str, str]] = []  # (runtime, account name or "primary", resolved key)
     for name in RUNTIMES:
         primary = runtimes[name].primary
         for other_name, other_label, other_key in seen:
             if other_label == "primary" and other_name in explicit_primaries and name in explicit_primaries \
                     and other_key == key(primary):
-                raise ValueError(f"[{name}] primary {primary} is also used as the primary folder of "
-                                 f"[{other_name}]; one folder can't be the primary setup of two runtimes")
+                warnings.append(f"[{name}] primary {primary} is also used as the primary folder of "
+                                f"[{other_name}]; one folder can't be the primary setup of two runtimes")
         seen.append((name, "primary", key(primary)))
     for name in RUNTIMES:
         for account in runtimes[name].accounts:
@@ -640,13 +649,14 @@ def _check_account_homes(runtimes: dict[str, RuntimeConfig], explicit_primaries:
                 if other_key != key(account.home):
                     continue
                 if other_label == "primary":
-                    raise ValueError(f"[{name}] account '{account.name}' home {account.home} is also used by "
-                                     f"the [{other_name}] primary folder; an extra account needs its own folder")
-                if other_name != name:
-                    raise ValueError(f"[{name}] account '{account.name}' home {account.home} is also used by "
-                                     f"[{other_name}] account '{other_label}'; "
-                                     "one folder can't be registered under two runtimes")
+                    warnings.append(f"[{name}] account '{account.name}' home {account.home} is also used by "
+                                    f"the [{other_name}] primary folder; an extra account needs its own folder")
+                elif other_name != name:
+                    warnings.append(f"[{name}] account '{account.name}' home {account.home} is also used by "
+                                    f"[{other_name}] account '{other_label}'; "
+                                    "one folder can't be registered under two runtimes")
             seen.append((name, account.name, key(account.home)))
+    return warnings
 
 
 def load_config(path: Path | None = None) -> Config:
@@ -658,7 +668,9 @@ def load_config(path: Path | None = None) -> Config:
     runtimes = {name: _runtime_from(name, data.get(name, {}) or {}) for name in RUNTIMES}
     explicit_primaries = {name for name in RUNTIMES
                           if isinstance(data.get(name), dict) and "primary" in data[name]}
-    _check_account_homes(runtimes, explicit_primaries)
+    warnings = _check_account_homes(runtimes, explicit_primaries)
+    for warning in warnings:
+        print(f"csa: warning: {warning}", file=sys.stderr)
     review = data.get("review", {}) or {}
     if not isinstance(review, dict) or set(review) - {"reviewers"}:
         raise ValueError("[review] takes only reviewers ([[review.reviewers]])")
@@ -673,6 +685,7 @@ def load_config(path: Path | None = None) -> Config:
         sandbox=_sandbox_from(data.get("sandbox")),
         reviewers=shared,
         relay_worker_text=_relay_from(data.get("relay")),
+        warnings=warnings,
     )
 
 

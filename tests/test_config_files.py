@@ -1,10 +1,12 @@
 """Reading files users edit by hand (config.toml, settings.json)."""
 
+import io
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from unittest.mock import patch
 
 from cli_subagents import config as cfg
@@ -201,33 +203,74 @@ class Issue2ConfigTests(TempFolder):
             os.environ["CLI_SUBAGENTS_HOME"] = "./state-cli22-rel"
             self.assertEqual(cfg.home(), first)
 
-    def test_the_same_account_folder_under_two_runtimes_is_refused(self):
-        # CLI-17: one folder registered for two runtimes shares one settings manifest/destination.
+    def test_the_same_account_folder_under_two_runtimes_warns_at_load(self):
+        # M1: a colliding hand-edited config must load (with a loud warning) so the repair
+        # commands (`csa accounts list/remove`) stay usable; registration still refuses (test_setup).
         folder = self.root / "shared17"
         folder.mkdir()
         quoted = json.dumps(str(folder))
         path = self.write_config(
             f'[[claude.accounts]]\nname = "a"\nhome = {quoted}\n\n'
             f'[[codex.accounts]]\nname = "b"\nhome = {quoted}\n')
-        with self.assertRaisesRegex(ValueError, r"also used by \[claude\] account 'a'.*one folder can't be registered under two runtimes"):
-            load_config(path)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            config = load_config(path)
+        self.assertTrue(any("also used by [claude] account 'a'" in w and "one folder can't be registered under two runtimes" in w
+                            for w in config.warnings), config.warnings)
+        self.assertIn("warning", err.getvalue().lower())
+        self.assertEqual(config.runtime("claude").find("a").name, "a")
+        self.assertEqual(config.runtime("codex").find("b").name, "b")
 
-    def test_two_primaries_with_the_same_folder_are_refused_at_load(self):
-        # CLI-17: primaries are folders too; two runtimes can't share one as their primary setup.
+    def test_two_primaries_with_the_same_folder_warn_at_load(self):
+        # CLI-17/M1: primaries are folders too; warn at load instead of bricking every command.
         folder = json.dumps(str(self.root / "one-primary"))
         path = self.write_config(f"[claude]\nprimary = {folder}\n\n[codex]\nprimary = {folder}\n")
-        with self.assertRaisesRegex(ValueError, r"\[codex\] primary .*also used as the primary folder of \[claude\]"):
-            load_config(path)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            config = load_config(path)
+        self.assertTrue(any("[codex] primary" in w and "also used as the primary folder of [claude]" in w
+                            for w in config.warnings), config.warnings)
+        self.assertIn("warning", err.getvalue().lower())
 
-    def test_an_extra_account_on_another_runtimes_primary_is_refused_at_load(self):
+    def test_an_extra_account_on_another_runtimes_primary_warns_at_load(self):
         folder = self.root / "codex-primary"
         quoted = json.dumps(str(folder))
         path = self.write_config(
             f"[codex]\nprimary = {quoted}\n\n[[claude.accounts]]\nname = \"a\"\nhome = {quoted}\n")
-        with self.assertRaisesRegex(ValueError, r"also used by the \[codex\] primary folder"):
-            load_config(path)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            config = load_config(path)
+        self.assertTrue(any("also used by the [codex] primary folder" in w for w in config.warnings), config.warnings)
+        self.assertEqual(config.runtime("claude").find("a").name, "a")
 
-    def test_a_junction_alias_of_an_account_folder_is_refused_at_load(self):
+    def test_an_extra_account_on_its_own_primary_warns_at_load(self):
+        folder = self.root / "own-primary"
+        quoted = json.dumps(str(folder))
+        path = self.write_config(
+            f"[claude]\nprimary = {quoted}\n\n[[claude.accounts]]\nname = \"a\"\nhome = {quoted}\n")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            config = load_config(path)
+        self.assertTrue(any("also used by the [claude] primary folder" in w for w in config.warnings), config.warnings)
+        self.assertEqual(config.runtime("claude").find("a").name, "a")
+
+    def test_save_then_load_with_colliding_env_primaries_does_not_brick(self):
+        # M1: save_config writes primaries explicitly, so env-derived colliding primaries become
+        # explicit after a save; the reload must warn, not raise.
+        shared = str(self.root / "env-shared")
+        path = self.root / "config.toml"
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": shared, "CODEX_HOME": shared}):
+            config = load_config(path)
+            save_config(config, path)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                again = load_config(path)
+        self.assertTrue(again.warnings, err.getvalue())
+        self.assertEqual(str(again.runtime("claude").primary), shared)
+        # Warnings are derived (compare=False): warnings appearing after save don't break round-trip equality.
+        self.assertEqual(config, again)
+
+    def test_a_junction_alias_of_an_account_folder_warns_at_load(self):
         # CLI-17: hand-edited TOML can alias a folder through a junction; compare resolved paths.
         folder = self.root / "real17"
         folder.mkdir()
@@ -250,8 +293,12 @@ class Issue2ConfigTests(TempFolder):
         path = self.write_config(
             f'[[claude.accounts]]\nname = "a"\nhome = {json.dumps(str(folder))}\n\n'
             f'[[codex.accounts]]\nname = "b"\nhome = {json.dumps(str(link))}\n')
-        with self.assertRaisesRegex(ValueError, r"also used by \[claude\] account 'a'"):
-            load_config(path)
+        # M1 (prescribed): load warns instead of raising; resolved-path comparison still applies.
+        err = io.StringIO()
+        with redirect_stderr(err):
+            config = load_config(path)
+        self.assertTrue(any("also used by [claude] account 'a'" in w for w in config.warnings), config.warnings)
+        self.assertIn("also used by [claude] account 'a'", err.getvalue())
 
     def test_distinct_account_folders_under_two_runtimes_load(self):
         claude_home = self.root / "claude-acct"

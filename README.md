@@ -2,6 +2,8 @@
 
 Give your coding agent subagents that run in your other agent CLIs and on your other accounts, all with the same tools.
 
+CLI Subagents manages the subscriptions and integrations you already pay for, so any of your agents can start any other: Claude Code can hand work to Codex, Gemini or a model through OpenCode, Codex can start Claude, and so on. You stay in the agent you work in. It is an alternative to multi-agent apps such as T3 Code, with more control: for every job you choose the CLI, account, model, effort and access, and you set the limits, spend caps and review rules each account runs under in one config file. Nothing in it assumes a particular set of accounts; you describe yours in that file.
+
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Status: early development](https://img.shields.io/badge/status-early%20development-orange.svg)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)

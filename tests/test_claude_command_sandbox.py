@@ -330,10 +330,10 @@ class ClaudeCommandSandboxTests(TempHome):
         root = Path(__file__).resolve().parents[1]
         definitions = json.loads((root / "hooks/hooks.json").read_text(encoding="utf-8"))["hooks"]
         self.assertNotIn("SessionEnd", definitions)
-        self.assertEqual([group["matcher"] for group in definitions["PreToolUse"]], ["Write"])
+        self.assertNotIn("PreToolUse", definitions)
         self.assertEqual([group["matcher"] for group in definitions["SessionStart"]], ["startup|resume|compact"])
         commands = [hook["command"] for groups in definitions.values() for group in groups for hook in group["hooks"]]
-        self.assertEqual(commands, ["csa hook relay-write; exit 0", "csa hook await", "csa hook await", "csa hook await", "csa hook pending"])
+        self.assertEqual(commands, ["csa hook await", "csa hook await", "csa hook await", "csa hook pending"])
 
 
 class ClaudeSandboxConfigTests(TempHome):

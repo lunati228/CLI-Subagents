@@ -120,24 +120,13 @@ class ResumeTests(TempHome):
         self.assertIn("usage limit", str(caught.exception))
         self.assertIn(f"csa message {job}", str(caught.exception))
 
-    def test_cli_message_override_flag_and_relay_override_line(self):
+    def test_cli_message_override_flag(self):
         job = self.stopped_job()
         args = cli.parse_args(["message", job, "--override", NEW_WORDS, "go on"])
         with patch("cli_subagents.tools.call", return_value={"job_id": job}) as call, \
                 contextlib.redirect_stdout(io.StringIO()):
             cli._message(args)
         self.assertEqual(call.call_args.args[1]["override"], NEW_WORDS)
-        from cli_subagents import relay_input
-
-        path = relay_input.fresh_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"override={NEW_WORDS}\n\ngo on", encoding="utf-8")
-        args = cli.parse_args(["message", job, "--relay-file", str(path)])
-        with patch("cli_subagents.tools.call", return_value={"job_id": job}) as call, \
-                contextlib.redirect_stdout(io.StringIO()):
-            cli._message(args)
-        self.assertEqual(call.call_args.args[1]["override"], NEW_WORDS)
-        self.assertEqual(call.call_args.args[1]["text"], "go on")
 
     # 2. A continuation refused only by a cap waits instead -------------------
 
@@ -171,42 +160,7 @@ class ResumeTests(TempHome):
                                 resume_job=status["job_id"], start=False)
         self.assertEqual(jobs.read_spec(again["job_id"]).resume_session, "thread-primary")
 
-    # 3. Resuming after the relay is gone ------------------------------------
-
-    def relay_run(self, text, runtime="codex"):
-        from cli_subagents import relay_input
-
-        path = relay_input.fresh_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            code = cli.main(["run", "--follow", "--window", "100", "--max-wait", "60", "--runtime", runtime,
-                             "--relay-file", str(path)])
-        return code, output.getvalue()
-
-    def test_new_relay_resumes_a_finished_job_with_resume_option(self):
-        job = self.stopped_job(override=WORDS)
-        self.full_cap()
-        code, output = self.relay_run(f"resume={job}\n\nThe limit reset. Continue where you stopped.")
-        header = output.splitlines()[0]
-        self.assertNotIn(job, header, output)
-        new_job = header.split(" · job ")[1].split(" ")[0]
-        spec = jobs.read_spec(new_job)
-        self.assertEqual((spec.resume_session, spec.override), ("thread-primary", WORDS))
-        self.assertIn("Continue where you stopped.", spec.prompt)
-        self.assertEqual(code, 0, output)
-        argv = self.records()[-1]["argv"]
-        self.assertEqual(argv[argv.index("resume") + 1], "thread-primary")
-
-    def test_resume_option_rejects_another_runtime_and_job_settings(self):
-        job = self.stopped_job()
-        code, output = self.relay_run(f"resume={job}\n\ngo on", runtime="claude")
-        self.assertEqual(code, 1)
-        self.assertIn("cli-subagents-codex", output)
-        code, output = self.relay_run(f"resume={job}\nmodel=other\n\ngo on")
-        self.assertEqual(code, 1)
-        self.assertIn("model", output)
+    # 3. Resuming stopped jobs -------------------------------------------------
 
     def test_list_marks_resumable_jobs_and_their_continuations(self):
         job = self.stopped_job()

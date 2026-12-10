@@ -54,7 +54,7 @@ class SetupBase(unittest.TestCase):
         # The real sandbox install downloads about 540 MB; tests/test_sandbox_install.py covers it with a fake release.
         self._sandbox = patch("cli_subagents.sandbox.install.state", return_value=("off", "turned off in these tests"))
         self._sandbox.start()
-        # The temp folder may sit under the real home; a separate home keeps the relay inbox rule out by default.
+        # The temp folder may sit under the real home; a separate home keeps the real setup out of the tests.
         (self.root / "home").mkdir()
         self._home = patch.object(Path, "home", return_value=self.root / "home")
         self._home.start()
@@ -519,27 +519,27 @@ class SandboxHookSettingsTests(SetupBase):
         self.assertTrue(setup.claude_sandbox_hook_status(config_off)[1])
 
     def test_concurrent_claude_settings_edit_is_not_erased_by_merge(self):
-        config = self.set_mode("off")
+        config = self.set_mode("powershell")
         self.write_settings({"permissions": {"allow": ["Read"]}})
-        real_allow_rules = setup._allow_rules
+        real_split = setup._split_claude_sandbox_hooks
         injected = False
 
-        def intercept_allow(data):
+        def intercept_split(data):
             nonlocal injected
             if not injected:
                 injected = True
                 # Simulate Claude Code saving a new deny rule after setup read settings.json.
                 self.write_settings({"permissions": {"allow": ["Read"], "deny": ["Bash(rm -rf:*)"]}})
-            return real_allow_rules(data)
+            return real_split(data)
 
         report = setup.Report()
-        with patch.object(setup, "relay_inbox_rule", return_value="Edit(~/.cli-subagents/relay-inbox/**)"), \
-                patch.object(setup, "_allow_rules", side_effect=intercept_allow):
-            setup.sync_relay_inbox_rule(config, report)
+        with patch.object(setup, "_split_claude_sandbox_hooks", side_effect=intercept_split):
+            setup.sync_claude_sandbox_hooks(config, report)
         self.assertFalse(report.failed, report.failed)
         final = self.settings()
         self.assertIn("Bash(rm -rf:*)", final["permissions"].get("deny", []))
-        self.assertIn("Edit(~/.cli-subagents/relay-inbox/**)", final["permissions"].get("allow", []))
+        self.assertEqual(final["permissions"]["allow"], ["Read"])
+        self.assertEqual(final["hooks"], setup.claude_sandbox_hooks())
 
     def test_dry_run_enable_and_disable_leave_files_and_backups_alone(self):
         self.set_mode("powershell")
@@ -611,53 +611,6 @@ class SandboxHookSettingsTests(SetupBase):
                 if not matches:
                     self.assertIn("Run `csa setup` or `csa update`, then restart Claude Code", out.getvalue())
                 self.assertEqual((self.claude_dir / "settings.json").read_bytes(), before)
-
-
-class RelayInboxRuleTests(SetupBase):
-    def settings(self):
-        return json.loads((self.claude_dir / "settings.json").read_text(encoding="utf-8"))
-
-    def write_settings(self, data):
-        (self.claude_dir / "settings.json").write_text(json.dumps(data), encoding="utf-8")
-
-    def home_is_root(self):
-        return patch.object(Path, "home", return_value=self.root)
-
-    def test_setup_adds_the_rule_once_and_keeps_other_settings(self):
-        self.write_settings({"model": "fixture", "permissions": {"allow": ["Bash(ls:*)"], "deny": ["Read(.env)"]}})
-        with self.home_is_root():
-            for _ in range(2):
-                code, out = self.run_cli("--host", "claude", "--claude-route", "cli")
-                self.assertEqual(code, 0, out)
-            data = self.settings()
-            self.assertEqual(data["model"], "fixture")
-            self.assertEqual(data["permissions"]["allow"], ["Bash(ls:*)", "Edit(~/csa/relay-inbox/**)"])
-            self.assertEqual(data["permissions"]["deny"], ["Read(.env)"])
-            self.assertIn("already allows relay inbox writes", out)
-            self.assertEqual(setup.relay_inbox_rule_status(load_config())[1], True)
-
-    def test_dry_run_changes_nothing(self):
-        self.write_settings({"model": "fixture"})
-        with self.home_is_root():
-            code, out = self.run_cli("--host", "claude", "--claude-route", "cli", "--dry-run")
-            self.assertEqual(code, 0, out)
-            self.assertIn("would add the allow rule Edit(~/csa/relay-inbox/**)", out)
-            self.assertEqual(self.settings(), {"model": "fixture"})
-            self.assertEqual(setup.relay_inbox_rule_status(load_config())[1], False)
-
-    def test_an_inbox_outside_home_gets_a_todo_instead(self):
-        code, out = self.run_cli("--host", "claude", "--claude-route", "cli")
-        self.assertEqual(code, 0, out)
-        self.assertIn("outside your home folder", out)
-        self.assertFalse((self.claude_dir / "settings.json").exists())
-
-    def test_an_unexpected_allow_list_is_left_alone(self):
-        self.write_settings({"permissions": {"allow": "Bash(ls:*)"}})
-        with self.home_is_root():
-            code, out = self.run_cli("--host", "claude", "--claude-route", "cli")
-        self.assertEqual(code, 1, out)
-        self.assertIn("couldn't add the relay inbox allow rule", out)
-        self.assertEqual(self.settings(), {"permissions": {"allow": "Bash(ls:*)"}})
 
 
 class AccountTests(SetupBase):

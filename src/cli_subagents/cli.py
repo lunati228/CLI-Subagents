@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import math
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import time
 from typing import Any
 
 from cli_subagents import __version__, context, rules
-from cli_subagents.constants import DEFAULT_MAX_WAIT, DEFAULT_WINDOW
+from cli_subagents.constants import DEFAULT_MAX_WAIT
 from cli_subagents.errors import ToolError
 from cli_subagents.config import NAME_RE, Account, config_lock, homes_dir, load_config, save_config
 from cli_subagents.fsutil import batch_argument_problem, make_private_dir
@@ -74,35 +72,14 @@ def _job_arguments(parser: argparse.ArgumentParser, *, optional_prompt: bool = F
 def _start(args: argparse.Namespace) -> dict[str, Any]:
     from cli_subagents import jobs
 
-    relay_file = getattr(args, "relay_file", None)
-    relay = getattr(args, "relay", False) or relay_file is not None
     if getattr(args, "prompt_file", None) is not None:
-        if args.prompt is not None or relay:
-            raise ValueError("--prompt-file cannot be combined with a prompt, --relay or --relay-file")
+        if args.prompt is not None:
+            raise ValueError("--prompt-file cannot be combined with a prompt")
         args.prompt = _read_file(args.prompt_file)
-    if relay_file is not None:
-        if args.prompt is not None or getattr(args, "relay", False):
-            raise ValueError("--relay-file cannot be combined with a prompt or --relay")
-        from cli_subagents.relay_input import consume
-
-        prompt = consume(relay_file)
-    elif args.prompt is None:
-        raise ValueError("a prompt, --prompt-file or --relay-file is required")
-    else:
-        prompt = None
-    if relay and args.prompt == "-" and hasattr(sys.stdin, "reconfigure"):
-        sys.stdin.reconfigure(encoding="utf-8")
-    if prompt is None:
-        prompt = _read_stdin() if args.prompt == "-" else args.prompt
-    if relay:
-        if relay_file is None and args.prompt != "-":
-            raise ValueError("--relay requires '-' to read the complete relay prompt from stdin")
-        options, prompt = _relay_prompt(prompt)
-        if "resume" in options:
-            return _resume(args, options, prompt)
-        for key, value in options.items():
-            setattr(args, key, value)
-    access = args.access or ("read" if relay and args.runtime != "claude" else "edit")
+    if args.prompt is None:
+        raise ValueError("a prompt or --prompt-file is required")
+    prompt = _read_stdin() if args.prompt == "-" else args.prompt
+    access = args.access or "edit"
     return jobs.create_job(
         runtime=args.runtime,
         prompt=prompt,
@@ -118,87 +95,6 @@ def _start(args: argparse.Namespace) -> dict[str, Any]:
         add_dirs=[str(Path(item).resolve()) for item in args.add_dir],
         resume_job=args.resume_job,
     )
-
-
-_RELAY_KEYS = frozenset(("model", "effort", "access", "account", "cwd", "timeout", "window", "override", "resume"))
-# Settings taken from the original job, except for an explicit Antigravity model switch.
-_RESUME_FIXED = ("model", "effort", "access", "account", "cwd")
-
-
-def _resume(args: argparse.Namespace, options: dict[str, Any], text: str) -> dict[str, Any]:
-    """The relay option `resume=<job>`: continue that job's conversation (or message it while it runs).
-
-    For a relay that has no job of its own yet, e.g. after a PC restart or when the job's
-    first relay died. The task text is the follow-up. A stopped Antigravity job accepts an explicit model.
-    """
-    from cli_subagents import jobs, tools
-
-    job_id = options["resume"]
-    status = jobs.read_status(job_id)
-    runtime = status.get("runtime")
-    if runtime != args.runtime:
-        raise ValueError(f"job {job_id} ran in {runtime}; resume it with the cli-subagents-{runtime} relay "
-                         f"(or csa run --runtime {runtime})")
-    fixed = [key for key in _RESUME_FIXED if key in options and not (key == "model" and runtime == "antigravity")]
-    if fixed:
-        raise ValueError(f"resume={job_id} continues that job with its own {', '.join(fixed)}; "
-                         f"remove the {', '.join(key + '=' for key in fixed)} line(s)")
-    for key in ("window", "override", "timeout"):
-        if key in options:
-            setattr(args, key, options[key])
-    result = tools.continue_job(job_id, text, override=options.get("override"),
-                                timeout_seconds=options.get("timeout"), model=options.get("model"))
-    new_job = result.get("new_job")
-    return {"job_id": new_job["job_id"] if new_job else job_id}
-_RELAY_OPTION = re.compile(r"([a-zA-Z_][a-zA-Z0-9_-]*)(=|:[ \t]*)(.*)")
-
-
-def _relay_prompt(text: str) -> tuple[dict[str, Any], str]:
-    """Read only the leading option block; values are data, never shell syntax.
-
-    A blank separator after the options is consumed once. From the first task
-    line onward, including any later key=value lines, preserve the text exactly.
-    Known keys also accept the older `model: value` spelling.
-    """
-
-    options: dict[str, Any] = {}
-    position = 0
-    for line in io.StringIO(text):
-        body = line.removesuffix("\n").removesuffix("\r")
-        match = _RELAY_OPTION.fullmatch(body)
-        if not match or (match[2].startswith(":") and match[1] not in _RELAY_KEYS):
-            if options and not body.strip():
-                position += len(line)
-            break
-        key, value = match[1], match[3]
-        if key not in _RELAY_KEYS:
-            raise ValueError(f"unknown relay option: {key}")
-        if key in options:
-            raise ValueError(f"duplicate relay option: {key}")
-        if not value.strip():
-            raise ValueError(f"relay option {key} must not be empty")
-        if any(ord(char) < 32 or ord(char) == 127 for char in value):
-            raise ValueError(f"relay option {key} must not contain control characters")
-        if key in ("window", "timeout"):
-            if not re.fullmatch(r"[0-9]+", value):
-                raise ValueError(f"relay option {key} must be a positive integer")
-            value = int(value)
-            if key == "window" and value < 1:
-                raise ValueError("relay option window must be a positive integer")
-            if key == "timeout" and not 30 <= value <= 21600:
-                raise ValueError("relay option timeout must be between 30 and 21600")
-        elif key == "access" and value not in ACCESS_LEVELS:
-            raise ValueError(f"relay option access must be one of {ACCESS_LEVELS}")
-        elif key == "account" and not NAME_RE.fullmatch(value):
-            raise ValueError("relay option account must be an account name")
-        elif key == "resume" and not re.fullmatch(r"[0-9a-z-]{1,64}", value):
-            raise ValueError("relay option resume must be a job id")
-        options[key] = value
-        position += len(line)
-    task = text[position:]
-    if not task.strip():
-        raise ValueError("relay task is empty")
-    return options, task
 
 
 # Accounts --------------------------------------------------------------------
@@ -378,12 +274,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         problems += 1
         print("Problem: Claude Code sandbox hooks do not match the configured mode. "
               "Run `csa setup` or `csa update`, then restart Claude Code.")
-    if args.runtime == "claude":
-        rule_status, has_rule = setup.relay_inbox_rule_status(config)
-        print("  " + rule_status)
-        if not has_rule:
-            print("Warning: without that allow rule, auto mode can refuse a relay's task-file write. "
-                  "Run `csa setup` or `csa update` to add it.")
     if args.runtime in ("antigravity", "opencode"):
         from cli_subagents.runtimes.reviewers import describe_chain
 
@@ -491,26 +381,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 # Jobs ------------------------------------------------------------------------
 
 
-def cmd_relay_path(args: argparse.Namespace) -> int:
-    from cli_subagents.relay_input import fresh_path
-
-    print(fresh_path(workspace=args.workspace))
-    return 0
-
-
 def cmd_run(args: argparse.Namespace) -> int:
     from cli_subagents import jobs, tools
 
     if args.watch and args.follow:
         raise ValueError("--watch and --follow cannot be combined")
-    try:
-        status = _start(args)
-    except (ValueError, RuntimeError, OSError, ToolError) as exc:
-        if not args.relay and args.relay_file is None:
-            raise
-        from cli_subagents.follow import failed_start
-
-        return failed_start(str(exc))
+    status = _start(args)
     if args.watch:
         from cli_subagents.watch import watch
 
@@ -520,7 +396,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.follow:
         from cli_subagents.follow import follow
 
-        return follow(status["job_id"], None, _follow_wait(args), window=args.window, marker=_relay_marker(args))
+        return follow(status["job_id"], None, _follow_wait(args))
     print(f"Started {status['job_id']}", file=sys.stderr)
     status = jobs.wait_for(status["job_id"], _sync_wait_seconds(status["job_id"]))
     result = jobs.read_result(status["job_id"], 1_000_000)
@@ -576,18 +452,12 @@ def _sync_wait_seconds(job_id: str) -> float:
     return max(0.0, _runner_deadline(jobs.read_spec(job_id)) - time.time()) + 60
 
 
-def _relay_marker(args: argparse.Namespace) -> str | None:
-    """The relay's inbox file name: it appears in the relay's own transcript (identity line)."""
-
-    return Path(args.relay_file).name if getattr(args, "relay_file", None) else None
-
-
 def cmd_follow(args: argparse.Namespace) -> int:
     from cli_subagents.follow import follow
 
     if args.from_offset is not None and args.from_offset < 0:
         raise ValueError("--from must be 0 or more")
-    return follow(args.job_id, args.from_offset, _follow_wait(args), window=args.window)
+    return follow(args.job_id, args.from_offset, _follow_wait(args))
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
@@ -612,14 +482,7 @@ def cmd_peek(args: argparse.Namespace) -> int:
 
 
 def cmd_message(args: argparse.Namespace) -> int:
-    try:
-        return _message(args)
-    except (ValueError, RuntimeError, OSError, ToolError) as exc:
-        if args.relay_file is None:
-            raise
-        from cli_subagents.follow import failed_start
-
-        return failed_start(str(exc), job_id=args.job_id)
+    return _message(args)
 
 
 def _message(args: argparse.Namespace) -> int:
@@ -633,23 +496,14 @@ def _message(args: argparse.Namespace) -> int:
         if args.from_offset < 0:
             raise ValueError("--from must be 0 or more")
     if args.text_file is not None:
-        if args.text is not None or args.relay_file is not None:
-            raise ValueError("--text-file cannot be combined with message text or --relay-file")
-        text = _read_file(args.text_file)
-    elif args.relay_file is not None:
         if args.text is not None:
-            raise ValueError("--relay-file cannot be combined with message text")
-        from cli_subagents.relay_input import consume
-
-        text = consume(args.relay_file)
+            raise ValueError("--text-file cannot be combined with message text")
+        text = _read_file(args.text_file)
     else:
         if args.text is None:
-            raise ValueError("message text or --relay-file is required")
+            raise ValueError("message text is required")
         text = _read_stdin() if args.text == "-" else args.text
     override = args.override
-    if args.relay_file is not None and args.reply_to is None:
-        found, text = _message_override(text)
-        override = override or found
     arguments = {"job_id": args.job_id, "text": text, "reply_to": args.reply_to}
     if override:
         arguments["override"] = override
@@ -682,23 +536,9 @@ def _message(args: argparse.Namespace) -> int:
         job_id = new_job["job_id"] if new_job else args.job_id
         # A continuation has its own event log; an old job's offset cannot apply.
         start = None if new_job else args.from_offset
-        return follow(job_id, start, _follow_wait(args), window=args.window, marker=_relay_marker(args))
+        return follow(job_id, start, _follow_wait(args))
     _print(result)
     return 0
-
-
-_MESSAGE_OVERRIDE = re.compile(r"override=([^\r\n]*)\r?\n(?:\r?\n)?")
-
-
-def _message_override(text: str) -> tuple[str | None, str]:
-    """A follow-up file may begin with one `override=USER_WORDS` line (then a blank line), for a
-    continuation the user authorized beyond the caps. Everything else stays message text."""
-
-    match = _MESSAGE_OVERRIDE.match(text)
-    if not match or not match[1].strip() or any(ord(char) < 32 or ord(char) == 127 for char in match[1]):
-        return None, text
-    rest = text[match.end():]
-    return (match[1], rest) if rest.strip() else (None, text)
 
 
 def cmd_start(args: argparse.Namespace) -> int:
@@ -844,16 +684,6 @@ def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
 # Entry point -----------------------------------------------------------------
 
 
-def _positive_seconds(value: str) -> int:
-    try:
-        seconds = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError("--window must be a positive integer") from None
-    if seconds < 1:
-        raise argparse.ArgumentTypeError("--window must be a positive integer")
-    return seconds
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="csa", description="CLI Subagents: run tasks in other agent CLIs under your own accounts.")
     parser.add_argument("--version", action="version", version=f"cli-subagents {__version__}")
@@ -931,13 +761,6 @@ def build_parser() -> argparse.ArgumentParser:
     for name, help_text in (("run", "Run a task and print the result."), ("start", "Start a task in the background.")):
         _job_arguments(sub.add_parser(name, help=help_text), optional_prompt=True)  # or --prompt-file
     run_parser = sub.choices["run"]
-    run_parser.add_argument("--relay", action="store_true",
-                            help="Read leading relay key=value options and the task from stdin ('-').")
-    run_parser.add_argument("--relay-file", metavar="PATH",
-                            help="Consume a UTF-8 csa inbox file as the complete relay prompt, then delete it.")
-    relay_path = sub.add_parser("relay-path", help="Print a fresh absolute filename for a relay's file tool.")
-    relay_path.add_argument("--workspace", action="store_true",
-                            help="Use the caller's .csa-relay-inbox instead of the csa home inbox.")
     run_parser.add_argument(
         "--follow", action="store_true",
         help="Print the worker's steps as they happen, then the result (see csa follow).",
@@ -994,7 +817,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     message.add_argument("job_id")
     message.add_argument("text", nargs="?", help="The message. Use '-' to read it from stdin.")
-    message.add_argument("--relay-file", metavar="PATH", help="Consume and delete a UTF-8 csa inbox message file.")
     message.add_argument("--reply-to")
     message.add_argument(
         "--override", metavar="USER_WORDS",
@@ -1018,11 +840,6 @@ def build_parser() -> argparse.ArgumentParser:
     message.add_argument("--add-dir", action="append", metavar="PATH",
                          help="Replace the job's extra folders (repeatable). Pauses a running job first.")
     message.add_argument("--no-add-dir", action="store_true", help="Drop the job's extra folders.")
-    for watcher in (run_parser, follow_parser, message):
-        watcher.add_argument("--window", type=_positive_seconds, nargs="?", const=DEFAULT_WINDOW, metavar="SECONDS",
-                             help="Relay mode: print only the worker's messages, return as soon as a new one is "
-                             "complete or after this many seconds, and repeat the window in continuations "
-                             f"(bare --window: {DEFAULT_WINDOW}; omitted: print every event, keep --max-wait behavior).")
     watch_parser = sub.add_parser(
         "watch", help="Wait quietly for a job; exit when it ends or asks something (run it in the background).",
         description="The heartbeat for a manager: no model calls, one short neutral line every --every seconds, "
@@ -1078,11 +895,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     hook = sub.add_parser("hook", help="Claude Code hook commands (see hooks/hooks.json).")
     hook.add_argument(
-        "action", choices=("await", "pending", "inbox", "relay-write", "claude-sandbox",
+        "action", choices=("await", "pending", "inbox", "claude-sandbox",
                            "claude-sandbox-start", "claude-sandbox-end"),
         help="await: wake the main session when a job finishes or asks something. "
         "pending: list uncollected results at session start. inbox: a worker's follow-ups. "
-        "relay-write: allow a relay's new Write inside the csa inbox only. "
         "claude-sandbox/start/end: opt-in main-session PowerShell containment.",
     )
     hook.add_argument("job_id", nargs="?", help="The worker's job (inbox only).")
@@ -1184,7 +1000,6 @@ def main(argv: list[str] | None = None) -> int:
             "follow": cmd_follow,
             "watch": cmd_watch,
             "peek": cmd_peek,
-            "relay-path": cmd_relay_path,
         }
         if args.command == "launch":
             return cmd_launch(args, extra)

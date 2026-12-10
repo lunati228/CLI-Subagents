@@ -22,10 +22,12 @@ Safety rules, because the account folder is writable by the worker it serves:
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import shutil
+import time
 from typing import Any
 
 from cli_subagents.fsutil import (
@@ -99,6 +101,11 @@ def sync(primary: Path, target: Path, plan: SyncPlan, report: dict[str, Any]) ->
         return
     manifest = read_json(manifest_path, {}) or {}
     raw_items = manifest.get("items") if isinstance(manifest, dict) else None
+    if not isinstance(manifest, dict) or (raw_items is not None and not isinstance(raw_items, dict)):
+        # Damaged record: trust none of it, so nothing here counts as a managed
+        # (removable) entry and existing account files are left alone.
+        report["warnings"].append(f"{MANIFEST}: damaged record; existing files left in place")
+        raw_items = None
     items: dict[str, dict[str, Any]] = {
         key: value
         for key, value in (raw_items or {}).items()
@@ -128,9 +135,12 @@ def sync(primary: Path, target: Path, plan: SyncPlan, report: dict[str, Any]) ->
             desired[name] = primary / name
 
     for relative in sorted(set(items) - set(desired), key=len, reverse=True):
-        info = items.pop(relative)
+        info = items[relative]
         try:
             if _remove(target, relative, info, report):
+                # Drop the manifest entry only once cleanup succeeded; on failure it
+                # stays, so the next sync retries instead of losing track of the file.
+                items.pop(relative)
                 report["removed"].append(relative)
         except OSError as exc:
             report["warnings"].append(f"could not remove {relative}: {exc}")
@@ -251,6 +261,67 @@ def _remove(target: Path, relative: str, info: dict[str, Any], report: dict[str,
     return False
 
 
+def _rename_dir(source_dir: Path, destination_dir: Path) -> None:
+    for attempt in range(20):
+        try:
+            os.rename(source_dir, destination_dir)
+            return
+        except PermissionError:
+            # Windows: a momentary lock (indexer, antivirus) refuses the rename, like write_private.
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
+
+
+def _fresh_sibling(destination: Path) -> Path:
+    staged = temp_sibling(destination)
+    while os.path.lexists(staged):
+        staged = temp_sibling(destination)
+    return staged
+
+
+def _refresh_copydir(
+    source: Path, destination: Path, relative: str, items: dict, report: dict, signature: str
+) -> None:
+    """Replace a copied tree via a fully staged sibling, swapping only on success.
+
+    A partway copy leaves the old tree and the manifest untouched, so the next
+    sync retries the refresh instead of reporting the partial tree as edited.
+    Same parent, so both renames stay on one filesystem.
+    """
+
+    staged = _fresh_sibling(destination)
+    try:
+        shutil.copytree(source, staged)
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    backup = _fresh_sibling(destination)
+    try:
+        _rename_dir(destination, backup)
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    try:
+        _rename_dir(staged, destination)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            _rename_dir(backup, destination)  # roll the old tree back into place
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    items[relative] = {
+        "kind": "copydir",
+        "source": str(source),
+        "signature": tree_signature(destination),
+        "source_signature": signature,
+    }
+    report["copied"].append(relative)
+    try:
+        shutil.rmtree(backup)
+    except OSError as exc:
+        report["warnings"].append(f"could not remove superseded copy of {relative}: {exc}")
+
+
 def _sync_dir(source: Path, destination: Path, relative: str, items: dict, report: dict) -> None:
     info = items.get(relative)
     if is_link(destination):
@@ -269,15 +340,7 @@ def _sync_dir(source: Path, destination: Path, relative: str, items: dict, repor
                 return
             signature = tree_signature(source)
             if signature != info.get("source_signature"):
-                shutil.rmtree(destination)
-                shutil.copytree(source, destination)
-                items[relative] = {
-                    "kind": "copydir",
-                    "source": str(source),
-                    "signature": tree_signature(destination),
-                    "source_signature": signature,
-                }
-                report["copied"].append(relative)
+                _refresh_copydir(source, destination, relative, items, report, signature)
             return
         report["conflicts"].append(f"{relative}: account has its own copy, left in place")
         return

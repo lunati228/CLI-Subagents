@@ -98,7 +98,8 @@ class ParserTests(unittest.TestCase):
         # RT-34: 17,000 emoji pass the 24,000-char guard but exceed 32,000 UTF-16 units quoted.
         from cli_subagents.runtimes import antigravity as agy
 
-        argv = ["agy", f"--print={'\U0001f600' * 17_000}"]
+        emoji = "\U0001f600" * 17_000
+        argv = ["agy", f"--print={emoji}"]
         with patch.object(agy, "_on_windows", return_value=True):
             self.assertTrue(agy.windows_cmdline_too_long(argv))
             self.assertFalse(agy.windows_cmdline_too_long(["agy", "--print=hi"]))

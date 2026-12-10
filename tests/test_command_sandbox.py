@@ -926,8 +926,8 @@ class IntegrationTests(GateBase):
         self.assertEqual(self.calls(), 0)
 
     def test_host_programs_and_nuget_dirs_are_granted_despite_env_filtering(self):
-        # SBX-22: Programs tool dirs and the effective NuGet cache are
-        # discovered from the host env before env filtering drops
+        # SBX-22: Programs tool dirs (Windows-only) and the effective NuGet
+        # cache are discovered from the host env before env filtering drops
         # APPDATA/LOCALAPPDATA.
         local = self.root / "localappdata"
         tool = local / "Programs" / "FixtureTool"
@@ -938,7 +938,10 @@ class IntegrationTests(GateBase):
             self.issue("npm test")
         [request] = list((self.root / "sandbox").glob("command-*.json"))
         issued_policy = json.loads(request.read_text(encoding="utf-8"))["policy"]
-        self.assertIn(str(tool), issued_policy["readonly"])
+        if os.name == "nt":  # LOCALAPPDATA\Programs exists only on Windows
+            self.assertIn(str(tool), issued_policy["readonly"])
+        else:
+            self.assertNotIn(str(tool), issued_policy["readonly"])
         self.assertIn(str(nuget), issued_policy["readonly"])
 
     def test_opencode_refreshes_workspace_secrets_and_nested_git_before_launch(self):

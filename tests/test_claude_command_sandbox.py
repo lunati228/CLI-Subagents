@@ -150,9 +150,9 @@ class ClaudeCommandSandboxTests(TempHome):
         self.assertEqual(data["policy"]["workspaces"], [str(self.project)])
 
     def test_programs_and_nuget_dirs_from_host_env_survive_env_filtering(self):
-        # SBX-22: Programs tool dirs and the effective NuGet cache are
-        # discovered from the trusted host env before filtering, so the
-        # per-command policy rebuild keeps those read grants.
+        # SBX-22: Programs tool dirs (Windows-only) and the effective NuGet
+        # cache are discovered from the trusted host env before filtering, so
+        # the per-command policy rebuild keeps those read grants.
         local = self.root / "localappdata"
         tool = local / "Programs" / "FixtureTool"
         tool.mkdir(parents=True)
@@ -163,7 +163,10 @@ class ClaudeCommandSandboxTests(TempHome):
             claude.handle(self.event, "claude-sandbox")
         [request] = self.requests()
         data = json.loads(request.read_text(encoding="utf-8"))
-        self.assertIn(str(tool), data["policy"]["readonly"])
+        if os.name == "nt":  # LOCALAPPDATA\Programs exists only on Windows
+            self.assertIn(str(tool), data["policy"]["readonly"])
+        else:
+            self.assertNotIn(str(tool), data["policy"]["readonly"])
         self.assertIn(str(nuget), data["policy"]["readonly"])
         self.assertNotIn("LOCALAPPDATA", {key.upper() for key in data["command"]["env"]})
 

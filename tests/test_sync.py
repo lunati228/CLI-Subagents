@@ -107,6 +107,83 @@ class SyncSafetyTests(TempHome):
         self.assertEqual(entry["signature"], tree_signature(account_dir))
         self.assertEqual(entry["source_signature"], tree_signature(self.alpha_src))
 
+    # CLI-14 (G1a): a partway *initial* copy leaves no destination tree and no
+    # manifest entry, so the next sync copies instead of "account has its own copy".
+    def test_failed_initial_copydir_copy_leaves_no_destination_and_retry_succeeds(self):
+        def fail_partway(source, destination):
+            Path(destination).mkdir(parents=True)
+            (Path(destination) / "partial.txt").write_text("partial", encoding="utf-8")
+            raise OSError("disk full")
+
+        with patch.object(sync, "make_dir_link", side_effect=fail_partway):
+            report = self.run_sync()
+        self.assertTrue(any("could not sync skills/alpha" in w for w in report["warnings"]), report["warnings"])
+        account_dir = self.target / "skills" / "alpha"
+        self.assertFalse(account_dir.exists())
+        self.assertNotIn("skills/alpha", self.manifest()["items"])
+        self.assertEqual(list((self.target / "skills").iterdir()), [])  # staged tree cleaned up
+        # Retry unpatched (still copy fallback): succeeds cleanly.
+        def copy_fallback(source, destination):
+            shutil.copytree(source, destination)
+            return "copy"
+
+        with patch.object(sync, "make_dir_link", side_effect=copy_fallback):
+            report = self.run_sync()
+        self.assertEqual(report["conflicts"], [])
+        self.assertIn("skills/alpha", report["copied"])
+        self.assertEqual((account_dir / "SKILL.md").read_text(encoding="utf-8"), "v1")
+        self.assertEqual(self.manifest()["items"]["skills/alpha"]["kind"], "copydir")
+
+    # CLI-14 (G1b): a crash after the staged swap but before the end-of-sync
+    # manifest write must not strand the new tree against the old signature:
+    # the manifest is saved right after the swap, so the next sync is clean.
+    def test_crash_after_copydir_swap_before_end_save_keeps_new_signature(self):
+        self.make_copydir()
+        account_dir = self.target / "skills" / "alpha"
+        (self.alpha_src / "SKILL.md").write_text("v2-new", encoding="utf-8")
+        real_write_json = sync.write_json
+        saves = []
+
+        def crash_on_end_save(path, value):
+            saves.append(path)
+            if len(saves) > 1:  # the incremental save after the swap succeeds; the end-of-sync one "crashes"
+                raise OSError("crash")
+            return real_write_json(path, value)
+
+        with patch.object(sync, "write_json", side_effect=crash_on_end_save):
+            with self.assertRaises(OSError):
+                self.run_sync()
+        self.assertEqual((account_dir / "SKILL.md").read_text(encoding="utf-8"), "v2-new")
+        entry = self.manifest()["items"]["skills/alpha"]
+        self.assertEqual(entry["signature"], tree_signature(account_dir))
+        self.assertEqual(entry["source_signature"], tree_signature(self.alpha_src))
+        report = self.run_sync()  # clean: no permanent conflict, no re-copy
+        self.assertEqual(report["conflicts"], [])
+        self.assertEqual(report["warnings"], [])
+        self.assertNotIn("skills/alpha", report["copied"])
+
+    # L2: stale staged/backup siblings from a dead refresh (or a failed backup
+    # rmtree) are swept at the next refresh; non-matching siblings stay.
+    def test_stale_staging_siblings_are_swept_on_next_refresh(self):
+        self.make_copydir()
+        skills = self.target / "skills"
+        orphan = skills / ".alpha.deadbeefcafe.tmp"  # temp_sibling shape: .<name>.<12 hex>.tmp
+        orphan.mkdir()
+        (orphan / "junk.txt").write_text("junk", encoding="utf-8")
+        keep_dir = skills / ".alpha.keep.tmp"
+        keep_dir.mkdir()
+        keep_file = skills / ".alpha.0123456789ab.tmp"  # our shape but a file: only dirs are swept
+        keep_file.write_text("mine", encoding="utf-8")
+        other = skills / "alpha-old"
+        other.mkdir()
+        (self.alpha_src / "SKILL.md").write_text("v2-new", encoding="utf-8")
+        report = self.run_sync()
+        self.assertIn("skills/alpha", report["copied"])
+        self.assertFalse(orphan.exists())
+        self.assertTrue(keep_dir.is_dir())
+        self.assertEqual(keep_file.read_text(encoding="utf-8"), "mine")
+        self.assertTrue(other.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

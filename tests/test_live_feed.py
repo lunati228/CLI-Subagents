@@ -215,6 +215,16 @@ class CursorTests(FeedBase):
         self.assertAlmostEqual(data["cost"]["usd"], 0.25)
         self.assertIsNone(data["heartbeat"])
 
+    def test_finished_outcome_is_verbatim_not_the_collapsed_pane_word(self):
+        # X-2/G2: peek's JSON row reports the status outcome verbatim; the live
+        # feed must too, while "state" keeps the pane word.
+        job = self.make_job(events=[claude_thinking("almost there")])
+        self.finish(job, outcome="timeout")
+        data = live.feed(job, None)
+        self.assertFalse(data["running"])
+        self.assertEqual(data["state"], "failed")
+        self.assertEqual(data["outcome"], "timeout")
+
     def test_notes_and_questions_for_the_manager_appear_once(self):
         job = self.make_job()
         messages.post_from_worker(job, "halfway through")

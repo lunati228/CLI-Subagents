@@ -26,9 +26,10 @@ import contextlib
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import shutil
 import time
-from typing import Any
+from typing import Any, Callable
 
 from cli_subagents.fsutil import (
     copy_exclusive,
@@ -145,13 +146,19 @@ def sync(primary: Path, target: Path, plan: SyncPlan, report: dict[str, Any]) ->
         except OSError as exc:
             report["warnings"].append(f"could not remove {relative}: {exc}")
 
+    def save_manifest() -> None:
+        # Saved again right after each staged tree lands (CLI-14), so a crash
+        # between the swap and the end-of-sync write cannot strand the new
+        # tree against the old signature.
+        write_json(manifest_path, {"version": 2, "primary": str(primary), "items": items})
+
     for relative, source in sorted(desired.items()):
         if not _inside(target, relative):
             report["conflicts"].append(f"{relative}: its folder in the account is a link or outside it; left alone")
             continue
         try:
             if source.is_dir():
-                _sync_dir(source, target / relative, relative, items, report)
+                _sync_dir(source, target / relative, relative, items, report, save_manifest)
             else:
                 _sync_file(source, target / relative, relative, items, report)
         except OSError as exc:
@@ -280,8 +287,39 @@ def _fresh_sibling(destination: Path) -> Path:
     return staged
 
 
+def _remove_staged(path: Path) -> None:
+    """Remove a staged sibling we created: a link is unlinked, never followed."""
+    if is_link(path):
+        with contextlib.suppress(OSError):
+            remove_link(path)
+    else:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _sweep_stale_siblings(destination: Path, relative: str, report: dict) -> None:
+    """Remove staging/backup leftovers of a dead refresh next to `destination`.
+
+    Only names this code generates (temp_sibling: `.<name>.<12 hex>.tmp`) and
+    only real directories are removed; anything else is left alone. A failure
+    warns, never crashes the sync.
+    """
+    pattern = re.compile(rf"^\.{re.escape(destination.name)}\.[0-9a-f]{{12}}\.tmp$")
+    try:
+        siblings = list(destination.parent.iterdir())
+    except OSError:
+        return
+    for sibling in siblings:
+        if not pattern.match(sibling.name) or is_link(sibling) or not sibling.is_dir():
+            continue
+        try:
+            shutil.rmtree(sibling)
+        except OSError as exc:
+            report["warnings"].append(f"could not remove stale staging for {relative}: {exc}")
+
+
 def _refresh_copydir(
-    source: Path, destination: Path, relative: str, items: dict, report: dict, signature: str
+    source: Path, destination: Path, relative: str, items: dict, report: dict, signature: str,
+    save_manifest: Callable[[], None] | None = None,
 ) -> None:
     """Replace a copied tree via a fully staged sibling, swapping only on success.
 
@@ -290,6 +328,7 @@ def _refresh_copydir(
     Same parent, so both renames stay on one filesystem.
     """
 
+    _sweep_stale_siblings(destination, relative, report)
     staged = _fresh_sibling(destination)
     try:
         shutil.copytree(source, staged)
@@ -316,13 +355,52 @@ def _refresh_copydir(
         "source_signature": signature,
     }
     report["copied"].append(relative)
+    if save_manifest is not None:
+        save_manifest()  # the new tree is in place: record it before anything else can fail
     try:
         shutil.rmtree(backup)
     except OSError as exc:
         report["warnings"].append(f"could not remove superseded copy of {relative}: {exc}")
 
 
-def _sync_dir(source: Path, destination: Path, relative: str, items: dict, report: dict) -> None:
+def _place_new_dir(
+    source: Path, destination: Path, relative: str, items: dict, report: dict,
+    save_manifest: Callable[[], None] | None = None,
+) -> None:
+    """Link or copy a new folder through a staged sibling, renamed into place.
+
+    A partway initial copy leaves no destination tree and no manifest entry,
+    so the next sync retries instead of reporting the partial tree as the
+    account's own copy forever. A link created at the staged name renames
+    like any other entry (same parent, one filesystem).
+    """
+
+    _sweep_stale_siblings(destination, relative, report)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staged = _fresh_sibling(destination)
+    try:
+        kind = make_dir_link(source, staged)
+        _rename_dir(staged, destination)
+    except BaseException:
+        _remove_staged(staged)
+        raise
+    if kind == "copy":
+        items[relative] = {
+            "kind": "copydir",
+            "source": str(source),
+            "signature": tree_signature(destination),
+            "source_signature": tree_signature(source),
+        }
+        report["copied"].append(relative)
+    else:
+        items[relative] = {"kind": "link", "source": str(source)}
+        report["linked"].append(relative)
+    if save_manifest is not None:
+        save_manifest()
+
+
+def _sync_dir(source: Path, destination: Path, relative: str, items: dict, report: dict,
+              save_manifest: Callable[[], None] | None = None) -> None:
     info = items.get(relative)
     if is_link(destination):
         current = link_target(destination)
@@ -340,22 +418,11 @@ def _sync_dir(source: Path, destination: Path, relative: str, items: dict, repor
                 return
             signature = tree_signature(source)
             if signature != info.get("source_signature"):
-                _refresh_copydir(source, destination, relative, items, report, signature)
+                _refresh_copydir(source, destination, relative, items, report, signature, save_manifest)
             return
         report["conflicts"].append(f"{relative}: account has its own copy, left in place")
         return
-    kind = make_dir_link(source, destination)
-    if kind == "copy":
-        items[relative] = {
-            "kind": "copydir",
-            "source": str(source),
-            "signature": tree_signature(destination),
-            "source_signature": tree_signature(source),
-        }
-        report["copied"].append(relative)
-    else:
-        items[relative] = {"kind": "link", "source": str(source)}
-        report["linked"].append(relative)
+    _place_new_dir(source, destination, relative, items, report, save_manifest)
 
 
 def _same_file(left: Path, right: Path) -> bool:

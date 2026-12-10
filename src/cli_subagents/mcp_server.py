@@ -72,6 +72,18 @@ class Server:
         except TypeError:
             return False
 
+    def _forget_cancelled(self, request_id: Any) -> None:
+        # Evict when the dispatch completes: the set then holds only ids of
+        # requests still in flight (plus cancels that arrive before theirs),
+        # and a client reusing the id is answered normally.
+        if request_id is None:
+            return
+        try:
+            with self._cancelled_lock:
+                self._cancelled.discard(request_id)
+        except TypeError:
+            return
+
     def handle(self, message: dict[str, Any]) -> None:
         method = message.get("method")
         request_id = message.get("id")
@@ -83,9 +95,9 @@ class Server:
                 if isinstance(params, dict):
                     self._record_cancelled(params.get("requestId"))
             return  # notification (initialized, cancelled, ...)
-        if self._is_cancelled(request_id):
-            return  # the client already gave up on this request
         try:
+            if self._is_cancelled(request_id):
+                return  # the client already gave up on this request
             params = message.get("params") or {}
             if not isinstance(params, dict):
                 raise _RpcError(-32602, "params must be an object")
@@ -101,6 +113,8 @@ class Server:
             if not self._is_cancelled(request_id):
                 self._write({"jsonrpc": "2.0", "id": request_id,
                              "error": {"code": -32603, "message": self._text(f"{type(exc).__name__}: {exc}")}})
+        finally:
+            self._forget_cancelled(request_id)
 
     def _text(self, text: str) -> str:
         return tools.neutral_text(text) if self._neutral else text

@@ -352,7 +352,7 @@ def call(name: str, arguments: dict[str, Any], progress=None, worker_job: str | 
          client: str | None = None, *, helper_root: str | None = None, cancelled=None) -> Any:
     try:
         if worker_job:
-            return _call_worker(worker_job, name, arguments, progress)
+            return _call_worker(worker_job, name, arguments, progress, cancelled=cancelled)
         return _call(name, arguments, progress, client, helper_root=helper_root, cancelled=cancelled)
     except ToolError:
         raise
@@ -639,21 +639,37 @@ def resume_hint(status: dict[str, Any]) -> str | None:
             "is watched or messaged, never resumed. Never start a new job for the same work.")
 
 
-def _call_worker(job_id: str, name: str, arguments: dict[str, Any], progress=None) -> Any:
+def _call_worker(job_id: str, name: str, arguments: dict[str, Any], progress=None, *, cancelled=None) -> Any:
     if name == "message_parent":
         record = messages.post_from_worker(job_id, str(arguments.get("text") or ""))
         return {"sent": True, "id": record["id"]}
     if name == "ask_parent":
+        cancelled_note = {"answer": None, "note": "The request was cancelled while waiting for an answer."}
+        if _was_cancelled(cancelled):
+            return cancelled_note
         record = messages.post_from_worker(job_id, str(arguments.get("question") or ""), kind="question")
         timeout = min(1800, max(10, int(arguments.get("timeout_seconds") or 600)))
         deadline = time.monotonic() + timeout
         pings = 0
+        last_ping = float("-inf")
         while time.monotonic() < deadline:
-            reply = messages.wait_for_reply(job_id, record["id"], min(PING_SECONDS, deadline - time.monotonic()))
+            if _was_cancelled(cancelled):
+                return cancelled_note  # claim nothing: the answer, if any, stays undelivered
+            # Short slices when a cancellation can arrive, so the wait stops
+            # promptly instead of only at the next 15-second ping.
+            slice_seconds = 1.0 if cancelled is not None else PING_SECONDS
+            reply = messages.wait_for_reply(
+                job_id, record["id"], min(slice_seconds, deadline - time.monotonic()))
+            if _was_cancelled(cancelled):
+                if reply:  # wait_for_reply marked it read; give the claim back
+                    messages.unmark_read_for_worker(job_id, {reply["id"]})
+                return cancelled_note
             if reply:
                 return {"answer": reply["text"]}
-            pings += 1
-            _ping(progress, pings, "waiting for the main session to answer")
+            if time.monotonic() - last_ping >= PING_SECONDS:
+                pings += 1
+                last_ping = time.monotonic()
+                _ping(progress, pings, "waiting for the main session to answer")
         return {"answer": None, "note": f"No answer within {timeout} seconds. Continue with your best judgment and say what you assumed."}
     if name == "check_parent_messages":
         new = messages.take_for_worker(job_id)

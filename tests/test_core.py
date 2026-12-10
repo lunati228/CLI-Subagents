@@ -14,7 +14,8 @@ from helpers import TempHome
 
 import re
 
-from cli_subagents import accounts, fsutil, jobs, mcp_server, runner, sync
+from cli_subagents import accounts, fsutil, jobs, mcp_server, runner, sync, tools
+from cli_subagents import messages as worker_messages
 from cli_subagents.config import load_config
 from cli_subagents.fsutil import is_link, read_json, write_json
 from cli_subagents.runtimes.base import clean_environment
@@ -497,6 +498,55 @@ class McpTests(TempHome):
         self.assertNotIn(7, ids)
         self.assertIn(8, ids)
         self.assertFalse((jobs.job_dir(job) / jobs.NOTIFY_CLAIMED).exists())
+
+    # L1: a cancelled id is evicted when its dispatch completes, so the set
+    # stays bounded by in-flight requests and a reused id is answered normally.
+    def test_cancelled_request_id_is_evicted_and_reusable(self):
+        writes = []
+        server = mcp_server.Server(writes.append)
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"})  # cancelled: no reply
+        self.assertEqual(writes, [])
+        self.assertEqual(server._cancelled, set())
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"})  # reused id: answered
+        self.assertEqual(writes, [{"jsonrpc": "2.0", "id": 7, "result": {}}])
+        self.assertEqual(server._cancelled, set())
+
+    # G3/CLI-20: cancelling during ask_parent stops the wait promptly instead
+    # of blocking to the timeout; a non-cancelled ask still gets its answer.
+    def test_cancelled_ask_parent_returns_promptly(self):
+        self.write_config()
+        job = jobs.create_job(runtime="claude", prompt="x", cwd=str(self.project), start=False)["job_id"]
+        cancelled = threading.Event()
+        timer = threading.Timer(0.3, cancelled.set)
+        started = time.monotonic()
+        timer.start()
+        try:
+            result = tools.call("ask_parent", {"question": "which branch?", "timeout_seconds": 10},
+                                worker_job=job, cancelled=cancelled.is_set)
+        finally:
+            timer.cancel()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 8)  # nowhere near the 10s ask timeout
+        self.assertIsNone(result["answer"])
+        self.assertIn("cancelled", result["note"])
+
+    def test_uncancelled_ask_parent_still_returns_the_answer(self):
+        self.write_config()
+        job = jobs.create_job(runtime="claude", prompt="x", cwd=str(self.project), start=False)["job_id"]
+
+        def answer_when_asked():
+            for _ in range(100):
+                questions = [r for r in worker_messages.outbox(job) if r.get("kind") == "question"]
+                if questions:
+                    worker_messages.post_to_worker(job, "branch x", reply_to=questions[-1]["id"])
+                    return
+                time.sleep(0.05)
+
+        threading.Thread(target=answer_when_asked, daemon=True).start()
+        result = tools.call("ask_parent", {"question": "which branch?", "timeout_seconds": 30},
+                            worker_job=job, cancelled=lambda: False)
+        self.assertEqual(result, {"answer": "branch x"})
 
     def test_cancel_of_unknown_id_is_harmless(self):
         self.write_config()

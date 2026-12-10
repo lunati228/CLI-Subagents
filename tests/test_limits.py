@@ -194,6 +194,74 @@ class LimitTests(TempHome):
                                          {"rateLimitType": "five_hour", "utilization": 0.99, "resetsAt": time.time() + 3600})
         self.assertIsNotNone(self.admit("claude"))  # queued on b1
 
+    def test_lease_skips_account_over_usage_ceiling(self):
+        # CORE-8: the runner's lease path honours the ceiling admission applied,
+        # unless an explicit override is given.
+        self.write(
+            '[claude]\nprimary = ' + json.dumps(str(self.primary)) + '\ninclude_primary = false\n'
+            'usage_ceiling = 0.9\n'
+            '[[claude.accounts]]\nname = "a1"\nhome = ' + json.dumps(str(self.root / "a1")) + '\n'
+            '[[claude.accounts]]\nname = "a2"\nhome = ' + json.dumps(str(self.root / "a2")) + '\n'
+        )
+        runtime = load_config().runtime("claude")
+        now = time.time()
+        accounts.update_usage("claude", "a1", windows={"five_hour": {"utilization": 0.99, "resets_at": now + 3600}})
+        accounts.update_usage("claude", "a2", windows={"five_hour": {"utilization": 0.10, "resets_at": now + 3600}})
+        held = accounts.try_lease(runtime, runtime.find("a2"))
+        self.assertIsNotNone(held)
+        try:
+            lease, _earliest, busy = accounts.acquire(runtime)
+            leased = lease.account.name if lease is not None else None
+            if lease is not None:
+                lease.release()
+            self.assertIsNone(leased)
+            self.assertTrue(busy)  # a2 is eligible but busy, so the runner waits
+        finally:
+            held.release()
+        lease, _earliest, _busy = accounts.acquire(runtime)
+        leased = lease.account.name if lease is not None else None
+        if lease is not None:
+            lease.release()
+        self.assertEqual(leased, "a2")
+        lease, _earliest, busy = accounts.acquire(runtime, pinned="a1")
+        leased = lease.account.name if lease is not None else None
+        if lease is not None:
+            lease.release()
+        self.assertIsNone(leased)
+        self.assertFalse(busy)  # pinned at the ceiling: nothing to wait for
+        lease, _earliest, _busy = accounts.acquire(runtime, pinned="a1", override="a1")
+        leased = lease.account.name if lease is not None else None
+        if lease is not None:
+            lease.release()
+        self.assertEqual(leased, "a1")
+        later = time.time()
+        accounts.update_usage("claude", "a2", windows={"five_hour": {"utilization": 0.99, "resets_at": later + 3600}},
+                              observed_at=later)
+        lease, _earliest, busy = accounts.acquire(runtime)
+        leased = lease.account.name if lease is not None else None
+        if lease is not None:
+            lease.release()
+        self.assertIsNone(leased)
+        self.assertFalse(busy)
+
+    def test_lease_falls_through_ceiling_regular_to_free_fallback(self):
+        # CORE-8: a free fallback under the ceiling is leased over a regular at it.
+        self.write(
+            '[claude]\nprimary = ' + json.dumps(str(self.primary)) + '\ninclude_primary = false\n'
+            'usage_ceiling = 0.9\n'
+            '[[claude.accounts]]\nname = "a1"\nhome = ' + json.dumps(str(self.root / "a1")) + '\n'
+            '[[claude.accounts]]\nname = "a2"\nhome = ' + json.dumps(str(self.root / "a2")) + '\nfallback = true\n'
+        )
+        runtime = load_config().runtime("claude")
+        now = time.time()
+        accounts.update_usage("claude", "a1", windows={"five_hour": {"utilization": 0.99, "resets_at": now + 3600}})
+        accounts.update_usage("claude", "a2", windows={"five_hour": {"utilization": 0.10, "resets_at": now + 3600}})
+        lease, _earliest, _busy = accounts.acquire(runtime)
+        leased = lease.account.name if lease is not None else None
+        if lease is not None:
+            lease.release()
+        self.assertEqual(leased, "a2")
+
     def test_stale_observation_never_overwrites_newer_stored_windows(self):
         # X-1 race: the newer-figure guard lives inside update_usage's lock.
         now = time.time()

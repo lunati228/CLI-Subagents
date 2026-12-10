@@ -742,8 +742,11 @@ def _acquire(
     if not override and pool and pool.total is not None and state.executing_totals.get(pool.name, 0) >= pool.total:
         return None, earliest, bool(accounts)
     budget_blocked = 0
+    ceiling_blocked = 0
     spend_blocked = []
     soft_capped = []
+    usage_records = load_usage(runtime.runtime)
+    now = time.time()
     for account in accounts:
         if spend.configured(account):
             summary = spend.snapshot(runtime, account)
@@ -757,6 +760,21 @@ def _acquire(
                 budget_blocked += 1
                 soft_capped.append(openrouter.refusal(account, used))
                 continue
+        if not override:
+            # CORE-8: never lease an account admission would hold back at the usage
+            # ceiling. Same expiry-aware figure and pool cooldown-probe bypass as
+            # admission (limits.room).
+            record = usage_records.get(account.name) or {}
+            probe_due = (pool is not None and
+                cooldown_probe_due((record.get("pools") or {}).get(pool.name), now))
+            if not probe_due:
+                # Admission's computation (limits.room): the record's windows, expiry-aware.
+                # Antigravity stores model-group figures ranking demotes by, but admission's
+                # ceiling reads windows, so the lease mirrors admission, not the ranking key.
+                used = limits.utilization(record, now, runtime.usage_ceiling_windows)
+                if used is not None and used >= runtime.usage_ceiling:
+                    ceiling_blocked += 1
+                    continue
         if not override and pool and pool.weekly_jobs is not None and state.budget_used(account.name, pool.name) >= pool.weekly_jobs:
             budget_blocked += 1
             continue
@@ -780,7 +798,7 @@ def _acquire(
         raise spend.SpendLimitError(" ".join(spend_blocked))
     if soft_capped and len(accounts) == len(soft_capped) + len(spend_blocked):
         raise limits.LimitError(" ".join([*spend_blocked, *soft_capped]))
-    return None, earliest, len(accounts) > budget_blocked
+    return None, earliest, len(accounts) > budget_blocked + ceiling_blocked
 
 
 def acquire(runtime: RuntimeConfig, **kwargs: Any) -> tuple[Lease | None, float | None, bool]:

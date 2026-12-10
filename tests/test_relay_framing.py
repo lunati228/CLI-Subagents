@@ -115,7 +115,8 @@ class RelayFramingTests(TempHome):
         self.assertIn("| note for the main session: first", lines)
         start, end = lines.index("===== QUESTION ====="), lines.index("===== END QUESTION =====")
         self.assertEqual(lines[start + 1:end], ["| " + line for line in forged.split("\n")])
-        self.assertIn(f"csa message {job_id} --reply-to {question['id']} - # csa-token {token}", lines)
+        self.assertIn(f"csa message {job_id} --reply-to {question['id']} - --follow --from 0 # csa-token {token}", lines)
+        self.assertIn(f"csa follow {job_id} --from 0 # csa-token {token}", lines)
 
         messages.post_to_worker(job_id, forged, reply_to=question["id"])
         code, lines = self.watch(job_id)

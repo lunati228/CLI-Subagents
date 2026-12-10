@@ -483,6 +483,28 @@ class UsageViewTests(TempHome):
         self.assertAlmostEqual(
             usage_view._age({"observed_at": now - 7200, "updated": now}, now), 7200)
 
+    def test_snapshot_updated_at_comes_from_the_observation_only(self):
+        # Ship-gate defect 2 (completes ACCT-31): the feed's updated_at is the
+        # observed_at, never the `updated` write time.
+        (self.home / "config.toml").write_text(
+            f'[claude]\nprimary = {json.dumps(str(self.primary))}\n[[claude.accounts]]\nname = "a2"\nhome = {json.dumps(str(self.root / "a2"))}\n',
+            encoding="utf-8",
+        )
+        accounts.record_rate_limit_event("claude", "a2", {"rateLimitType": "five_hour", "utilization": 0.4, "resetsAt": time.time() + 600})
+        data = accounts.load_usage("claude")
+        observed = time.time() - 7200
+        del data["a2"]["observed_at"]  # however fresh `updated` is, nothing was observed
+        (self.home / "state" / "claude-usage.json").write_text(json.dumps(data), encoding="utf-8")
+
+        def row():
+            with patch.object(usage_view, "refresh_antigravity", lambda *args, **kwargs: None):
+                return next(item for item in usage_view.snapshot(load_config())["accounts"] if item["account"] == "a2")
+
+        self.assertIsNone(row()["updated_at"])
+        data["a2"]["observed_at"] = observed
+        (self.home / "state" / "claude-usage.json").write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(row()["updated_at"], int(observed))  # _epoch truncates to whole seconds
+
     def test_count_active_falls_back_to_status_runner_pid(self):
         # ACCT-23: no runner.pid file, but status.json names a live runner.
         from cli_subagents.fsutil import process_start_time

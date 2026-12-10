@@ -1174,7 +1174,13 @@ class Follower:
             if worker is None:
                 return  # the worker's records aren't written yet
             relay = identity.relay_identity(self.markers)
-            self.identity_line = identity.sentence(relay, worker, self.spec.runtime, self.spec.model, self.spec.effort)
+            # Ship-gate defect 1: compare against what the current attempt launched
+            # with (the runner records its capped/rewritten values on the attempt).
+            effective = next((item for item in reversed(attempts) if isinstance(item, dict)
+                              and (item.get("effective_model") or item.get("effective_effort"))), {})
+            self.identity_line = identity.sentence(relay, worker, self.spec.runtime,
+                                                   effective.get("effective_model") or self.spec.model,
+                                                   effective.get("effective_effort") or self.spec.effort)
         except Exception:
             pass  # identity is display text; it never stops a follow
         self.identity_shown = True

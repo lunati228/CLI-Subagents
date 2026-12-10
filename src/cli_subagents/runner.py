@@ -594,6 +594,13 @@ class Runner:
                     attempt.update(ended_at=time.time(), outcome=ERROR, message=message)
                     return AttemptResult(ERROR, message=message, session_id=session, before_start=True)
                 spec = dataclasses.replace(spec, model=rewritten)
+        # Ship-gate defect 1: persist what this attempt actually launches with, so
+        # follow's identity line compares against the capped/rewritten values
+        # instead of the requested ones the spec keeps (ACCT-22).
+        if spec.model:
+            attempt["effective_model"] = spec.model
+        if capped:
+            attempt["effective_effort"] = capped
         preflight = getattr(self.runtime, "preflight", None)
         blocked = preflight(self.runtime_config, account) if preflight else None
         if blocked is not None:

@@ -67,6 +67,9 @@ class IdentityUnitTests(unittest.TestCase):
                                                     "claude", "opus", "max"))
         self.assertIn("Asked for effort high, but the worker reports medium.",
                       identity.sentence(None, identity.Worker("gpt-6.1-sol", "medium", "x"), "codex", None, "high"))
+        # Uncapped, a genuine mismatch still shows the requested spelling.
+        self.assertIn("Asked for effort max, but the worker reports medium.",
+                      identity.sentence(None, identity.Worker("gpt-6.1-sol", "medium", "x"), "codex", "gpt-6.1-sol", "max"))
         opencode = identity.sentence(("claude-haiku-5-5", "low"), identity.Worker(None, None, None), "opencode",
                                      "opencode/deepseek-v4.1-flash-free", None)
         self.assertEqual(opencode, "I'm Haiku 5.5 (effort low), the relay agent for OpenCode. Read from my transcript. "
@@ -177,6 +180,40 @@ class IdentityFollowTests(TempHome):
         self.assertEqual(self.first_block(job), [
             "| I'm Haiku 5.5 (effort low), the relay agent for Codex gpt-6.1-sol (effort high). "
             "Read from my transcript and Codex's session log."])
+
+    def codex_rollout(self, effort):
+        codex_home = Path(os.environ["CODEX_HOME"])
+        write_lines(codex_home / "sessions" / "2026" / "11" / "03" / f"rollout-2026-11-03T21-12-16-{THREAD}.jsonl", [
+            {"type": "session_meta", "payload": {"id": THREAD}},
+            {"type": "turn_context", "payload": {"model": "gpt-6.1-sol", "effort": effort, "summary": "none"}}])
+
+    def test_capped_effort_is_not_reported_as_a_mismatch(self):
+        # Ship-gate defect 1: asked max, the leased account caps to high, the worker reports high.
+        self.codex_rollout("high")
+        job = self.job("codex", [{"type": "thread.started", "thread_id": THREAD}],
+                       model="gpt-6.1-sol", effort="max")
+        jobs.update_status(job, attempts=[{"effective_effort": "high", "effective_model": "gpt-6.1-sol"}])
+        line = self.first_block(job)[0]
+        self.assertIn("(effort high)", line)
+        self.assertNotIn("Asked for effort", line)
+
+    def test_uncapped_effort_mismatch_is_still_reported(self):
+        self.codex_rollout("medium")
+        job = self.job("codex", [{"type": "thread.started", "thread_id": THREAD}],
+                       model="gpt-6.1-sol", effort="max")
+        line = self.first_block(job)[0]
+        self.assertIn("Asked for effort max, but the worker reports medium.", line)
+
+    def test_rewritten_antigravity_model_is_not_reported_as_a_mismatch(self):
+        # Agy suffix rewrite: asked gemini-x-max, the cap rewrites the id to gemini-x-high.
+        events = [{"event": "init", "init": {"model": "gemini-x-high"}}]
+        plain = self.job("antigravity", events, model="gemini-x-max")
+        self.assertIn("Asked for gemini-x-max, but the worker reports gemini-x-high.", self.first_block(plain)[0])
+        capped = self.job("antigravity", events, model="gemini-x-max")
+        jobs.update_status(capped, attempts=[{"effective_model": "gemini-x-high", "effective_effort": "high"}])
+        line = self.first_block(capped)[0]
+        self.assertIn("gemini-x-high", line)
+        self.assertNotIn("Asked for", line)
 
     def opencode_job(self, **options):
         events = [{"type": "step_start", "sessionID": "ses_test1234", "part": {}},

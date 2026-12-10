@@ -260,7 +260,8 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
             cli_seat = name == "claude" and account.is_primary
             reading = cli_plan if cli_seat else record
             checked_at = _epoch(reading.get("checked_at"))
-            observed_at = _epoch(reading.get("observed_at") or reading.get("updated"))
+            # ACCT-31: `updated` moves on any write; only a real observation counts.
+            observed_at = _epoch(reading.get("observed_at"))
             if name != "opencode":
                 for group, key, window in recorded_windows(reading):
                     label = WINDOW_LABELS.get(key)

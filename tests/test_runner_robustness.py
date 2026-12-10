@@ -441,6 +441,55 @@ class SuffixRewriteAllowanceTests(RobustnessBase):
         self.assertIn("gemini-4-hydrogen-low", result.message)
 
 
+class EffectiveAttemptTests(RobustnessBase):
+    """Ship-gate defect 1: the runner records the effective (capped/rewritten)
+    effort and model on the attempt, so identity can compare against those."""
+
+    def execute(self, runner):
+        prepared = []
+
+        def fake_prepare(cfg, acct, spec):
+            prepared.append((spec.model, spec.effort))
+            return {}
+
+        def fake_launch(cfg, acct, spec, prompt, setup):
+            raise AssertionError("launch must not be reached")
+
+        runner.runtime = type("StubRuntime", (), {"prepare": staticmethod(fake_prepare),
+                                                  "launch": staticmethod(fake_launch)})()
+        lease = runner._wait_for_account(set(), pinned="a1")
+        self.assertIsNotNone(lease)
+        try:
+            with contextlib.ExitStack() as resources:
+                runner._execute_attempt(resources, lease, "task", None, None, None)
+        finally:
+            lease.release()
+        return prepared
+
+    def test_capped_effort_is_recorded_as_effective_on_the_attempt(self):
+        import dataclasses
+
+        config = load_config()
+        config.runtime("codex").find("a1").max_effort = "high"
+        save_config(config)
+        runner = self.runner(account="a1", model="gpt-test")
+        runner.spec = dataclasses.replace(runner.spec, effort="max")
+        self.assertEqual(self.execute(runner), [("gpt-test", "high")])
+        self.assertEqual(runner.attempts[0]["effective_effort"], "high")
+        self.assertEqual(runner.attempts[0]["effective_model"], "gpt-test")
+
+    def test_rewritten_antigravity_model_is_recorded_as_effective_on_the_attempt(self):
+        config = load_config()
+        account = config.runtime("antigravity").find("a1")
+        account.models = ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low"]
+        account.max_effort = "low"
+        save_config(config)
+        runner = self.runner(runtime="antigravity", model="gemini-4-hydrogen-high")
+        self.assertEqual(self.execute(runner), [("gemini-4-hydrogen-low", "low")])
+        self.assertEqual(runner.attempts[0]["effective_model"], "gemini-4-hydrogen-low")
+        self.assertEqual(runner.attempts[0]["effective_effort"], "low")
+
+
 class StartedBudgetTests(RobustnessBase):
     def setUp(self):
         super().setUp()

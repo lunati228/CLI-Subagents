@@ -17,7 +17,8 @@ import uuid
 
 from mcp.server.fastmcp import FastMCP
 
-from agy_adapter import run_agy_print
+from agy_adapter import PromptTooLargeError, _with_execution_contract, run_agy_print
+from agy_pty import clean_terminal_output
 from broker_security import is_network_or_device_path
 from capabilities import detect_capabilities
 from model_catalog import load_model_catalog
@@ -249,22 +250,75 @@ def _make_run_dir(runs_root: Path) -> tuple[str, Path]:
     return run_id, run_dir
 
 
-def _prune_old_runs(runs_root: Path, retain: int = MAX_RUN_RECORDS) -> None:
-    resolved_root = runs_root.resolve()
+STALE_META_LESS_SECONDS = 7 * 24 * 60 * 60
+
+
+def _run_is_finished(path) -> bool:
+    # meta.json is written last in both the success and oversized-prompt
+    # paths, so its presence marks a run whose result files are complete.
+    # A still-running run has no meta.json yet and must never be pruned;
+    # a meta-less dir older than 7 days is a crashed leftover instead.
     try:
-        runs = [
-            path
-            for path in runs_root.iterdir()
-            if path.is_dir()
-            and not path.is_symlink()
-            and path.resolve().parent == resolved_root
-        ]
-    except FileNotFoundError:
+        return (path / "meta.json").is_file()
+    except OSError:
+        return False
+
+
+def _prune_old_runs(runs_root: Path, retain: int = MAX_RUN_RECORDS) -> None:
+    try:
+        resolved_root = runs_root.resolve()
+    except OSError:
         return
-    runs.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-    for stale in runs[retain:]:
-        if stale.resolve().parent == resolved_root:
-            shutil.rmtree(stale, ignore_errors=True)
+    try:
+        entries = list(runs_root.iterdir())
+    except OSError:
+        return
+    finished: list[tuple[float, Any]] = []
+    stale_meta_less: list[tuple[float, Any]] = []
+    now = time.time()
+    for path in entries:
+        try:
+            if not path.is_dir() or path.is_symlink():
+                continue
+            if path.resolve().parent != resolved_root:
+                continue
+            mtime = path.stat().st_mtime
+            if not _run_is_finished(path):
+                if now - mtime > STALE_META_LESS_SECONDS:
+                    stale_meta_less.append((mtime, path))
+                continue
+            finished.append((mtime, path))
+        except OSError:
+            # The run dir vanished (or became unreadable) mid-scan; skip it.
+            continue
+    for mtime, stale in stale_meta_less:
+        try:
+            if stale.resolve().parent != resolved_root:
+                continue
+            if _run_is_finished(stale):
+                continue
+            current_mtime = stale.stat().st_mtime
+            if current_mtime != mtime:
+                continue
+            if time.time() - current_mtime <= STALE_META_LESS_SECONDS:
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(stale, ignore_errors=True)
+    finished.sort(key=lambda item: item[0], reverse=True)
+    for mtime, stale in finished[retain:]:
+        try:
+            if stale.resolve().parent != resolved_root:
+                continue
+            if not _run_is_finished(stale):
+                continue
+            # Re-check identity: a run finished since the scan has a newer
+            # mtime and is left for a later prune.
+            if stale.stat().st_mtime != mtime:
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(stale, ignore_errors=True)
 
 
 def _prompt_size_warnings(prompt: str) -> list[str]:
@@ -301,9 +355,10 @@ def _run_antigravity(
     resolved_cwd = _resolve_path(cwd, _default_workspace_root())
     _validate_project_root(resolved_cwd, "cwd")
     _require_trusted_workspace(resolved_cwd, "cwd")
-    settings_changes = enforce_bridge_settings(SETTINGS_PATH, resolved_cwd)
     runs_root = _runs_root(resolved_cwd)
 
+    # Validate every caller-supplied input before enforcing bridge settings,
+    # so a rejected delegation never mutates the user's AGY settings.
     resolved_add_dirs = [_resolve_path(item, resolved_cwd) for item in (add_dirs or [])]
     for item in resolved_add_dirs:
         if not _path_is_inside(item, resolved_cwd):
@@ -316,12 +371,6 @@ def _run_antigravity(
     prompt_chars = len(final_prompt)
     try:
         warnings: list[str] = _prompt_size_warnings(final_prompt)
-        if settings_changes["overages_changed"]:
-            warnings.append("Antigravity AI-credit overages were reset to Never.")
-        if settings_changes["workspace_added"]:
-            warnings.append("The exact Codex project root was added to Antigravity trust.")
-        if settings_changes["workspace_write_added"]:
-            warnings.append("Native Antigravity write access was added for the exact project root.")
     except ValueError as exc:
         run_id, run_dir = _make_run_dir(runs_root)
         preview = final_prompt[:MAX_PROMPT_CHARS] + "\n\n[truncated by prompt guardrail]"
@@ -345,6 +394,53 @@ def _run_antigravity(
         _write_text(run_dir / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False))
         _prune_old_runs(runs_root)
         return {**meta, "output": "", "run_dir": str(run_dir)}
+
+    # AGY-33 residual: measure the fully assembled prompt (with the
+    # execution contract) before settings side effects, so a prompt that
+    # only overflows after the contract is appended is still rejected
+    # pre-enforcement. Placeholder harness paths have exactly the lengths
+    # the real ones will have (8-char temp suffix, 32-char approval id);
+    # the adapter re-checks the real assembled prompt at launch.
+    assembled_prompt = _with_execution_contract(
+        final_prompt,
+        project_root=resolved_cwd,
+        request_dir=resolved_cwd / ".codex-agy-executor-xxxxxxxx" / "command-requests",
+        broker_path=(BRIDGE_DIR / "reviewed_exec.cmd").resolve(),
+        approval_id="0" * 32,
+    )
+    assembled_chars = len(assembled_prompt)
+    if assembled_chars > MAX_PROMPT_CHARS:
+        exc = PromptTooLargeError(assembled_chars, MAX_PROMPT_CHARS, assembled_prompt)
+        run_id, run_dir = _make_run_dir(runs_root)
+        _write_text(run_dir / "prompt.md", assembled_prompt)
+        meta = {
+            "ok": False,
+            "run_id": run_id,
+            "model": model,
+            "effort": effort,
+            "cwd": str(resolved_cwd),
+            "add_dirs": [str(item) for item in resolved_add_dirs],
+            "mode": mode,
+            "return_mode": return_mode,
+            "timeout_seconds": timeout,
+            "prompt_chars": assembled_chars,
+            "max_prompt_chars": MAX_PROMPT_CHARS,
+            "elapsed_ms": 0,
+            "exit_status": None,
+            "warnings": [str(exc)],
+        }
+        _write_text(run_dir / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False))
+        _prune_old_runs(runs_root)
+        return {**meta, "output": "", "run_dir": str(run_dir)}
+    warnings = _prompt_size_warnings(assembled_prompt)
+
+    settings_changes = enforce_bridge_settings(SETTINGS_PATH, resolved_cwd)
+    if settings_changes["overages_changed"]:
+        warnings.append("Antigravity AI-credit overages were reset to Never.")
+    if settings_changes["workspace_added"]:
+        warnings.append("The exact Codex project root was added to Antigravity trust.")
+    if settings_changes["workspace_write_added"]:
+        warnings.append("Native Antigravity write access was added for the exact project root.")
 
     run_id, run_dir = _make_run_dir(runs_root)
     started = time.monotonic()
@@ -379,6 +475,7 @@ def _run_antigravity(
             add_dirs=resolved_add_dirs,
             audit_dir=run_dir / "reviews",
             capabilities=capabilities,
+            max_prompt_chars=MAX_PROMPT_CHARS,
         )
         exitstatus = run_result["exit_status"]
         raw_output = run_result["raw_output"]
@@ -389,6 +486,10 @@ def _run_antigravity(
         used_cli_model_flag = bool(run_result["used_cli_model_flag"])
         used_settings_model_fallback = bool(run_result["used_settings_model_fallback"])
         args_shape = list(run_result["args_shape"])
+        if run_result.get("prompt_chars") is not None:
+            prompt_chars = int(run_result["prompt_chars"])
+        if run_result.get("execution_prompt") is not None:
+            _write_text(run_dir / "prompt.md", str(run_result["execution_prompt"]))
         output_failure = _agy_output_failure(output)
         ok = exitstatus in (0, None) and bool(output) and output_failure is None
         if output_failure:
@@ -398,6 +499,10 @@ def _run_antigravity(
     except Exception as exc:  # pragma: no cover - defensive for MCP caller diagnostics.
         output = ""
         ok = False
+        if getattr(exc, "prompt_chars", None) is not None:
+            prompt_chars = int(exc.prompt_chars)
+        if getattr(exc, "execution_prompt", None) is not None:
+            _write_text(run_dir / "prompt.md", str(exc.execution_prompt))
         warnings.append(f"{type(exc).__name__}: {exc}")
         _write_text(run_dir / "traceback.txt", traceback.format_exc())
 
@@ -730,7 +835,7 @@ def antigravity_smoke_test(cwd: str, worker: str = "gemini") -> dict[str, Any]:
         model, effort = OPUS_MODEL, None
     else:
         raise ValueError("worker must be 'gemini' or 'opus'")
-    return _run_antigravity(
+    result = _run_antigravity(
         prompt="Reply with exactly: MCP_OK",
         cwd=str(resolved_cwd),
         model=model,
@@ -738,9 +843,45 @@ def antigravity_smoke_test(cwd: str, worker: str = "gemini") -> dict[str, Any]:
         timeout_seconds=90,
         mode="advise",
         add_dirs=[str(resolved_cwd)],
-        return_mode="file_summary",
+        return_mode="full",
         summary_max_bullets=3,
     )
+    cleaned = clean_terminal_output(str(result.get("output") or ""))
+    sentinel_ok = cleaned == "MCP_OK"
+    result["ok"] = bool(result.get("ok")) and sentinel_ok and result.get("exit_status") == 0
+    if not sentinel_ok:
+        warnings = list(result.get("warnings") or [])
+        warnings.append(
+            "Smoke test failed: expected the full cleaned output to be exactly "
+            f"'MCP_OK', got {cleaned[:200]!r}."
+        )
+        result["warnings"] = warnings
+    if not result["ok"]:
+        # Keep the on-disk record consistent with the returned verdict.
+        run_dir_value = result.get("run_dir")
+        if run_dir_value:
+            meta_path = Path(run_dir_value) / "meta.json"
+            try:
+                disk_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(disk_meta, dict):
+                    disk_meta = {}
+            except (OSError, json.JSONDecodeError):
+                disk_meta = {
+                    key: value
+                    for key, value in result.items()
+                    if key
+                    not in {"output", "summary", "run_dir", "result_path", "summary_path"}
+                }
+            disk_meta["ok"] = False
+            if result.get("warnings") is not None:
+                disk_meta["warnings"] = result["warnings"]
+            try:
+                _write_text(
+                    meta_path, json.dumps(disk_meta, indent=2, ensure_ascii=False)
+                )
+            except OSError:
+                pass
+    return result
 
 
 @mcp.tool()

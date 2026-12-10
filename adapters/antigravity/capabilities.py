@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -20,7 +21,11 @@ _CACHE: dict[tuple[str, str, bool], tuple[float, dict[str, Any]]] = {}
 
 
 def _agy_cmd() -> str:
-    return os.environ.get("AGY_CMD", "agy")
+    raw = os.environ.get("AGY_CMD", "agy")
+    found = shutil.which(raw)
+    if found:
+        return str(Path(found).resolve())
+    return raw
 
 
 def _run_subprocess(argv: list[str], cwd: Path, timeout_seconds: float) -> tuple[int | None, str]:

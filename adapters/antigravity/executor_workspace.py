@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import base64
+import shutil
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -58,10 +59,12 @@ def gated_executor_workspace(
         objective_path = workspace / "objective.txt"
         objective_path.write_text(objective[:16_000], encoding="utf-8")
 
+        found_agy = shutil.which(agy_cmd)
+        gate_agy = str(Path(found_agy).resolve()) if found_agy else agy_cmd
         gate_config = {
             "project_root": str(project_root.resolve()),
             "objective_file": str(objective_path),
-            "agy": agy_cmd,
+            "agy": gate_agy,
             "audit_dir": str(audit_dir.resolve()),
             "approval_dir": str(default_approval_dir()),
             "approval_id": approval_id,

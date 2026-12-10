@@ -11,12 +11,19 @@ import re
 import secrets
 import shutil
 import sys
+import tomllib
 
 _ADAPTER_DIR = str(Path(__file__).resolve().parents[1])
 if _ADAPTER_DIR not in sys.path:
     sys.path.insert(0, _ADAPTER_DIR)
 
 from workspace_policy import harden_private_dir, validate_project_root
+
+
+def _toml_string(value) -> str:
+    # JSON's default ASCII escapes (\udXXX surrogate pairs) are invalid TOML
+    # for non-BMP characters; literal UTF-8 is valid in TOML basic strings.
+    return json.dumps(value, ensure_ascii=False)
 
 
 def inside(path: Path, root: Path) -> bool:
@@ -154,11 +161,16 @@ def prepare(
     output.mkdir(parents=True, exist_ok=True)
     write_json(output / "mcp.json", {"mcpServers": {"antigravity_agents": registration}})
     write_json(output / "agy-settings.patch.json", {"permissions": {"allow": rules}, "trustedWorkspaces": [str(workspace)], "useG1Credits": False})
-    toml = ["[mcp_servers.antigravity_agents]", f"command = {json.dumps(str(python))}", f"args = {json.dumps(registration['args'])}", f"cwd = {json.dumps(str(bridge))}", "enabled = true", "required = false", "startup_timeout_sec = 60", "tool_timeout_sec = 1900", "", "[mcp_servers.antigravity_agents.env]"]
-    toml.extend(f"{key} = {json.dumps(value)}" for key, value in env.items())
+    toml = ["[mcp_servers.antigravity_agents]", f"command = {_toml_string(str(python))}", f"args = {_toml_string(registration['args'])}", f"cwd = {_toml_string(str(bridge))}", "enabled = true", "required = false", "startup_timeout_sec = 60", "tool_timeout_sec = 1900", "", "[mcp_servers.antigravity_agents.env]"]
+    toml.extend(f"{key} = {_toml_string(value)}" for key, value in env.items())
+    toml_text = "\n".join(toml) + "\n"
+    try:
+        tomllib.loads(toml_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"Generated TOML config is invalid: {exc}") from exc
     config_path = output / "codex-mcp.toml"
     regular_file(config_path)
-    config_path.write_text("\n".join(toml) + "\n", encoding="utf-8")
+    config_path.write_text(toml_text, encoding="utf-8")
     if configure_agy:
         write_json(agy_settings, settings)
     return report

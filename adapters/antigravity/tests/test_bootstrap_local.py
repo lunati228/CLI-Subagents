@@ -133,5 +133,25 @@ class BootstrapLocalTests(unittest.TestCase):
         self.assertEqual(parse_trusted_roots_env(json.dumps([str(semi), str(self.workspace)])), [semi.resolve(), self.workspace.resolve()])
 
 
+    def test_toml_handles_non_bmp_path_characters(self):
+        # AGY-32: json ASCII surrogate escapes are invalid TOML; generated
+        # config must parse with tomllib and round-trip the path exactly.
+        import tomllib
+
+        emoji_bridge = self.root / "repo-\U0001F600" / "adapters" / "antigravity"
+        emoji_bridge.mkdir(parents=True)
+        (emoji_bridge / "reviewed_exec.cmd").write_text("@echo off\n")
+        (emoji_bridge / "launch_mcp.py").write_text("# fixture\n")
+        prepare(
+            emoji_bridge, self.workspace, self.state, self.settings, self.output, write=True
+        )
+        text = (self.output / "codex-mcp.toml").read_text(encoding="utf-8")
+        config = tomllib.loads(text)
+        server = config["mcp_servers"]["antigravity_agents"]
+        self.assertEqual(server["cwd"], str(emoji_bridge.resolve()))
+        self.assertEqual(server["args"], [str(emoji_bridge.resolve() / "launch_mcp.py")])
+        self.assertIn("\U0001F600", server["command"])
+
+
 if __name__ == "__main__":
     unittest.main()

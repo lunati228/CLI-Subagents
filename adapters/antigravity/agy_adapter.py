@@ -13,6 +13,21 @@ from capabilities import detect_capabilities
 from executor_workspace import gated_executor_workspace
 
 
+class PromptTooLargeError(ValueError):
+    """The fully assembled prompt (incl. execution contract) exceeds the limit."""
+
+    def __init__(
+        self, prompt_chars: int, max_prompt_chars: int, execution_prompt: str | None = None
+    ):
+        super().__init__(
+            f"Prompt is too large for Antigravity delegation: {prompt_chars} chars. "
+            f"Limit is {max_prompt_chars}. Pass file paths and focused questions instead."
+        )
+        self.prompt_chars = prompt_chars
+        self.max_prompt_chars = max_prompt_chars
+        self.execution_prompt = execution_prompt
+
+
 def _with_execution_contract(
     prompt: str,
     *,
@@ -79,6 +94,7 @@ def run_agy_print(
     add_dirs: list[Path],
     audit_dir: Path,
     capabilities: dict[str, Any] | None = None,
+    max_prompt_chars: int | None = None,
 ) -> dict[str, Any]:
     """Run `agy -p` through the selected backend and return captured output."""
 
@@ -90,6 +106,7 @@ def run_agy_print(
         raise RuntimeError("Installed AGY does not support --model; refusing settings-file fallback.")
     if effort and not supports_effort_flag:
         raise RuntimeError("Installed AGY does not support --effort.")
+    execution_prompt = prompt
     workspace_dirs: list[Path] = []
     for directory in [cwd, *add_dirs]:
         if directory not in workspace_dirs:
@@ -107,6 +124,10 @@ def run_agy_print(
             broker_path=harness.broker_path,
             approval_id=harness.approval_id,
         )
+        if max_prompt_chars is not None and len(execution_prompt) > max_prompt_chars:
+            raise PromptTooLargeError(
+                len(execution_prompt), max_prompt_chars, execution_prompt
+            )
         args = _build_print_args(
             agy_cmd=agy_cmd,
             prompt=execution_prompt,
@@ -135,6 +156,8 @@ def run_agy_print(
         output_source = remainder
 
     return {
+        "prompt_chars": len(execution_prompt),
+        "execution_prompt": execution_prompt,
         "exit_status": exitstatus,
         "raw_output": raw_output,
         "output": clean_terminal_output(output_source),

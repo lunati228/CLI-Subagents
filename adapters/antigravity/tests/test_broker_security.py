@@ -242,5 +242,29 @@ class BrokerSecurityTests(unittest.TestCase):
         self.assertIn("env", run_mock.call_args.kwargs)
 
 
+    def test_token_restored_when_lock_setup_fails(self):
+        # AGY-29: a token popped before lock acquisition must never be lost.
+        token = "e" * 32
+        original = broker_security._AVAILABLE_TOKENS
+        broker_security._AVAILABLE_TOKENS = [token]
+        try:
+            with patch.object(
+                broker_security, "_token_lock_path", side_effect=OSError("mkdir denied")
+            ):
+                with self.assertRaises(TimeoutError):
+                    with BrokerTokenLease(timeout_seconds=0.3):
+                        pass
+            self.assertEqual(broker_security._AVAILABLE_TOKENS, [token])
+            with patch.object(
+                broker_security, "_try_lock_token", side_effect=RuntimeError("boom")
+            ):
+                with self.assertRaises(RuntimeError):
+                    with BrokerTokenLease(timeout_seconds=0.3):
+                        pass
+            self.assertEqual(broker_security._AVAILABLE_TOKENS, [token])
+        finally:
+            broker_security._AVAILABLE_TOKENS = original
+
+
 if __name__ == "__main__":
     unittest.main()

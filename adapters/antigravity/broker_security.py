@@ -39,7 +39,10 @@ def _token_lock_path(token: str) -> Path:
 def _try_lock_token(token: str) -> BinaryIO | None:
     """Acquire a non-blocking OS lock so separate MCP processes cannot collide."""
 
-    handle = _token_lock_path(token).open("a+b")
+    try:
+        handle = _token_lock_path(token).open("a+b")
+    except OSError:
+        return None
     try:
         handle.seek(0, os.SEEK_END)
         if handle.tell() == 0:
@@ -136,7 +139,11 @@ class BrokerTokenLease:
                     raise TimeoutError("timed out waiting for a reviewed-command broker token")
                 for _attempt in range(len(_AVAILABLE_TOKENS)):
                     token = _AVAILABLE_TOKENS.pop()
-                    lock_handle = _try_lock_token(token)
+                    try:
+                        lock_handle = _try_lock_token(token)
+                    except Exception:
+                        _AVAILABLE_TOKENS.insert(0, token)
+                        raise
                     if lock_handle is not None:
                         self.token = token
                         self._lock_handle = lock_handle

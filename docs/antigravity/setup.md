@@ -86,7 +86,7 @@ From the host, call `antigravity_current_settings` with your project path, then 
 
 | Symptom | Check |
 |---|---|
-| `runtime-secret.txt` missing | Run the bootstrap with `--write`, and register `launch_mcp.py`, not `mcp_server.py`. |
+| Every command denied after a server restart | The runtime identity is per-launch: register `launch_mcp.py`, not `mcp_server.py`, so it is generated at startup and inherited by the hook and broker. Approvals from a previous launch are rejected on purpose. |
 | Broker can't find `.venv` | Create `.venv` inside `adapters/antigravity`. |
 | Hook command rejects whitespace | Clone to a path without spaces. |
 | Workspace untrusted | Set `ANTIGRAVITY_BRIDGE_WORKSPACE_ROOT` / `ANTIGRAVITY_BRIDGE_TRUSTED_ROOTS` to the project, or mark it trusted in Codex. |

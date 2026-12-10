@@ -105,15 +105,6 @@ def default_tokens_path() -> Path:
     ).resolve()
 
 
-def default_runtime_secret_path() -> Path:
-    return Path(
-        os.environ.get(
-            "ANTIGRAVITY_BRIDGE_RUNTIME_SECRET_FILE",
-            state_root() / "runtime-secret.txt",
-        )
-    ).resolve()
-
-
 def load_broker_tokens(path: Path | None = None) -> list[str]:
     value = json.loads((path or default_tokens_path()).read_text(encoding="utf-8"))
     if not isinstance(value, list) or not 1 <= len(value) <= TOKEN_POOL_SIZE_LIMIT:

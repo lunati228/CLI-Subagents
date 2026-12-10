@@ -119,7 +119,7 @@ def prepare(
     # Validate every existing input before making any changes. Never rotate a
     # working installation's secrets or silently replace malformed state.
     existing = {}
-    for name in ("broker-secret.bin", "runtime-secret.txt", "broker-tokens.json"):
+    for name in ("broker-secret.bin", "broker-tokens.json"):
         path = state / name
         regular_file(path)
         if path.exists():
@@ -127,11 +127,8 @@ def prepare(
                 raise ValueError(f"Oversized local state: {name}")
             existing[name] = path.read_bytes()
     broker_secret = existing.get("broker-secret.bin", secrets.token_bytes(32))
-    runtime_secret = existing.get("runtime-secret.txt", (secrets.token_hex(32) + "\n").encode())
     if len(broker_secret) < 32:
         raise ValueError("Invalid existing broker secret")
-    if not re.fullmatch(rb"[0-9a-f]{64}\s*", runtime_secret):
-        raise ValueError("Invalid existing runtime secret")
     tokens = json.loads(existing["broker-tokens.json"]) if "broker-tokens.json" in existing else [secrets.token_hex(16) for _ in range(8)]
     if not isinstance(tokens, list) or not 1 <= len(tokens) <= 32:
         raise ValueError("Invalid broker token pool")
@@ -157,13 +154,12 @@ def prepare(
         "ANTIGRAVITY_BRIDGE_TRUSTED_ROOTS": str(workspace),
         "ANTIGRAVITY_BRIDGE_BROKER_SECRET": str(state / "broker-secret.bin"),
         "ANTIGRAVITY_BRIDGE_BROKER_TOKENS": str(state / "broker-tokens.json"),
-        "ANTIGRAVITY_BRIDGE_RUNTIME_SECRET_FILE": str(state / "runtime-secret.txt"),
         "ANTIGRAVITY_BRIDGE_APPROVALS_DIR": str(state / "approvals"),
     }
     registration = {"command": str(python), "args": [str(bridge / "launch_mcp.py")], "env": env}
     report = {
         "written": write,
-        "new_state_files": sorted(set(("broker-secret.bin", "runtime-secret.txt", "broker-tokens.json")) - existing.keys()),
+        "new_state_files": sorted(set(("broker-secret.bin", "broker-tokens.json")) - existing.keys()),
         "broker_rule_count": len(tokens),
         "agy_settings_changed": bool(write and configure_agy),
         "venv_python_present": python.is_file(),
@@ -173,7 +169,7 @@ def prepare(
         return report
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     harden_private_dir(state)
-    contents = {"broker-secret.bin": broker_secret, "runtime-secret.txt": runtime_secret, "broker-tokens.json": (json.dumps(tokens) + "\n").encode()}
+    contents = {"broker-secret.bin": broker_secret, "broker-tokens.json": (json.dumps(tokens) + "\n").encode()}
     for name, content in contents.items():
         if name not in existing:
             write_new_private(state / name, content)

@@ -27,7 +27,7 @@ class UsageFeedTests(TempHome):
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), data)
         stamp = path.stat().st_mtime_ns
         with (file_lock(path.with_suffix(".lock")),
-              patch.object(cli, "load_config", side_effect=AssertionError("config read"))):
+              patch("cli_subagents.config.load_config", side_effect=AssertionError("config read"))):
             cached = json_command("usage", "--cached")
         self.assertEqual(cached, data)
         self.assertEqual(path.stat().st_mtime_ns, stamp)

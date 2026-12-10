@@ -530,6 +530,17 @@ class CooldownTests(unittest.TestCase):
                 self.assertIsNone(accounts.stated_reset(text, now))
         self.assertEqual(accounts.stated_reset("Quota will reset at 5:34 PM", now), datetime(2026, 11, 4, 17, 34).timestamp())
         self.assertEqual(accounts.stated_reset("resets at 18:00", now), datetime(2026, 11, 4, 18, 0).timestamp())
+        # L1: every duration component sums, joined by "and" or a comma.
+        self.assertEqual(accounts.stated_reset("resets in 5 hours and 12 minutes", now), now + 18720)
+        self.assertEqual(accounts.stated_reset("resets in 5 hours, 12 minutes", now), now + 18720)
+        # L2: a trailing "tomorrow" means tomorrow, not today.
+        today = accounts.stated_reset("Quota will reset at 5:34 PM", now)
+        tomorrow = accounts.stated_reset("Quota will reset at 5:34 PM tomorrow", now)
+        self.assertEqual(tomorrow, today + 86400)
+        self.assertEqual(tomorrow, datetime(2026, 11, 5, 17, 34).timestamp())
+        self.assertEqual(accounts.stated_reset("will reset at 5:34 PM Tomorrow", now), tomorrow)
+        self.assertIsNone(accounts.stated_reset("will reset at 5:34 PM yesterday", now))
+        self.assertIsNone(accounts.stated_reset("will reset at tea time", now))
 
     def test_a_long_cooldown_lets_a_start_try_again_after_the_probe_time(self):
         record = {"cooldown_until": self.NOW + 3 * 86400, "cooldown_probe_at": self.NOW + 3600}

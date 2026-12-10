@@ -493,17 +493,59 @@ class UsageViewTests(TempHome):
         accounts.record_rate_limit_event("claude", "a2", {"rateLimitType": "five_hour", "utilization": 0.4, "resetsAt": time.time() + 600})
         data = accounts.load_usage("claude")
         observed = time.time() - 7200
-        del data["a2"]["observed_at"]  # however fresh `updated` is, nothing was observed
+        del data["a2"]["observed_at"]  # legacy record: `updated` only (L5 backfills it once on load)
         (self.home / "state" / "claude-usage.json").write_text(json.dumps(data), encoding="utf-8")
 
         def row():
             with patch.object(usage_view, "refresh_antigravity", lambda *args, **kwargs: None):
                 return next(item for item in usage_view.snapshot(load_config())["accounts"] if item["account"] == "a2")
 
-        self.assertIsNone(row()["updated_at"])
+        self.assertEqual(row()["updated_at"], int(data["a2"]["updated"]))  # backfilled observed_at, not a fresh fallback
         data["a2"]["observed_at"] = observed
         (self.home / "state" / "claude-usage.json").write_text(json.dumps(data), encoding="utf-8")
         self.assertEqual(row()["updated_at"], int(observed))  # _epoch truncates to whole seconds
+
+    def test_legacy_usage_records_are_backfilled_with_observed_at_once(self):
+        # L5: a record written before observed_at existed (`updated` only) gets
+        # observed_at := updated, persisted once on load. Records that already
+        # have an observed_at keep it; a record with neither stays unknown.
+        (self.home / "config.toml").write_text(
+            f'[claude]\nprimary = {json.dumps(str(self.primary))}\n[[claude.accounts]]\nname = "a2"\nhome = {json.dumps(str(self.root / "a2"))}\n'
+            f'[[claude.accounts]]\nname = "a3"\nhome = {json.dumps(str(self.root / "a3"))}\n'
+            f'[[claude.accounts]]\nname = "a4"\nhome = {json.dumps(str(self.root / "a4"))}\n',
+            encoding="utf-8",
+        )
+        now = time.time()
+        legacy_at, observed_at, fresh_at = now - 7200, now - 3600, now - 60
+        window = {"five_hour": {"utilization": 0.4, "resets_at": now + 3600}}
+        path = self.home / "state" / "claude-usage.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "a2": {"windows": window, "updated": legacy_at},
+            "a3": {"windows": window, "updated": fresh_at, "observed_at": observed_at},
+            "a4": {"windows": window},
+        }), encoding="utf-8")
+
+        loaded = accounts.load_usage("claude")
+        self.assertEqual(loaded["a2"]["observed_at"], legacy_at)
+        self.assertEqual(loaded["a3"]["observed_at"], observed_at)  # untouched, not the newer updated
+        self.assertNotIn("observed_at", loaded["a4"])
+        # Persisted once: the file itself carries the backfill, `updated` unmoved.
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(stored["a2"]["observed_at"], legacy_at)
+        self.assertEqual(stored["a2"]["updated"], legacy_at)
+        # A second load changes nothing.
+        self.assertEqual(accounts.load_usage("claude")["a2"]["observed_at"], legacy_at)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["a2"]["updated"], legacy_at)
+        # _age uses the backfilled observation; the snapshot shows figures again.
+        self.assertAlmostEqual(usage_view._age(loaded["a2"], now), 7200, delta=1)
+        with patch.object(usage_view, "refresh_antigravity", lambda *args, **kwargs: None), \
+                patch.object(usage_view, "refresh_codex", lambda *args, **kwargs: None):
+            rows = {item["account"]: item for item in usage_view.snapshot(load_config(), refresh=True)["accounts"]}
+        self.assertEqual(rows["a2"]["updated_at"], int(legacy_at))
+        self.assertEqual(rows["a2"]["windows"][0]["left_percent"], 60.0)
+        self.assertIsNone(rows["a4"]["updated_at"])
+        self.assertIsNone(rows["a4"]["windows"][0]["left_percent"])
 
     def test_count_active_falls_back_to_status_runner_pid(self):
         # ACCT-23: no runner.pid file, but status.json names a live runner.

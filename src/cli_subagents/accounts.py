@@ -75,9 +75,62 @@ def _usage_path(runtime: str):
     return state_dir() / f"{runtime}-usage.json"
 
 
-def load_usage(runtime: str) -> dict[str, dict[str, Any]]:
+def _read_usage(runtime: str) -> dict[str, dict[str, Any]]:
     data = read_json(_usage_path(runtime), {})
     return data if isinstance(data, dict) else {}
+
+
+def _backfill_observed_at(data: dict[str, Any]) -> bool:
+    """L5: one-time backfill for legacy records written before observed_at existed.
+
+    A record with no usable observed_at but a numeric `updated` gets
+    observed_at := updated. `updated` itself is left unmoved and no windows
+    are touched, so a backfill never clears a cooldown probe (B1/B2) — probe
+    clearing stays with update_usage's fresh-window path. Returns True when
+    anything changed.
+    """
+
+    changed = False
+    for record in data.values():
+        if not isinstance(record, dict):
+            continue
+        observed = record.get("observed_at")
+        if isinstance(observed, (int, float)) and not isinstance(observed, bool):
+            continue
+        updated = record.get("updated")
+        if isinstance(updated, (int, float)) and not isinstance(updated, bool):
+            record["observed_at"] = updated
+            changed = True
+    return changed
+
+
+def load_usage(runtime: str) -> dict[str, dict[str, Any]]:
+    data = _read_usage(runtime)
+    if not _backfill_observed_at(data):
+        return data
+    # Persist the backfill once, under the usage lock, so later loads are
+    # read-only. Non-blocking try: if a writer in another process holds the
+    # lock, keep the in-memory backfill instead of failing or blocking the
+    # read (a later load persists it). Writers under the lock read raw via
+    # _read_usage: update_usage's stale guard must judge the stamp actually
+    # stored, not a backfilled one masquerading as a stamped window.
+    path = _usage_path(runtime)
+    try:
+        handle = try_lock(path.with_suffix(".lock"), timeout=0)
+    except OSError:
+        return data
+    if handle is None:
+        return data
+    try:
+        fresh = _read_usage(runtime)
+        if _backfill_observed_at(fresh):
+            try:
+                write_json(path, fresh)
+            except OSError:
+                pass  # a read must not fail over the backfill; next load retries
+        return fresh
+    finally:
+        unlock(handle)
 
 
 def update_usage(runtime: str, account: str, **fields: Any) -> dict[str, Any]:
@@ -85,7 +138,7 @@ def update_usage(runtime: str, account: str, **fields: Any) -> dict[str, Any]:
 
     path = _usage_path(runtime)
     with file_lock(path.with_suffix(".lock")):
-        data = load_usage(runtime)
+        data = _read_usage(runtime)  # writers judge the stored stamp as written; see load_usage
         record = dict(data.get(account) or {})
         updates = {key: value for key, value in fields.items() if value is not None}
         # X-1 race: a stale observation must not overwrite windows a newer event already
@@ -171,15 +224,18 @@ def record_rate_limit_event(runtime: str, account: str, info: dict[str, Any]) ->
 
 RETRY_AFTER_DATE_RE = re.compile(r"retry[- ]after\b[\s:=]*([^\n;]+)", re.IGNORECASE)
 # X-2 residual wordings: "will reset in 5h", "resets in 4 hours 12 minutes".
+# L1: components may be joined by "and" or a comma ("5 hours and 12 minutes");
+# every component sums.
 RESET_IN_RE = re.compile(
     # (?![A-Za-z]) after the unit: "2 months" must not parse as "2 m" (minutes);
     # month durations fall back to the configured cooldown instead of a wrong deadline.
-    r"\b(?:will\s+reset|resets?|resetting)\s+in\s+((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])(?![A-Za-z])\s*,?\s*)+)",
+    r"\b(?:will\s+reset|resets?|resetting)\s+in\s+((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])(?![A-Za-z])\s*(?:and|,)?\s*)+)",
     re.IGNORECASE,
 )
+# L2: an optional trailing "tomorrow"/"yesterday" ("will reset at 5:34 PM tomorrow").
 RESET_AT_RE = re.compile(
     r"\b(?:will\s+reset|resets?|resetting)\s+at\s+(?:(?P<month>[A-Za-z]{3,9})\.? (?P<day>\d{1,2})(?:st|nd|rd|th)?,? (?P<year>\d{4}),? (?:at )?)?"
-    r"(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*(?P<half>[AaPp])?\.?[Mm]?\.?", re.IGNORECASE
+    r"(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*(?P<half>[AaPp])?\.?[Mm]?\.?(?:\s+(?P<when>tomorrow|yesterday)\b)?", re.IGNORECASE
 )
 
 
@@ -224,7 +280,13 @@ def _clock_reset(match: Any, now: float) -> float | None:
         moment = datetime.fromtimestamp(now).replace(hour=hour, minute=minute, second=0, microsecond=0)
     except ValueError:
         return None
-    if moment.timestamp() < now - 60:
+    # L2: TRY_AGAIN_RE has no `when` group; groupdict().get covers both patterns.
+    when = (match.groupdict().get("when") or "").lower()
+    if when == "yesterday":
+        return None  # a reset stated for yesterday is already past; never read it as today
+    if when == "tomorrow":
+        moment += timedelta(days=1)
+    elif moment.timestamp() < now - 60:
         moment += timedelta(days=1)
     return moment.timestamp()
 
@@ -316,7 +378,7 @@ def set_cooldown(runtime: str, account: str, until: float, reason: str, probe_at
 
     path = _usage_path(runtime)
     with file_lock(path.with_suffix(".lock")):
-        data = load_usage(runtime)
+        data = _read_usage(runtime)  # writers judge the stored stamp as written; see load_usage
         record = dict(data.get(account) or {})
         _merge_cooldown(record, until, reason, probe_at)
         record["updated"] = time.time()
@@ -332,7 +394,7 @@ def set_pool_cooldown(runtime: str, account: str, pool: str, until: float, reaso
                       probe_at: float | None = None) -> None:
     path = _usage_path(runtime)
     with file_lock(path.with_suffix(".lock")):
-        data = load_usage(runtime)
+        data = _read_usage(runtime)  # writers judge the stored stamp as written; see load_usage
         record = data.setdefault(account, {})
         entry = record.setdefault("pools", {}).setdefault(pool, {})
         _merge_cooldown(entry, until, reason, probe_at)
@@ -345,7 +407,7 @@ def clear_cooldown(runtime: str, account: str) -> bool:
 
     path = _usage_path(runtime)
     with file_lock(path.with_suffix(".lock")):
-        data = load_usage(runtime)
+        data = _read_usage(runtime)  # writers judge the stored stamp as written; see load_usage
         record = data.get(account)
         if not isinstance(record, dict) or ("cooldown_until" not in record and not record.get("pools")):
             return False

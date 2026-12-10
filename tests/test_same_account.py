@@ -123,15 +123,36 @@ class SameAccountTests(TempHome):
                 self.start("antigravity", account="other")
             self.assertEqual(self.start("antigravity")["assigned_account"], "primary")
 
-    def test_same_account_escape_hatch_requires_words_and_respects_cooldown(self):
+    def test_same_account_cannot_be_overridden(self):
         own = self.configure("claude")
         with self.assertRaisesRegex(ValueError, "Agent tool"):
             self.start("claude", account=own, override="user asked for more parallel jobs")
         with self.assertRaisesRegex(ValueError, "non-empty"):
             self.start("claude", account=own, allow_same_account=" ")
-        accounts.set_cooldown("claude", own, time.time() + 3600, "fake limit")
-        with self.assertRaisesRegex(ValueError, "usage limit"):
+        with self.assertRaisesRegex(ValueError, "same account as this session.*--allow-same-account cannot"):
             self.start("claude", account=own, allow_same_account="user asked to use csa")
+
+    def test_app_session_account_comes_from_its_variables(self):
+        # The desktop app passes its own sign-in in variables; ~/.claude.json is the CLI seat's login.
+        own = self.configure("claude", other=False)
+        write_json(self.claude_home / ".claude.json", {"oauthAccount": {
+            "accountUuid": "fake-seat", "organizationUuid": "fake-team", "emailAddress": "seat@example.test"}})
+        app = {"CLAUDE_CODE_ACCOUNT_UUID": "fake-app", "CLAUDE_CODE_ORGANIZATION_UUID": "fake-team"}
+        with patch.dict(os.environ, app):
+            self.assertEqual(self.start("claude", account=own)["assigned_account"], own)
+        same = {"CLAUDE_CODE_ACCOUNT_UUID": "FAKE-SEAT", "CLAUDE_CODE_ORGANIZATION_UUID": "fake-team"}
+        with patch.dict(os.environ, same):
+            with self.assertRaisesRegex(ValueError, "seat@example.test"):
+                self.start("claude", account=own)
+
+    def test_one_account_in_two_organizations_is_two_seats(self):
+        # A person's Team seat and personal Pro plan share the account but not the quota.
+        own = self.configure("claude", other=False)
+        write_json(self.claude_home / ".claude.json", {"oauthAccount": {
+            "accountUuid": "fake-person", "organizationUuid": "fake-pro"}})
+        with patch.dict(os.environ, {"CLAUDE_CODE_ACCOUNT_UUID": "fake-person",
+                                     "CLAUDE_CODE_ORGANIZATION_UUID": "fake-team"}):
+            self.assertEqual(self.start("claude", account=own)["assigned_account"], own)
 
     def test_worker_may_start_a_helper_on_its_account(self):
         for runtime in NATIVE:
@@ -144,11 +165,12 @@ class SameAccountTests(TempHome):
                 self.assertEqual(helper["assigned_account"], own)
                 self.assertEqual(jobs.read_spec(helper["job_id"]).depth, 2)
 
-    def test_explicit_escape_hatch_allows_each_runtime(self):
+    def test_escape_hatch_no_longer_starts_any_runtime_on_the_same_account(self):
         for runtime in NATIVE:
             with self.subTest(runtime=runtime):
-                own = self.configure(runtime, other=False)
-                self.assertEqual(self.start(runtime, allow_same_account="user asked to use csa")["assigned_account"], own)
+                self.configure(runtime, other=False)
+                with self.assertRaisesRegex(ValueError, NATIVE[runtime]):
+                    self.start(runtime, allow_same_account="user asked to use csa")
 
     def test_cli_shell_detection_and_escape_hatch(self):
         own = self.configure("claude")
@@ -158,9 +180,9 @@ class SameAccountTests(TempHome):
                 with self.assertRaisesRegex(ValueError, "Agent tool"):
                     cli._start(cli.parse_args(args))
                 spawn.assert_not_called()
-                job = cli._start(cli.parse_args([*args, "--allow-same-account", "user asked to use csa"]))
-        self.assertEqual(job["assigned_account"], own)
-        jobs.update_status(job["job_id"], state="done")
+                with self.assertRaisesRegex(ValueError, "cannot change this"):
+                    cli._start(cli.parse_args([*args, "--allow-same-account", "user asked to use csa"]))
+                spawn.assert_not_called()
 
     def test_mcp_host_and_escape_hatch(self):
         own = self.configure("antigravity")
@@ -177,10 +199,9 @@ class SameAccountTests(TempHome):
             spawn.assert_not_called()
             request["params"]["arguments"]["allow_same_account"] = "user asked to use csa"
             server.handle(request)
-        self.assertFalse(messages[-1]["result"]["isError"])
-        job = json.loads(messages[-1]["result"]["content"][0]["text"])
-        self.assertEqual(jobs.read_status(job["job_id"])["assigned_account"], own)
-        jobs.update_status(job["job_id"], state="done")
+            self.assertTrue(messages[-1]["result"]["isError"])
+            self.assertIn("cannot change this", messages[-1]["result"]["content"][0]["text"])
+            spawn.assert_not_called()
 
     def test_runner_does_not_fall_back_to_caller(self):
         self.configure("claude")

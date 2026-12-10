@@ -85,7 +85,8 @@ class TempHome(unittest.TestCase):
             os.environ.pop(key, None)
         # A developer running tests from a real agent shell is not the test's caller.
         for key in list(os.environ):
-            if (key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_AGENT")
+            if (key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_AGENT",
+                        "CLAUDE_CODE_ACCOUNT_UUID", "CLAUDE_CODE_ORGANIZATION_UUID", "CLAUDE_CODE_USER_EMAIL")
                     or key.startswith(("CODEX_THREAD", "CODEX_SANDBOX"))):
                 os.environ.pop(key)
 

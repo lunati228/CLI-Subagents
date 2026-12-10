@@ -57,8 +57,8 @@ DEFINITIONS = [
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
                 "allow_same_account": {
                     "type": "string", "minLength": 1, "pattern": "\\S",
-                    "description": "The user's own words explicitly requesting a job on the calling session's own "
-                    "account. Use only on the user's word. Job and quota limits still apply.",
+                    "description": "No longer starts anything: a seat signed in to the calling session's own "
+                    "account is always refused, because it is not a separate seat. Accepted for older callers.",
                 },
                 "override": {
                     "type": "string", "minLength": 1, "pattern": "\\S",

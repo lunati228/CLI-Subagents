@@ -258,7 +258,9 @@ def _create_job(
     caller_host = host or detect_host()
     excluded_accounts: set[str] = set()
     native_tool = NATIVE_SUBAGENTS.get(caller_host) if caller_host == runtime else None
-    if start and depth == 0 and not resume_job and not allow_same_account and native_tool:
+    if start and depth == 0 and not resume_job and native_tool:
+        # A seat signed in to this session's own account is not a second seat: a job there spends
+        # this session's quota while it looks like another account's. No override starts it there.
         if account:
             pinned = runtime_config.find(account)
             candidates = [pinned] if pinned else []
@@ -266,7 +268,8 @@ def _create_job(
             candidates = runtime_config.worker_accounts()
         excluded_accounts = accounts.caller_accounts(runtime_config, candidates)
         if excluded_accounts and len(excluded_accounts) == len(candidates):
-            raise ValueError(f"This job would run on the account this session already uses. Use {native_tool} instead.")
+            raise ValueError(accounts.same_account_refusal(runtime_config, sorted(excluded_accounts), native_tool,
+                                                           overridden=bool(allow_same_account)))
 
     model, effort = plans.normalize_model(runtime, model, effort)
     try:

@@ -9,6 +9,7 @@ from html import escape
 import os
 from pathlib import Path
 import re
+import stat
 import time
 
 from cli_subagents.config import state_dir
@@ -107,6 +108,21 @@ def render(args: argparse.Namespace) -> str:
     return f"{START}\n{body}\n{END}"
 
 
+def _replacement_mode(existed: bool, mode: int | None) -> int:
+    """Mode for a rewritten instruction file: keep the old file's permission bits.
+
+    The write renames a fresh owner-only file over the target, so without this
+    a group-readable file (0o640) silently becomes 0o600. A new file gets
+    0o600. `target` is resolved before this, so for a symlinked file this is
+    the real file's mode; a hard-linked file is rewritten in place and never
+    reaches this path.
+    """
+
+    if not existed or mode is None:
+        return 0o600
+    return stat.S_IMODE(mode) & 0o777
+
+
 def _span(data: bytes, markers: tuple[str, str] = (START, END), label: str = "Rules") -> tuple[int, int] | None:
     start, end = markers[0].encode(), markers[1].encode()
     if start not in data and end not in data:
@@ -157,7 +173,8 @@ def _update_file(path: Path, target: Path, block: str | None, dry_run: bool, mar
     if dry_run:
         verb = {"Installed": "install", "Replaced": "replace", "Removed": "remove"}[action]
         return f"Would {verb} {label} in {path}; no files written."
-    linked = existed and target.stat().st_nlink > 1
+    info = target.stat() if existed else None
+    linked = info is not None and info.st_nlink > 1
     backup = _backup(target, backup_suffix, original, fresh=linked) if existed else None
     if linked:
         # A rename would strand every account's hard link on the old file. Readers can
@@ -172,7 +189,7 @@ def _update_file(path: Path, target: Path, block: str | None, dry_run: bool, mar
                     _write_in_place(handle, original)
                 raise
     else:
-        write_private(target, updated)
+        write_private(target, updated, mode=_replacement_mode(existed, info.st_mode if info else None))
     note = f" Backup: {backup}." if backup else ""
     return f"{action} {label} in {path}.{note}"
 

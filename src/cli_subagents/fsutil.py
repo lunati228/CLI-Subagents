@@ -119,18 +119,25 @@ def replace_with_copy(source: Path, destination: Path, *, private: bool = False)
             os.unlink(temporary)
 
 
-def write_private(path: Path, data: bytes) -> None:
+def write_private(path: Path, data: bytes, *, mode: int = 0o600) -> None:
     """Write a file atomically with owner-only permissions where the OS supports it.
 
     The data reaches the disk before the rename: without the fsync, a hard restart
     can keep the rename but not the data (a job's status.json was left as 1,311
     bytes of padding on 2026-12-01). It costs about 0.6 ms per write.
+
+    `mode` is the permission bits for a new file; the default stays owner-only.
+    Callers that replace an existing file can pass its previous mode so a
+    rename does not silently drop group or other read access.
     """
 
     make_private_dir(path.parent)
     temporary = temp_sibling(path)
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.fchmod(descriptor, mode)
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(data)
             handle.flush()

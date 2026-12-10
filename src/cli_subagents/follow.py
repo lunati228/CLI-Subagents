@@ -1177,6 +1177,7 @@ class Follower:
             # Ship-gate defect 1: compare against what the current attempt launched
             # with (the runner records its capped/rewritten values on the attempt).
             effective = next((item for item in reversed(attempts) if isinstance(item, dict)
+                              and not item.get("before_start")
                               and (item.get("effective_model") or item.get("effective_effort"))), {})
             self.identity_line = identity.sentence(relay, worker, self.spec.runtime,
                                                    effective.get("effective_model") or self.spec.model,

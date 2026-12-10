@@ -197,6 +197,20 @@ class IdentityFollowTests(TempHome):
         self.assertIn("(effort high)", line)
         self.assertNotIn("Asked for effort", line)
 
+    def test_blocked_attempt_effective_values_are_skipped_for_identity(self):
+        # L7: a later preflight-blocked attempt (before_start) must not win the
+        # identity comparison over the attempt that actually launched.
+        self.codex_rollout("high")
+        job = self.job("codex", [{"type": "thread.started", "thread_id": THREAD}],
+                       model="gpt-6.1-sol", effort="max")
+        jobs.update_status(job, attempts=[
+            {"effective_effort": "high", "effective_model": "gpt-6.1-sol", "before_start": False},
+            {"effective_effort": "low", "effective_model": "gpt-6.1-sol", "before_start": True},
+        ])
+        line = self.first_block(job)[0]
+        self.assertIn("(effort high)", line)
+        self.assertNotIn("Asked for effort", line)
+
     def test_uncapped_effort_mismatch_is_still_reported(self):
         self.codex_rollout("medium")
         job = self.job("codex", [{"type": "thread.started", "thread_id": THREAD}],

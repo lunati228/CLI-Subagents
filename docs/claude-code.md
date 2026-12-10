@@ -96,8 +96,6 @@ The commands need `csa` on PATH. In auto mode, Claude Code's safety check decide
 
 From a terminal, `csa follow <job>` streams a job's history and new events until it finishes or nine minutes pass (`--max-wait` changes that).
 
-Relays before 0.2.58 started jobs themselves from an inbox file (`csa relay-path`, then `csa run --follow --window 100 --relay-file <path>`). csa still accepts those commands, the `resume=JOB` option and the plugin's `relay-write` hook, so an older installed relay keeps working until the plugin updates.
-
 ### MCP tools
 
 The commands above work on the same jobs as the MCP tools, which work in every host:

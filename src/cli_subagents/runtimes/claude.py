@@ -712,7 +712,7 @@ class ClaudeRuntime:
             permissions["deny"] = deny_list
             settings["permissions"] = permissions
         if can_delegate:
-            # The relay agents start helpers with `csa run`.
+            # Delegating workers start helpers with `csa run`.
             permissions = settings.get("permissions")
             permissions = dict(permissions) if isinstance(permissions, dict) else {}
             allow = permissions.get("allow")
@@ -720,7 +720,7 @@ class ClaudeRuntime:
             settings["permissions"] = permissions
         if plain_style:
             # The user's output style (an Explanatory one adds insight boxes) only feeds a
-            # think-aloud worker's chatter, which relays copy.
+            # think-aloud worker's chatter, which reaches the main session.
             settings["outputStyle"] = "default"
         if thinking_summaries:
             # Claude 5 models default to thinking display "omitted" (empty blocks); live views

@@ -142,7 +142,7 @@ When every extra account is disabled or explicit-only, workers without an `accou
 
 ## Explicit-only accounts
 
-Set `explicit_only = true` in an account entry to keep it out of automatic selection and failover. This applies to every runtime. The account runs only when a start names it with `account=NAME` in a relay prompt, `--account NAME` on `csa run` or `csa start`, or the MCP `account` field. It must also be enabled and pass the other limits. With only explicit-only extra accounts and `include_primary = false`, unpinned jobs still fall back to the primary account.
+Set `explicit_only = true` in an account entry to keep it out of automatic selection and failover. This applies to every runtime. The account runs only when a start names it with `--account NAME` on `csa run` or `csa start`, or the MCP `account` field. It must also be enabled and pass the other limits. With only explicit-only extra accounts and `include_primary = false`, unpinned jobs still fall back to the primary account.
 
 `csa accounts list`, `subagent_accounts` and the `Room:` line show the flag. It defaults to `false`. `override` does not make an explicit-only account eligible for an unpinned job.
 
@@ -175,7 +175,7 @@ Before starting an attempt, csa subtracts settled spend and running reservations
 
 csa reserves that budget under a lock and passes it to Claude as `--max-budget-usd`. The reservation counts against every cap until settlement. Concurrent starts see that reservation and can use only room left under every cap; increasing `max_jobs` or using `override` cannot allocate the same money twice. All running reservations count even as windows advance or `spend_since` changes. A budget stop has outcome `budget` and ends without retry or failover. `when_full = "queue"` and `override` cannot bypass spend checks.
 
-`csa accounts list`, `subagent_accounts`, `csa doctor` and the `Room:` line show every cap with its spent, reserved and remaining USD. Remaining is the amount available after reservations. `csa accounts reset NAME` clears cooldowns; use `spend_since` to reset spend accounting. A future `spend_since` refuses jobs until that time. Continuing a job that was started by naming an explicit-only account counts as naming it again: a follow-up message to the finished job (`subagent_message`, or SendMessage to its relay) and a start with `resume_job` but no `account` both run on that account, under its spend caps, cooldowns and other limits. A continuation that names a different account is refused.
+`csa accounts list`, `subagent_accounts`, `csa doctor` and the `Room:` line show every cap with its spent, reserved and remaining USD. Remaining is the amount available after reservations. `csa accounts reset NAME` clears cooldowns; use `spend_since` to reset spend accounting. A future `spend_since` refuses jobs until that time. Continuing a job that was started by naming an explicit-only account counts as naming it again: a follow-up message to the finished job (`subagent_message`) and a start with `resume_job` but no `account` both run on that account, under its spend caps, cooldowns and other limits. A continuation that names a different account is refused.
 
 ### OpenRouter weekly soft cap
 
@@ -198,21 +198,6 @@ The estimate can be higher than the invoice, so this accounting errs on the safe
 ## Reasoning summaries
 
 `[codex] reasoning_summary` defaults to `"detailed"`. Allowed values are `"detailed"`, `"concise"`, `"auto"`, `"none"` and `"off"`. New runs and resumes get `-c model_reasoning_summary="<value>"` unless your Codex config already sets it (including project config and the active profile). `"none"` requests no summaries; `"off"` adds nothing. Other runtimes do not accept this key. See [Codex reasoning summaries](codex.md#reasoning-summaries) for model support and display details.
-
-## Follow windows
-
-`csa run --follow`, `csa follow` and `csa message --follow` accept `--window SECONDS`, a positive integer. Bare `--window` uses 100 seconds. It switches the output to relay mode: only the worker's messages, in a MESSAGES block, with an identity line first. A call returns as soon as a new message is complete, or when the window ends, and repeats the window in its authenticated continuation command, including after a worker question. `--max-wait` still provides an upper bound when it is shorter. The worker keeps running when a watch call returns.
-
-In relay mode csa never waits longer than 150 seconds per call, whatever the window, because Claude Code moves a background subagent's Bash command to the background after 180 seconds, and the relay then loses that call's status line. Without `--window`, terminal use streams every event with the existing 540-second watch limit (`--max-wait` changes it). This is a command option, not a `config.toml` key.
-
-## Relay worker text
-
-```toml
-[relay]
-worker_text = "auto"   # "auto" (default), "always" or "never"
-```
-
-Decides whether relay agents get the worker's own messages while it runs. DeepSeek writes its reasoning as visible text between tool calls, and Anthropic refused Claude relays that copied it (`reasoning_extraction`). With `"auto"`, a worker whose model id contains `deepseek` (any runtime) gets neutral progress instead: csa builds the MESSAGES block and the `[csa] title:` line from the job's tool events only (commands run with their exit status, files edited and read, searches, test counts read from tool results, the step count), in the third person with the model's name, for example `DeepSeek is editing src/foo.ts`. No model text is passed on during the run; the worker's notes for the main session follow its result, and questions are relayed as before. Every other worker's messages are passed on as before, under a `<Model> (worker) reports:` line. `"never"` gives every worker neutral progress; `"always"` passes every worker's text on, DeepSeek's as cut-down status lines (the 0.2.45 to 0.2.56 behaviour). The final result is never changed.
 
 ## Limits
 
@@ -267,7 +252,7 @@ The `Room:` line is also in the `subagent_start` and `subagent_accounts` results
 
 ### A user-authorized override
 
-For one start, `override` holds the user's own words authorizing more parallel jobs, for example `"user asked for 6 Codex agents"`. Empty or whitespace-only values are rejected. Pass it as `override=...` in a relay prompt, the `override` field of `subagent_start`, or `--override "..."` on `csa run` and `csa start`:
+For one start, `override` holds the user's own words authorizing more parallel jobs, for example `"user asked for 6 Codex agents"`. Empty or whitespace-only values are rejected. Pass it as the `override` field of `subagent_start`, or `--override "..."` on `csa run` and `csa start`:
 
 ```bash
 csa run --runtime codex --override "user asked for 6 Codex agents" "Review the parser"
@@ -277,7 +262,7 @@ Never set override on your own judgment; use it only when the user asked for mor
 
 Override bypasses csa's global, runtime and per-account job caps (including plan presets and `max_jobs_per_account`), `max_jobs_by_room`, `usage_ceiling`, pool `per_account`, `total` and `weekly_jobs`, and `when_full` queueing. Spend caps and explicit-only selection still apply, as do real quota or usage-limit cooldowns, including pool cooldowns. Account `models` and `max_effort`, login requirements, depth limits and access levels still apply too.
 
-Override jobs count toward later starts and keep their normal quota records. The override text is stored in the job's spec and status, and shown by `csa jobs`, the `csa run --follow` header, `subagent_status` and `subagent_result`. A continuation of a stopped job (a follow-up to a finished job, `resume_job`, or a relay's `resume=JOB`) keeps the original job's override, since the user authorized that work. A follow-up can give a new one: `override` on `subagent_message`, `--override` on `csa message`, or an `override=USER_WORDS` first line in a relay follow-up. Without an override, a continuation is never refused by a job cap (global, runtime, account, pool or `max_jobs_by_room`): it waits in the runner for a free slot, for up to 45 minutes instead of 15. Cooldowns, the usage ceiling, budgets, spend caps and model rules still refuse it, and the refusal says to continue the job later rather than start a new one.
+Override jobs count toward later starts and keep their normal quota records. The override text is stored in the job's spec and status, and shown by `csa jobs`, the `csa run --follow` header, `subagent_status` and `subagent_result`. A continuation of a stopped job (a follow-up to a finished job or `resume_job`) keeps the original job's override, since the user authorized that work. A follow-up can give a new one: `override` on `subagent_message` or `--override` on `csa message`. Without an override, a continuation is never refused by a job cap (global, runtime, account, pool or `max_jobs_by_room`): it waits in the runner for a free slot, for up to 45 minutes instead of 15. Cooldowns, the usage ceiling, budgets, spend caps and model rules still refuse it, and the refusal says to continue the job later rather than start a new one.
 
 ### Quota-scaled caps
 

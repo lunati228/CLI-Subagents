@@ -168,7 +168,7 @@ class Runner:
         )
         text = result.text if result else ""
         # The inbox is closed now: whatever the worker never got is reported, in the warnings
-        # and in the result, since a relay shows only the result.
+        # and in the result, which is what the main session reads.
         dropped = self._undelivered_note(outcome, result)
         if dropped:
             self.warnings.append(dropped)

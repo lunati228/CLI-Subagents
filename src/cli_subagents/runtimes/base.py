@@ -116,8 +116,8 @@ NEUTRAL_DELEGATE_NOTE = (
 )
 # DeepSeek writes its reasoning into the visible text between tool calls ("Let me check...
 # Actually..."), where Claude models keep it in thinking blocks: 56% of 1,343 paid DeepSeek
-# messages against 5% of 877 Opus 5.5 ones (2026-11-24). Relays copy that text, and
-# Anthropic's reasoning_extraction classifier refused relay turns over it (2026-11-22/23).
+# messages against 5% of 877 Opus 5.5 ones (2026-11-24). That visible reasoning drew
+# `reasoning_extraction` refusals from Anthropic when copied on (2026-11-22/23).
 STATUS_NOTE = (
     " Between tool calls, write at most one short status line for the user, like \"Found the date bug "
     "in parser.py; running its tests next.\" Keep your reasoning in your thinking: no \"Let me\", "

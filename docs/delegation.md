@@ -62,8 +62,7 @@ csa rules --show --target claude --home-high "Opus 5.5" --try-low "Gemini 4 Hydr
 ```
 
 These model names are examples. Choose models available in your CLIs.
-The rules tell the agent to resolve labels to model IDs and use separate `model=`, `effort=` and `access=` lines.
-Relay option lines come first. The worker task follows them and starts with its depth line.
+The rules tell the agent to resolve labels to model IDs. Take `--model`, `--effort` and `--access` from the chosen entry (`read` for research and reviews, `edit` for changes), and start the worker task with its depth line.
 For UI changes or a request for speed, the agent uses the home model.
 If CLI Subagents refuses a start, the agent falls back to the home model for that tier.
 The agent does not check usage itself.

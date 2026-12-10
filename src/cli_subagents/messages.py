@@ -79,7 +79,7 @@ def _mark_seen(job_id: str, seen_file: str, ids: set[str]) -> None:
 
 
 def _record(kind: str, text: str, **extra: Any) -> dict[str, Any]:
-    # Preserve the accepted payload exactly (the relay already caps size); strip() is only the emptiness test.
+    # Preserve the accepted payload exactly; strip() is only the emptiness test.
     text = str(text or "")
     if not text.strip():
         raise ValueError("message text is empty")

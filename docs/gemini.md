@@ -102,7 +102,7 @@ An unpinned `resume_job` first tries the account that ran the previous job. If i
 
 The window starts at the previous turn's recorded end. Set `resume_cache_minutes` under `[antigravity]` to change the 60-minute default. `opus_resume_cache_minutes` defaults to 5 for `claude-opus-*`. Set either window to `0` to skip cache-based waiting for those models. A resume without a model uses the previous job's model when recorded.
 
-For a stopped Antigravity job, you can use `csa run --runtime antigravity --resume-job JOB --model gemini-4-neon-high` (or `model=gemini-4-neon-high` with `resume=JOB` in an older relay). This sends the requested model and the original conversation ID to `agy`. A model switch tries the owner first and skips waiting for the old model's prompt cache. If the conversation cannot be copied or `agy` refuses the resume, csa reports the error and keeps the original resume point and model for a retry. Compatibility with existing Opus thinking blocks still needs a live check.
+For a stopped Antigravity job, you can use `csa run --runtime antigravity --resume-job JOB --model gemini-4-neon-high`. This sends the requested model and the original conversation ID to `agy`. A model switch tries the owner first and skips waiting for the old model's prompt cache. If the conversation cannot be copied or `agy` refuses the resume, csa reports the error and keeps the original resume point and model for a retry. Compatibility with existing Opus thinking blocks still needs a live check.
 
 In rotation, accounts without a login file are skipped. A job pinned to one ends with `auth`. With `failover = "off"`, unpinned new jobs use the primary account and continuations stay with their previous account.
 

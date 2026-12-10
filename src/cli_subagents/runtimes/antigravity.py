@@ -581,7 +581,7 @@ class AntigravityParser:
         """The answer: agy's response repeats every message of the run, and the answer is the last.
 
         Only a response that is exactly the run's messages in order is cut to the last one, so
-        the main session gets the answer while the relay has shown the progress messages.
+        the main session gets the answer without the repeated progress messages.
         """
 
         steps = [text.strip() for _index, text in sorted(self._texts.items()) if text.strip()]

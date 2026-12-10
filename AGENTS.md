@@ -67,6 +67,6 @@ The tests use fake CLIs (`tests/fake_claude.py`, `fake_codex.py`, `fake_agy.py`,
 | `src/cli_subagents/agy_review/` | The review gate for Antigravity workers (PreToolUse hook, fixed rules, reviewer, policy). Self-contained: no imports from the rest of the package |
 | `src/cli_subagents/sandbox/` | The MXC sandbox for workers on Windows: pinned release and probe (`mxc.py`), install for setup/update/doctor (`install.py`), policy generator (`policy.py`), neutral policy model (`model.py`), backend adapters (`backends/`), shared launcher (`launcher.py`), agent integrations (`integrations/`) and the in-container `taskkill` stand-in. Tests use `tests/fake_wxc.py`, never the real `wxc-exec.exe` |
 | `.claude-plugin/`, `plugin.json`, `mcp_config.json`, `hooks/`, `commands/`, `skills/` | Plugin files for Claude Code, Codex and Antigravity |
-| `src/cli_subagents/follow.py` | `csa follow`: one readable line per worker event, with end markers for the relay agents |
+| `src/cli_subagents/follow.py` | `csa follow`: one readable line per worker event, with `[csa]` end markers |
 | `adapters/antigravity/` | The older standalone Antigravity server |
 | `docs/` | Guides, design notes and research |

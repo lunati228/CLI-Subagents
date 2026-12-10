@@ -1,0 +1,11 @@
+# env -u CLI_SUBAGENTS_DEPTH -u CLI_SUBAGENTS_JOB_ID PYTHONPATH=src python scripts/bench_startup.py --runs 10 --jobs 30
+launcher=module runs=10 jobs=30 python=3.12.10 trees={'tree': 'C:\\GitHub\\.worktrees\\CLI-Subagents-perf-pane\\src'}
+python -c pass                 tree     median     35 ms  p90     60 ms  min     32  max     60
+--version                      tree     median    237 ms  p90    273 ms  min    213  max    273
+jobs --json                    tree     median    688 ms  p90   1141 ms  min    486  max   1141
+jobs --json --all              tree     median    448 ms  p90    944 ms  min    380  max    944
+jobs --json --all --session    tree     median    428 ms  p90    549 ms  min    371  max    549
+peek <finished> --json         tree     median    282 ms  p90    337 ms  min    258  max    337
+usage --json --cached          tree     median    308 ms  p90    407 ms  min    236  max    407
+status <finished>              tree     median    275 ms  p90    344 ms  min    245  max    344
+result <finished>              tree     median    268 ms  p90    396 ms  min    234  max    396

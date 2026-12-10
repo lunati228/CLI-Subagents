@@ -424,7 +424,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             problems += 1
             flag = "" if args.runtime == "claude" else f" --runtime {args.runtime}"
             how = f"run: csa accounts login {entry['name']}{flag}"
-            if entry["name"] == "primary" and args.runtime in ("claude", "codex", "antigravity"):
+            if entry["name"] == "primary" and args.runtime in ("claude", "codex", "antigravity", "opencode"):
                 # 'primary' is reserved, so `csa accounts login primary` would be refused;
                 # sign in with the host CLI itself instead (the same hints setup uses).
                 how = setup.primary_login_hint(args.runtime)

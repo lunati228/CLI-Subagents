@@ -819,6 +819,12 @@ class UpdateTests(SetupBase):
         code, report = setup.run_update(config, ["codex"], package=False, sandbox=False)
         self.assertEqual(code, 1, setup.format_report(report, "update"))
         self.assertTrue(any("couldn't check" in line for line in report.failed), report.failed)
+        with patch.object(setup, "_antigravity_installed", return_value=False):
+            code, report = setup.run_update(config, [], package=False, sandbox=False)
+        self.assertEqual(code, 1, setup.format_report(report, "update"))
+        self.assertTrue(any("couldn't check" in line for line in report.failed), report.failed)
+        self.assertFalse(any("No host has the cli-subagents plugin installed" in line
+                             for line in report.unchanged), report.unchanged)
 
     def test_confirmed_absent_plugin_is_skipped_without_failure(self):
         os.environ.pop("FAKE_HOST_FAIL", None)

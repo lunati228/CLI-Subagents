@@ -459,7 +459,8 @@ class HostLimitTests(TempHome):
 
     def test_doctor_primary_login_hint_is_host_specific(self):
         self.write_config(accounts=())
-        for runtime, hint in (("claude", "run `claude` and use /login"), ("codex", "run `codex login`")):
+        for runtime, hint in (("claude", "run `claude` and use /login"), ("codex", "run `codex login`"),
+                              ("opencode", "run `opencode auth login`")):
             with self.subTest(runtime=runtime):
                 report = {"binary": "x", "limits": {},
                           "accounts": [{"name": "primary", "enabled": True, "auth": {"loggedIn": False}}]}

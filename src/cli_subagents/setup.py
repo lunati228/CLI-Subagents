@@ -1279,7 +1279,9 @@ def run_update(config: Config, hosts: list[str], dry_run: bool = False, package:
             report.done += shared_context.refresh(config)
         except (OSError, ValueError) as exc:
             report.failed.append(f"Shared context: {exc}")
-    if not found:
+    if not found and not any("couldn't check whether" in line for line in report.failed):
+        # With an unknown-check failure the plugin may well be installed; saying no
+        # host has it (beside that failure) would contradict the failure line.
         report.unchanged.append("No host has the cli-subagents plugin installed. Run `csa setup` to install it.")
     ensure_sandbox(config, report, sandbox)
     return (1 if report.failed else 0), report

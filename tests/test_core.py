@@ -466,6 +466,46 @@ class McpTests(TempHome):
         self.assertTrue(replies[4]["result"]["isError"])
         self.assertEqual(replies[5]["error"]["code"], -32601)
 
+    def test_invalid_utf8_frame_is_a_parse_error_and_serve_survives(self):
+        self.write_config()
+        ping = (json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}) + "\n").encode()
+        stdin = io.BytesIO(b"\x80\x81 not utf-8\n" + ping)
+        stdout = io.BytesIO()
+        mcp_server.serve(stdin, stdout)
+        replies = [json.loads(line) for line in stdout.getvalue().decode().splitlines()]
+        self.assertEqual(replies[0]["error"]["code"], -32700)
+        self.assertIsNone(replies[0]["id"])
+        self.assertEqual(replies[1]["id"], 9)
+        self.assertEqual(replies[1]["result"], {})
+
+    def test_cancelled_wait_never_claims_delivery_and_next_request_works(self):
+        self.write_config()
+        os.environ["FAKE_CLAUDE_DELAY"] = "6"
+        job = jobs.create_job(runtime="claude", prompt="x", cwd=str(self.project), account="a1")["job_id"]
+        messages = [
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+             "params": {"name": "subagent_wait", "arguments": {"job_ids": [job], "timeout_seconds": 30}}},
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}},
+            {"jsonrpc": "2.0", "id": 8, "method": "ping"},
+        ]
+        stdin = io.BytesIO(b"".join((json.dumps(m) + "\n").encode() for m in messages))
+        stdout = io.BytesIO()
+        with patch.object(mcp_server, "SHUTDOWN_JOIN_SECONDS", 30):
+            mcp_server.serve(stdin, stdout)
+        replies = [json.loads(line) for line in stdout.getvalue().decode().splitlines()]
+        ids = [reply.get("id") for reply in replies]
+        self.assertNotIn(7, ids)
+        self.assertIn(8, ids)
+        self.assertFalse((jobs.job_dir(job) / jobs.NOTIFY_CLAIMED).exists())
+
+    def test_cancel_of_unknown_id_is_harmless(self):
+        self.write_config()
+        replies = self.exchange(
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 999}},
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        )
+        self.assertEqual(replies[1]["result"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

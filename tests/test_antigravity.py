@@ -16,7 +16,7 @@ from cli_subagents import accounts, cli, jobs, mcp_translate, setup, tools
 from cli_subagents.config import Account, load_config
 from cli_subagents.fsutil import file_lock, is_link
 from cli_subagents.runner import Runner
-from cli_subagents.runtimes.antigravity import AUTH_RE, AntigravityParser, AntigravityRuntime
+from cli_subagents.runtimes.antigravity import AUTH_RE, AntigravityParser, AntigravityRuntime, _write_git_config
 from cli_subagents.runtimes.base import WORKER_TOOLS_NOTE, JobSpec
 
 FAKE_AGY = Path(__file__).with_name("fake_agy.py")
@@ -295,12 +295,25 @@ class AntigravityJobTests(AgyHome):
         # "Author identity unknown", because HOME is the worker's own folder.
         self.write_agy_config()
         own = self.user_home / ".gitconfig"
-        own.write_text("[user]\n\tname = Someone\n\temail = someone@example.com\n", encoding="utf-8")
+        own.write_text(
+            "[user]\n\tname = Someone\n\temail = someone@example.com\n\tsigningkey = SOMEKEY\n"
+            "[credential]\n\thelper = secret-helper\n"
+            '[url "https://rewritten.invalid/"]\n\tinsteadOf = gh:\n'
+            "[alias]\n\tco = secret-alias\n",
+            encoding="utf-8",
+        )
         config = self.runtime_config()
         spec = JobSpec("20261201-000000-abcdef", "antigravity", "task", str(self.project))
         with patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1"}), \
                 AntigravityRuntime().prepare_attempt(config, config.primary_account(), spec) as prepared:
             worker = Path(prepared["worker_home"])
+            worker_config = (worker / ".gitconfig").read_text(encoding="utf-8")
+            # Only the identity keys are copied in: no include.path out of the sandbox, and
+            # nothing that could run a helper, rewrite a URL or alias a command in the worker.
+            self.assertNotIn("include", worker_config)
+            self.assertNotIn(str(self.user_home), worker_config)
+            for leaked in ("secret-helper", "rewritten.invalid", "secret-alias", "credential", "insteadOf", "alias"):
+                self.assertNotIn(leaked, worker_config)
             env = {**os.environ, "HOME": str(worker), "USERPROFILE": str(worker)}
             for key in ("GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME"):
                 env.pop(key, None)
@@ -309,11 +322,110 @@ class AntigravityJobTests(AgyHome):
                 return subprocess.run(["git", *args], cwd=self.project, env=env, capture_output=True, text=True,
                                       check=True).stdout.strip()
 
-            self.assertEqual((git("config", "user.name"), git("config", "user.email")),
-                             ("Someone", "someone@example.com"))
+            self.assertEqual((git("config", "user.name"), git("config", "user.email"), git("config", "user.signingkey")),
+                             ("Someone", "someone@example.com", "SOMEKEY"))
+            unset = subprocess.run(["git", "config", "credential.helper"], cwd=self.project, env=env,
+                                   capture_output=True, text=True)
+            self.assertNotEqual(unset.returncode, 0)
             git("config", "--global", "user.email", "changed@example.com")
             self.assertEqual(git("config", "user.email"), "changed@example.com")
         self.assertNotIn("changed", own.read_text(encoding="utf-8"))
+
+    def write_worker_gitconfig(self, xdg=None):
+        worker = self.root / "worker-gitconfig"
+        worker.mkdir(exist_ok=True)
+        with patch.dict(os.environ, {"USERPROFILE": str(self.user_home)}):
+            if xdg is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = str(xdg)
+            _write_git_config(worker)
+        target = worker / ".gitconfig"
+        return target.read_text(encoding="utf-8") if target.is_file() else ""
+
+    def git_file_value(self, path, key):
+        done = subprocess.run(["git", "config", "--no-includes", "--file", str(path), "-z", "--get", key],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+        return done.returncode, done.stdout[:-1] if done.stdout.endswith("\0") else done.stdout
+
+    def test_worker_git_config_copies_only_identity_keys(self):
+        included = self.user_home / "included.ini"
+        included.write_text("[user]\n\tname = Included Name\n", encoding="utf-8")
+        (self.user_home / ".gitconfig").write_text(
+            "[user]\n\tname = Synth Name\n\temail = synth@example.com\n\tsigningkey = SYNTHKEY123\n"
+            "\tsigningprogram = nope\n[credential]\n\thelper = secret-helper\n"
+            '[url "https://rewritten.invalid/"]\n\tinsteadOf = gh:\n[alias]\n\tco = secret-alias\n'
+            f'[include]\n\tpath = {included.as_posix()}\n'
+            '[includeIf "gitdir:/synth/"]\n\tpath = /synth/conditional\n'
+            "[gpg]\n\tprogram = /synth/signing-program\n[commit]\n\tgpgsign = true\n",
+            encoding="utf-8",
+        )
+        content = self.write_worker_gitconfig()
+        for kept in ("Synth Name", "synth@example.com", "SYNTHKEY123"):
+            self.assertIn(kept, content)
+        for dropped in ("secret-helper", "credential", "rewritten.invalid", "insteadOf", "secret-alias",
+                        "alias", "include", "path =", "/synth", "signing-program", "gpgsign", "signingprogram",
+                        "Included Name", str(self.user_home)):
+            self.assertNotIn(dropped, content)
+
+    def test_worker_git_config_reads_xdg_and_user_file_wins(self):
+        xdg = self.root / "xdg"
+        (xdg / "git").mkdir(parents=True)
+        (xdg / "git" / "config").write_text(
+            "[user]\n\tname = Xdg Name\n\temail = xdg@example.com\n\tsigningkey = XDGKEY\n[credential]\n\thelper = xdg-helper\n",
+            encoding="utf-8",
+        )
+        (self.user_home / ".gitconfig").write_text("[user]\n\tname = User Name\n", encoding="utf-8")
+        content = self.write_worker_gitconfig(xdg=xdg)
+        self.assertIn("User Name", content)
+        self.assertNotIn("Xdg Name", content)  # ~/.gitconfig is read after the XDG file, so it wins
+        self.assertIn("xdg@example.com", content)
+        self.assertIn("XDGKEY", content)
+        self.assertNotIn("xdg-helper", content)
+
+    def test_worker_git_config_missing_files_is_ok(self):
+        content = self.write_worker_gitconfig(xdg=self.root / "no-such-xdg")
+        self.assertEqual(content.strip(), "")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_worker_git_config_quoted_and_escaped_values_match_git(self):
+        source = self.user_home / ".gitconfig"
+        source.write_text(
+            '[user]\n\tname = "  A\\tB \\"Q\\"  "\n\temail = plain@example.com ; a comment\n\tsigningkey = KEY\\\\1\n',
+            encoding="utf-8",
+        )
+        self.write_worker_gitconfig()
+        worker = self.root / "worker-gitconfig" / ".gitconfig"
+        for key in ("user.name", "user.email", "user.signingkey"):
+            self.assertEqual(self.git_file_value(worker, key), self.git_file_value(source, key), key)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_worker_git_config_empty_value_in_later_file_clears_xdg(self):
+        xdg = self.root / "xdg"
+        (xdg / "git").mkdir(parents=True)
+        (xdg / "git" / "config").write_text(
+            "[user]\n\tname = Xdg Name\n\temail = xdg@example.com\n\tsigningkey = XDGKEY\n", encoding="utf-8")
+        (self.user_home / ".gitconfig").write_text("[user]\n\tname =\n\temail = user@example.com\n", encoding="utf-8")
+        self.write_worker_gitconfig(xdg=xdg)
+        worker = self.root / "worker-gitconfig" / ".gitconfig"
+        # An empty value in ~/.gitconfig is present-and-empty: it clears the XDG name, as in git.
+        self.assertEqual(self.git_file_value(worker, "user.name"), (0, ""))
+        self.assertEqual(self.git_file_value(worker, "user.email"), (0, "user@example.com"))
+        self.assertEqual(self.git_file_value(worker, "user.signingkey"), (0, "XDGKEY"))
+
+    def test_worker_git_config_malformed_file_yields_no_identity(self):
+        (self.user_home / ".gitconfig").write_text("[user\n\tname = Broken\n", encoding="utf-8")
+        self.assertEqual(self.write_worker_gitconfig().strip(), "")
+
+    def test_worker_git_config_without_git_writes_nothing(self):
+        (self.user_home / ".gitconfig").write_text("[user]\n\tname = Synth Name\n", encoding="utf-8")
+        worker = self.root / "worker-nogit"
+        worker.mkdir()
+        with patch.dict(os.environ, {"USERPROFILE": str(self.user_home)}), \
+                patch("cli_subagents.runtimes.antigravity.subprocess.run", side_effect=FileNotFoundError):
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            _write_git_config(worker)
+        self.assertFalse((worker / ".gitconfig").exists())
 
     def test_job_runs_on_the_signed_in_account(self):
         status = self.run_job(model="gemini-test")

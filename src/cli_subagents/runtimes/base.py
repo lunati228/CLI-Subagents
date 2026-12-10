@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import copy
+import hashlib
 import os
 import re
-from typing import Any, Protocol
+import threading
+import time
+from typing import Any, Callable, Hashable, Protocol, TypeVar
 
 from cli_subagents.config import Account, RuntimeConfig
 
@@ -145,6 +149,71 @@ def clean_environment(source: dict[str, str] | None = None) -> dict[str, str]:
             continue
         result[key] = value
     return result
+
+
+# Version/auth probes spawn a subprocess per call, and account_report/doctor ask per
+# account, per call. 60s: a version or login only changes when the user installs or
+# signs in, so bursts within a minute share one spawn, while a long-lived MCP server
+# still re-probes within a minute of any change. Failures are never cached (callers
+# pass cacheable): a missing binary installed or a login completed mid-process must
+# be seen on the very next call, not a minute later.
+PROBE_TTL_SECONDS = 60.0
+
+_probe_cache: dict[Hashable, tuple[float, Any]] = {}
+_probe_lock = threading.Lock()  # guards the dicts only; never held across a probe
+_probe_key_locks: dict[Hashable, threading.Lock] = {}
+T = TypeVar("T")
+
+
+def env_fingerprint(env: dict[str, str]) -> str:
+    """Short hash of an env dict, for probe cache keys: the probe ran with this env."""
+
+    digest = hashlib.sha256()
+    for key in sorted(env):
+        digest.update(key.encode())
+        digest.update(b"=")
+        digest.update(str(env[key]).encode())
+        digest.update(b"\0")
+    return digest.hexdigest()[:16]
+
+
+def cached_probe(key: Hashable, probe: Callable[[], T], *, ttl: float = PROBE_TTL_SECONDS,
+                 cacheable: Callable[[T], bool] | None = None) -> T:
+    """Run `probe` (usually a subprocess spawn) unless a fresh-enough result is cached.
+
+    Single-flight is per key: concurrent callers for the same key share one spawn,
+    but a slow probe for one key never blocks probes for other keys (the global
+    lock is held only for dict lookups, never across the probe). Results are
+    deep-copied in and out: a caller mutating a returned dict must not poison the
+    cache. A result `cacheable` rejects is returned but not stored.
+    """
+
+    def fresh() -> tuple[bool, Any]:
+        with _probe_lock:
+            hit = _probe_cache.get(key)
+            if hit is not None and time.monotonic() < hit[0]:
+                return True, copy.deepcopy(hit[1])
+            return False, None
+
+    found, value = fresh()
+    if found:
+        return value
+    with _probe_lock:
+        key_lock = _probe_key_locks.setdefault(key, threading.Lock())
+    with key_lock:
+        found, value = fresh()  # another caller may have probed while we waited
+        if found:
+            return value
+        value = probe()
+        if cacheable is None or cacheable(value):
+            with _probe_lock:
+                _probe_cache[key] = (time.monotonic() + ttl, copy.deepcopy(value))
+        return value
+
+
+def clear_probe_cache() -> None:
+    with _probe_lock:
+        _probe_cache.clear()
 
 
 @dataclass

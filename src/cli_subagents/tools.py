@@ -525,9 +525,19 @@ def progress_message(job_ids: list[str]) -> str:
     return "\n".join(lines) or f"waiting for {len(job_ids)} subagent job(s)"
 
 
+WAIT_ANY_POLL_SECONDS = 1.0
+WAIT_ANY_MAX_POLL_SECONDS = 2.0
+
+
 def wait_any(job_ids: list[str], timeout: float, progress=None, *,
              helper_root: str | None = None, cancelled=None) -> dict[str, Any]:
-    """Block until a job finishes or sends a message; report every job's state."""
+    """Block until a job finishes or sends a message; report every job's state.
+
+    The poll backs off (1s, then 2s) while nothing changes and drops back to 1s
+    on any change (a status field other than `updated_at`, or new host messages),
+    so a finish is still seen within WAIT_ANY_MAX_POLL_SECONDS and the sleep
+    never overshoots the deadline.
+    """
 
     ids = [str(job_id) for job_id in job_ids if job_id]
     if not ids:
@@ -540,19 +550,36 @@ def wait_any(job_ids: list[str], timeout: float, progress=None, *,
     pings = 0
     last_ping = float("-inf")  # the first ping goes out right away
     was_cancelled = False
+    delay = WAIT_ANY_POLL_SECONDS
+    previous: tuple[Any, ...] | None = None
     while True:
         if _was_cancelled(cancelled):
             was_cancelled = True
             break
-        done = [job_id for job_id in ids if jobs.read_status(job_id).get("state") in ("done", "paused")]
+        statuses = {job_id: jobs.read_status(job_id) for job_id in ids}
+        done = [job_id for job_id in ids if statuses[job_id].get("state") in ("done", "paused")]
         talking = [job_id for job_id in ids if messages.has_new_for_host(job_id)]
         if done or talking or time.monotonic() >= deadline:
             break
+        signature = (
+            tuple(
+                (job_id, repr(sorted(
+                    ((key, value) for key, value in statuses[job_id].items() if key != "updated_at"),
+                    key=lambda item: item[0],
+                )))
+                for job_id in ids
+            ),
+            tuple(talking),
+        )
+        if previous is not None:
+            delay = WAIT_ANY_POLL_SECONDS if signature != previous else min(
+                delay * 2, WAIT_ANY_MAX_POLL_SECONDS)
+        previous = signature
         if time.monotonic() - last_ping >= WAIT_PING_SECONDS:
             pings += 1
             last_ping = time.monotonic()
             _ping(progress, pings, progress_message(ids))
-        time.sleep(1.0)
+        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
     if was_cancelled or _was_cancelled(cancelled):
         # The client gave up: claim nothing and take no messages for it, so the
         # finished result's delivery stays pending instead of silently consumed.

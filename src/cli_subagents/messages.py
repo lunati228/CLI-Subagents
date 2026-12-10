@@ -167,18 +167,39 @@ def take_for_hook(job_id: str) -> list[dict[str, Any]]:
     return [item for item in _take_unseen(job_id, "inbox.jsonl", "inbox-hooked.json") if item.get("id") not in read]
 
 
+WAIT_FOR_REPLY_POLL_SECONDS = 1.0
+WAIT_FOR_REPLY_MAX_POLL_SECONDS = 2.0
+
+
 def wait_for_reply(job_id: str, question_id: str, timeout: float) -> dict[str, Any] | None:
     """The answer to one question. Marks only that answer read: other inbox entries
-    stay for check_parent_messages, the inbox hook and the runner's follow-up turn."""
+    stay for check_parent_messages, the inbox hook and the runner's follow-up turn.
+
+    The poll backs off (1s, then 2s) while the inbox is unchanged and drops back
+    to 1s when it changes, so an answer is still seen within
+    WAIT_FOR_REPLY_MAX_POLL_SECONDS and the sleep never overshoots the deadline.
+    """
 
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        for record in _read(channel_dir(job_id) / "inbox.jsonl"):
+    delay = WAIT_FOR_REPLY_POLL_SECONDS
+    previous: tuple[Any, ...] | None = None
+    while True:
+        records = _read(channel_dir(job_id) / "inbox.jsonl")
+        for record in records:
             if record.get("reply_to") == question_id:
                 _mark_seen(job_id, "inbox-read.json", {record["id"]})
                 return record
-        time.sleep(1.0)
-    return None
+        now = time.monotonic()
+        if now >= deadline:
+            return None
+        signature = tuple(record.get("id") for record in records)
+        if previous is not None:
+            delay = WAIT_FOR_REPLY_POLL_SECONDS if signature != previous else min(
+                delay * 2, WAIT_FOR_REPLY_MAX_POLL_SECONDS)
+        previous = signature
+        # Trimmed to the deadline; the loop polls once more after this sleep, so an
+        # answer landing inside the final sleep is still seen (as in jobs.wait_for).
+        time.sleep(min(delay, max(0.0, deadline - now)))
 
 
 # Main-session side --------------------------------------------------------------

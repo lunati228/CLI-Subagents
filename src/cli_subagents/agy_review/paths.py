@@ -311,6 +311,97 @@ def needs_review_for_write(path: str) -> str | None:
     return None
 
 
+def _instruction_relpaths() -> tuple[str, ...]:
+    """The instruction relpaths the hosts read, from hosts.INSTRUCTION_RELPATHS (the one list
+    host_context uses), imported lazily so agy_review keeps its standalone import. Empty when
+    loaded outside the cli_subagents package; the basenames above still cover root files."""
+
+    try:
+        from ..hosts import INSTRUCTION_RELPATHS
+    except (ImportError, AttributeError):
+        return ()
+    return tuple(dict.fromkeys(rel for rels in INSTRUCTION_RELPATHS.values() for rel in rels))
+
+
+def _file_identity(path: str) -> tuple[int, int] | None:
+    try:
+        stat = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return stat.st_dev, stat.st_ino
+
+
+def hardlink_review_reason(target: str, workspaces: Iterable[str] = (),
+                           gitdirs: Iterable[str] = ()) -> str | None:
+    """GATE-20: why writing `target` should go to the reviewer because it is the same file
+    (same device and inode) as an instruction/settings file, or a git hook, in a workspace
+    root — even though its own name says nothing. A missing target keeps the old behaviour:
+    nothing is statted beyond the target itself, and a same-content copy is a different file.
+    Candidates are the REVIEW_WRITE_NAMES/WRITE_PROTECTED_NAMES basenames plus every hosts
+    instruction relpath (hosts.INSTRUCTION_RELPATHS: .claude/CLAUDE.md, .agents/rules, …),
+    resolved by listing each folder and matching case-insensitively, so AGENTS.md is found
+    on case-sensitive filesystems too.
+    """
+
+    if not target or network_path(target):
+        return None
+    identity = _file_identity(target)
+    if identity is None:
+        return None
+    roots = list(dict.fromkeys(
+        os.path.normpath(root) for root in workspaces if root and not network_path(root)))
+    if not roots:
+        return None
+
+    def same_file(candidate: str) -> bool:
+        return (not link_targets_network(candidate, trusted=roots)
+                and _file_identity(candidate) == identity)
+
+    # Candidates resolve through directory listings matched case-insensitively: the canonical
+    # names above are lowercase, and on a case-sensitive filesystem stat("agents.md") would
+    # miss the real AGENTS.md entry the hosts read. On Windows the listing returns the same
+    # entry either way. Listings are taken only here, when the target exists.
+    names = {name.casefold() for name in REVIEW_WRITE_NAMES | WRITE_PROTECTED_NAMES}
+    relpaths = _instruction_relpaths()
+    names |= {rel.rsplit("/", 1)[-1].casefold() for rel in relpaths}
+    listings: dict[str, list[str]] = {}
+
+    def entries(folder: str) -> list[str]:
+        if folder not in listings:
+            if network_path(folder) or link_targets_network(folder, trusted=roots):
+                listings[folder] = []
+            else:
+                try:
+                    listings[folder] = os.listdir(folder)
+                except OSError:
+                    listings[folder] = []
+        return listings[folder]
+
+    def resolve(root: str, rel: str) -> str | None:
+        current = root
+        for part in rel.split("/"):
+            match = next((entry for entry in entries(current)
+                          if entry.casefold() == part.casefold()), None)
+            if match is None:
+                return None
+            current = os.path.join(current, match)
+        return current
+
+    for root in roots:
+        candidates = [found for found in (resolve(root, name) for name in sorted(names)) if found]
+        candidates += [found for found in (resolve(root, rel) for rel in relpaths if "/" in rel)
+                       if found]
+        if any(same_file(candidate) for candidate in dict.fromkeys(candidates)):
+            return "it edits agent instructions or settings"
+    hook_folders = [os.path.join(root, ".git", "hooks") for root in roots]
+    hook_folders += [os.path.join(folder, "hooks") for folder in gitdirs
+                     if folder and not network_path(folder)]
+    for folder in dict.fromkeys(hook_folders):
+        if any(same_file(os.path.join(folder, entry)) for entry in entries(folder)):
+            return "it edits a git hook through a hard link"
+    return None
+
+
 def network_path(path: str) -> bool:
     """A UNC or device path (\\\\server\\share, //server/share, \\\\?\\..., \\\\.\\..., \\??\\...) on Windows.
 

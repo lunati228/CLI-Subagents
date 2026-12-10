@@ -211,6 +211,136 @@ class PathsTests(TempCase):
         self.assertEqual(self.decide("run_command", {"CommandLine": line, "Cwd": str(self.ws)}, sandbox=True).action,
                          "review")
 
+    def _hardlink(self, source: Path, link: Path) -> None:
+        try:
+            os.link(source, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("hard links unavailable here")
+
+    def test_hardlink_to_instruction_file_needs_review(self) -> None:
+        # GATE-20: a hard link under an innocent name is the same file as AGENTS.md.
+        (self.ws / "AGENTS.md").write_text("rules", encoding="utf-8")
+        self._hardlink(self.ws / "AGENTS.md", self.ws / "notes.md")
+        verdict = self.decide("write_to_file", {"TargetFile": str(self.ws / "notes.md"), "CodeContent": "x"})
+        self.assertEqual(verdict.action, "review")
+        self.assertIn("instructions", verdict.why)
+
+    def test_hardlink_in_subdir_to_instruction_file_needs_review(self) -> None:
+        (self.ws / "AGENTS.md").write_text("rules", encoding="utf-8")
+        sub = self.ws / "sub"
+        sub.mkdir()
+        self._hardlink(self.ws / "AGENTS.md", sub / "notes.md")
+        verdict = self.decide("write_to_file", {"TargetFile": str(sub / "notes.md"), "CodeContent": "x"})
+        self.assertEqual(verdict.action, "review")
+
+    def test_hardlink_to_mcp_config_needs_review(self) -> None:
+        (self.ws / ".mcp.json").write_text("{}", encoding="utf-8")
+        self._hardlink(self.ws / ".mcp.json", self.ws / "data.txt")
+        verdict = self.decide("write_to_file", {"TargetFile": str(self.ws / "data.txt"), "CodeContent": "x"})
+        self.assertEqual(verdict.action, "review")
+
+    def test_hardlink_to_git_hook_needs_review(self) -> None:
+        hooks = self.ws / ".git" / "hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8")
+        self._hardlink(hooks / "pre-commit", self.ws / "evil.txt")
+        verdict = self.decide("write_to_file", {"TargetFile": str(self.ws / "evil.txt"), "CodeContent": "x"})
+        self.assertEqual(verdict.action, "review")
+
+    def test_hardlink_to_ordinary_file_still_approved(self) -> None:
+        (self.ws / "ordinary.txt").write_text("x", encoding="utf-8")
+        self._hardlink(self.ws / "ordinary.txt", self.ws / "copy.txt")
+        verdict = self.decide("write_to_file", {"TargetFile": str(self.ws / "copy.txt"), "CodeContent": "x"})
+        self.assertEqual(verdict.action, "approve")
+
+    def test_same_content_copy_of_instructions_still_approved(self) -> None:
+        # Documented limit: identity is by inode, not content, so a copy is a different file.
+        (self.ws / "AGENTS.md").write_text("rules", encoding="utf-8")
+        (self.ws / "copy.md").write_text("rules", encoding="utf-8")
+        verdict = self.decide("write_to_file", {"TargetFile": str(self.ws / "copy.md"), "CodeContent": "x"})
+        self.assertEqual(verdict.action, "approve")
+
+    def test_instruction_identity_match_needs_review_when_link_creation_denied(self) -> None:
+        # Where the sandbox or filesystem denies os.link, identity equality is the exact
+        # condition hardlink_review_reason tests, so simulate it at that seam.
+        (self.ws / "AGENTS.md").write_text("rules", encoding="utf-8")
+        (self.ws / "notes.md").write_text("rules", encoding="utf-8")
+        real_identity = paths._file_identity
+        agents = os.path.normpath(str(self.ws / "AGENTS.md"))
+        notes = os.path.normpath(str(self.ws / "notes.md"))
+
+        def fake_identity(value):
+            if os.path.normpath(str(value)) == notes:
+                return real_identity(agents)
+            return real_identity(str(value))
+
+        with mock.patch.object(paths, "_file_identity", side_effect=fake_identity):
+            verdict = self.decide("write_to_file", {"TargetFile": str(self.ws / "notes.md"), "CodeContent": "x"})
+        self.assertEqual(verdict.action, "review")
+
+    def _same_file_as(self, source: Path, target: Path):
+        """Patch _file_identity so `target` reports `source`'s identity (a hard link, simulated)."""
+
+        real_identity = paths._file_identity
+        source_text = os.path.normpath(str(source))
+        target_text = os.path.normpath(str(target))
+
+        def fake_identity(value):
+            if os.path.normpath(str(value)) in (target_text, source_text):
+                return real_identity(source_text)
+            return real_identity(str(value))
+
+        return mock.patch.object(paths, "_file_identity", side_effect=fake_identity)
+
+    def test_hardlink_to_host_instruction_relpaths_needs_review(self) -> None:
+        # GATE-20 round 2: .claude/CLAUDE.md and .agents/rules are hosts.py instruction
+        # relpaths below a folder, not workspace-root basenames.
+        (self.ws / "notes.md").write_text("rules", encoding="utf-8")
+        for relative in (".claude/CLAUDE.md", ".agents/rules"):
+            with self.subTest(relative=relative):
+                source = self.ws / relative
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text("rules", encoding="utf-8")
+                with self._same_file_as(source, self.ws / "notes.md"):
+                    verdict = self.decide("write_to_file",
+                                          {"TargetFile": str(self.ws / "notes.md"), "CodeContent": "x"})
+                self.assertEqual(verdict.action, "review")
+
+    def test_hardlink_candidates_follow_hosts_instruction_relpaths(self) -> None:
+        # The relpaths come from hosts.INSTRUCTION_RELPATHS, the one list host_context uses.
+        from cli_subagents import hosts
+
+        source = self.ws / "deep" / "THING.md"
+        source.parent.mkdir()
+        source.write_text("rules", encoding="utf-8")
+        (self.ws / "notes.md").write_text("rules", encoding="utf-8")
+        with mock.patch.object(hosts, "INSTRUCTION_RELPATHS", {"claude": ("deep/THING.md",)}), \
+                self._same_file_as(source, self.ws / "notes.md"):
+            verdict = self.decide("write_to_file", {"TargetFile": str(self.ws / "notes.md"), "CodeContent": "x"})
+        self.assertEqual(verdict.action, "review")
+
+    def test_hardlink_candidate_case_variant_on_case_sensitive_fs(self) -> None:
+        # GATE-20 round 2: on POSIX, stat("agents.md") misses the real AGENTS.md entry, so
+        # candidates resolve by listing the folder and matching names case-insensitively.
+        (self.ws / "AGENTS.md").write_text("rules", encoding="utf-8")
+        (self.ws / "notes.md").write_text("rules", encoding="utf-8")
+        real_identity = paths._file_identity
+        agents = os.path.normpath(str(self.ws / "AGENTS.md"))
+        notes = os.path.normpath(str(self.ws / "notes.md"))
+        wrong_case = os.path.normpath(str(self.ws / "agents.md"))
+
+        def fake_identity(value):
+            text = os.path.normpath(str(value))
+            if text == notes:
+                return real_identity(agents)
+            if text == wrong_case:
+                return None  # the POSIX stat miss for the lowercase spelling
+            return real_identity(str(value))
+
+        with mock.patch.object(paths, "_file_identity", side_effect=fake_identity):
+            verdict = self.decide("write_to_file", {"TargetFile": str(self.ws / "notes.md"), "CodeContent": "x"})
+        self.assertEqual(verdict.action, "review")
+
     def test_inside(self) -> None:
         self.assertTrue(paths.inside(str(self.ws / "a" / "b"), str(self.ws)))
         self.assertTrue(paths.inside(str(self.ws), str(self.ws)))
@@ -1736,6 +1866,47 @@ class SummarizeRedactionTests(unittest.TestCase):
         self.assertTrue(text.startswith("deploy"))
         text = self.summary('curl -H "Authorization: Bearer tok123" https://example.com')
         self.assertNotIn("tok123", text)
+
+    def test_env_assignment_names_with_underscores_redacted(self) -> None:
+        # GATE-21 round 1: the whole identifier is tested, so _TOKEN/_SECRET inside a longer name count.
+        for line, secret in (
+            ("$env:GITHUB_TOKEN='ghp_secretvalue'", "ghp_secretvalue"),
+            ("AWS_SECRET_ACCESS_KEY=AKIAsecretvalue", "AKIAsecretvalue"),
+            ("MY_API_SECRET=topsecretvalue", "topsecretvalue"),
+            ("export MY_API_SECRET=topsecretvalue", "topsecretvalue"),
+            ("$GITHUB_TOKEN=ghp_secretvalue", "ghp_secretvalue"),
+        ):
+            with self.subTest(line=line):
+                text = self.summary(line)
+                self.assertNotIn(secret, text)
+                self.assertIn("***", text)
+
+    def test_curl_user_password_redacted(self) -> None:
+        # GATE-21 round 1: -u user:pass (spaced, attached and long form); only the password is masked.
+        for line in ("curl -u user:passw0rd123 https://example.com",
+                     "curl -uuser:passw0rd123 https://example.com",
+                     "curl --user user:passw0rd123 https://example.com",
+                     "curl --user=user:passw0rd123 https://example.com"):
+            with self.subTest(line=line):
+                text = self.summary(line)
+                self.assertNotIn("passw0rd123", text)
+                self.assertIn("user:***", text)
+        self.assertEqual(self.summary("curl -u user https://example.com"), "curl -u user https://example.com")
+
+    def test_mysql_attached_password_redacted_following_word_kept(self) -> None:
+        # GATE-21 round 1: -p<value> attached; the next word is not the value and stays.
+        text = self.summary("mysql -pSecret123 dbname")
+        self.assertNotIn("Secret123", text)
+        self.assertEqual(text, "mysql -p*** dbname")
+        self.assertNotIn("Secret123", self.summary("mysql --password=Secret123 dbname"))
+        # Spaced -p flags and numeric attached values (ports) are ordinary text.
+        self.assertEqual(self.summary("mkdir -p build"), "mkdir -p build")
+        self.assertEqual(self.summary("ssh -p2222 host"), "ssh -p2222 host")
+
+    def test_ordinary_assignments_unchanged(self) -> None:
+        for line in ("MONKEY=banana", "note=hello", "AUTHOR=someone", "path=D:/work"):
+            with self.subTest(line=line):
+                self.assertEqual(self.summary(line), line)
 
     def test_ordinary_text_and_length_behaviour_unchanged(self) -> None:
         self.assertEqual(self.summary("cat README.md"), "cat README.md")

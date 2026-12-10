@@ -274,8 +274,10 @@ def _write(name: str, args: dict[str, Any], scope: Scope) -> Verdict:
             needs_review = "it writes outside the workspace"
             continue
         # GATE-20: check the requested form too, so a link named AGENTS.md that resolves to an
-        # ordinarily named document still goes to the reviewer (and vice versa).
-        note = paths.needs_review_for_write(resolved) or paths.needs_review_for_write(normal)
+        # ordinarily named document still goes to the reviewer (and vice versa); a hard link
+        # under an innocent name to an instruction/settings file (or git hook) is the same file.
+        note = (paths.needs_review_for_write(resolved) or paths.needs_review_for_write(normal)
+                or paths.hardlink_review_reason(resolved, scope.workspaces, scope.gitdirs))
         if note and not needs_review:
             needs_review = note
     if needs_review:
@@ -399,21 +401,31 @@ def _bypass(args: dict[str, Any]) -> bool:
 
 
 _SENSITIVE_NAME_PARTS = {
-    "sig", "signature", "token", "key", "secret", "password", "passwd", "pwd", "auth",
-    "credential", "credentials", "session", "jwt",
+    "sig", "signature", "token", "key", "secret", "password", "passwd", "pwd", "auth", "authorization",
+    "credential", "credentials", "session", "jwt", "cookie",
 }
 _URL_USERINFO_RE = re.compile(r"(://)[^/@\s\"']+@")
 _URL_PARAM_RE = re.compile(r"([?&])([^=&\s\"']+)=([^&\s\"']*)")
+# GATE-21 round 1: match the whole identifier (underscores and a $env:/$ prefix included) and
+# test its parts with _sensitive_param, so AWS_SECRET_ACCESS_KEY and $env:GITHUB_TOKEN redact
+# where a \b before TOKEN/SECRET used to fail. A non-sensitive value is rescanned, so a
+# sensitive assignment quoted inside an ordinary one (msg="password=x") is still caught.
 _SENSITIVE_ASSIGN_RE = re.compile(
-    r"(?i)\b(password|passwd|pwd|secret|token|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token"
-    r"|auth(?:orization)?|credential|credentials|client[-_]?secret|private[-_]?key|session|cookie)\b"
-    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
+    r"(?i)(\$env:|\$)?([A-Za-z_][A-Za-z0-9_-]*)(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
 )
 _SENSITIVE_FLAG_RE = re.compile(
     r"(?i)(-{1,2}[\w-]*(?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?token|refresh[-_]?token"
     r"|auth|credential|client[-_]?secret|private[-_]?key)[\w-]*\s+)([^\s\"',;&\]]+)"
 )
 _AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]+")
+# curl/wget-style user:password: spaced (-u user:pass, --user user:pass), attached (-uuser:pass)
+# and --user=user:pass. Only the part after the colon is a password, so only it is masked.
+_CURL_USER_RE = re.compile(
+    r"(?i)(?<![\w-])(--user\b\s*=\s*|--user\s+|-u\s+|-u)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
+)
+# Attached password flags (mysql -pSecret): the value touches the flag, so the following word
+# is never the value. An all-digit attached value is a port-shaped token (ssh -p2222), kept.
+_ATTACHED_PASSWORD_RE = re.compile(r"(?<![\w-])(-p)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)")
 
 
 def _sensitive_param(name: str) -> bool:
@@ -435,9 +447,38 @@ def _redact(text: str) -> str:
 
     text = _URL_PARAM_RE.sub(query_param, text)
     text = _AUTH_SCHEME_RE.sub(r"\1 ***", text)  # before assignments, which would eat only the scheme word
-    text = _SENSITIVE_ASSIGN_RE.sub(lambda m: f"{m[1]}{m[2]}***", text)
+    text = _CURL_USER_RE.sub(_curl_user_repl, text)
+    text = _ATTACHED_PASSWORD_RE.sub(_attached_password_repl, text)
+    text = _SENSITIVE_ASSIGN_RE.sub(_assign_repl, text)
     text = _SENSITIVE_FLAG_RE.sub(r"\1***", text)
     return text
+
+
+def _quoted(raw: str) -> tuple[str, str]:
+    if len(raw) >= 2 and raw[0] in "\"'" and raw[-1] == raw[0]:
+        return raw[0], raw[1:-1]
+    return "", raw
+
+
+def _curl_user_repl(match: re.Match[str]) -> str:
+    quote, content = _quoted(match[2])
+    if ":" not in content:
+        return match.group(0)
+    return f"{match[1]}{quote}{content.split(':', 1)[0]}:***{quote}"
+
+
+def _attached_password_repl(match: re.Match[str]) -> str:
+    quote, content = _quoted(match[2])
+    if not content or content.isdigit():
+        return match.group(0)
+    return f"{match[1]}{quote}***{quote}"
+
+
+def _assign_repl(match: re.Match[str]) -> str:
+    prefix, name, sep, value = match[1] or "", match[2], match[3], match[4]
+    if _sensitive_param(name):
+        return f"{prefix}{name}{sep}***"
+    return f"{prefix}{name}{sep}{_SENSITIVE_ASSIGN_RE.sub(_assign_repl, value)}"
 
 
 def summarize(tool_call: dict[str, Any], limit: int = 160) -> str:

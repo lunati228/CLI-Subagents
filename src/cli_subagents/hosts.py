@@ -13,6 +13,12 @@ from pathlib import Path
 from typing import Any
 
 HOSTS = ("claude", "codex", "antigravity")
+# Project instruction files each host reads, relative to the project folder.
+INSTRUCTION_RELPATHS: dict[str, tuple[str, ...]] = {
+    "claude": ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md", ".claude/rules"),
+    "codex": ("AGENTS.md", "AGENTS.override.md"),
+    "antigravity": ("GEMINI.md", "AGENTS.md", ".agents/rules"),
+}
 NATIVE_SUBAGENTS = {
     "claude": "Claude Code's Agent tool",
     "codex": "Codex's spawn_agent tool",
@@ -121,12 +127,11 @@ def host_context(host: str, cwd: str, env: dict[str, str] | None = None) -> dict
     global_instructions: list[Path] = []
     global_skills: list[Path] = []
     project_skills: list[Path] = []
-    names: tuple[str, ...] = ()
+    names: tuple[str, ...] = INSTRUCTION_RELPATHS.get(host, ())
     memory: str | None = None
     if host == "claude":
         config = Path(env.get("CLAUDE_CONFIG_DIR") or home / ".claude")
         global_instructions = [config / "CLAUDE.md", config / "rules"]
-        names = ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md", ".claude/rules")
         global_skills = [config / "skills"]
         project_skills = [project / ".claude" / "skills"]
         from cli_subagents.context import memory_dir
@@ -136,12 +141,10 @@ def host_context(host: str, cwd: str, env: dict[str, str] | None = None) -> dict
     elif host == "codex":
         codex_home = Path(env.get("CODEX_HOME") or home / ".codex")
         global_instructions = [codex_home / "AGENTS.md"]
-        names = ("AGENTS.md", "AGENTS.override.md")
         global_skills = [codex_home / "skills"]
         project_skills = [project / ".agents" / "skills", project / ".codex" / "skills"]
     elif host == "antigravity":
         global_instructions = [home / ".gemini" / "GEMINI.md"]
-        names = ("GEMINI.md", "AGENTS.md", ".agents/rules")
         global_skills = [home / ".gemini" / "antigravity-cli" / "skills"]
         project_skills = [project / ".agents" / "skills"]
     g_inst = _existing(global_instructions)

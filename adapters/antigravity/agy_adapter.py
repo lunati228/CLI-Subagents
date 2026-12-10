@@ -10,6 +10,7 @@ from typing import Any
 
 from agy_pty import clean_terminal_output, run_pty
 from approved_exec import approved_shell_name
+from hook_command import shell_significant_chars
 from capabilities import detect_capabilities
 from executor_workspace import gated_executor_workspace
 
@@ -47,6 +48,16 @@ def _with_execution_contract(
         separators=(",", ":"),
     )
     broker_command = broker_path.as_posix()
+    # AGY-30: the broker path is interpolated unquoted into a terminal command
+    # line; reject shell-significant chars (GATE-31 list) instead of quoting
+    # that list2cmdline-style quoting would leave bare.
+    bad = shell_significant_chars(broker_command)
+    if bad:
+        shown = ", ".join(repr(char) for char in bad)
+        raise ValueError(
+            f"broker path {broker_command!r} contains shell-significant "
+            f"character(s) {shown}; move the bridge to a path without them"
+        )
     return f"""{prompt}
 
 Mandatory terminal execution contract:

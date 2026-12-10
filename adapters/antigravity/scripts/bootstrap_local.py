@@ -17,6 +17,8 @@ _ADAPTER_DIR = str(Path(__file__).resolve().parents[1])
 if _ADAPTER_DIR not in sys.path:
     sys.path.insert(0, _ADAPTER_DIR)
 
+from hook_command import shell_significant_chars
+from settings_guard import settings_lock, write_settings_json
 from workspace_policy import harden_private_dir, validate_project_root
 
 
@@ -53,6 +55,33 @@ def write_json(path: Path, value: object) -> None:
             temporary.unlink()
 
 
+def _load_settings(path: Path) -> dict:
+    regular_file(path)
+    if path.exists() and path.stat().st_size > 1024 * 1024:
+        raise ValueError("Oversized AGY settings")
+    settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if not isinstance(settings, dict):
+        raise ValueError("AGY settings must be an object")
+    return settings
+
+
+def _merge_bridge_settings(settings: dict, rules: list[str], workspace: Path) -> dict:
+    permissions = settings.setdefault("permissions", {})
+    trusted = settings.setdefault("trustedWorkspaces", [])
+    if not isinstance(permissions, dict) or not isinstance(trusted, list) or any(not isinstance(x, str) for x in trusted):
+        raise ValueError("Invalid AGY permissions or trusted workspaces")
+    allow = permissions.setdefault("allow", [])
+    if not isinstance(allow, list) or any(not isinstance(x, str) for x in allow):
+        raise ValueError("AGY permissions.allow must be a list of strings")
+    for rule in rules:
+        if rule not in allow:
+            allow.append(rule)
+    if str(workspace) not in trusted:
+        trusted.append(str(workspace))
+    settings["useG1Credits"] = False
+    return settings
+
+
 def prepare(
     bridge_dir: Path,
     workspace_root: Path,
@@ -69,8 +98,16 @@ def prepare(
     workspace = workspace_root.resolve(strict=True)
     state = state_dir.resolve()
     output = output_dir.resolve()
-    if any(char.isspace() or char in '\"()' for char in str(bridge)):
-        raise ValueError("The AGY hook runner requires an adapter path without spaces, quotes, or parentheses")
+    # AGY-30: bridge path lands in unquoted hook/broker shell commands and in
+    # `command(...)` permission rules; reject GATE-31 shell-significant chars
+    # (incl comma) plus parentheses, with a diagnostic.
+    bad_bridge_chars = sorted(set(shell_significant_chars(str(bridge))) | {c for c in str(bridge) if c in "()"})
+    if bad_bridge_chars:
+        shown = ", ".join(repr(char) for char in bad_bridge_chars)
+        raise ValueError(
+            f"The AGY hook runner requires an adapter path without spaces, quotes, "
+            f"parentheses, or shell-significant characters ({shown}); move the bridge to a clean path"
+        )
     if ")" in str(workspace):
         raise ValueError("Workspace cannot contain ')' in an AGY permission rule")
     if inside(state, workspace) or inside(state, bridge) or inside(state, bridge.parents[1]):
@@ -103,27 +140,11 @@ def prepare(
     if len(set(tokens)) != len(tokens):
         raise ValueError("Duplicate broker tokens")
 
-    regular_file(agy_settings)
-    if agy_settings.exists() and agy_settings.stat().st_size > 1024 * 1024:
-        raise ValueError("Oversized AGY settings")
-    settings = json.loads(agy_settings.read_text(encoding="utf-8")) if agy_settings.exists() else {}
-    if not isinstance(settings, dict):
-        raise ValueError("AGY settings must be an object")
-    permissions = settings.setdefault("permissions", {})
-    trusted = settings.setdefault("trustedWorkspaces", [])
-    if not isinstance(permissions, dict) or not isinstance(trusted, list) or any(not isinstance(x, str) for x in trusted):
-        raise ValueError("Invalid AGY permissions or trusted workspaces")
-    allow = permissions.setdefault("allow", [])
-    if not isinstance(allow, list) or any(not isinstance(x, str) for x in allow):
-        raise ValueError("AGY permissions.allow must be a list of strings")
+    settings = _load_settings(agy_settings)
     rules = [f"command({(bridge / 'reviewed_exec.cmd').as_posix()} {token})" for token in tokens]
     rules.append(f"write_file({workspace.as_posix()})")
-    for rule in rules:
-        if rule not in allow:
-            allow.append(rule)
-    if str(workspace) not in trusted:
-        trusted.append(str(workspace))
-    settings["useG1Credits"] = False
+    # Validate the initial snapshot before any writes (malformed -> no partial setup).
+    settings = _merge_bridge_settings(settings, rules, workspace)
 
     python = bridge / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     agy = agy_cmd or shutil.which("agy")
@@ -172,7 +193,11 @@ def prepare(
     regular_file(config_path)
     config_path.write_text(toml_text, encoding="utf-8")
     if configure_agy:
-        write_json(agy_settings, settings)
+        # AGY-26: re-read/merge/replace under the same interprocess lock the
+        # runtime guard uses, so concurrent runtime additions are not lost.
+        with settings_lock(agy_settings):
+            fresh = _merge_bridge_settings(_load_settings(agy_settings), rules, workspace)
+            write_settings_json(agy_settings, fresh)
     return report
 
 

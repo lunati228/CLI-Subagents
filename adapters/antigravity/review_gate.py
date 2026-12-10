@@ -158,6 +158,35 @@ def parse_hook_input(raw: bytes) -> dict[str, Any]:
     return value
 
 
+def _normalize_scan_text(text: str) -> str:
+    return text.lower().replace("\\", "/")
+
+
+def _scan_target_texts(tool_call: dict[str, Any]) -> list[str]:
+    """Actual target fields for the AGY-23 scan: command text/cwd for command
+    tools, path-argument values for everything else. Content fields excluded."""
+
+    args = tool_call.get("args", {}) if isinstance(tool_call.get("args", {}), dict) else {}
+    command = _command_line(tool_call)
+    if command is not None:
+        texts = [command]
+        for key, value in args.items():
+            if key.lower() == "cwd" and isinstance(value, str):
+                texts.append(value)
+        return texts
+    texts = _path_arguments(args)
+    seen = set(texts)
+    for key, value in args.items():
+        if "path" not in key.lower() or key.lower() in TOOL_PATH_ARGUMENTS:
+            continue
+        candidates = value if isinstance(value, list) else [value]
+        for item in candidates:
+            if isinstance(item, str) and item not in seen:
+                seen.add(item)
+                texts.append(item)
+    return texts
+
+
 def deterministic_decision(
     payload: dict[str, Any], project_root: Path
 ) -> tuple[str, str] | None:
@@ -165,8 +194,12 @@ def deterministic_decision(
 
     tool_call = payload["toolCall"]
     name = tool_call["name"].lower()
-    args_text = json.dumps(tool_call.get("args", {}), ensure_ascii=False).lower()
-    normalized_args = args_text.replace("\\\\", "/").replace("\\", "/")
+    # AGY-23: secret/protected scan applies to actual target fields only
+    # (write/read path arguments, or the command text for command tools),
+    # never to serialized content such as file bodies (`.keys()` must allow).
+    # Resolved-path denial in the read/write branches below is unchanged.
+    scan_texts = _scan_target_texts(tool_call)
+    normalized_scan = [_normalize_scan_text(text) for text in scan_texts]
 
     protected_markers = (
         "/.agents/",
@@ -177,18 +210,20 @@ def deterministic_decision(
         "/.codex-agy-executor-",
         "/.codex-agy-reviewer-",
     )
-    if any(marker in normalized_args for marker in protected_markers):
+    if any(marker in text for text in normalized_scan for marker in protected_markers):
         return "deny", "Action targets agent or reviewer configuration."
 
-    if any(marker in normalized_args for marker in SENSITIVE_MARKERS):
+    if any(marker in text for text in normalized_scan for marker in SENSITIVE_MARKERS):
         return "deny", "Action targets a credential, browser, or password-manager store."
 
     secret_suffixes = (".env", ".pem", ".key", "secrets.", "/.secrets/")
-    if any(marker in normalized_args for marker in secret_suffixes):
+    if any(marker in text for text in normalized_scan for marker in secret_suffixes):
         return "deny", "Action targets a secret-bearing file class."
 
     if name in {"run_command", "command", "powershell", "bash", "shell"}:
-        if any(marker in normalized_args for marker in HARD_DENY_COMMAND_MARKERS):
+        # Command semantics: the command text itself stays fully scanned.
+        command_text = _normalize_scan_text(_command_line(tool_call) or "")
+        if any(marker in command_text for marker in HARD_DENY_COMMAND_MARKERS):
             return "deny", "Command matches a deterministic destructive or security-weakening deny rule."
 
     if name in READ_ONLY_TOOLS:

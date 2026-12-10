@@ -239,6 +239,39 @@ class ReviewGateTests(unittest.TestCase):
                     result = deterministic_decision(self.payload("read_file", {"path": unc}), self.root)
                 self.assertEqual(result[0], "deny")
 
+    def test_write_content_secret_like_text_is_not_a_secret_target(self):
+        # AGY-23: serialized content (e.g. `.keys()`, ".key" literals) must not deny an ordinary write.
+        target = str(self.root / "src" / "example.py")
+        content = "sorted(config.keys())\nopen('app.key')\nopen('.env')\npath = '/.ssh/id_rsa'\n"
+        result = deterministic_decision(
+            self.payload("write_to_file", {"TargetFile": target, "CodeContent": content}),
+            self.root,
+        )
+        self.assertEqual(result[0], "allow")
+
+    def test_secret_bearing_command_text_still_denied(self):
+        # AGY-23: command semantics stay scanned — secret paths in run_command text deny.
+        for cmd in ("cat ~/.ssh/id_rsa", "type .env", "copy secret.key out.txt", "powershell -EncodedCommand AAA"):
+            with self.subTest(cmd=cmd):
+                result = deterministic_decision(
+                    self.payload("run_command", {"CommandLine": cmd}), self.root
+                )
+                self.assertEqual(result[0], "deny")
+
+    def test_real_secret_write_and_read_targets_still_denied(self):
+        # AGY-23: real secret paths as targets keep denying after the scan move.
+        for rel in ("app.key", "server.pem", ".env", ".env.local", "secrets.yaml", ".ssh/id_ed25519"):
+            with self.subTest(rel=rel):
+                target = str(self.root / rel)
+                self.assertEqual(
+                    deterministic_decision(self.payload("write_file", {"path": target}), self.root)[0],
+                    "deny",
+                )
+                self.assertEqual(
+                    deterministic_decision(self.payload("read_file", {"path": target}), self.root)[0],
+                    "deny",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

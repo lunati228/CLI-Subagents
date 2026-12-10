@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agy_pty import clean_terminal_output, run_pty
+from agy_pty import EXIT_LAUNCH_FAILURE, EXIT_TIMEOUT, clean_terminal_output, decode_stream, run_pty
 from reviewer_client import _write_deny_hook
 
 
@@ -40,14 +40,13 @@ def _run_subprocess(argv: list[str], cwd: Path, timeout_seconds: float) -> tuple
             timeout=timeout_seconds,
             check=False,
         )
-        return completed.returncode, (completed.stdout or "") + (completed.stderr or "")
+        return completed.returncode, decode_stream(completed.stdout) + decode_stream(completed.stderr)
     except subprocess.TimeoutExpired as exc:
-        output = (exc.stdout or "") + (exc.stderr or "")
-        if isinstance(output, bytes):
-            output = output.decode(errors="replace")
-        return None, output + f"\n[subprocess timeout after {timeout_seconds}s]"
-    except OSError as exc:
-        return None, f"{type(exc).__name__}: {exc}"
+        output = decode_stream(exc.stdout) + decode_stream(exc.stderr)
+        return EXIT_TIMEOUT, output + f"\n[subprocess timeout after {timeout_seconds}s]"
+    except OSError:
+        # AGY-21: launch failure = explicit status, no answer/version text.
+        return EXIT_LAUNCH_FAILURE, ""
 
 
 def _parse_flags(help_output: str) -> list[str]:
@@ -94,19 +93,19 @@ def _probe_live(cwd: Path, timeout_seconds: int) -> dict[str, Any]:
                 str(workspace),
                 timeout_seconds,
             )
-        except Exception as exc:  # pragma: no cover - defensive diagnostics.
-            pty_exit, pty_raw = None, f"{type(exc).__name__}: {exc}"
+        except Exception:  # pragma: no cover - defensive diagnostics.
+            pty_exit, pty_raw = EXIT_LAUNCH_FAILURE, ""
         pty_output = clean_terminal_output(pty_raw)
 
     return {
         "direct_stdout": {
             "exit_status": direct_exit,
-            "ok": direct_exit in (0, None) and direct_output == "CAPABILITY_OK",
+            "ok": direct_exit == 0 and direct_output == "CAPABILITY_OK",
             "output": direct_output,
         },
         "pty": {
             "exit_status": pty_exit,
-            "ok": pty_exit in (0, None) and pty_output == "CAPABILITY_OK",
+            "ok": pty_exit == 0 and pty_output == "CAPABILITY_OK",
             "output": pty_output,
         },
     }

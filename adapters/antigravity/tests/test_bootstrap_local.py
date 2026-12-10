@@ -152,6 +152,46 @@ class BootstrapLocalTests(unittest.TestCase):
         self.assertEqual(server["args"], [str(emoji_bridge.resolve() / "launch_mcp.py")])
         self.assertIn("\U0001F600", server["command"])
 
+    def test_bootstrap_re_reads_settings_under_lock_preserving_concurrent_additions(self):
+        # AGY-26: a runtime settings change between bootstrap's initial read
+        # and its write must survive (re-read+merge under the shared lock).
+        import bootstrap_local
+
+        original_write_json = bootstrap_local.write_json
+        mutated = []
+
+        def mutating_write_json(path, value):
+            if not mutated:
+                mutated.append(True)
+                current = json.loads(self.settings.read_text(encoding="utf-8"))
+                current.setdefault("trustedWorkspaces", []).append("runtime-added-workspace")
+                current.setdefault("permissions", {}).setdefault("allow", []).append("read_file(runtime-added)")
+                self.settings.write_text(json.dumps(current), encoding="utf-8")
+            return original_write_json(path, value)
+
+        from unittest.mock import patch
+
+        with patch.object(bootstrap_local, "write_json", side_effect=mutating_write_json):
+            self.run_setup(write=True, configure_agy=True)
+        self.assertTrue(mutated)
+        settings = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertIn("runtime-added-workspace", settings["trustedWorkspaces"])
+        self.assertIn("read_file(runtime-added)", settings["permissions"]["allow"])
+        self.assertIn("read_file(existing)", settings["permissions"]["allow"])
+        self.assertFalse(settings["useG1Credits"])
+
+    def test_bridge_path_with_shell_metachars_fails_before_writing(self):
+        # AGY-30: bridge path lands in unquotable hook/broker shell commands.
+        for bad_name in ("repo&bad", "repo;bad", "repo%bad", "repo^bad", "repo,bad"):
+            bad_bridge = self.root / bad_name / "adapters" / "antigravity"
+            bad_bridge.mkdir(parents=True, exist_ok=True)
+            (bad_bridge / "reviewed_exec.cmd").write_text("fixture")
+            (bad_bridge / "launch_mcp.py").write_text("fixture")
+            with self.subTest(bad_name=bad_name):
+                with self.assertRaises(ValueError):
+                    prepare(bad_bridge, self.workspace, self.state, self.settings, self.output, write=True)
+                self.assertFalse(self.state.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

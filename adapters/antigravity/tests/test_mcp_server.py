@@ -369,6 +369,104 @@ class McpServerTests(unittest.TestCase):
         disk_meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
         self.assertIs(disk_meta["ok"], True)
 
+    def _run_with_fake_output(self, output, exit_status=0, return_mode="full"):
+        def fake_run(**_kwargs):
+            return {
+                "exit_status": exit_status,
+                "raw_output": output,
+                "output": output,
+                "backend": "pty",
+                "used_cli_model_flag": False,
+                "used_settings_model_fallback": False,
+                "args_shape": [],
+                "prompt_chars": 10,
+                "execution_prompt": "x",
+            }
+
+        with (
+            patch.object(mcp_server, "enforce_bridge_settings", self.enforce),
+            patch.object(
+                mcp_server,
+                "detect_capabilities",
+                return_value={"backend_recommendation": "pty"},
+            ),
+            patch.object(mcp_server, "_load_model_catalog", return_value={"models": [], "warnings": []}),
+            patch.object(mcp_server, "run_agy_print", side_effect=fake_run),
+        ):
+            return mcp_server._run_antigravity(
+                **self.run_kwargs(mode="workspace", return_mode=return_mode)
+            )
+
+    def test_successful_answer_mentioning_failure_phrases_stays_success(self):
+        # AGY-24: substring scan of whole answer must not fail a good answer.
+        output = (
+            "SUMMARY: When signed out, the app shows 'authentication required'.\n"
+            "DETAILS: The quota message 'resource exhausted' and 'baseline model quota reached' "
+            "appear only in this explanation of the error screen."
+        )
+        result = self._run_with_fake_output(output, exit_status=0)
+        self.assertTrue(result["ok"], result.get("warnings"))
+
+    def test_diagnostic_only_output_still_fails(self):
+        # AGY-24: a sole diagnostic-format output (stderr merged, exit 0) is a failure.
+        for output in (
+            "authentication required",
+            "authentication required.",
+            "Authentication required!",
+            "RESOURCE EXHAUSTED.",
+            "jetski: no output produced - a tool required permission",
+        ):
+            with self.subTest(output=output):
+                result = self._run_with_fake_output(output, exit_status=0)
+                self.assertFalse(result["ok"])
+
+    def test_diagnostic_phrase_inside_answer_with_punctuation_stays_success(self):
+        # AGY-24 residual: punctuation tolerance is whole-output only.
+        result = self._run_with_fake_output(
+            "Authentication required! This sentence explains the sign-in screen.",
+            exit_status=0,
+        )
+        self.assertTrue(result["ok"], result.get("warnings"))
+
+    def test_none_exitstatus_is_never_ok(self):
+        # AGY-21: None exit must fail even with answer text.
+        result = self._run_with_fake_output("ANSWER", exit_status=None)
+        self.assertFalse(result["ok"])
+
+    def test_summary_parse_on_original_text_with_sharp_s(self):
+        # AGY-31: upper() indices shift after ß (ß -> SS); parse on original.
+        output = "Straße\nSUMMARY: short answer\nDETAILS: long details here"
+        self.assertEqual(mcp_server._extract_summary(output), "short answer")
+
+    def test_summary_fallback_caps_chars_not_only_lines(self):
+        # AGY-31: fallback must cap total characters.
+        output = "\n".join(["x" * 5000] + [f"line {i}" for i in range(20)])
+        summary = mcp_server._extract_summary(output)
+        self.assertLessEqual(len(summary), mcp_server.SUMMARY_FALLBACK_MAX_CHARS)
+
+    def test_summary_section_branch_is_char_capped(self):
+        # AGY-31 residual: SUMMARY/pre-DETAILS branches cap by chars too.
+        output = "SUMMARY: " + "s" * 15000 + "\nDETAILS: body"
+        summary = mcp_server._extract_summary(output)
+        self.assertLessEqual(len(summary), mcp_server.SUMMARY_FALLBACK_MAX_CHARS)
+        pre_details = "p" * 15000 + "\nDETAILS: body"
+        summary2 = mcp_server._extract_summary(pre_details)
+        self.assertLessEqual(len(summary2), mcp_server.SUMMARY_FALLBACK_MAX_CHARS)
+        result = self._run_with_fake_output(output, exit_status=0, return_mode="file_summary")
+        self.assertLessEqual(len(result["output"]), mcp_server.SUMMARY_FALLBACK_MAX_CHARS)
+        self.assertTrue(result["output_truncated"])
+
+    def test_output_truncated_from_actual_lengths(self):
+        # AGY-31: output_truncated reflects actual shortening, not mode alone.
+        result = self._run_with_fake_output("ANSWER", exit_status=0, return_mode="file_summary")
+        self.assertEqual(result["output"], "ANSWER")
+        self.assertFalse(result["output_truncated"])
+        long_output = "SUMMARY: brief\nDETAILS: " + "detail " * 100
+        result2 = self._run_with_fake_output(long_output, exit_status=0, return_mode="file_summary")
+        self.assertTrue(result2["output_truncated"])
+        result3 = self._run_with_fake_output(long_output, exit_status=0, return_mode="full")
+        self.assertFalse(result3["output_truncated"])
+
 
 if __name__ == "__main__":
     unittest.main()

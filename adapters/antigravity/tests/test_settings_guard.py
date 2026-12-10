@@ -1,8 +1,11 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import settings_guard
 from settings_guard import enforce_bridge_settings
 
 
@@ -76,6 +79,43 @@ class SettingsGuardTests(unittest.TestCase):
                 },
             )
             self.assertEqual(settings.read_bytes(), second_before)
+
+    def test_replacement_temp_created_private(self):
+        # AGY-27: temp must be os.open-created with 0o600, not write_text defaults.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            workspace = root / "project"
+            workspace.mkdir()
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({"useG1Credits": True}), encoding="utf-8")
+            modes = []
+            real_open = os.open
+
+            def spy_open(path, flags, mode=0o777, **kwargs):
+                modes.append((Path(path).name, mode))
+                return real_open(path, flags, mode, **kwargs)
+
+            with patch.object(settings_guard.os, "open", side_effect=spy_open):
+                enforce_bridge_settings(settings, workspace)
+            temp_prefix = f".{settings.name}."
+            temp_modes = [mode for name, mode in modes if name.startswith(temp_prefix) and name.endswith(".tmp")]
+            self.assertTrue(temp_modes, modes)
+            self.assertTrue(all(mode == 0o600 for mode in temp_modes))
+
+    @unittest.skipIf(os.name == "nt", "POSIX mode preservation only")
+    def test_replacement_preserves_destination_mode_posix(self):
+        # AGY-27: POSIX replacement keeps the destination file's mode.
+        import stat
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            workspace = root / "project"
+            workspace.mkdir()
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({"useG1Credits": True}), encoding="utf-8")
+            os.chmod(settings, 0o640)
+            enforce_bridge_settings(settings, workspace)
+            self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o640)
 
 
 if __name__ == "__main__":

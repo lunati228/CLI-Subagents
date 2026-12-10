@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import agy_adapter
 import approved_exec
+from hook_command import hook_command
 from agy_adapter import _with_execution_contract, run_agy_print
 import capabilities
 
@@ -141,6 +142,39 @@ class AgyAdapterTests(unittest.TestCase):
                         max_prompt_chars=12000,
                     )
             launched.assert_not_called()
+
+    def test_live_probe_none_exit_is_never_ok(self):
+        # AGY-21: CAPABILITY_OK text with exit None must not count as ok.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            with (
+                patch.object(capabilities, "_run_subprocess", return_value=(None, "CAPABILITY_OK")),
+                patch.object(capabilities, "run_pty", return_value=(None, "CAPABILITY_OK")),
+            ):
+                result = capabilities._probe_live(root, 30)
+            self.assertFalse(result["direct_stdout"]["ok"])
+            self.assertFalse(result["pty"]["ok"])
+
+    def test_hook_command_rejects_shell_significant_chars(self):
+        # AGY-30: mirror GATE-31 SHELL_SIGNIFICANT (incl comma) in hook args.
+        for bad_char in ('&', '|', '^', '%', '<', '>', ',', ';', '$', '`'):
+            with self.subTest(bad_char=bad_char):
+                with self.assertRaises(ValueError):
+                    hook_command([f"C:\\tools\\a{bad_char}b\\python.exe", "gate"])
+        self.assertIn("gate", hook_command([r"C:\tools\bridge\python.exe", "gate"]))
+
+    def test_broker_path_with_shell_metachars_rejected(self):
+        # AGY-30: broker path is interpolated unquoted into the terminal command.
+        for bad in (Path(r"C:\tools\a&b\reviewed_exec.cmd"), Path(r"C:\tools\a|b\reviewed_exec.cmd"), Path(r"C:\tools\a%b\reviewed_exec.cmd")):
+            with self.subTest(bad=str(bad)):
+                with self.assertRaises(ValueError):
+                    _with_execution_contract(
+                        "Task",
+                        project_root=Path(r"C:\Project\Example"),
+                        request_dir=Path(r"C:\Project\Example\.requests"),
+                        broker_path=bad,
+                        approval_id="a" * 32,
+                    )
 
 
 if __name__ == "__main__":

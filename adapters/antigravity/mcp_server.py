@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import threading
@@ -45,6 +46,8 @@ MAX_ASYNC_JOB_RECORDS = 50
 DEFAULT_RETURN_MODE = "file_summary"
 SUMMARY_MARKER = "SUMMARY:"
 DETAILS_MARKER = "DETAILS:"
+SUMMARY_FALLBACK_MAX_CHARS = 2000
+SUMMARY_FALLBACK_MAX_LINES = 8
 OPUS_MODEL = "claude-opus-4-6-thinking"
 GEMINI_MODEL = "gemini-4-hydrogen-high"
 GEMINI_EFFORT = "high"
@@ -211,35 +214,50 @@ def _prompt_for_return_mode(prompt: str, return_mode: str, summary_max_bullets: 
 
 
 def _extract_summary(output: str) -> str:
+    # AGY-31: regex on the original text — match spans are original indices,
+    # unlike upper() whose length changes can shift indices (ß -> SS).
     normalized = output.strip()
-    upper = normalized.upper()
-    summary_idx = upper.find(SUMMARY_MARKER)
-    details_idx = upper.find(DETAILS_MARKER)
-    if summary_idx >= 0:
-        start = summary_idx + len(SUMMARY_MARKER)
-        end = details_idx if details_idx > start else len(normalized)
+    summary_match = re.search(SUMMARY_MARKER, normalized, flags=re.IGNORECASE)
+    details_match = re.search(DETAILS_MARKER, normalized, flags=re.IGNORECASE)
+    if summary_match:
+        start = summary_match.end()
+        end = details_match.start() if details_match and details_match.start() > start else len(normalized)
         summary = normalized[start:end].strip()
         if summary:
-            return summary
-    if details_idx > 0:
-        summary = normalized[:details_idx].strip()
+            return summary[:SUMMARY_FALLBACK_MAX_CHARS].strip()
+    if details_match and details_match.start() > 0:
+        summary = normalized[: details_match.start()].strip()
         if summary:
-            return summary
+            return summary[:SUMMARY_FALLBACK_MAX_CHARS].strip()
     lines = [line.rstrip() for line in normalized.splitlines() if line.strip()]
-    return "\n".join(lines[:8]).strip()
+    fallback = "\n".join(lines[:SUMMARY_FALLBACK_MAX_LINES]).strip()
+    return fallback[:SUMMARY_FALLBACK_MAX_CHARS].strip()
+
+
+_DIAGNOSTIC_ONLY_FAILURES = {
+    "authentication required": "Antigravity authentication is required.",
+    "resource exhausted": "Antigravity reported exhausted model capacity or quota.",
+    "baseline model quota reached": "Antigravity baseline model quota was reached.",
+}
 
 
 def _agy_output_failure(output: str) -> str | None:
-    normalized = output.strip().casefold()
-    if normalized.startswith("jetski: no output produced"):
+    """AGY-24: failure only from diagnostic format, not substring scans.
+
+    Genuine transport failures are decided by exit status in the caller; the
+    merged stderr/stdout here is a failure only when the *whole* output is a
+    single-line agy diagnostic (jetski line, or exactly one known diagnostic
+    phrase). A successful answer merely mentioning these phrases stays success.
+    """
+
+    stripped = output.strip()
+    normalized = stripped.casefold()
+    # Whole-output tolerance for case/trailing punctuation only ("Authentication required!").
+    diagnostic_key = re.sub(r"[\s.!;:]+$", "", normalized)
+    if diagnostic_key in _DIAGNOSTIC_ONLY_FAILURES:
+        return _DIAGNOSTIC_ONLY_FAILURES[diagnostic_key]
+    if normalized.startswith("jetski: no output produced") and "\n" not in stripped:
         return "Antigravity produced a headless execution failure instead of an answer."
-    for marker, reason in (
-        ("baseline model quota reached", "Antigravity baseline model quota was reached."),
-        ("resource exhausted", "Antigravity reported exhausted model capacity or quota."),
-        ("authentication required", "Antigravity authentication is required."),
-    ):
-        if marker in normalized:
-            return reason
     return None
 
 
@@ -491,10 +509,14 @@ def _run_antigravity(
         if run_result.get("execution_prompt") is not None:
             _write_text(run_dir / "prompt.md", str(run_result["execution_prompt"]))
         output_failure = _agy_output_failure(output)
-        ok = exitstatus in (0, None) and bool(output) and output_failure is None
+        # AGY-21/24: exit status decides transport success (None never ok);
+        # output text only fails via diagnostic-only format above.
+        ok = exitstatus == 0 and bool(output) and output_failure is None
         if output_failure:
             warnings.append(output_failure)
-        if exitstatus in (0, None) and not output:
+        if exitstatus != 0:
+            warnings.append(f"Antigravity exited with status {exitstatus}.")
+        elif not output:
             warnings.append("Antigravity returned no text output.")
     except Exception as exc:  # pragma: no cover - defensive for MCP caller diagnostics.
         output = ""
@@ -535,12 +557,15 @@ def _run_antigravity(
     _write_text(run_dir / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False))
     _prune_old_runs(runs_root)
 
+    # AGY-31: truncated only when the returned text is actually shorter than
+    # the full output (file_summary returning the whole short output is not).
+    returned_output = summary if return_mode == "file_summary" else output
     response = {
         **meta,
         "run_dir": str(run_dir),
         "result_path": str(run_dir / "result.md"),
         "summary_path": str(run_dir / "summary.md") if summary else None,
-        "output_truncated": return_mode == "file_summary",
+        "output_truncated": len(returned_output) < len(output),
     }
     if return_mode == "file_summary":
         return {**response, "summary": summary, "output": summary}

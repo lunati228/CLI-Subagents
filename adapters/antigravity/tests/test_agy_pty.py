@@ -1,11 +1,15 @@
+import contextlib
+import io
 import os
+import subprocess
 import threading
 import time
 import types
 import unittest
 from unittest.mock import Mock, patch
 
-from agy_pty import clean_terminal_output, run_conpty, run_pty
+import agy_pty
+from agy_pty import clean_terminal_output, run_conpty, run_pty, run_subprocess
 
 
 class _FakeProcess:
@@ -192,6 +196,37 @@ class AgyPtyTests(unittest.TestCase):
             self.assertIsNotNone(timeout)
             self.assertGreaterEqual(timeout, 0)
             self.assertLessEqual(timeout, 0.3)
+
+    def test_subprocess_timeout_decodes_streams_independently(self):
+        # AGY-21: timeout streams may be bytes/str/None independently.
+        exc = subprocess.TimeoutExpired(cmd=["agy"], timeout=1, output=b"OUT", stderr="ERR")
+        completed = Mock(side_effect=exc)
+        with patch.object(agy_pty.subprocess, "run", completed):
+            status, output = run_subprocess(["agy"], ".", 1)
+        self.assertEqual(status, 124)
+        self.assertIn("OUT", output)
+        self.assertIn("ERR", output)
+        exc2 = subprocess.TimeoutExpired(cmd=["agy"], timeout=1, output=None, stderr=b"ONLYERR")
+        with patch.object(agy_pty.subprocess, "run", Mock(side_effect=exc2)):
+            status2, output2 = run_subprocess(["agy"], ".", 1)
+        self.assertEqual(status2, 124)
+        self.assertIn("ONLYERR", output2)
+
+    def test_subprocess_launch_oserror_is_explicit_failure_not_answer_text(self):
+        # AGY-21: OSError must not become (None, error-text) callers can parse as output.
+        with patch.object(agy_pty.subprocess, "run", Mock(side_effect=FileNotFoundError("agy missing"))):
+            status, output = run_subprocess(["agy-missing-name"], ".", 1)
+        self.assertEqual(status, 127)
+        self.assertEqual(output, "")
+
+    def test_main_none_exitstatus_is_failure(self):
+        # AGY-21: exitstatus None is never success.
+        with (
+            patch.object(agy_pty, "run_pty", return_value=(None, "ANSWER")),
+            patch.object(agy_pty.sys, "argv", ["agy_pty.py", "hello"]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(agy_pty.main(), 1)
 
 
 if __name__ == "__main__":

@@ -31,6 +31,18 @@ class PtyLaunchError(RuntimeError):
 
 DEFAULT_PTY_ROWS = 40
 DEFAULT_PTY_COLS = 240
+EXIT_TIMEOUT = 124
+EXIT_LAUNCH_FAILURE = 127
+
+
+def decode_stream(value: object) -> str:
+    """Decode one captured stream independently (None/bytes/str-safe, AGY-21)."""
+
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
 
 
 def clean_terminal_output(text: str) -> str:
@@ -137,14 +149,13 @@ def run_subprocess(argv: list[str], cwd: str, timeout_seconds: float) -> tuple[i
             timeout=timeout_seconds,
             check=False,
         )
-        return completed.returncode, (completed.stdout or "") + (completed.stderr or "")
+        return completed.returncode, decode_stream(completed.stdout) + decode_stream(completed.stderr)
     except subprocess.TimeoutExpired as exc:
-        output = (exc.stdout or "") + (exc.stderr or "")
-        if isinstance(output, bytes):
-            output = output.decode(errors="replace")
-        return None, output + f"\n[subprocess timeout after {timeout_seconds}s]"
-    except OSError as exc:
-        return None, f"{type(exc).__name__}: {exc}"
+        output = decode_stream(exc.stdout) + decode_stream(exc.stderr)
+        return EXIT_TIMEOUT, output + f"\n[subprocess timeout after {timeout_seconds}s]"
+    except OSError:
+        # AGY-21: launch failure is an explicit status with no answer text.
+        return EXIT_LAUNCH_FAILURE, ""
 
 
 def run_pty(argv: list[str], cwd: str, timeout_seconds: float) -> tuple[int | None, str]:
@@ -173,7 +184,7 @@ def supports_model_flag(agy: str) -> bool:
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return "--model" in ((completed.stdout or "") + (completed.stderr or ""))
+    return "--model" in (decode_stream(completed.stdout) + decode_stream(completed.stderr))
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -245,7 +256,8 @@ def main() -> int:
     elif cleaned_output:
         print(cleaned_output)
 
-    return 0 if exitstatus in (0, None) else int(exitstatus)
+    # AGY-21: exitstatus None is a failure, never success.
+    return int(exitstatus) if exitstatus is not None else 1
 
 
 if __name__ == "__main__":

@@ -1223,13 +1223,13 @@ class Follower:
         deadline = self.call_started + self.max_wait
         self.catch_up()
         # Back off while nothing changes (0.5s, 1s, then MAX_POLL_SECONDS); a
-        # new event, fresh news or any status field change resets the next
+        # new event or any status field change resets the next
         # sleep to POLL_SECONDS, so a change is seen within MAX_POLL_SECONDS.
         delay = POLL_SECONDS
         previous: dict[str, Any] | None = None
         while True:
             # Status first: once it says done, every event is already in the file.
-            position_before, news_before = self.position, self.news_at
+            position_before = self.position
             self.status = jobs.read_status(self.job_id)
             current = {key: value for key, value in self.status.items() if key != "updated_at"}
             changed = current != previous
@@ -1241,12 +1241,11 @@ class Follower:
                 self.queued_shown = True
                 self.emit_worker(f"queued: {self.status['message']}")
             self.read_events(final=False)
-            changed = changed or self.position != position_before or self.news_at != news_before
+            changed = changed or self.position != position_before
             self.review_lines()
             question = self.worker_messages(done=False)
             if question is not None:
                 return self.question(question)
-            changed = changed or self.news_at != news_before
             if time.monotonic() >= deadline:
                 return self.still_running()
             if changed:

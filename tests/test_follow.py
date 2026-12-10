@@ -24,7 +24,9 @@ from cli_subagents.follow import (
     describer_for,
     follow,
     iter_lines,
+    model_name,
     read_lines,
+    test_summary,
 )
 
 FOLLOW_RE = re.compile(r"^csa follow (\S+) --from (\d+) # csa-token ([0-9a-f]{32})$", re.MULTILINE)
@@ -43,6 +45,26 @@ def describe(describer, *events):
     for event in events:
         lines += describer.describe(event)
     return lines + describer.flush()
+
+
+class ModelNameTests(unittest.TestCase):
+    # Ported from tests/test_relay_neutral.py at 4cc7013 (deleted with the relay
+    # window); model_name/test_summary are live in live/peek/watch.
+    def test_friendly_names(self):
+        for model, name in (("deepseek/deepseek-v4.1-flash-1017", "DeepSeek"), ("opencode/deepseek-v4.1-flash-free", "DeepSeek"),
+                            ("gpt-6.2-sol", "Codex"), ("gpt-6.2-luna", "Codex"), ("gemini-4-neon-xhigh", "Neon"),
+                            ("claude-opus-5-5", "Opus"), ("haiku", "Haiku"), ("claude-sonnet-5-5", "Sonnet"),
+                            ("fable", "Fable"), ("gemini-4-hydrogen", "gemini-4-hydrogen")):
+            self.assertEqual(model_name(model), name)
+        self.assertEqual(model_name(None, "codex"), "Codex")
+        self.assertEqual(model_name(None, "claude"), "Claude Code")
+
+    def test_test_counts(self):
+        self.assertEqual(test_summary("== 1 failed, 4491 passed in 9.1s =="), "4491 passed, 1 failed")
+        self.assertEqual(test_summary("Ran 5 tests in 0.1s\n\nOK"), "5 run, OK")
+        self.assertEqual(test_summary("Passed!  - Failed:     0, Passed:    12, Skipped:     0"),
+                         "12 passed, 0 failed, 0 skipped")
+        self.assertIsNone(test_summary("Let me look at 3 files"))
 
 
 class ClaudeDescribeTests(unittest.TestCase):

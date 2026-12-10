@@ -46,9 +46,6 @@ RESULT_END_RULE = "===== END RESULT ====="
 QUESTION_RULE = "===== QUESTION ====="
 QUESTION_END_RULE = "===== END QUESTION ====="
 WORKER_PREFIX = "| "
-# A think-aloud worker's message cut to status lines (status_text below).
-STATUS_MESSAGE_CHARS = 600
-_FILLER = re.compile(r"(?:let me|let's|i'll|i will|i need to|now|ok(?:ay)?|wait|hmm|actually|so)\b", re.IGNORECASE)
 MESSAGE_CHARS = 4000  # one message
 
 # A carriage return, backspace or terminal escape must not erase the prefix.
@@ -103,26 +100,6 @@ _TERMINAL_SEQUENCES = re.compile(
     r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[@-Z\\-_]",
     re.DOTALL,
 )
-
-
-def status_text(text: str) -> str:
-    """A think-aloud worker's message cut to status: no repeated or filler lines, short."""
-
-    kept: list[str] = []
-    seen: set[str] = set()
-    filler_kept = False
-    for line in text.split("\n"):
-        key = " ".join(line.split()).lower()
-        words = len(key.split())
-        filler = bool(key and words <= 8 and _FILLER.match(key))  # "Let me check the run status."
-        if key in seen or (filler and (words <= 4 or filler_kept)):
-            continue  # a repeat, a bare "Let me check.", or a second short think-aloud line
-        filler_kept = filler_kept or filler
-        if key:
-            seen.add(key)
-        kept.append(line)
-    text = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip("\n")
-    return text if len(text) <= STATUS_MESSAGE_CHARS else text[: STATUS_MESSAGE_CHARS - 3].rstrip() + "..."
 
 
 def display_text(value: str) -> str:

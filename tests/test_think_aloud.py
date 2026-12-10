@@ -11,7 +11,6 @@ import unittest
 
 from helpers import TempHome
 from cli_subagents import jobs
-from cli_subagents.follow import STATUS_MESSAGE_CHARS, status_text
 from cli_subagents.runtimes.base import STATUS_NOTE, JobSpec, thinks_aloud
 from cli_subagents.runtimes.opencode import OpenCodeRuntime
 from cli_subagents.config import RuntimeConfig
@@ -26,20 +25,6 @@ class ThinksAloudTests(unittest.TestCase):
         for model in (None, "", "claude-opus-5-5", "gpt-6.2-sol", "gemini-4-hydrogen-high"):
             self.assertFalse(thinks_aloud(model), model)
 
-    def test_status_text_collapses_a_repetition_loop(self):
-        loop = "Round 4. Waiting for the run.\n\n" + "Let me check.\n\nI'll check.\n\nLet me check the run status.\n\n" * 500
-        self.assertEqual(status_text(loop), "Round 4. Waiting for the run.\n\nLet me check the run status.")
-
-    def test_status_text_drops_bare_filler_and_repeats_but_keeps_real_status(self):
-        self.assertEqual(status_text("Let me check."), "")
-        self.assertEqual(status_text("Hmm, wait."), "")
-        text = "Found the bug in parser.py.\nFound the bug in parser.py.\nNow running the date tests to confirm the fix."
-        self.assertEqual(status_text(text), "Found the bug in parser.py.\nNow running the date tests to confirm the fix.")
-
-    def test_status_text_is_capped(self):
-        text = status_text("word " * 1000)
-        self.assertEqual(len(text), STATUS_MESSAGE_CHARS)
-        self.assertTrue(text.endswith("..."))
 
 
 class ClaudeLaunchTests(TempHome):

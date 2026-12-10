@@ -751,21 +751,42 @@ def _split_claude_sandbox_hooks(data: dict[str, Any]) -> tuple[dict[str, Any], d
     return remaining, owned
 
 
+def _without_stale_relay_inbox_rule(data: dict[str, Any]) -> dict[str, Any]:
+    """Settings without the relay-start inbox allow rule earlier installs added.
+
+    Removes only `Edit(<home>/<...>/relay-inbox/**)` entries (the default home
+    gives `Edit(~/.cli-subagents/relay-inbox/**)`); every other rule is kept.
+    """
+
+    permissions = data.get("permissions", {})
+    if not isinstance(permissions, dict) or not isinstance(permissions.get("allow", []), list):
+        raise ValueError("permissions.allow isn't a list")
+    allow = permissions.get("allow", [])
+    kept = [rule for rule in allow
+            if not (isinstance(rule, str) and rule.startswith("Edit(~/") and rule.endswith("/relay-inbox/**)"))]
+    if len(kept) == len(allow):
+        return data
+    return {**data, "permissions": {**permissions, "allow": kept}}
+
+
 def sync_claude_sandbox_hooks(config: Config, report: Report) -> None:
     primary = config.runtime("claude").primary
     path = primary / "settings.json"
     enabled = config.sandbox.claude.mode != "off"
     disabled_conflict: list[str] = []
+    removed_stale_rule: list[bool] = []
 
     def merge(data: dict[str, Any]) -> dict[str, Any] | None:
         if enabled and data.get("disableAllHooks") is True:
             disabled_conflict.append("disableAllHooks")
             return None
-        remaining, owned = _split_claude_sandbox_hooks(data)
+        cleaned = _without_stale_relay_inbox_rule(data)
+        remaining, owned = _split_claude_sandbox_hooks(cleaned)
         expected = claude_sandbox_hooks() if enabled else {}
-        if owned == expected:
+        if owned == expected and cleaned is data:
             return None
-        merged = dict(data)
+        removed_stale_rule.append(cleaned is not data and owned == expected)
+        merged = dict(cleaned)
         for event, groups in expected.items():
             remaining[event] = [*remaining.get(event, []), *groups]
         if remaining:
@@ -786,11 +807,18 @@ def sync_claude_sandbox_hooks(config: Config, report: Report) -> None:
             report.unchanged.append(f"Claude Code sandbox hooks: {'installed' if enabled else 'not installed'}; matches mode {config.sandbox.claude.mode}.")
             return
         verb = "install" if enabled else "remove"
+        stale_only = bool(removed_stale_rule and removed_stale_rule[-1])
         if report.dry_run:
-            report.done.append(f"Claude Code: would {verb} csa's sandbox hooks in {path} (mode {config.sandbox.claude.mode}).")
+            if stale_only:
+                report.done.append(f"Claude Code: would remove the stale relay inbox allow rule from {path}.")
+            else:
+                report.done.append(f"Claude Code: would {verb} csa's sandbox hooks in {path} (mode {config.sandbox.claude.mode}).")
         else:
             note = f"; backup at {backup}" if backup else ""
-            report.done.append(f"Claude Code: {'installed' if enabled else 'removed'} csa's sandbox hooks in {path}{note}")
+            if stale_only:
+                report.done.append(f"Claude Code: removed the stale relay inbox allow rule from {path}{note}")
+            else:
+                report.done.append(f"Claude Code: {'installed' if enabled else 'removed'} csa's sandbox hooks in {path}{note}")
         report.add_todo("Restart Claude Code so the sandbox hook settings take effect (a restart, not /reload-plugins).")
     except (OSError, ValueError) as exc:
         report.failed.append(f"Claude Code: couldn't sync sandbox hooks in {path} ({exc}); settings were left unchanged.")

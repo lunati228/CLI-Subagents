@@ -541,6 +541,20 @@ class SandboxHookSettingsTests(SetupBase):
         self.assertEqual(final["permissions"]["allow"], ["Read"])
         self.assertEqual(final["hooks"], setup.claude_sandbox_hooks())
 
+    def test_stale_relay_inbox_allow_rule_is_removed_and_other_rules_kept(self):
+        config = self.set_mode("off")
+        stale = "Edit(~/.cli-subagents/relay-inbox/**)"
+        self.write_settings({"permissions": {"allow": [stale, "Read"]}})
+        report = setup.Report()
+        setup.sync_claude_sandbox_hooks(config, report)
+        self.assertFalse(report.failed, report.failed)
+        self.assertEqual(self.settings()["permissions"]["allow"], ["Read"])
+        self.assertTrue(any("stale relay inbox" in msg for msg in report.done), report.done)
+        # A second sync leaves the cleaned settings untouched.
+        before = (self.claude_dir / "settings.json").read_bytes()
+        setup.sync_claude_sandbox_hooks(config, setup.Report())
+        self.assertEqual((self.claude_dir / "settings.json").read_bytes(), before)
+
     def test_dry_run_enable_and_disable_leave_files_and_backups_alone(self):
         self.set_mode("powershell")
         code, out = self.run_cli("--host", "claude", "--dry-run")

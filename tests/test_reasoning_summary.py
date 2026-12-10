@@ -42,7 +42,10 @@ class ReasoningSummaryTests(TempHome):
         folder.mkdir()
         project_config = folder / "config.toml"
         project_config.write_text('model_reasoning_summary="concise"\n', encoding="utf-8")
-        self.assertFalse(any("model_reasoning_summary=" in arg for arg in self.argv()))
+        # Codex reads project .codex/config.toml only for trusted projects (codex.py trusted_only);
+        # register this project as trusted in the primary config, as in test_codex.py.
+        trusted = f'[projects.{json.dumps(str(self.project))}]\ntrust_level = "trusted"\n'
+        self.assertFalse(any("model_reasoning_summary=" in arg for arg in self.argv(codex_config=trusted)))
         project_config.unlink()
         argv = self.argv(codex_config='profile="quiet"\n[profiles.quiet]\nmodel_reasoning_summary="none"\n')
         self.assertFalse(any("model_reasoning_summary=" in arg for arg in argv))

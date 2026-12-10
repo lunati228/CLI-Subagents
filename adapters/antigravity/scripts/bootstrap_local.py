@@ -164,11 +164,21 @@ def prepare(
         "agy_settings_changed": bool(write and configure_agy),
         "venv_python_present": python.is_file(),
         "agy_path_detected": agy != "__AGY_EXECUTABLE__",
+        "legacy_runtime_secret_removed": False,
     }
     if not write:
         return report
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     harden_private_dir(state)
+    # AGY-14 hygiene: the legacy per-install runtime secret is unused now
+    # (launch_mcp generates a fresh one per launch). On --write, remove only
+    # that exact filename inside the state dir; never in dry-run.
+    legacy_runtime_secret = state / "runtime-secret.txt"
+    if legacy_runtime_secret.parent == state and (
+        legacy_runtime_secret.is_symlink() or legacy_runtime_secret.is_file()
+    ):
+        legacy_runtime_secret.unlink()
+        report["legacy_runtime_secret_removed"] = True
     contents = {"broker-secret.bin": broker_secret, "broker-tokens.json": (json.dumps(tokens) + "\n").encode()}
     for name, content in contents.items():
         if name not in existing:

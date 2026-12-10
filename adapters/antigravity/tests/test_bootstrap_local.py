@@ -64,6 +64,25 @@ class BootstrapLocalTests(unittest.TestCase):
         for token in tokens:
             self.assertNotIn(token, config_text)
 
+    def test_legacy_runtime_secret_removed_only_on_write(self):
+        # AGY-14 hygiene: the now-unused legacy runtime-secret.txt is deleted
+        # on --write (exact filename in the state dir only); dry-run keeps it.
+        self.state.mkdir()
+        legacy = self.state / "runtime-secret.txt"
+        legacy.write_text("legacy-runtime-secret\n")
+        other = self.state / "runtime-secret.txt.bak"
+        other.write_text("keep-me\n")
+        self.run_setup()
+        self.assertTrue(legacy.exists())
+        import bootstrap_local
+        from unittest.mock import patch
+
+        with patch.object(bootstrap_local, "harden_private_dir", lambda path: None):
+            self.run_setup(write=True)
+        self.assertFalse(legacy.exists())
+        self.assertTrue(other.exists())
+        self.assertTrue((self.state / "broker-secret.bin").is_file())
+
     def test_settings_are_untouched_without_configure_flag(self):
         before = self.settings.read_bytes()
         self.run_setup(write=True)

@@ -449,6 +449,39 @@ class BrokerSecurityTests(unittest.TestCase):
                 approval_dir=self.approvals,
             )
 
+    def test_identity_differs_skips_zero_inode_as_documented_remnant(self):
+        # AGY-16 remnant (documented, not "fixed"): filesystems reporting
+        # st_ino == 0 cannot distinguish file objects, so identity comparison
+        # is skipped there instead of rejecting every legitimate consume/read
+        # (0 == 0 would never match a real nonzero inode, and nonzero-vs-zero
+        # must not be treated as a proven swap). Nonzero identities still differ.
+        def fake(dev, ino):
+            return types.SimpleNamespace(st_dev=dev, st_ino=ino)
+
+        differs = broker_security._identity_differs
+        self.assertTrue(differs(fake(1, 10), fake(1, 11)))
+        self.assertTrue(differs(fake(2, 10), fake(1, 10)))
+        self.assertFalse(differs(fake(1, 10), fake(1, 10)))
+        self.assertFalse(differs(fake(1, 0), fake(1, 10)))
+        self.assertFalse(differs(fake(1, 10), fake(1, 0)))
+        self.assertFalse(differs(fake(1, 0), fake(2, 0)))
+
+    def test_read_request_bytes_accepts_zero_inode_lstat(self):
+        # AGY-16 remnant pin: a zero-inode lstat (FS reporting no inode) must
+        # not reject an otherwise valid request read.
+        path = self.request()
+        raw = path.read_bytes()
+        real_stat = path.stat()
+        fake_zero = types.SimpleNamespace(
+            st_dev=real_stat.st_dev,
+            st_ino=0,
+            st_mode=real_stat.st_mode,
+            st_size=real_stat.st_size,
+            st_file_attributes=0,
+        )
+        with patch.object(broker_security.os, "lstat", return_value=fake_zero):
+            self.assertEqual(read_request_bytes(path), raw)
+
     def test_token_restored_when_lock_setup_fails(self):
         # AGY-29: a token popped before lock acquisition must never be lost.
         token = "e" * 32

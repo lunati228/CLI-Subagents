@@ -185,6 +185,25 @@ def lstat_identity(path: Path) -> tuple[int, int]:
     return _stat_identity(os.lstat(path))
 
 
+def _identity_differs(left: Any, right: Any) -> bool:
+    """True only when both stats carry a usable inode and they disagree.
+
+    AGY-16 remnant, deliberately documented rather than "fixed": some
+    filesystems (certain Windows/network filesystems) report ``st_ino == 0``
+    for every file. Treating 0 as a real identity would either match every
+    object (0 == 0) or reject every legitimate read/consume (nonzero vs 0),
+    so a zero inode on either side is treated as "identity unknown" and the
+    comparison is skipped. On NTFS here inodes are verified nonzero, so the
+    check is active. The residual exposure on ino==0 filesystems is a swap
+    during open/read/consume that identity cannot see; the link/reparse,
+    size-cap, signature/HMAC, digest, expiry and slot-lock checks still apply.
+    """
+
+    return bool(
+        left.st_ino and right.st_ino and _stat_identity(left) != _stat_identity(right)
+    )
+
+
 def _is_link_or_reparse(value: Any) -> bool:
     if stat.S_ISLNK(value.st_mode):
         return True
@@ -221,21 +240,13 @@ def read_request_bytes_and_identity(path: Path) -> tuple[bytes, tuple[int, int]]
         opened = os.fstat(handle.fileno())
         if _is_link_or_reparse(opened) or not stat.S_ISREG(opened.st_mode):
             raise ValueError("command request must be a regular non-symlink file")
-        if (
-            opened.st_ino
-            and before.st_ino
-            and _stat_identity(opened) != _stat_identity(before)
-        ):
+        if _identity_differs(before, opened):
             raise ValueError("command request changed while opening")
         if opened.st_size <= 0 or opened.st_size > MAX_REQUEST_BYTES:
             raise ValueError("command request is empty or oversized")
         data = _read_capped(handle)
         after = os.lstat(path)
-        if _is_link_or_reparse(after) or (
-            after.st_ino
-            and opened.st_ino
-            and _stat_identity(after) != _stat_identity(opened)
-        ):
+        if _is_link_or_reparse(after) or _identity_differs(opened, after):
             raise ValueError("command request changed while reading")
         identity = _stat_identity(opened)
     if not data:
@@ -473,11 +484,7 @@ def _consume_approval_locked(
     # Belt-and-braces behind the slot lock: refuse to unlink a different file
     # object than the one that was validated (non-cooperating replacement).
     current = os.lstat(path)
-    if (
-        current.st_ino
-        and opened.st_ino
-        and _stat_identity(current) != _stat_identity(opened)
-    ):
+    if _identity_differs(opened, current):
         raise ValueError("approval changed during consumption")
     path.unlink()
     return record

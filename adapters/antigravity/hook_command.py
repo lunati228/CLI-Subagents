@@ -8,9 +8,11 @@ import subprocess
 import sys
 
 # Mirrors GATE-31 SHELL_SIGNIFICANT in src/cli_subagents/agy_review/install.py
-# (incl comma): list2cmdline leaves these bare, so a shell would split or
-# expand them instead of running this command.
-SHELL_SIGNIFICANT = frozenset('"&<>^%`$;,|')
+# (incl comma) plus apostrophe and parentheses (AGY-30 residual): list2cmdline
+# leaves these bare, so a shell would split or expand them instead of running
+# this command. Parentheses were previously rejected only for bridge paths in
+# bootstrap_local; the broker path check in agy_adapter uses this same set.
+SHELL_SIGNIFICANT = frozenset('"&<>^%`$;,|\'()')
 
 
 def shell_significant_chars(text: str) -> list[str]:

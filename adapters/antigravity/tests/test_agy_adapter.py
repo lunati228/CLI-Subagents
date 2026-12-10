@@ -156,8 +156,10 @@ class AgyAdapterTests(unittest.TestCase):
             self.assertFalse(result["pty"]["ok"])
 
     def test_hook_command_rejects_shell_significant_chars(self):
-        # AGY-30: mirror GATE-31 SHELL_SIGNIFICANT (incl comma) in hook args.
-        for bad_char in ('&', '|', '^', '%', '<', '>', ',', ';', '$', '`'):
+        # AGY-30 + residual: mirror GATE-31 SHELL_SIGNIFICANT (incl comma)
+        # plus apostrophe and parentheses, which bootstrap already rejected
+        # for bridge paths but hook args/broker paths did not.
+        for bad_char in ('&', '|', '^', '%', '<', '>', ',', ';', '$', '`', "'", '(', ')'):
             with self.subTest(bad_char=bad_char):
                 with self.assertRaises(ValueError):
                     hook_command([f"C:\\tools\\a{bad_char}b\\python.exe", "gate"])
@@ -165,7 +167,7 @@ class AgyAdapterTests(unittest.TestCase):
 
     def test_broker_path_with_shell_metachars_rejected(self):
         # AGY-30: broker path is interpolated unquoted into the terminal command.
-        for bad in (Path(r"C:\tools\a&b\reviewed_exec.cmd"), Path(r"C:\tools\a|b\reviewed_exec.cmd"), Path(r"C:\tools\a%b\reviewed_exec.cmd")):
+        for bad in (Path(r"C:\tools\a&b\reviewed_exec.cmd"), Path(r"C:\tools\a|b\reviewed_exec.cmd"), Path(r"C:\tools\a%b\reviewed_exec.cmd"), Path(r"C:\Bob's\reviewed_exec.cmd"), Path(r"C:\tools\a(b)\reviewed_exec.cmd")):
             with self.subTest(bad=str(bad)):
                 with self.assertRaises(ValueError):
                     _with_execution_contract(
@@ -175,6 +177,29 @@ class AgyAdapterTests(unittest.TestCase):
                         broker_path=bad,
                         approval_id="a" * 32,
                     )
+
+
+    def test_capabilities_ignore_flags_and_version_on_nonzero_exit(self):
+        # AGY-21 remnant: partial output from a timed-out (124) or otherwise
+        # failed --help/--version probe must not be trusted as capabilities.
+        help_text = "  --model <name>\n  --print <prompt>\nAvailable subcommands:\n  models  list\n"
+        for exit_status in (124, 1, None):
+            with self.subTest(exit_status=exit_status):
+                with tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp).resolve()
+
+                    def fake_sub(argv, cwd, timeout):
+                        if "--version" in argv:
+                            return exit_status, "agy 9.9-partial\n"
+                        return exit_status, help_text
+
+                    with patch.object(capabilities, "_run_subprocess", side_effect=fake_sub):
+                        result = capabilities.detect_capabilities(root, use_cache=False)
+                self.assertIsNone(result["agy_version"])
+                self.assertEqual(result["flags"], [])
+                self.assertEqual(result["subcommands"], [])
+                self.assertFalse(result["supports"]["model_flag"])
+                self.assertFalse(result["supports"]["models_subcommand"])
 
 
 if __name__ == "__main__":

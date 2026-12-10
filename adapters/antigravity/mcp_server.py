@@ -18,7 +18,12 @@ import uuid
 
 from mcp.server.fastmcp import FastMCP
 
-from agy_adapter import PromptTooLargeError, _with_execution_contract, run_agy_print
+from agy_adapter import (
+    PromptTooLargeError,
+    _with_execution_contract,
+    run_agy_print,
+    validate_model_effort_flags,
+)
 from agy_pty import clean_terminal_output
 from broker_security import is_network_or_device_path
 from capabilities import detect_capabilities
@@ -245,9 +250,10 @@ def _agy_output_failure(output: str) -> str | None:
     """AGY-24: failure only from diagnostic format, not substring scans.
 
     Genuine transport failures are decided by exit status in the caller; the
-    merged stderr/stdout here is a failure only when the *whole* output is a
-    single-line agy diagnostic (jetski line, or exactly one known diagnostic
-    phrase). A successful answer merely mentioning these phrases stays success.
+    merged stderr/stdout here is a failure only when the *whole* output is an
+    agy diagnostic (exactly one known diagnostic phrase, or a jetski
+    no-output line at the start, even when trailing diagnostic lines follow).
+    A successful answer merely mentioning these phrases stays success.
     """
 
     stripped = output.strip()
@@ -256,7 +262,7 @@ def _agy_output_failure(output: str) -> str | None:
     diagnostic_key = re.sub(r"[\s.!;:]+$", "", normalized)
     if diagnostic_key in _DIAGNOSTIC_ONLY_FAILURES:
         return _DIAGNOSTIC_ONLY_FAILURES[diagnostic_key]
-    if normalized.startswith("jetski: no output produced") and "\n" not in stripped:
+    if normalized.startswith("jetski: no output produced"):
         return "Antigravity produced a headless execution failure instead of an answer."
     return None
 
@@ -452,6 +458,12 @@ def _run_antigravity(
         return {**meta, "output": "", "run_dir": str(run_dir)}
     warnings = _prompt_size_warnings(assembled_prompt)
 
+    # AGY-25 residual: detect capabilities and reject unsupported
+    # model/effort flags before enforce_bridge_settings, so a refusal never
+    # persists a new trust grant in the user's AGY settings.
+    capabilities = detect_capabilities(resolved_cwd)
+    validate_model_effort_flags(model=model, effort=effort, capabilities=capabilities)
+
     settings_changes = enforce_bridge_settings(SETTINGS_PATH, resolved_cwd)
     if settings_changes["overages_changed"]:
         warnings.append("Antigravity AI-credit overages were reset to Never.")
@@ -464,7 +476,6 @@ def _run_antigravity(
     started = time.monotonic()
     _write_text(run_dir / "prompt.md", final_prompt)
 
-    capabilities = detect_capabilities(resolved_cwd)
     model_catalog = _load_model_catalog(cwd=resolved_cwd, prefer_cli=True)
     known_models = {item.get("label") for item in model_catalog.get("models", [])}
     warnings.extend(model_catalog.get("warnings", []))

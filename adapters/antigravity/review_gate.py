@@ -162,28 +162,124 @@ def _normalize_scan_text(text: str) -> str:
     return text.lower().replace("\\", "/")
 
 
+# AGY-23 residual: content fields stay unscanned at any depth. Mirrors the
+# core gate's CONTENT_KEYS (agy_review/rules.py: commandline/command handled
+# separately below as command text, the rest excluded) plus body/content
+# variants named in the review.
+SCAN_CONTENT_KEYS = {
+    "codecontent", "replacementcontent", "content", "contents", "filecontent",
+    "targetcontent", "body", "bodies", "prompt", "prompts", "description",
+    "descriptions", "instruction", "instructions", "toolaction", "toolsummary",
+    "query", "summary",
+}
+SCAN_COMMAND_KEYS = {"commandline", "command", "cmd"}
+_SCAN_COMMAND_TOOL_NAMES = {"run_command", "command", "powershell", "bash", "shell"}
+
+
+def _normalized_scan_key(key: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(key).lower())
+
+
+def _scan_key_words(key: Any) -> list[str]:
+    words: list[str] = []
+    for chunk in re.split(r"[^A-Za-z0-9]+", str(key)):
+        words.extend(
+            match.lower()
+            for match in re.findall(
+                r"[A-Z]+(?=$|[A-Z][a-z])|[A-Z][a-z0-9]*|[a-z0-9]+", chunk
+            )
+        )
+    return words
+
+
+def _is_scan_content_key(key: Any) -> bool:
+    if _normalized_scan_key(key) in SCAN_CONTENT_KEYS:
+        return True
+    return bool(
+        set(_scan_key_words(key))
+        & {
+            "content", "contents", "body", "bodies", "prompt", "prompts",
+            "description", "descriptions", "instruction", "instructions", "summary",
+        }
+    )
+
+
+def _is_scan_path_key(key: Any) -> bool:
+    normalized = _normalized_scan_key(key)
+    if normalized in TOOL_PATH_ARGUMENTS or normalized in {
+        "cwd", "workdir", "workingdir", "target", "targets", "file", "files",
+        "filename", "filepath",
+    }:
+        return True
+    if "path" in normalized:
+        return True
+    return bool(
+        set(_scan_key_words(key))
+        & {
+            "path", "paths", "target", "targets", "file", "files", "filename",
+            "directory", "directories", "dir", "folder", "folders", "cwd",
+        }
+    )
+
+
 def _scan_target_texts(tool_call: dict[str, Any]) -> list[str]:
-    """Actual target fields for the AGY-23 scan: command text/cwd for command
-    tools, path-argument values for everything else. Content fields excluded."""
+    """Actual target fields for the AGY-23 scan, at any nesting depth.
+
+    Covers known path keys, any ``path``-containing key, and
+    target/file/filename/workingdirectory-style keys (e.g. ``{"target": ...}``,
+    ``{"input": {"path": ...}}``, run_command ``WorkingDirectory``), plus the
+    command text for command tools. Content fields (bodies/prompts/
+    descriptions and the mirrored content keys) are excluded with their
+    subtrees, so serialized content mentioning secrets is not a target.
+    """
 
     args = tool_call.get("args", {}) if isinstance(tool_call.get("args", {}), dict) else {}
+    is_command_tool = str(tool_call.get("name", "")).lower() in _SCAN_COMMAND_TOOL_NAMES
+    texts: list[str] = []
+    seen: set[str] = set()
+
+    def add(value: Any) -> None:
+        if isinstance(value, str) and value not in seen:
+            seen.add(value)
+            texts.append(value)
+
+    def collect(value: Any, depth: int) -> None:
+        if depth > 6:
+            return
+        if isinstance(value, str):
+            add(value)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item, depth + 1)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if _is_scan_content_key(key):
+                    continue
+                collect(item, depth + 1)
+
+    def walk(value: Any, depth: int) -> None:
+        if depth > 6:
+            return
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if _normalized_scan_key(key) in SCAN_COMMAND_KEYS:
+                    if is_command_tool:
+                        collect(item, depth + 1)
+                    continue
+                if _is_scan_content_key(key):
+                    continue
+                if _is_scan_path_key(key):
+                    collect(item, depth + 1)
+                else:
+                    walk(item, depth + 1)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item, depth + 1)
+
     command = _command_line(tool_call)
     if command is not None:
-        texts = [command]
-        for key, value in args.items():
-            if key.lower() == "cwd" and isinstance(value, str):
-                texts.append(value)
-        return texts
-    texts = _path_arguments(args)
-    seen = set(texts)
-    for key, value in args.items():
-        if "path" not in key.lower() or key.lower() in TOOL_PATH_ARGUMENTS:
-            continue
-        candidates = value if isinstance(value, list) else [value]
-        for item in candidates:
-            if isinstance(item, str) and item not in seen:
-                seen.add(item)
-                texts.append(item)
+        add(command)
+    walk(args, 0)
     return texts
 
 

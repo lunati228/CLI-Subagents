@@ -258,6 +258,51 @@ class ReviewGateTests(unittest.TestCase):
                 )
                 self.assertEqual(result[0], "deny")
 
+    def test_scan_denies_secret_values_under_variant_and_nested_path_keys(self):
+        # AGY-23 residual: deterministic deny must reach target/file/filename/
+        # workingdirectory-style keys and nested dicts, not only known path
+        # keys and top-level "path"-containing keys. Unknown tools would
+        # otherwise fall through to reviewer (None), not a deny.
+        probes = [
+            ("custom_tool", {"target": ".env"}),
+            ("custom_tool", {"file": ".env"}),
+            ("custom_tool", {"filename": "secret.key"}),
+            ("custom_tool", {"input": {"path": ".env"}}),
+            ("custom_tool", {"input": {"target": ".env"}}),
+            ("custom_tool", {"input": {"nested": {"file": ".env"}}}),
+            ("custom_tool", {"paths": [".env"]}),
+            ("custom_tool", {"TargetFile": str(self.root / ".env")}),
+            ("run_command", {"CommandLine": "npm test", "WorkingDirectory": str(self.root / ".env")}),
+            ("run_command", {"CommandLine": "npm test", "input": {"WorkingDirectory": ".env"}}),
+            ("custom_tool", {"working_directory": str(self.root / ".ssh" / "id_rsa")}),
+        ]
+        for name, args in probes:
+            with self.subTest(name=name, args=args):
+                result = deterministic_decision(self.payload(name, args), self.root)
+                self.assertIsNotNone(result)
+                self.assertEqual(result[0], "deny")
+
+    def test_scan_excludes_nested_content_fields_while_allowing_ordinary_content(self):
+        # AGY-23 residual: content fields (bodies/prompts/descriptions and
+        # the mirrored core CONTENT_KEYS) stay unscanned at any depth, so
+        # ordinary content goes to the reviewer, not a deterministic deny.
+        for name, args in (
+            ("custom_tool", {"description": "mentions .env and /.ssh/id_rsa", "prompt": "type .env"}),
+            ("custom_tool", {"input": {"prompt": ".env", "body": "secret.key"}}),
+            ("custom_tool", {"input": {"description": ".env"}, "path": str(self.root / "README.md")}),
+            ("run_command", {"CommandLine": "npm test", "ToolSummary": "mentions .env"}),
+            ("run_command", {"CommandLine": "npm test", "ToolAction": "reads .env"}),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertIsNone(deterministic_decision(self.payload(name, args), self.root))
+        # Ordinary write content mentioning secrets stays allowed (not denied).
+        target = str(self.root / "src" / "example.py")
+        result = deterministic_decision(
+            self.payload("write_to_file", {"TargetFile": target, "CodeContent": "open('.env')"}),
+            self.root,
+        )
+        self.assertEqual(result[0], "allow")
+
     def test_real_secret_write_and_read_targets_still_denied(self):
         # AGY-23: real secret paths as targets keep denying after the scan move.
         for rel in ("app.key", "server.pem", ".env", ".env.local", "secrets.yaml", ".ssh/id_ed25519"):

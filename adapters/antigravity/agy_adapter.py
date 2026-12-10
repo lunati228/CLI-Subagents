@@ -49,8 +49,8 @@ def _with_execution_contract(
     )
     broker_command = broker_path.as_posix()
     # AGY-30: the broker path is interpolated unquoted into a terminal command
-    # line; reject shell-significant chars (GATE-31 list) instead of quoting
-    # that list2cmdline-style quoting would leave bare.
+    # line; reject shell-significant chars (GATE-31 list plus ' and ()) instead
+    # of quoting that list2cmdline-style quoting would leave bare.
     bad = shell_significant_chars(broker_command)
     if bad:
         shown = ", ".join(repr(char) for char in bad)
@@ -73,6 +73,28 @@ Mandatory terminal execution contract:
 - Write each command for {approved_shell_name()}, the shell the broker
   executes approved commands under.
 """
+
+
+def validate_model_effort_flags(
+    *,
+    model: str | None,
+    effort: str | None,
+    capabilities: dict[str, Any],
+) -> tuple[bool, bool]:
+    """Reject model/effort when the installed AGY lacks the flags (AGY-25).
+
+    Shared by run_agy_print and mcp_server, which calls it before enforcing
+    bridge settings so a refusal never persists a new trust grant.
+    """
+
+    supports = capabilities.get("supports", {}) if isinstance(capabilities, dict) else {}
+    supports_model_flag = bool(supports.get("model_flag"))
+    supports_effort_flag = bool(supports.get("effort_flag"))
+    if model and not supports_model_flag:
+        raise RuntimeError("Installed AGY does not support --model; refusing settings-file fallback.")
+    if effort and not supports_effort_flag:
+        raise RuntimeError("Installed AGY does not support --effort.")
+    return supports_model_flag, supports_effort_flag
 
 
 def _build_print_args(
@@ -113,13 +135,10 @@ def run_agy_print(
     """Run `agy -p` through the selected backend and return captured output."""
 
     caps = capabilities or detect_capabilities(cwd)
-    supports_model_flag = bool(caps.get("supports", {}).get("model_flag"))
-    supports_effort_flag = bool(caps.get("supports", {}).get("effort_flag"))
+    supports_model_flag, supports_effort_flag = validate_model_effort_flags(
+        model=model, effort=effort, capabilities=caps
+    )
     agy_cmd = str(caps.get("agy_cmd") or os.environ.get("AGY_CMD") or "agy")
-    if model and not supports_model_flag:
-        raise RuntimeError("Installed AGY does not support --model; refusing settings-file fallback.")
-    if effort and not supports_effort_flag:
-        raise RuntimeError("Installed AGY does not support --effort.")
     execution_prompt = prompt
     workspace_dirs: list[Path] = []
     for directory in [cwd, *add_dirs]:

@@ -163,6 +163,30 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(len(recorded_text), result["prompt_chars"])
         self.assertIn("Mandatory terminal execution contract", recorded_text)
 
+    def test_unsupported_model_or_effort_flag_rejected_before_settings_file_changes(self):
+        # AGY-25 residual: capability/flag rejection must happen before
+        # enforce_bridge_settings, so a new trusted cwd is not persisted on a
+        # delegation that is then refused for an unsupported flag.
+        settings = self.root / "settings.json"
+        settings.write_text('{"trustedWorkspaces": []}\n', encoding="utf-8")
+        before = settings.read_bytes()
+        fake_caps = {
+            "backend_recommendation": "pty",
+            "supports": {"model_flag": False, "effort_flag": False},
+        }
+        for overrides in ({"model": "unsupported-model"}, {"effort": "high"}):
+            with self.subTest(overrides=overrides):
+                with (
+                    patch.object(mcp_server, "SETTINGS_PATH", settings),
+                    patch.object(mcp_server, "detect_capabilities", return_value=fake_caps),
+                    patch.object(
+                        mcp_server, "_load_model_catalog", return_value={"models": [], "warnings": []}
+                    ),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        mcp_server._run_antigravity(**self.run_kwargs(**overrides))
+                self.assertEqual(settings.read_bytes(), before)
+
     def test_prune_only_finished_runs_and_tolerates_vanishing_dirs(self):
         # AGY-28: active (unfinished) run dirs must survive pruning, and a
         # dir vanishing between listing and stat() must not crash pruning.
@@ -415,6 +439,9 @@ class McpServerTests(unittest.TestCase):
             "Authentication required!",
             "RESOURCE EXHAUSTED.",
             "jetski: no output produced - a tool required permission",
+            # AGY-24 residual: the jetski diagnostic is a failure even when
+            # trailing lines follow it.
+            "jetski: no output produced - a tool required permission\nextra diagnostic line",
         ):
             with self.subTest(output=output):
                 result = self._run_with_fake_output(output, exit_status=0)

@@ -135,8 +135,11 @@ def detect_capabilities(
 
     version_exit, version_raw = _run_subprocess([agy_cmd, "--version"], resolved_cwd, 15)
     help_exit, help_raw = _run_subprocess([agy_cmd, "--help"], resolved_cwd, 15)
-    version = clean_terminal_output(version_raw).splitlines()[0] if version_raw.strip() else None
-    help_output = clean_terminal_output(help_raw)
+    # AGY-21 remnant: only a successful probe's output is trusted. A timeout
+    # (124) or other nonzero/None exit may carry partial help/version text.
+    version_lines = clean_terminal_output(version_raw).splitlines() if version_exit == 0 else []
+    version = version_lines[0] if version_lines and version_lines[0].strip() else None
+    help_output = clean_terminal_output(help_raw) if help_exit == 0 else ""
     flags = _parse_flags(help_output)
     subcommands = _parse_subcommands(help_output)
 

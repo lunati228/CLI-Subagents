@@ -173,13 +173,13 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
     claude = config.runtime("claude")
     keys = [account for account in claude.listed_accounts() if account.openrouter_weekly_cap_usd is not None]
     with ThreadPoolExecutor(max_workers=2 + len(keys)) as pool:
-        cli_read = pool.submit(claude_usage.observation, claude, refresh=refresh, force=force)
+        cli_read = pool.submit(claude_usage.observations, claude, refresh=refresh, force=force)
         key_reads = {account.name: pool.submit(openrouter.key_usage, account,
                      refresh=refresh and claude.enabled and account.enabled, force=force) for account in keys}
         if refresh:
             refresh_codex(config)
             refresh_antigravity(config.runtime("antigravity"), force=force)
-    cli_plan = cli_read.result()
+    readings = cli_read.result()
     now = time.time()
     counts = count_active(now)
     rows = []
@@ -193,7 +193,8 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
             plan, _ = plans.effective_plan(runtime, account)
             record = usage.get(account.name) or {}
             plan = plan or record.get("plan")
-            if plan is None and name == "claude" and account.is_primary and account.plan is None:
+            if (plan is None and name == "claude" and account.plan is None
+                    and (account.is_primary or account.name in readings)):
                 plan = plans.detect_claude_plan(account.home)
             ends = [accounts.cooldown_until(record, now)]
             ends.extend(accounts.cooldown_until(pool, now) for pool in (record.get("pools") or {}).values())
@@ -207,8 +208,8 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
                 state = "full"
 
             windows = []
-            cli_seat = name == "claude" and account.is_primary
-            reading = cli_plan if cli_seat else record
+            plan_seat = name == "claude" and account.name in readings
+            reading = readings[account.name] if plan_seat else record
             checked_at = _epoch(reading.get("checked_at"))
             observed_at = _epoch(reading.get("observed_at") or reading.get("updated"))
             if name != "opencode":
@@ -234,11 +235,11 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
                 "runtime": name, "account": account.name, "plan": plan, "state": state,
                 "provider": name, "label": label,
                 "cooldown_until": _epoch(until), "running_jobs": running, "max_jobs": maximum,
-                "source": ("claude /usage" if cli_seat else SOURCES.get(name)) if windows else None,
+                "source": ("claude /usage" if plan_seat else SOURCES.get(name)) if windows else None,
                 "updated_at": observed_at if windows else None,
                 "windows": windows,
             }
-            if cli_seat:
+            if plan_seat or (name == "claude" and account.is_primary):
                 row.update(checked_at=checked_at, check_failed=bool(reading.get("check_failed")))
             rows.append(row)
             if spend.configured(account):

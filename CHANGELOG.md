@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Every Claude subscription seat now gets its real plan figures, not only the CLI seat: `csa usage` reads `/usage` (Haiku 5.5 at low effort, 15 s, the same caching and 30-minute model-turn back-off) for each account signed in to claude.ai, and zones the Agents pane shows those seats in the Claude section under the CLI seat with the same checked/expired/refresh-failed notes. API-key and OpenRouter accounts (`api-key`, `deepseek`, `ember`, and any account with its own base URL or key) are skipped and keep their rate-limit-event figures. Proof: `docs/research/2026-12-10-pro-usage-row/README.md`.
+
 ## 0.2.75
 
 - A Claude seat signed in to the calling session's own account is now always refused, with a message naming the account, and `--allow-same-account` can no longer start a job there: the same account is never a second seat. csa now reads the desktop app session's account from the variables the app sets (`CLAUDE_CODE_ACCOUNT_UUID`, `CLAUDE_CODE_ORGANIZATION_UUID`) instead of `~/.claude.json`, which holds the CLI seat's own login, and a seat is the account and organization together, so one person's Team seat and personal Pro plan count as two seats.

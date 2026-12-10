@@ -427,10 +427,11 @@ _CURL_USER_RE = re.compile(
     r"(?i)(?<![\w-])(--user\b\s*=\s*|--user\s+|-u\s+|-u)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
 )
 # Attached password flags (mysql -pSecret): the value touches the flag, so the following word
-# is never the value. An all-digit attached value is a port-shaped token (ssh -p2222), kept.
+# is never the value. An all-digit attached value is a port-shaped token (ssh -p2222) and is
+# kept, except after mysql/mariadb, where digits are a password too (round 3, L-2).
 _ATTACHED_PASSWORD_RE = re.compile(r"(?<![\w-])(-p)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)")
 # GATE-21 round 2: two programs whose spaced -p takes the password as the next token (sshpass -p
-# <secret> ssh host, docker login -p <secret> [registry]). Only the token after -p is masked, so
+# <secret> ssh host, docker/podman login -p <secret> [registry]). Only the token after -p is masked, so
 # the host/registry after it stays. A generic spaced -p is deliberately not touched: mkdir -p,
 # ssh -p <port>, and mysql -p (prompt form — mysql reads -p<pass> attached only, so the next word
 # there is a database name, a documented residual). Intermediate tokens may not cross a command
@@ -438,13 +439,30 @@ _ATTACHED_PASSWORD_RE = re.compile(r"(?<![\w-])(-p)(\"[^\"]*\"|'[^']*'|[^\s\"',;
 _SSHPASS_P_RE = re.compile(
     r"(?i)(?<![\w-])(sshpass\b(?:\s+(?!ssh\b)[^\s;&|]+)*?\s+-p\s+)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
 )
+# Round 3 (L-2): podman login takes its password the same spaced way docker does.
+# Round 4: podman global flags may intervene before `login` (podman --root /tmp/r login …)
+# and its -p may be attached or spaced (podman login -p123456); docker keeps the round-3
+# spaced form here (docker --config login -p is a listed out-of-scope residual).
 _DOCKER_LOGIN_P_RE = re.compile(
-    r"(?i)(?<![\w-])(docker\s+login\b(?:\s+[^\s;&|]+)*?\s+-p\s+)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
+    r"(?i)(?<![\w-])((?:podman\b(?:\s+[^\s;&|]+)*?\s+login\b(?:\s+[^\s;&|]+)*?\s+-p\s*"
+    r"|docker\s+login\b(?:\s+[^\s;&|]+)*?\s+-p\s+))(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
 )
 # GATE-21 round 2: Windows setx NAME VALUE [/M]; the value is masked only for a sensitive NAME.
 # Round 3: the name may be quoted (setx "NAME" value), the closing quote mirroring the opening.
+# Round 3 (L-2): flags that consume the next token (/s server, /u user, /p password,
+# /d delimiter) are eaten greedily before the name, so setx /s HOST GITHUB_TOKEN … and
+# setx /u bob GITHUB_TOKEN … keep the sensitive name in the name slot; /m takes no value.
+# A /p flag's own value is a password and is masked wherever it appears.
+_SETX_TOKEN = r"(?:\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
+# Round 4: a flag value may be a bare punctuation delimiter (setx /d , NAME … / setx /d ; …),
+# which the ordinary token class excludes; flag values therefore also accept one such char.
+_SETX_FLAG_TOKEN = r"(?:\"[^\"]*\"|'[^']*'|[,;]|[^\s\"',;&\]]+)"
+_SETX_FLAGS = rf"(?:\s+/(?:[supd]\b\s+{_SETX_FLAG_TOKEN}|[a-z]\b))*"
+_SETX_PASSWORD_RE = re.compile(
+    rf"(?i)(?<![\w-])(setx\b(?:\s+/(?:[supd]\b\s+{_SETX_FLAG_TOKEN}|[a-z]\b))*?\s+/p\s+)({_SETX_TOKEN})"
+)
 _SETX_RE = re.compile(
-    r"(?i)(?<![\w-])(setx\b(?:\s+/[a-z]\b)*?\s+)([\"']?)([A-Za-z_][A-Za-z0-9_-]*)(\2)(\s+)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
+    rf"(?i)(?<![\w-])(setx\b{_SETX_FLAGS}\s+)([\"']?)([A-Za-z_][A-Za-z0-9_-]*)(\2)(\s+)({_SETX_TOKEN})"
 )
 
 
@@ -474,6 +492,7 @@ def _redact(text: str) -> str:
     text = _CURL_USER_RE.sub(_curl_user_repl, text)
     text = _SSHPASS_P_RE.sub(r"\1***", text)
     text = _DOCKER_LOGIN_P_RE.sub(r"\1***", text)
+    text = _SETX_PASSWORD_RE.sub(r"\1***", text)
     text = _SETX_RE.sub(_setx_repl, text)
     text = _ATTACHED_PASSWORD_RE.sub(_attached_password_repl, text)
     text = _SENSITIVE_ASSIGN_RE.sub(_assign_repl, text)
@@ -494,9 +513,40 @@ def _curl_user_repl(match: re.Match[str]) -> str:
     return f"{match[1]}{quote}{content.split(':', 1)[0]}:***{quote}"
 
 
+# Round 3 (L-2): mysql-family programs take an attached -p password even when it is all
+# digits (mysql -p123456); other programs' digit values stay as port-shaped tokens.
+# Round 4: mysqladmin/mysqlsh count too, and a program word wrapped as `(mysql` or
+# `$(mysql` (subshell / command substitution) still names the program.
+def _is_mysql_family_program(token: str) -> bool:
+    """Structural family check (round 6): any program token starting with mysql/mariadb
+    is a mysql-family CLI tool, and all of them take -p as their password flag -- no
+    enumerated sibling list to drift or be outrun by the next sibling name."""
+
+    return token.startswith(("mysql", "mariadb"))
+
+
+def _program_token(token: str) -> str:
+    cleaned = token.strip().strip("\"'").lstrip("($[{`").rstrip(")]};:`\"'").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return cleaned[:-4] if cleaned.endswith(".exe") else cleaned
+
+
+def _is_mysql_before(text: str, pos: int) -> bool:
+    """True when any token before `pos` in this command segment is a mysql-family program.
+
+    Round 5: intervening flags (mysql -u root -p…) and wrappers ((mysql…, $(mysql…,
+    `mysql…`) must not defeat detection, so every token is scanned, not only the first
+    or the adjacent one. Over-masking a digit value in log text is the safe direction.
+    """
+
+    segment = re.split(r"[;&|\n]", text[:pos])[-1]
+    return any(_is_mysql_family_program(_program_token(token)) for token in segment.split())
+
+
 def _attached_password_repl(match: re.Match[str]) -> str:
     quote, content = _quoted(match[2])
-    if not content or content.isdigit():
+    if not content:
+        return match.group(0)
+    if content.isdigit() and not _is_mysql_before(match.string, match.start()):
         return match.group(0)
     return f"{match[1]}{quote}***{quote}"
 

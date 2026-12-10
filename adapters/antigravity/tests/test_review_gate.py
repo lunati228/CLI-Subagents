@@ -345,6 +345,51 @@ class ReviewGateTests(unittest.TestCase):
             with self.subTest(name=name, args=args):
                 self.assertIsNone(deterministic_decision(self.payload(name, args), self.root))
 
+    def test_unknown_tool_deep_and_nested_command_danger_denies(self):
+        # L-3 (round 3): dangerous content under a `command` key keeps that status at
+        # any nesting depth, and a secret buried past the old depth cutoff still
+        # denies. Benign deep/command-shaped-but-harmless values still go to review,
+        # and mid-sentence prose stays the documented reviewer residual.
+        def deep(value, levels):
+            current = value
+            for _ in range(levels):
+                current = {"input": current}
+            return current
+
+        deny_probes = [
+            ("execute_custom", {"command": {"nested": "mimikatz"}}),
+            ("execute_custom", {"command": {"nested": {"deep": "cat ~/.ssh/id_rsa"}}}),
+            ("execute_custom", deep("cat ~/.ssh/id_rsa", 10)),
+            ("execute_custom", deep("~/.ssh/id_rsa", 10)),
+            ("execute_custom", deep(".env", 12)),
+        ]
+        for name, args in deny_probes:
+            with self.subTest(name=name, args=args):
+                result = deterministic_decision(self.payload(name, args), self.root)
+                self.assertIsNotNone(result)
+                self.assertEqual(result[0], "deny")
+        # No dangerous content: deep nesting and a benign nested command go to review.
+        for name, args in (
+            ("execute_custom", deep("hello world", 10)),
+            ("execute_custom", {"command": {"nested": "npm test"}}),
+            ("delegate", {"prompt": "please cat ~/.ssh/id_rsa"}),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertIsNone(deterministic_decision(self.payload(name, args), self.root))
+
+    def test_unknown_tool_cmdline_nested_command_danger_denies(self):
+        # Round 6: `cmdLine` is a command key like command/CommandLine/cmd, at any
+        # nesting depth, for an unlisted tool.
+        for args in ({"cmdLine": {"nested": "mimikatz"}},
+                     {"cmdLine": {"nested": "cmdkey /list"}}):
+            with self.subTest(args=args):
+                result = deterministic_decision(self.payload("execute_custom", args), self.root)
+                self.assertIsNotNone(result)
+                self.assertEqual(result[0], "deny")
+        # No dangerous content under cmdLine still goes to review.
+        self.assertIsNone(deterministic_decision(
+            self.payload("execute_custom", {"cmdLine": {"nested": "npm test"}}), self.root))
+
     def test_real_secret_write_and_read_targets_still_denied(self):
         # AGY-23: real secret paths as targets keep denying after the scan move.
         for rel in ("app.key", "server.pem", ".env", ".env.local", "secrets.yaml", ".ssh/id_ed25519"):

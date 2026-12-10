@@ -172,7 +172,7 @@ SCAN_CONTENT_KEYS = {
     "descriptions", "instruction", "instructions", "toolaction", "toolsummary",
     "query", "summary",
 }
-SCAN_COMMAND_KEYS = {"commandline", "command", "cmd"}
+SCAN_COMMAND_KEYS = {"commandline", "command", "cmd", "cmdline"}
 _SCAN_COMMAND_TOOL_NAMES = {"run_command", "command", "powershell", "bash", "shell"}
 
 
@@ -313,10 +313,20 @@ def _is_bare_secret_path(value: str) -> bool:
     return any(marker in _normalize_scan_text(text) for marker in _STRONG_SECRET_MARKERS)
 
 
+# L-3 round 3: credential-store tools (the core gate's hard-deny class in commands.py)
+# count as known-dangerous content for an unknown tool when they sit under a command
+# key or in command-shaped text; the known command tools keep the narrower
+# HARD_DENY_COMMAND_MARKERS scan above, so `grep mimikatz notes.txt` still reviews.
+_COMMAND_KEY_DANGER_MARKERS = HARD_DENY_COMMAND_MARKERS + (
+    "mimikatz", "cmdkey", "vaultcmd", "secret-tool", "get-storedcredential",
+    "credential-manager", "convertfrom-securestring", "credwiz", "keyring get",
+)
+
+
 def _unknown_value_hit(value: str, *, under_content: bool, is_command_key: bool) -> bool:
     normalized = _normalize_scan_text(value)
     command_shaped = _is_command_shaped(value)
-    if any(marker in normalized for marker in HARD_DENY_COMMAND_MARKERS):
+    if any(marker in normalized for marker in _COMMAND_KEY_DANGER_MARKERS):
         if is_command_key or command_shaped:
             return True
     if not any(marker in normalized for marker in _STRONG_SECRET_MARKERS):
@@ -327,24 +337,26 @@ def _unknown_value_hit(value: str, *, under_content: bool, is_command_key: bool)
 
 
 def _unknown_tool_secret_hit(tool_call: dict[str, Any]) -> bool:
-    """Strong secret/command hit anywhere in an unlisted tool's args."""
+    """Strong secret/command hit anywhere in an unlisted tool's args.
+
+    L-3 round 3: the walk is iterative with no depth cutoff, and command-key status
+    propagates to every descendant, so dangerous content under a `command` key
+    ({"command": {"nested": "mimikatz"}}) or buried past the old depth limit denies
+    instead of falling through to the reviewer. Content with no dangerous content
+    still returns False here and goes to review.
+    """
 
     args = tool_call.get("args", {}) if isinstance(tool_call.get("args", {}), dict) else {}
-    found = False
-
-    def visit(value: Any, under_content: bool, is_command_key: bool, depth: int) -> None:
-        nonlocal found
-        if found or depth > 6:
-            return
+    stack: list[tuple[Any, bool, bool]] = [(args, False, False)]
+    while stack:
+        value, under_content, is_command_key = stack.pop()
         if isinstance(value, str):
-            found = _unknown_value_hit(value, under_content=under_content, is_command_key=is_command_key)
+            if _unknown_value_hit(value, under_content=under_content, is_command_key=is_command_key):
+                return True
         elif isinstance(value, list):
-            for item in value:
-                visit(item, under_content, is_command_key, depth + 1)
-                if found:
-                    return
+            stack.extend((item, under_content, is_command_key) for item in reversed(value))
         elif isinstance(value, dict):
-            for key, item in value.items():
+            for key, item in reversed(list(value.items())):
                 normalized = _normalized_scan_key(key)
                 if normalized in SCAN_CONTENT_KEYS:
                     child_content = True
@@ -354,12 +366,8 @@ def _unknown_tool_secret_hit(tool_call: dict[str, Any]) -> bool:
                     child_content = True
                 else:
                     child_content = under_content
-                visit(item, child_content, normalized in SCAN_COMMAND_KEYS, depth + 1)
-                if found:
-                    return
-
-    visit(args, False, False, 0)
-    return found
+                stack.append((item, child_content, is_command_key or normalized in SCAN_COMMAND_KEYS))
+    return False
 
 
 def _scan_target_texts(tool_call: dict[str, Any]) -> list[str]:

@@ -53,13 +53,28 @@ REVIEW_WRITE_DIRS = {".vscode", ".husky", ".devcontainer"}
 # GATE-20 round 2: workspace files a hard link must not alias, below the workspace root. Claude
 # Code's project settings live in .claude/ (settings.local.json is the per-user, unshared one).
 REVIEW_WRITE_RELPATHS = (".claude/settings.json", ".claude/settings.local.json")
-# GATE-20 round 2: home-level config candidates, checked only when they exist (resolve() by
-# listing misses them otherwise). The canonical set the protection code uses: ~/.gitconfig is
-# named by secret_reason below, ~/.claude/settings.json is the Claude config dir hosts.py uses
-# (home/.claude, its settings.json), and ~/.codex/config.toml is Codex's home config (hosts.py:
-# home/.codex, runtimes/codex.py: home/config.toml). All three also sit under AGENT_DIRS/.gitconfig
-# protection, so a hard link to any of them edits protected configuration from inside the workspace.
-HOME_HARDLINK_RELPATHS = (".gitconfig", ".claude/settings.json", ".codex/config.toml")
+# GATE-20 round 3 (M-B): the git-config names secret_reason already protects, named once here
+# and reused by the hardlink candidates below, so the two lists cannot drift. (commands.py
+# keeps its own copy this round; it is another builder's file.)
+GIT_CONFIG_NAMES = ("config", "config.worktree")
+HOME_GITCONFIG_BASENAMES = (".gitconfig", "gitconfig")
+HOME_GIT_CONFIG_RELPATH = ".config/git/config"
+
+
+def _home_hardlink_relpaths() -> tuple[str, ...]:
+    """Home config relpaths a hard link must not alias, derived from the gate's own definitions:
+    HOME_SECRETS (secret_reason's home set, e.g. .claude.json), the git home config names
+    secret_reason protects (.gitconfig, .config/git/config), and every REVIEW_WRITE_NAMES /
+    WRITE_PROTECTED_NAMES file under each AGENT_DIRS folder (e.g. .gemini/settings.json).
+    Files under an agent folder with other names (e.g. .codex/config.toml) are reached by
+    walking the folder itself in hardlink_review_reason, not by naming them here."""
+
+    relpaths = list(HOME_SECRETS)
+    relpaths += [*HOME_GITCONFIG_BASENAMES, HOME_GIT_CONFIG_RELPATH]
+    for agent_dir in sorted(AGENT_DIRS):
+        for name in sorted(REVIEW_WRITE_NAMES | WRITE_PROTECTED_NAMES):
+            relpaths.append(f"{agent_dir}/{name}")
+    return tuple(dict.fromkeys(relpaths))
 
 
 def _fold(text: str) -> str:
@@ -196,8 +211,8 @@ def secret_reason(path: str, homes: Iterable[str] = (), trusted: str | None = No
             if any(marker in rest[-1] for marker in AGENT_SECRET_MARKERS):
                 return "it holds an agent login, token or MCP server keys"
     name = parts[-1].casefold() if parts else ""
-    if (name in (".gitconfig", "gitconfig") or (name == "config" and folded.endswith("/.config/git/config"))
-            or (name in ("config", "config.worktree")
+    if (name in HOME_GITCONFIG_BASENAMES or folded.endswith("/" + HOME_GIT_CONFIG_RELPATH)
+            or (name in GIT_CONFIG_NAMES
                 and (".git" in names or relocated_gitdir_reason(path)))):
         return "it is Git configuration that can hold credentials"
     if name == ".env" or (name.startswith(".env.") and not name.endswith(SAFE_ENV_SUFFIXES)):
@@ -356,7 +371,15 @@ def hardlink_review_reason(target: str, workspaces: Iterable[str] = (),
     the folder listings already taken for the relpaths): the workspace .claude/settings.json
     and .claude/settings.local.json (REVIEW_WRITE_RELPATHS), each workspace's .git/config and
     the config of every gitdir in `gitdirs` (relocated gitdirs included), and the home-level
-    HOME_HARDLINK_RELPATHS under each of `homes` (the job's agent/user homes from Scope).
+    configs under each of `homes` (the job's agent/user homes from Scope).
+
+    Round 3 (M-B) derives the candidates from the gate's own protected-path definitions
+    instead of a second hand list: GIT_CONFIG_NAMES for .git/gitdir config (the names
+    secret_reason protects, config.worktree included), _home_hardlink_relpaths() for home
+    configs (HOME_SECRETS plus secret_reason's git home names plus REVIEW_WRITE_NAMES /
+    WRITE_PROTECTED_NAMES under each AGENT_DIRS folder), and a bounded walk of every file
+    under REVIEW_WRITE_DIRS / AGENT_DIRS in a workspace (and AGENT_DIRS in a home), which
+    is what needs_review_for_write / write_protection already protect directly.
     """
 
     if not target or network_path(target):
@@ -407,28 +430,75 @@ def hardlink_review_reason(target: str, workspaces: Iterable[str] = (),
             current = os.path.join(current, match)
         return current
 
+    def files_under(root: str, rel: str, limit: int) -> tuple[list[str], bool]:
+        """(existing files below `root/rel`, truncated) -- truncated only when a real file
+        was left uncollected because `limit` was hit (round 4: flooding a protected folder
+        with filler files must fail toward review, never approve past the unseen rest;
+        an exact-fit folder is not truncated).
+
+        A folder's own files are collected before descending, so a folder's top-level
+        config files are candidates even in a large subtree. Exploration continues past
+        the limit only far enough to prove whether another file exists. Symlinked
+        folders are candidates themselves, never descended into.
+        """
+
+        base = resolve(root, rel)
+        if not base or not os.path.isdir(base):
+            return [], False
+        found: list[str] = []
+        truncated = False
+        stack = [base]
+        while stack and not truncated:
+            folder = stack.pop()
+            for entry in entries(folder):
+                path = os.path.join(folder, entry)
+                if os.path.isdir(path) and not os.path.islink(path):
+                    stack.append(path)
+                    continue
+                if len(found) >= limit:
+                    truncated = True
+                    break
+                found.append(path)
+        return found, truncated
+
     for root in roots:
         candidates = [found for found in (resolve(root, name) for name in sorted(names)) if found]
         candidates += [found for found in (resolve(root, rel) for rel in relpaths if "/" in rel)
                        if found]
         candidates += [found for found in (resolve(root, rel) for rel in REVIEW_WRITE_RELPATHS)
                        if found]
+        # M-B round 3: any file under a protected workspace directory (REVIEW_WRITE_DIRS
+        # from needs_review_for_write, AGENT_DIRS from write_protection) is a candidate.
+        for rel in sorted(REVIEW_WRITE_DIRS | AGENT_DIRS):
+            walked, truncated = files_under(root, rel, 1024)
+            if truncated:
+                return "a protected folder was too large to check fully"
+            candidates += walked
         if any(same_file(candidate) for candidate in dict.fromkeys(candidates)):
             return "it edits agent instructions or settings"
-    # Git configuration: each workspace's own .git/config plus the config file of every
-    # gitdir handed in (relocated gitdirs/commondirs from Scope.gitdirs). The gitdir joins
-    # are name-fixed (git always calls it "config"); same_file stats them, so a missing
-    # config costs one stat and never matches.
-    git_config_candidates = [found for found in (resolve(root, ".git/config") for root in roots)
+    # Git configuration: each workspace's own .git config plus every config file of every
+    # gitdir handed in (relocated gitdirs/commondirs from Scope.gitdirs), under the same
+    # GIT_CONFIG_NAMES secret_reason protects (config and config.worktree). same_file
+    # stats them, so a missing config costs one stat and never matches.
+    git_config_candidates = [found for root in roots
+                             for found in (resolve(root, f".git/{name}") for name in GIT_CONFIG_NAMES)
                              if found]
-    git_config_candidates += [os.path.join(folder, "config") for folder in gitdir_list]
+    git_config_candidates += [os.path.join(folder, name) for folder in gitdir_list
+                              for name in GIT_CONFIG_NAMES]
     if any(same_file(candidate) for candidate in dict.fromkeys(git_config_candidates)):
         return "it edits git configuration through a hard link"
     # Home-level config, only where it exists (resolve misses a missing file). Bounded:
-    # one cached listing per home folder (plus its .claude/.codex subfolder when present).
+    # one cached listing per home folder (plus its agent subfolders when present), and the
+    # derived relpaths plus every file under each home AGENT_DIRS folder (write_protection's
+    # set), so agent configs with names nobody enumerated (.codex/config.toml) are covered.
     for home in home_list:
         found = [candidate for candidate in
-                 (resolve(home, rel) for rel in HOME_HARDLINK_RELPATHS) if candidate]
+                 (resolve(home, rel) for rel in _home_hardlink_relpaths()) if candidate]
+        for rel in sorted(AGENT_DIRS):
+            walked, truncated = files_under(home, rel, 256)
+            if truncated:
+                return "a home agent folder was too large to check fully"
+            found += walked
         if any(same_file(candidate) for candidate in dict.fromkeys(found)):
             return "it edits agent or git configuration through a hard link"
     hook_folders = [os.path.join(root, ".git", "hooks") for root in roots]

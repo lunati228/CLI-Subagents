@@ -2454,3 +2454,282 @@ class Round3CommandsTests(TempCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Round3PathsRulesTests(TempCase):
+    """Round-3 review repros: M-B hardlink candidates, L-2 redaction, L-4 pid-cap kill."""
+
+    def _hardlink(self, source: Path, target: Path) -> None:
+        try:
+            os.link(source, target)
+        except (OSError, NotImplementedError):
+            self.skipTest("hard links unavailable here")
+
+    def _decide_hardlink_to(self, source: Path) -> rules.Verdict:
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("x", encoding="utf-8")
+        target = self.ws / "notes.md"
+        if target.exists():
+            target.unlink()
+        self._hardlink(source, target)
+        return self.decide("write_to_file", {"TargetFile": str(target), "CodeContent": "y"})
+
+    def test_hardlink_to_git_config_worktree_needs_review(self) -> None:
+        # M-B: ws/.git/config.worktree and a relocated gitdir's config.worktree are git
+        # configuration (secret_reason / commands.py treat them as config), so a hard
+        # link to either under an innocent name must reach the reviewer.
+        verdict = self._decide_hardlink_to(self.ws / ".git" / "config.worktree")
+        self.assertEqual(verdict.action, "review", verdict.why)
+        gitdir = self.other / "gd"
+        gitdir.mkdir()
+        dot_git = self.ws / ".git"
+        for child in dot_git.iterdir():  # the directory from the first case becomes a gitdir file
+            child.unlink()
+        dot_git.rmdir()
+        dot_git.write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+        verdict = self._decide_hardlink_to(gitdir / "config.worktree")
+        self.assertEqual(verdict.action, "review", verdict.why)
+
+    def test_hardlink_to_home_configs_needs_review(self) -> None:
+        # M-B: home files the gate protects by name must be hardlink candidates too:
+        # ~/.claude.json (HOME_SECRETS), ~/.config/git/config (secret_reason) and
+        # ~/.gemini/settings.json (agent-dir settings), plus the round-2 files.
+        for relative in (".claude.json", ".config/git/config", ".gemini/settings.json",
+                         ".gitconfig", ".claude/settings.json", ".codex/config.toml"):
+            with self.subTest(relative=relative):
+                verdict = self._decide_hardlink_to(self.user_home / relative)
+                self.assertEqual(verdict.action, "review", verdict.why)
+
+    def test_hardlink_to_any_file_under_workspace_protected_dirs_needs_review(self) -> None:
+        # M-B: any file under a protected workspace directory is a candidate, not only
+        # settings.json basenames at the root.
+        for relative in (".vscode/settings.json", ".vscode/sub/tasks.json", ".husky/pre-commit",
+                         ".devcontainer/devcontainer.json", ".opencode/opencode.json"):
+            with self.subTest(relative=relative):
+                verdict = self._decide_hardlink_to(self.ws / relative)
+                self.assertEqual(verdict.action, "review", verdict.why)
+
+    def test_hardlink_to_ordinary_file_still_approved(self) -> None:
+        verdict = self._decide_hardlink_to(self.ws / "ordinary.txt")
+        self.assertEqual(verdict.action, "approve")
+
+    @staticmethod
+    def _round3_summary(text: str) -> str:
+        return rules.summarize({"name": "run_command", "args": {"CommandLine": text}})
+
+    def test_podman_login_password_redacted(self) -> None:
+        # L-2: podman login takes the password as the token after -p, like docker login.
+        text = self._round3_summary("podman login -p secret123 registry.example")
+        self.assertNotIn("secret123", text)
+        self.assertEqual(text, "podman login -p *** registry.example")
+
+    def test_setx_value_consuming_flags_do_not_shift_sensitive_name(self) -> None:
+        # L-2: /s and /u consume the next token, so the variable name is the token after
+        # the flag value, not the flag value itself.
+        for line in ("setx /s HOST GITHUB_TOKEN ghp_secretvalue",
+                     "setx /u bob GITHUB_TOKEN ghp_secretvalue"):
+            with self.subTest(line=line):
+                text = self._round3_summary(line)
+                self.assertNotIn("ghp_secretvalue", text)
+                self.assertIn("GITHUB_TOKEN", text)
+
+    def test_mysql_all_digit_attached_password_redacted(self) -> None:
+        # L-2: an all-digit attached -p value is still a password for mysql; the digit
+        # exemption is for port-shaped values (ssh -p2222 stays).
+        text = self._round3_summary("mysql -p123456 dbname")
+        self.assertNotIn("123456", text)
+        self.assertEqual(text, "mysql -p*** dbname")
+        self.assertEqual(self._round3_summary("ssh -p2222 host"), "ssh -p2222 host")
+
+    def test_darwin_pid_cap_truncation_is_not_kill_success(self) -> None:
+        # L-4: enumeration past the pid cap is truncated, so _kill must not report
+        # success even when every enumerated pid dies (the rest may be alive).
+        sigterm = getattr(signal, "SIGTERM", 15)
+        sigkill = getattr(signal, "SIGKILL", 9)
+        alive = {100, 101, 102, 103}
+
+        def fake_kill(pid, sig=0):
+            if sig == 0:
+                if pid not in alive:
+                    raise ProcessLookupError(pid)
+                return
+            if sig in (sigterm, sigkill):
+                alive.discard(pid)
+
+        def fake_run(argv, **kwargs):
+            children = [101, 102, 103, 104] if int(argv[2]) == 100 else []
+            return mock.Mock(stdout="".join(f"{child}\n" for child in children),
+                             returncode=0 if children else 1)
+
+        process = mock.Mock(pid=100)
+        with mock.patch.object(reviewer.signal, "SIGTERM", sigterm, create=True), \
+                mock.patch.object(reviewer.signal, "SIGKILL", sigkill, create=True), \
+                mock.patch.object(reviewer.sys, "platform", "darwin"), \
+                mock.patch.object(reviewer.os, "name", "posix"), \
+                mock.patch.object(reviewer, "_proc_parents", return_value=None), \
+                mock.patch.object(reviewer, "_DARWIN_KILL_MAX_PIDS", 3), \
+                mock.patch.object(reviewer, "KILL_WAIT_SECONDS", 0.3), \
+                mock.patch.object(reviewer.os, "kill", side_effect=fake_kill), \
+                mock.patch.object(reviewer.subprocess, "run", side_effect=fake_run):
+            killed = reviewer._kill(process)
+        self.assertFalse(killed)
+
+    def test_round4_flooded_protected_dir_hardlink_needs_review(self) -> None:
+        # (1) Flooding a protected directory past the walk limit must not hide the
+        # target file: enumeration cut short fails toward review, in ws and home.
+        devcontainer = self.ws / ".devcontainer"
+        devcontainer.mkdir()
+        for index in range(1030):
+            (devcontainer / f"filler{index:04d}.txt").write_text("x", encoding="utf-8")
+        verdict = self._decide_hardlink_to(devcontainer / "zzz-target.json")
+        self.assertEqual(verdict.action, "review", verdict.why)
+        claude_dir = self.user_home / ".claude"
+        claude_dir.mkdir()
+        for index in range(300):
+            (claude_dir / f"filler{index:04d}.txt").write_text("x", encoding="utf-8")
+        verdict = self._decide_hardlink_to(claude_dir / "zzz-target.txt")
+        self.assertEqual(verdict.action, "review", verdict.why)
+
+    def test_round4_podman_global_flags_and_attached_password_redacted(self) -> None:
+        # (2) podman global flags may intervene before `login`; -p may be attached.
+        text = self._round3_summary("podman --root /tmp/r login -p secret123 registry.example")
+        self.assertNotIn("secret123", text)
+        self.assertTrue(text.endswith("registry.example"))
+        text = self._round3_summary("podman login -p123456 registry.example")
+        self.assertNotIn("123456", text)
+        self.assertTrue(text.endswith("registry.example"))
+
+    def test_round4_mysql_family_and_wrapped_attached_passwords_redacted(self) -> None:
+        # (3) mysqladmin/mysqlsh and parenthesized/command-substituted mysql count as
+        # mysql for an all-digit attached -p; ssh -p2222 still stays.
+        for line in ("mysqladmin -p123456 status", "mysqlsh -p123456 --sql",
+                     "(mysql -p123456 dbname)", "run $(mysql -p123456 dbname)"):
+            with self.subTest(line=line):
+                self.assertNotIn("123456", self._round3_summary(line))
+        self.assertEqual(self._round3_summary("ssh -p2222 host"), "ssh -p2222 host")
+
+    def test_round4_setx_bare_delimiter_flag_redacted(self) -> None:
+        # (4) setx /d , (bare punctuation delimiter) consumes one token before the name.
+        for line in ("setx /d , GITHUB_TOKEN ghp_secretvalue",
+                     "setx /d ; GITHUB_TOKEN ghp_secretvalue"):
+            with self.subTest(line=line):
+                text = self._round3_summary(line)
+                self.assertNotIn("ghp_secretvalue", text)
+                self.assertIn("GITHUB_TOKEN", text)
+        self.assertEqual(self._round3_summary("setx /d , GREETING hello"), "setx /d , GREETING hello")
+
+    def test_round4_exact_fit_enumeration_is_not_truncated(self) -> None:
+        # (5) A tree that fills the pid cap exactly (two leaf children, MAX_PIDS=2)
+        # and a leaf sitting exactly at the depth cap were fully enumerated: no node
+        # was skipped, so truncated is False and _kill may report success.
+        sigterm = getattr(signal, "SIGTERM", 15)
+        sigkill = getattr(signal, "SIGKILL", 9)
+        alive = {100, 101, 102}
+
+        def fake_kill(pid, sig=0):
+            if sig == 0:
+                if pid not in alive:
+                    raise ProcessLookupError(pid)
+                return
+            if sig in (sigterm, sigkill):
+                alive.discard(pid)
+
+        def fake_run(argv, **kwargs):
+            children = [101, 102] if int(argv[2]) == 100 else []
+            return mock.Mock(stdout="".join(f"{child}\n" for child in children),
+                             returncode=0 if children else 1)
+
+        process = mock.Mock(pid=100)
+        with mock.patch.object(reviewer.signal, "SIGTERM", sigterm, create=True), \
+                mock.patch.object(reviewer.signal, "SIGKILL", sigkill, create=True), \
+                mock.patch.object(reviewer.sys, "platform", "darwin"), \
+                mock.patch.object(reviewer.os, "name", "posix"), \
+                mock.patch.object(reviewer, "_proc_parents", return_value=None), \
+                mock.patch.object(reviewer, "_DARWIN_KILL_MAX_PIDS", 2), \
+                mock.patch.object(reviewer, "KILL_WAIT_SECONDS", 0.3), \
+                mock.patch.object(reviewer.os, "kill", side_effect=fake_kill), \
+                mock.patch.object(reviewer.subprocess, "run", side_effect=fake_run):
+            self.assertTrue(reviewer._kill(process))
+
+        def fake_run_chain(argv, **kwargs):
+            children = {100: [101], 101: [102]}.get(int(argv[2]), [])
+            return mock.Mock(stdout="".join(f"{child}\n" for child in children),
+                             returncode=0 if children else 1)
+
+        with mock.patch.object(reviewer, "_DARWIN_KILL_MAX_DEPTH", 2), \
+                mock.patch.object(reviewer.subprocess, "run", side_effect=fake_run_chain):
+            self.assertEqual(reviewer._darwin_descendants_bottom_up_ex(100), ([102, 101, 100], False))
+
+    def test_round5_unenumerated_frontier_children_truncate_kill(self) -> None:
+        # (1) Cap filled exactly at a level end: frontier nodes were added but never
+        # probed for children, so a child behind them (103) is unenumerated and _kill
+        # must not report success. Same at the depth cap (chain to 103 at depth 2).
+        sigterm = getattr(signal, "SIGTERM", 15)
+        sigkill = getattr(signal, "SIGKILL", 9)
+
+        def run_kill(children_by_pid, **caps):
+            alive = {100, 101, 102, 103}
+
+            def fake_kill(pid, sig=0):
+                if sig == 0:
+                    if pid not in alive:
+                        raise ProcessLookupError(pid)
+                    return
+                if sig in (sigterm, sigkill):
+                    alive.discard(pid)
+
+            def fake_run(argv, **kwargs):
+                children = children_by_pid.get(int(argv[2]), [])
+                return mock.Mock(stdout="".join(f"{child}\n" for child in children),
+                                 returncode=0 if children else 1)
+
+            patches = [
+                mock.patch.object(reviewer.signal, "SIGTERM", sigterm, create=True),
+                mock.patch.object(reviewer.signal, "SIGKILL", sigkill, create=True),
+                mock.patch.object(reviewer.sys, "platform", "darwin"),
+                mock.patch.object(reviewer.os, "name", "posix"),
+                mock.patch.object(reviewer, "_proc_parents", return_value=None),
+                mock.patch.object(reviewer, "KILL_WAIT_SECONDS", 0.3),
+                mock.patch.object(reviewer.os, "kill", side_effect=fake_kill),
+                mock.patch.object(reviewer.subprocess, "run", side_effect=fake_run),
+            ] + [mock.patch.object(reviewer, name, value) for name, value in caps.items()]
+            for patcher in patches:
+                patcher.start()
+            try:
+                return reviewer._kill(mock.Mock(pid=100))
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
+
+        self.assertFalse(run_kill({100: [101, 102], 101: [103]}, _DARWIN_KILL_MAX_PIDS=2))
+        self.assertFalse(run_kill({100: [101], 101: [102], 102: [103]}, _DARWIN_KILL_MAX_DEPTH=2))
+
+    def test_round5_mysql_scan_all_tokens_and_backtick_wrapper(self) -> None:
+        # (2) Intervening flags and wrappers must not defeat mysql detection: scan every
+        # token before the -p, stripping ( $( backtick wrappers.
+        for line in ("run $(mysql -u root -p123456 db)", "`mysql -p123456 db`",
+                     "run $(mysql -u root -p123456 db"):
+            with self.subTest(line=line):
+                self.assertNotIn("123456", self._round3_summary(line))
+        self.assertEqual(self._round3_summary("ssh -p2222 host"), "ssh -p2222 host")
+
+    def test_round5_mariadb_admin_and_mysqlimport_redacted(self) -> None:
+        # (3) mariadb-admin and mysqlimport are mysql-family for attached -p digits.
+        for line in ("mariadb-admin -p123456 status", "mysqlimport -p123456 db"):
+            with self.subTest(line=line):
+                self.assertNotIn("123456", self._round3_summary(line))
+
+    def test_round6_mysql_prefix_siblings_redacted(self) -> None:
+        # Round 6: the mysql-family check is structural -- any program token starting
+        # with mysql/mariadb (after wrapper stripping) takes -p as a password, so
+        # sibling tools not on any list still mask an all-digit attached -p.
+        for line in ("mariadb-import -p123456 db", "mysqlshow -p123456 db",
+                     "mariadb-show -p123456 db", "mysqlcheck -p123456 db",
+                     "mariadb-check -p123456 db", "mysqlbinlog -p123456 db"):
+            with self.subTest(line=line):
+                self.assertNotIn("123456", self._round3_summary(line))
+        self.assertEqual(self._round3_summary("ssh -p2222 host"), "ssh -p2222 host")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -47,6 +47,14 @@ class CopiedTests(unittest.TestCase):
         self.assertFalse(identity.copied(MESSAGE, "I'm writing the worker's message as shown."))
         self.assertFalse(identity.copied(MESSAGE, ""))
 
+    def test_copied_rejects_reversed_meaning_and_word_changes(self):
+        # ACCT-26: a similarity score accepted "Do deploy…" as a copy of "Do not deploy…".
+        block = "Do not deploy the current version to production until the review is complete."
+        self.assertFalse(identity.copied(block, "Do deploy the current version to production until the review is complete."))
+        self.assertFalse(identity.copied(block, "Do not deploy the current version to staging until the review is complete."))
+        self.assertTrue(identity.copied(block, "Do not deploy the current version to production until the review is complete."))
+        self.assertTrue(identity.copied("“Deploy  now.”", '"Deploy now."  '))
+
     def test_written_after_only_judges_a_turn_closed_by_the_next_result(self):
         import tempfile
 
@@ -59,6 +67,26 @@ class CopiedTests(unittest.TestCase):
                 stream.write(json.dumps(tool_result("next output", as_list=True)) + "\n")
             self.assertEqual(identity.written_after(path, "| " + MESSAGE), MESSAGE)
             self.assertIsNone(identity.written_after(path, "| never shown"))
+
+    def test_written_after_each_binds_each_block_to_its_own_delivery(self):
+        # ACCT-27: the later block begins with the earlier one's line; the earlier
+        # block was skipped, so only its own (empty) turn may judge it.
+        import tempfile
+
+        first, second = "| Running tests.", "| Running tests.\n| Tests still running."
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "t.jsonl"
+            path.write_text("\n".join(json.dumps(entry) for entry in (
+                tool_result("header\n" + first + "\n===\n"), calls(),
+                tool_result("header\n" + second + "\n===\n"), wrote("Running tests.\nTests still running."),
+                calls(), tool_result("next output"))) + "\n", encoding="utf-8")
+            self.assertEqual(identity.written_after_each(path, [first, second]),
+                             ["", "Running tests.\nTests still running."])
+            # Duplicates bind to distinct deliveries in order.
+            path.write_text("\n".join(json.dumps(entry) for entry in (
+                tool_result("| Same."), wrote("first"), calls(), tool_result("| Same."), wrote("second"),
+                calls(), tool_result("next"))) + "\n", encoding="utf-8")
+            self.assertEqual(identity.written_after_each(path, ["| Same.", "| Same."]), ["first", "second"])
 
 
 class ReaskTests(TempHome):
@@ -171,6 +199,90 @@ class ReaskTests(TempHome):
         self.transcribe(wrote(first_text), calls(), tool_result(second))  # the first was written
         third = self.watch(start=second_end)
         self.assertNotIn(REASK_LINE, third)  # not confused with the second block's result
+
+    def test_a_later_block_with_the_same_first_line_does_not_acknowledge_the_skipped_earlier_one(self):
+        # ACCT-27: block 1 ("Running tests.") is skipped; block 2 begins with that
+        # same line and is written verbatim. Only block 1 may be re-asked.
+        first_text, second_text = "Running tests.", "Running tests.\nTests still running."
+        self.add(says(first_text))
+        self.watch(start=self.events.stat().st_size)  # nothing new yet
+        (jobs.job_dir(self.job) / RELAY_PENDING).unlink(missing_ok=True)
+        first_end = self.events.stat().st_size
+        first = self.watch(start=self.offset_before(first_text))
+        self.assertIn("| " + first_text, first)
+        self.transcribe(tool_result(first))
+        second_end = self.add(says(second_text))
+        second = self.watch(start=first_end)  # delivers block 2; block 1 is undecided
+        self.assertIn("| Tests still running.", second)
+        # The relay skipped block 1, then wrote block 2 verbatim.
+        self.transcribe(calls(), tool_result(second), wrote(second_text), calls(), tool_result("next output"))
+        third = self.watch(start=second_end)
+        lines = third.splitlines()
+        self.assertIn(REASK_LINE, lines)
+        self.assertEqual(lines[lines.index(MESSAGES_RULE) + 1:lines.index(MESSAGES_END_RULE)],
+                         ["| Codex (worker) reports:", "| " + first_text])
+        # Both deliveries stay pending (block 1 asked again, block 2 not yet judged).
+        pending = json.loads((jobs.job_dir(self.job) / RELAY_PENDING).read_text(encoding="utf-8"))
+        self.assertEqual([item["text"].splitlines()[-1] for item in pending],
+                         [first_text, "Tests still running."])
+        self.assertTrue(pending[0].get("asked"))
+        self.assertNotIn("asked", pending[1])
+        seqs = [item.get("seq") for item in pending]
+        self.assertEqual(seqs, sorted(seqs))
+        self.assertTrue(all(isinstance(seq, int) for seq in seqs))
+        # Block 2 was in fact written, so once block 1 is settled nothing is re-asked.
+        self.transcribe(tool_result(third))
+        fourth = self.watch(start=second_end)
+        self.transcribe(wrote(first_text), calls(), tool_result(fourth))
+        self.assertNotIn(REASK_LINE, self.watch(start=second_end))
+        self.assertFalse((jobs.job_dir(self.job) / RELAY_PENDING).exists())
+
+    def mixed_pending(self):
+        """Legacy pending A,B,C (no seq, as written before ACCT-27) plus new D appended by a delivery."""
+
+        texts = ["Alpha block.", "Beta block.", "Gamma block.", "Delta block."]
+        self.transcribe({"type": "user", "message": {"content": self.job}})  # transcript exists, no deliveries yet
+        outs = []
+        for text in texts[:3]:
+            self.add(says(text))
+            outs.append(self.watch(start=self.offset_before(text)))
+            self.assertIn("| " + text, outs[-1])
+        path = jobs.job_dir(self.job) / RELAY_PENDING
+        legacy = [{"text": item["text"]} for item in json.loads(path.read_text(encoding="utf-8"))]  # strip seq
+        self.assertEqual(len(legacy), 3)
+        path.write_text(json.dumps(legacy), encoding="utf-8")
+        self.add(says(texts[3]))
+        outs.append(self.watch(start=self.offset_before(texts[3])))
+        self.assertIn("| " + texts[3], outs[-1])
+        pending = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual([item.get("seq") for item in pending[:3]], [None, None, None])
+        self.assertGreater(pending[3]["seq"], 3)  # seeded after the legacy entries, no collision
+        return texts, outs
+
+    def transcribe_copies(self, texts, outs, copied):
+        for index, (text, out) in enumerate(zip(texts, outs)):
+            self.transcribe(tool_result(out))
+            if copied[index]:
+                self.transcribe(wrote(text))
+            self.transcribe(calls(), tool_result("next output"))
+
+    def test_mixed_legacy_and_new_pending_copied_in_order_all_verify(self):
+        texts, outs = self.mixed_pending()
+        self.transcribe_copies(texts, outs, [True, True, True, True])
+        self.assertNotIn(REASK_LINE, self.watch(start=self.events.stat().st_size))
+        self.assertFalse((jobs.job_dir(self.job) / RELAY_PENDING).exists())
+
+    def test_mixed_legacy_and_new_pending_skipped_new_block_is_missed_not_swapped_with_legacy(self):
+        texts, outs = self.mixed_pending()
+        self.transcribe_copies(texts, outs, [True, True, True, False])  # Gamma copied, Delta skipped
+        third = self.watch(start=self.events.stat().st_size)
+        lines = third.splitlines()
+        self.assertIn(REASK_LINE, lines)
+        self.assertEqual(lines[lines.index(MESSAGES_RULE) + 1:lines.index(MESSAGES_END_RULE)],
+                         ["| Codex (worker) reports:", "| Delta block."])
+        pending = json.loads((jobs.job_dir(self.job) / RELAY_PENDING).read_text(encoding="utf-8"))
+        self.assertEqual([item["text"].splitlines()[-1] for item in pending], ["Delta block."])  # Gamma verified, gone
+        self.assertTrue(pending[0].get("asked"))
 
     def offset_before(self, text):
         """The byte offset of the event that carries `text`."""

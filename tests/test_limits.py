@@ -418,6 +418,22 @@ class LimitTests(TempHome):
         self.assertEqual(entry["limits"]["max_jobs"], 4)
         self.assertIn("auto-detected", entry["limits"]["max_jobs_from"])
 
+    def test_claude_plan_detection_prefers_the_sibling_file_for_the_default_account(self):
+        # ACCT-30: without CLAUDE_CONFIG_DIR the worker uses ~/.claude.json next to
+        # ~/.claude, so that file wins over a stale inner one; extra accounts keep theirs.
+        default_home = self.user_home / ".claude"
+        default_home.mkdir()
+        (default_home / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {"userRateLimitTier": "default_claude_max_20x"}}), encoding="utf-8")
+        (self.user_home / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {"userRateLimitTier": "default_claude_pro"}}), encoding="utf-8")
+        self.assertEqual(plans.detect_claude_plan(default_home), "pro")
+        extra = self.root / "extra-claude"
+        extra.mkdir()
+        (extra / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {"userRateLimitTier": "default_claude_max_5x"}}), encoding="utf-8")
+        self.assertEqual(plans.detect_claude_plan(extra), "max-5x")
+
 
 class UsageViewTests(TempHome):
     def rollout(self, home: Path, used: float, day="16"):

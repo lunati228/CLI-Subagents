@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 
 from cli_subagents.config import Account, RuntimeConfig
-from cli_subagents.fsutil import read_json
+from cli_subagents.fsutil import read_json, same_path
 
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
@@ -124,9 +124,13 @@ def detect_claude_plan(home: Path) -> str | None:
     """
 
     home = Path(home).expanduser()
+    # ACCT-30: same precedence as runtimes/claude._state_files (mirrored here; importing
+    # the runtime from plans would cycle). For the default folder the worker runs
+    # without CLAUDE_CONFIG_DIR and uses the sibling ~/.claude.json, so it comes
+    # first; an extra account's home keeps only its own file.
     candidates = [home / ".claude.json"]
-    if home == Path.home() / ".claude":
-        candidates.append(Path.home() / ".claude.json")
+    if same_path(home, Path.home() / ".claude"):
+        candidates.insert(0, Path.home() / ".claude.json")
     for path in candidates:
         account = _claude_oauth_account(path)
         for key in ("userRateLimitTier", "organizationRateLimitTier"):

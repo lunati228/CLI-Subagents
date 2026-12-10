@@ -1097,14 +1097,25 @@ class Follower:
         try:
             transcript = (identity.relay_transcript(self.markers)
                           if self.status.get("state") in jobs.ACTIVE_STATES else None)
-            for item in pending if transcript else []:
+            # ACCT-27: judge in delivery order, each block against its own tool
+            # result (written_after_each consumes deliveries with a cursor).
+            # Legacy entries (no seq, written before ACCT-27) were delivered
+            # before any seq'd entry, so they always sort first, by position;
+            # seq'd entries then follow by seq. Sorting both together would
+            # interleave a new seq=1 block among legacy positions 0,1,2.
+            def order(pair):
+                index, item = pair
+                return (1, item["seq"], index) if isinstance(item.get("seq"), int) else (0, index, index)
+
+            ordered = [item for _, item in sorted(enumerate(pending), key=order)] if transcript else []
+            needles = ["\n".join(WORKER_PREFIX + line.translate(_DISPLAY_ESCAPES) for line in str(item["text"]).split("\n"))
+                       for item in ordered]
+            for item, written in zip(ordered, identity.written_after_each(transcript, needles) if transcript else []):
                 text = str(item["text"])
                 if missed is not None:
                     keep.append(item)
                     continue
                 # The whole block as printed: two blocks can share a first line (a code fence, a bullet).
-                needle = "\n".join(WORKER_PREFIX + line.translate(_DISPLAY_ESCAPES) for line in text.split("\n"))
-                written = identity.written_after(transcript, needle)
                 if written is None:
                     keep.append(item)  # its turn isn't closed yet
                 elif not identity.copied(ATTRIBUTION.sub("", text), written) and not item.get("asked"):
@@ -1127,8 +1138,13 @@ class Follower:
         path = self.folder / RELAY_PENDING
         pending = read_json(path, [])
         pending = [pending] if isinstance(pending, dict) else pending if isinstance(pending, list) else []
+        # Seed past the existing entries so a new seq cannot collide with the
+        # positions of legacy (seq-less) entries still in the file.
+        seq = max(max((item["seq"] for item in pending
+                       if isinstance(item, dict) and isinstance(item.get("seq"), int)), default=0),
+                  len(pending)) + 1
         try:
-            write_json(path, (pending + [{"text": body}])[-RELAY_PENDING_KEEP:])
+            write_json(path, (pending + [{"text": body, "seq": seq}])[-RELAY_PENDING_KEEP:])
         except OSError:
             pass  # then this block just isn't checked
 

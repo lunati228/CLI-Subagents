@@ -2452,10 +2452,6 @@ class Round3CommandsTests(TempCase):
                 self.assertIsNone(commands.review_reason(command))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Round3PathsRulesTests(TempCase):
     """Round-3 review repros: M-B hardlink candidates, L-2 redaction, L-4 pid-cap kill."""
 

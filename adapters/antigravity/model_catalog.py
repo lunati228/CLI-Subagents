@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agy_pty import clean_terminal_output, run_pty
+from agy_pty import EXIT_LAUNCH_FAILURE, clean_terminal_output, run_pty
 
 
 CACHE_TTL_SECONDS = 300
@@ -75,21 +75,26 @@ def list_models_from_cli(
         if cached and now - cached[0] < CACHE_TTL_SECONDS:
             return cached[1]
 
+    launch_error: Exception | None = None
     try:
         agy_cmd = os.environ.get("AGY_CMD", "agy")
         exitstatus, raw_output = run_pty([agy_cmd, "models"], resolved_cwd, timeout_seconds)
     except Exception as exc:  # pragma: no cover - defensive diagnostics.
-        exitstatus, raw_output = None, f"{type(exc).__name__}: {exc}"
+        # AGY-21: launch failure is a failure status; exception text is never model text.
+        launch_error = exc
+        exitstatus, raw_output = EXIT_LAUNCH_FAILURE, ""
     output = clean_terminal_output(raw_output)
-    models = _parse_model_lines(output)
+    models = _parse_model_lines(output) if exitstatus == 0 else []
     warnings: list[str] = []
-    if exitstatus not in (0, None):
+    if launch_error is not None:
+        warnings.append(f"`agy models` could not be launched: {type(launch_error).__name__}.")
+    elif exitstatus != 0:
         warnings.append(f"`agy models` exited with status {exitstatus}.")
     if not models:
         warnings.append("`agy models` returned no parseable model labels.")
 
     result = {
-        "ok": exitstatus in (0, None) and bool(models),
+        "ok": exitstatus == 0 and bool(models),
         "models": models,
         "exit_status": exitstatus,
         "warnings": warnings,

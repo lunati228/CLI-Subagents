@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import threading
 import time
 from typing import Any, Iterator
 
@@ -74,6 +75,37 @@ def _read(path: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+def _thread_lock(lock_path: Path) -> threading.Lock:
+    name = str(lock_path)
+    with _THREAD_LOCKS_GUARD:
+        return _THREAD_LOCKS.setdefault(name, threading.Lock())
+
+
+@contextlib.contextmanager
+def key_lock(path: Path, key: str, timeout: float = 10.0) -> Iterator[None]:
+    """Exclusive coordination for one cache key, across threads and hook processes (GATE-26).
+
+    The caller holds this while it checks the cache, runs the reviewer and
+    stores the verdict, so concurrent identical calls share one reviewer
+    decision. Raises TimeoutError when the lock is not free within `timeout`.
+    """
+
+    lock_path = path.with_name(f"{path.name}.{key}.lock")
+    thread_lock = _thread_lock(lock_path)
+    deadline = time.monotonic() + timeout
+    if not thread_lock.acquire(timeout=max(0.0, timeout)):
+        raise TimeoutError(f"timed out waiting for the in-flight lock for {key[:12]}")
+    try:
+        with locked(lock_path, timeout=max(0.0, deadline - time.monotonic())):
+            yield
+    finally:
+        thread_lock.release()
 
 
 def cache_get(path: Path, key: str) -> dict[str, Any] | None:

@@ -7,6 +7,17 @@ from pathlib import Path
 import subprocess
 import sys
 
+# Mirrors GATE-31 SHELL_SIGNIFICANT in src/cli_subagents/agy_review/install.py
+# (incl comma) plus apostrophe and parentheses (AGY-30 residual): list2cmdline
+# leaves these bare, so a shell would split or expand them instead of running
+# this command. Parentheses were previously rejected only for bridge paths in
+# bootstrap_local; the broker path check in agy_adapter uses this same set.
+SHELL_SIGNIFICANT = frozenset('"&<>^%`$;,|\'()')
+
+
+def shell_significant_chars(text: str) -> list[str]:
+    return sorted({char for char in text if char.isspace() or char in SHELL_SIGNIFICANT})
+
 
 def python_command_prefix() -> list[str]:
     """Return a Python command prefix safe for Antigravity's Windows hook runner.
@@ -29,9 +40,14 @@ def hook_command(argv: list[str]) -> str:
     """Return a command string, rejecting arguments the hook runner mangles."""
 
     for argument in argv:
-        if any(char.isspace() for char in argument) or '"' in argument:
+        bad = shell_significant_chars(argument)
+        if bad:
+            shown = ", ".join(repr(char) for char in bad)
             raise ValueError(
-                "Antigravity hook command arguments must be whitespace-free; "
-                "put variable paths in the encoded hook configuration instead"
+                f"Antigravity hook command argument {argument!r} contains "
+                f"shell-significant character(s) {shown}; agy runs the hook "
+                "through a shell without quoting, so move the bridge/Python to "
+                "a path without them (variable paths belong in the encoded "
+                "hook configuration instead)"
             )
     return subprocess.list2cmdline(argv)

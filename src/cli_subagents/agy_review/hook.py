@@ -186,48 +186,81 @@ def evaluate(
         record.update(decision=cached["decision"], source="cache", reason=cached.get("reason", ""), risk=cached.get("risk"),
                       reviewer=cached.get("reviewer"), model=cached.get("model"))
     else:
-        started = time.monotonic()
-        request = {
-            "tool": name, "args": args, "access": context.get("access"), "platform": platform.system(),
-            "workspaces": context.get("workspaces"), "sandboxed": bool(context.get("sandbox")) and not rules._bypass(args)
-            if name in rules.COMMAND_TOOLS else None, "why": verdict.why,
-        }
-        if resolved_paths:
-            request["resolved_paths"] = resolved_paths
-        if context.get("task"):
-            request["task"] = str(context["task"])
-        history = _recent_calls(context.get("log"))
-        if history:
-            request["history"] = history
-        if name in rules.COMMAND_TOOLS:
-            targets = _peek_delete_targets(args, payload, context)
-            if targets:
-                request["delete_targets"] = targets
-        if payload.get("artifactDirectoryPath"):
-            request["scratch"] = str(payload["artifactDirectoryPath"])
-        if name in rules.COMMAND_TOOLS and context.get("review_network"):
-            request["network_if_approved"] = context["review_network"]
-            request["readable_git_configs"] = ["~/.gitconfig", "$XDG_CONFIG_HOME/git/config",
-                                               "workspace .git/config (including worktree/submodule gitdirs)"]
-        deadline = context.get("_deadline") or started + float(context.get("review_budget") or DEFAULT_BUDGET)
-        try:
-            answer, used, failures = reviewer.review_chain(chain, request, deadline)
-        except reviewer.ChainError as exc:
-            record.update(decision="deny", source="error", reason=str(exc)[:600], failed=exc.failures,
-                          seconds=round(time.monotonic() - started, 1))
-            what = "no reviewer could decide" if len(chain) > 1 else "the reviewer could not decide"
-            return _deny(f"{what} ({exc})"), record
-        decision = "approve" if answer["decision"] == "allow" else "deny"
-        record.update(decision=decision, source="reviewer", reason=answer["reason"], risk=answer["risk"],
-                      seconds=round(time.monotonic() - started, 1), reviewer=reviewer.label(used), model=used.get("model"))
-        if failures:
-            record["failed"] = failures
-        if cache_path:
+
+        def review_once() -> dict[str, Any] | None:
+            """One reviewer call; fills `record`. Returns a ready deny answer on chain failure."""
+
+            started = time.monotonic()
+            request = {
+                "tool": name, "args": args, "access": context.get("access"), "platform": platform.system(),
+                "workspaces": context.get("workspaces"), "sandboxed": bool(context.get("sandbox")) and not rules._bypass(args)
+                if name in rules.COMMAND_TOOLS else None, "why": verdict.why,
+            }
+            if resolved_paths:
+                request["resolved_paths"] = resolved_paths
+            if context.get("task"):
+                request["task"] = str(context["task"])
+            history = _recent_calls(context.get("log"))
+            if history:
+                request["history"] = history
+            if name in rules.COMMAND_TOOLS:
+                targets = _peek_delete_targets(args, payload, context)
+                if targets:
+                    request["delete_targets"] = targets
+            if payload.get("artifactDirectoryPath"):
+                request["scratch"] = str(payload["artifactDirectoryPath"])
+            if name in rules.COMMAND_TOOLS and context.get("review_network"):
+                request["network_if_approved"] = context["review_network"]
+                request["readable_git_configs"] = ["~/.gitconfig", "$XDG_CONFIG_HOME/git/config",
+                                                   "workspace .git/config (including worktree/submodule gitdirs)"]
+            deadline = context.get("_deadline") or started + float(context.get("review_budget") or DEFAULT_BUDGET)
             try:
-                store.cache_put(cache_path, key, {"decision": decision, "reason": answer["reason"], "risk": answer["risk"],
-                                                  "reviewer": record["reviewer"], "model": record["model"]})
-            except (OSError, TimeoutError):
-                pass
+                answer, used, failures = reviewer.review_chain(chain, request, deadline)
+            except reviewer.ChainError as exc:
+                record.update(decision="deny", source="error", reason=str(exc)[:600], failed=exc.failures,
+                              seconds=round(time.monotonic() - started, 1))
+                what = "no reviewer could decide" if len(chain) > 1 else "the reviewer could not decide"
+                return _deny(f"{what} ({exc})")
+            decision = "approve" if answer["decision"] == "allow" else "deny"
+            record.update(decision=decision, source="reviewer", reason=answer["reason"], risk=answer["risk"],
+                          seconds=round(time.monotonic() - started, 1), reviewer=reviewer.label(used), model=used.get("model"))
+            if failures:
+                record["failed"] = failures
+            if cache_path:
+                try:
+                    store.cache_put(cache_path, key, {"decision": decision, "reason": answer["reason"], "risk": answer["risk"],
+                                                      "reviewer": record["reviewer"], "model": record["model"]})
+                except (OSError, TimeoutError):
+                    pass
+            return None
+
+        if cache_path:
+            # GATE-26: identical concurrent calls share one reviewer decision. Hold the
+            # per-key lock across the cache recheck, the reviewer call and the cache
+            # store; a waiter re-reads the cache after acquiring instead of asking again.
+            budget = float(context.get("review_budget") or DEFAULT_BUDGET)
+            deadline_value = context.get("_deadline")
+            wait = (float(deadline_value) - time.monotonic() + 30) if deadline_value else budget + 30
+            try:
+                with store.key_lock(cache_path, key, timeout=max(10.0, wait)):
+                    shared = store.cache_get(cache_path, key)
+                    if shared:
+                        record.update(decision=shared["decision"], source="cache", reason=shared.get("reason", ""),
+                                      risk=shared.get("risk"), reviewer=shared.get("reviewer"), model=shared.get("model"))
+                    else:
+                        early = review_once()
+                        if early is not None:
+                            return early, record
+            except TimeoutError:
+                # Coordination timed out: fall back to asking the reviewer directly
+                # (still fail-closed there) rather than denying on lock contention.
+                early = review_once()
+                if early is not None:
+                    return early, record
+        else:
+            early = review_once()
+            if early is not None:
+                return early, record
     if record["decision"] == "approve":
         return _answer("auto_approve", f"{GATE_LABEL}: approved by the reviewer ({record.get('risk')} risk)"), record
     return _deny(f"the reviewer said: {record['reason']}"), record

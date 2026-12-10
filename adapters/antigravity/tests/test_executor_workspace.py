@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 from pathlib import Path
@@ -49,6 +50,39 @@ class ExecutorWorkspaceTests(unittest.TestCase):
                 audit_dir=repo_root / ".test-audit",
             ):
                 pass
+
+
+    def test_hook_config_uses_absolute_agy_path(self):
+        # AGY-17: the gate config must carry an absolute agy path, or the
+        # gate's Path.resolve(strict=True) fails for a bare command name.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            project = root / "project"
+            project.mkdir()
+            fake_exe = root / "bin" / "agy.exe"
+            fake_exe.parent.mkdir()
+            fake_exe.write_text("fixture")
+            with (
+                patch.dict(os.environ, {"LOCALAPPDATA": str(root / "local")}),
+                patch("broker_security._AVAILABLE_TOKENS", ["b" * 32]),
+                patch("shutil.which", return_value=str(fake_exe)),
+            ):
+                with gated_executor_workspace(
+                    project_root=project,
+                    objective="test objective",
+                    agy_cmd="agy.exe",
+                    audit_dir=project / ".test-audit",
+                ) as harness:
+                    data = json.loads(
+                        (harness.workspace / ".agents" / "hooks.json").read_text()
+                    )
+                    command = data["codex-gemini-review-gate"]["PreToolUse"][0]["hooks"][0][
+                        "command"
+                    ]
+            config_b64 = command.split("--config-b64", 1)[1].strip().strip('"')
+            config = json.loads(base64.urlsafe_b64decode(config_b64))
+            self.assertEqual(config["agy"], str(fake_exe.resolve()))
+            self.assertTrue(Path(config["agy"]).is_absolute())
 
 
 if __name__ == "__main__":

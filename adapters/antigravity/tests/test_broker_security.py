@@ -1,15 +1,20 @@
+import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import types
 import unittest
 from unittest.mock import patch
 
 import broker_security
 from broker_security import (
     BrokerTokenLease,
+    MAX_REQUEST_BYTES,
     consume_approval,
     issue_approval,
     parse_request,
@@ -240,6 +245,265 @@ class BrokerSecurityTests(unittest.TestCase):
         argv = run_mock.call_args.args[0]
         self.assertTrue(argv[0].lower().endswith("\\system32\\taskkill.exe"), argv)
         self.assertIn("env", run_mock.call_args.kwargs)
+
+
+    def test_previous_launch_approval_rejected_after_restart(self):
+        # AGY-14: approvals bind to a per-launch identity, not a persistent secret.
+        path = self.request()
+        raw = read_request_bytes(path)
+        parsed = parse_request(raw, project_root=self.root, request_dir=self.requests)
+        issue_approval(
+            approval_id=self.approval_id,
+            raw_request=raw,
+            parsed_request=parsed,
+            secret_path=self.secret,
+            approval_dir=self.approvals,
+        )
+        fresh = broker_security.new_runtime_secret()
+        self.assertRegex(fresh, r"^[0-9a-f]{64}$")
+        self.assertNotEqual(fresh, "b" * 64)
+        with patch.dict("os.environ", {"ANTIGRAVITY_BRIDGE_RUNTIME_SECRET": fresh}):
+            with self.assertRaises(ValueError):
+                consume_approval(
+                    approval_id=self.approval_id,
+                    secret_path=self.secret,
+                    approval_dir=self.approvals,
+                )
+        record = consume_approval(
+            approval_id=self.approval_id,
+            secret_path=self.secret,
+            approval_dir=self.approvals,
+        )
+        self.assertEqual(record["approval_id"], self.approval_id)
+
+    def test_launch_generates_fresh_runtime_secret_each_launch(self):
+        # AGY-14: launch_mcp must not reuse the persistent runtime-secret file.
+        import launch_mcp
+
+        seen: list[str | None] = []
+        fake_server = types.SimpleNamespace(
+            mcp=types.SimpleNamespace(
+                run=lambda *a, **k: seen.append(
+                    os.environ.get("ANTIGRAVITY_BRIDGE_RUNTIME_SECRET")
+                )
+            )
+        )
+        previous = sys.modules.get("mcp_server")
+        sys.modules["mcp_server"] = fake_server
+        try:
+            with patch.dict(
+                os.environ,
+                {
+                    "ANTIGRAVITY_BRIDGE_RUNTIME_SECRET_FILE": str(
+                        self.root / "missing-runtime-secret.txt"
+                    )
+                },
+                clear=False,
+            ):
+                os.environ.pop("ANTIGRAVITY_BRIDGE_RUNTIME_SECRET", None)
+                launch_mcp.main()
+                launch_mcp.main()
+        finally:
+            if previous is None:
+                sys.modules.pop("mcp_server", None)
+            else:
+                sys.modules["mcp_server"] = previous
+        self.assertEqual(len(seen), 2)
+        for value in seen:
+            self.assertIsNotNone(value)
+            self.assertRegex(value, r"^[0-9a-f]{64}$")
+        self.assertNotEqual(seen[0], seen[1])
+
+    def test_issue_blocks_while_slot_lock_held_so_consume_cannot_delete_newer(self):
+        # AGY-15: issuance is serialized with consumption per approval slot.
+        path = self.request()
+        raw = read_request_bytes(path)
+        parsed = parse_request(raw, project_root=self.root, request_dir=self.requests)
+        issue_approval(
+            approval_id=self.approval_id,
+            raw_request=raw,
+            parsed_request=parsed,
+            secret_path=self.secret,
+            approval_dir=self.approvals,
+        )
+        done = threading.Event()
+        errors: list[Exception] = []
+
+        def issue_b() -> None:
+            try:
+                issue_approval(
+                    approval_id=self.approval_id,
+                    raw_request=raw,
+                    parsed_request=parsed,
+                    secret_path=self.secret,
+                    approval_dir=self.approvals,
+                )
+                done.set()
+            except Exception as exc:  # pragma: no cover - failure path
+                errors.append(exc)
+
+        with broker_security._approval_slot_lock(self.approvals, self.approval_id):
+            thread = threading.Thread(target=issue_b)
+            thread.start()
+            self.assertFalse(done.wait(0.3))
+        thread.join(timeout=5)
+        self.assertTrue(done.is_set())
+        self.assertEqual(errors, [])
+        record = consume_approval(
+            approval_id=self.approval_id,
+            secret_path=self.secret,
+            approval_dir=self.approvals,
+        )
+        self.assertEqual(record["approval_id"], self.approval_id)
+
+    def test_read_request_bytes_rejects_symlink_entry(self):
+        # AGY-16: mocked lstat (O_NOFOLLOW unavailable on Windows; symlink
+        # creation privilege varies) must still reject a link entry.
+        target = self.request()
+        fake = types.SimpleNamespace(
+            st_mode=stat.S_IFLNK | 0o777,
+            st_dev=1,
+            st_ino=2,
+            st_size=10,
+            st_file_attributes=0,
+        )
+        with patch.object(broker_security.os, "lstat", return_value=fake):
+            with self.assertRaises(ValueError):
+                read_request_bytes(target)
+
+    def test_read_request_bytes_rejects_real_symlink_when_possible(self):
+        target = self.request()
+        link = self.requests / "link.json"
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(f"symlink creation unavailable: {exc}")
+        with self.assertRaises(ValueError):
+            read_request_bytes(link)
+
+    def test_read_request_bytes_rejects_oversized_file(self):
+        oversized = self.requests / "oversized.json"
+        oversized.write_bytes(b"x" * (MAX_REQUEST_BYTES + 1))
+        with self.assertRaises(ValueError):
+            read_request_bytes(oversized)
+
+    def test_capped_read_rejects_data_beyond_limit(self):
+        # AGY-16: the read itself is capped at MAX+1 even if size lied.
+        with self.assertRaises(ValueError):
+            broker_security._read_capped(io.BytesIO(b"x" * (MAX_REQUEST_BYTES + 1)))
+        data = broker_security._read_capped(io.BytesIO(b"x" * MAX_REQUEST_BYTES))
+        self.assertEqual(len(data), MAX_REQUEST_BYTES)
+
+    def test_approved_command_uses_powershell_on_windows(self):
+        # AGY-18: AGY run_command text is PowerShell on Windows, not cmd.exe.
+        import approved_exec
+
+        fake_proc = unittest.mock.Mock(pid=4321)
+        fake_proc.wait.return_value = 0
+        with (
+            patch.object(approved_exec.os, "name", "nt"),
+            patch.object(approved_exec.subprocess, "Popen", return_value=fake_proc) as popen,
+        ):
+            rc = approved_exec.run_approved_command("Write-Output OK", str(self.root), 5)
+        self.assertEqual(rc, 0)
+        argv = popen.call_args.args[0]
+        self.assertTrue(argv[0].lower().endswith("powershell.exe"), argv)
+        self.assertIn("-Command", argv)
+        self.assertEqual(argv[-1], "Write-Output OK")
+        self.assertFalse(popen.call_args.kwargs.get("shell", False))
+
+    def test_approved_command_uses_posix_sh_on_posix(self):
+        import approved_exec
+
+        fake_proc = unittest.mock.Mock(pid=4321)
+        fake_proc.wait.return_value = 0
+        with (
+            patch.object(approved_exec.os, "name", "posix"),
+            patch.object(approved_exec.subprocess, "Popen", return_value=fake_proc) as popen,
+        ):
+            rc = approved_exec.run_approved_command("echo hi", str(self.root), 5)
+        self.assertEqual(rc, 0)
+        argv = popen.call_args.args[0]
+        self.assertEqual(argv, ["/bin/sh", "-c", "echo hi"])
+        self.assertFalse(popen.call_args.kwargs.get("shell", False))
+
+    def test_consume_rejects_oversized_approval_record(self):
+        # Approval reads are capped: a padded-to-capacity record fails closed.
+        path = self.request()
+        raw = read_request_bytes(path)
+        parsed = parse_request(raw, project_root=self.root, request_dir=self.requests)
+        approval_path = issue_approval(
+            approval_id=self.approval_id,
+            raw_request=raw,
+            parsed_request=parsed,
+            secret_path=self.secret,
+            approval_dir=self.approvals,
+        )
+        record_bytes = approval_path.read_bytes()
+        padding = broker_security.MAX_APPROVAL_BYTES + 1 - len(record_bytes)
+        approval_path.write_bytes(record_bytes + b" " * padding)
+        with self.assertRaises(ValueError):
+            consume_approval(
+                approval_id=self.approval_id,
+                secret_path=self.secret,
+                approval_dir=self.approvals,
+            )
+
+    def test_identity_differs_skips_zero_inode_as_documented_remnant(self):
+        # AGY-16 remnant (documented, not "fixed"): filesystems reporting
+        # st_ino == 0 cannot distinguish file objects, so identity comparison
+        # is skipped there instead of rejecting every legitimate consume/read
+        # (0 == 0 would never match a real nonzero inode, and nonzero-vs-zero
+        # must not be treated as a proven swap). Nonzero identities still differ.
+        def fake(dev, ino):
+            return types.SimpleNamespace(st_dev=dev, st_ino=ino)
+
+        differs = broker_security._identity_differs
+        self.assertTrue(differs(fake(1, 10), fake(1, 11)))
+        self.assertTrue(differs(fake(2, 10), fake(1, 10)))
+        self.assertFalse(differs(fake(1, 10), fake(1, 10)))
+        self.assertFalse(differs(fake(1, 0), fake(1, 10)))
+        self.assertFalse(differs(fake(1, 10), fake(1, 0)))
+        self.assertFalse(differs(fake(1, 0), fake(2, 0)))
+
+    def test_read_request_bytes_accepts_zero_inode_lstat(self):
+        # AGY-16 remnant pin: a zero-inode lstat (FS reporting no inode) must
+        # not reject an otherwise valid request read.
+        path = self.request()
+        raw = path.read_bytes()
+        real_stat = path.stat()
+        fake_zero = types.SimpleNamespace(
+            st_dev=real_stat.st_dev,
+            st_ino=0,
+            st_mode=real_stat.st_mode,
+            st_size=real_stat.st_size,
+            st_file_attributes=0,
+        )
+        with patch.object(broker_security.os, "lstat", return_value=fake_zero):
+            self.assertEqual(read_request_bytes(path), raw)
+
+    def test_token_restored_when_lock_setup_fails(self):
+        # AGY-29: a token popped before lock acquisition must never be lost.
+        token = "e" * 32
+        original = broker_security._AVAILABLE_TOKENS
+        broker_security._AVAILABLE_TOKENS = [token]
+        try:
+            with patch.object(
+                broker_security, "_token_lock_path", side_effect=OSError("mkdir denied")
+            ):
+                with self.assertRaises(TimeoutError):
+                    with BrokerTokenLease(timeout_seconds=0.3):
+                        pass
+            self.assertEqual(broker_security._AVAILABLE_TOKENS, [token])
+            with patch.object(
+                broker_security, "_try_lock_token", side_effect=RuntimeError("boom")
+            ):
+                with self.assertRaises(RuntimeError):
+                    with BrokerTokenLease(timeout_seconds=0.3):
+                        pass
+            self.assertEqual(broker_security._AVAILABLE_TOKENS, [token])
+        finally:
+            broker_security._AVAILABLE_TOKENS = original
 
 
 if __name__ == "__main__":

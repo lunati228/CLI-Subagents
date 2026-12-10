@@ -288,6 +288,41 @@ class GateTests(GateBase):
         sources = [json.loads(line)["source"] for line in Path(self.data["log"]).read_text().splitlines()]
         self.assertEqual(sources, ["reviewer", "reviewer"])
 
+    def test_translation_and_preflight_denials_are_logged(self) -> None:
+        # GATE-27: denials from translation and from the write preflight go through the same
+        # record+log path as evaluated calls, instead of returning unrecorded.
+        log = Path(self.data["log"])
+        seen: list[dict] = []
+
+        def run(tool, args):
+            return opencode_review.run(json.dumps({"tool": tool, "input": args}).encode(), self.context,
+                                       on_record=seen.append)
+
+        def records():
+            return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+        answer = run("execute", {"code": "await tools.shell({command: 'npm test'})"})
+        self.assertEqual(answer["decision"], "deny")
+        self.assertEqual(len(records()), 1)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual((records()[0]["tool"], records()[0]["decision"], records()[0]["source"]),
+                         ("execute", "deny", "rule"))
+
+        answer = run("write", {"path": str(self.root / "outside.txt"), "content": "x"})
+        self.assertEqual(answer["decision"], "deny")
+        self.assertEqual(len(records()), 2)
+        self.assertEqual((records()[-1]["tool"], records()[-1]["decision"], records()[-1]["source"]),
+                         ("write_to_file", "deny", "rule"))
+        self.assertIn("writes outside", records()[-1]["reason"])
+
+        # The csa-package preflight denial is logged too (workspace widened to the package parent).
+        self.write(workspaces=[str(opencode_review.PACKAGE_DIR.parent)])
+        answer = run("write", {"path": str(opencode_review.PACKAGE_DIR / "evil.py"), "content": "x"})
+        self.assertEqual(answer["decision"], "deny")
+        self.assertEqual(len(records()), 3)
+        self.assertEqual(records()[-1]["decision"], "deny")
+        self.assertEqual(len(seen), 3)
+
     def test_non_command_reviews_still_use_the_cache(self):
         self.write(reviewer=self.fake())
         for _ in range(2):
@@ -561,6 +596,9 @@ class SandboxTests(GateBase):
                         "cmake --build . --target install", "make \"--eval=include /etc/shadow\" all",
                         "cargo build --config=build.rustc-wrapper=/bin/sh", "go test -exec=sh ./...",
                         "go test -exec sh ./...", "go vet -vettool=sh", "pytest -p C:foo", "pytest C:foo",
+                        # GATE-23: attached short options must not skip the risky-option check.
+                        "pytest -pfoo", "pytest -qpfoo", "pytest -p=foo", "pytest -cfoo.ini",
+                        "go test -execfoo ./...", "pytest -sfoo",
                         "pytest --rootdir=../x", "make test CC=/bin/sh", "npm test --script-shell=bash"):
             with self.subTest(command=command):
                 self.assertEqual(self.shell(command)["decision"], "deny")
@@ -616,6 +654,9 @@ class SandboxTests(GateBase):
     def test_build_matcher_needs_paths_inside_the_workspace(self):
         inside = lambda value: not value.startswith((".." , "/", "~"))  # noqa: E731
         self.assertTrue(build.build_or_test("npm test", cwd=str(self.project), path_ok=inside))
+        self.assertTrue(build.build_or_test("pytest -qq tests", cwd=str(self.project), path_ok=inside))
+        # GATE-23: an attached risky short option is not the same word as the safe bundled form.
+        self.assertFalse(build.build_or_test("pytest -pfoo tests", cwd=str(self.project), path_ok=inside))
         self.assertFalse(build.build_or_test("npm test -- ../x", cwd=str(self.project), path_ok=inside))
         self.assertFalse(build.build_or_test("", cwd=str(self.project), path_ok=inside))
         # PowerShell passes `a,b` as two arguments: each part must be inside the workspace.

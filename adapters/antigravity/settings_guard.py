@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
 import secrets
+import stat
+import subprocess
 import time
-from typing import BinaryIO, Iterator
+from typing import Any, BinaryIO, Iterator
 
 if os.name == "nt":
     import msvcrt
@@ -44,7 +46,8 @@ def _unlock(handle: BinaryIO) -> None:
 
 
 @contextmanager
-def _settings_lock(settings_path: Path, timeout_seconds: float = 10.0) -> Iterator[None]:
+def settings_lock(settings_path: Path, timeout_seconds: float = 10.0) -> Iterator[None]:
+    """Interprocess lock shared by runtime enforcement and bootstrap (AGY-26)."""
     lock_path = settings_path.with_name(settings_path.name + ".codex-bridge.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     handle = lock_path.open("a+b")
@@ -60,6 +63,61 @@ def _settings_lock(settings_path: Path, timeout_seconds: float = 10.0) -> Iterat
             _unlock(handle)
     finally:
         handle.close()
+
+
+_settings_lock = settings_lock
+
+
+def _best_effort_windows_acl(path: Path) -> None:
+    """AGY-27 (Windows, best-effort): restrict the replacement temp to the
+    current user via icacls. The replaced file's original DACL is not copied
+    (no pywin32 dependency); failures are suppressed so enforcement never
+    fails on ACL tooling — the temp was still created owner-only (0o600)."""
+
+    with suppress(Exception):
+        username = os.environ.get("USERNAME", "").strip()
+        domain = os.environ.get("USERDOMAIN", "").strip()
+        principal = f"{domain}\\{username}" if domain and username else username
+        if not principal:
+            return
+        icacls = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe")
+        subprocess.run(
+            [icacls, str(path), "/inheritance:r", "/grant:r", f"{principal}:F"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+
+
+def write_settings_json(settings_path: Path, settings: dict[str, Any]) -> None:
+    """Atomically replace settings via a private temp (AGY-27).
+
+    Temp is created with os.open(..., 0o600); on POSIX it is then chmodded to
+    the destination's existing mode (never broader than the file it replaces,
+    and the widening happens before the atomic replace). On Windows a
+    best-effort icacls restriction is applied (see _best_effort_windows_acl).
+    """
+
+    settings_path = Path(settings_path)
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    dest_mode: int | None = None
+    if settings_path.exists() and not settings_path.is_symlink():
+        dest_mode = stat.S_IMODE(settings_path.stat().st_mode)
+    temporary = settings_path.with_name(f".{settings_path.name}.{secrets.token_hex(8)}.tmp")
+    data = (json.dumps(settings, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        if dest_mode is not None and os.name != "nt":
+            os.chmod(temporary, dest_mode)
+        elif os.name == "nt":
+            _best_effort_windows_acl(temporary)
+        os.replace(temporary, settings_path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
 
 
 def _normalized_path(value: str) -> str:
@@ -112,19 +170,7 @@ def enforce_bridge_settings(settings_path: Path, workspace_root: Path) -> dict[s
         settings["permissions"] = permissions
 
         if changed_overages or changed_trust or changed_workspace_write or not settings_path.exists():
-            settings_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = settings_path.with_name(
-                f".{settings_path.name}.{secrets.token_hex(8)}.tmp"
-            )
-            try:
-                temporary.write_text(
-                    json.dumps(settings, indent=2, ensure_ascii=False) + "\n",
-                    encoding="utf-8",
-                )
-                os.replace(temporary, settings_path)
-            finally:
-                if temporary.exists():
-                    temporary.unlink()
+            write_settings_json(settings_path, settings)
         return {
             "overages_changed": changed_overages,
             "workspace_added": changed_trust,

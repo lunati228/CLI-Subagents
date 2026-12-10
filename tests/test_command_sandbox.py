@@ -45,6 +45,68 @@ class ModelAndBackendTests(TempHome):
         for target in (nested / ".git", linked / ".git", gitdir, common):
             self.assertIn(str(target), data["filesystem"]["readonlyPaths"])
 
+    @unittest.skipUnless(os.name == "nt", "PowerShell exit-code semantics are Windows-only here")
+    def test_wrapper_exit_code_follows_the_final_statement(self):
+        # SBX-16: the wrapper's exit code is the final statement's success,
+        # inside the block; a native exit code counts only when the final
+        # failed operation is that native command.
+        from cli_subagents.sandbox.integrations.command import powershell_command
+
+        def run(line):
+            command = powershell_command(line, str(self.project), {}, Network.LOOPBACK, 10)
+            done = subprocess.run(command.argv, capture_output=True, text=True, timeout=30)
+            return done.returncode
+
+        missing = self.project / "missing-xyz"
+        cases = (
+            ("Write-Output 'ok'", 0),
+            ("Write-Error 'fixture' -ErrorAction SilentlyContinue", 1),
+            ("cmd /c exit 3; Write-Output 'handled'", 0),
+            ("cmd /c exit 7", 7),
+            (f"cmd /c exit 3; Get-Item '{missing}' -ErrorAction SilentlyContinue", 1),
+            # SBX-16: a scriptblock-level return skips the capture assignments at
+            # the block's end, so the preset/finally capture must treat it as the
+            # successful final statement instead of failing closed with 1.
+            ("return", 0),
+            ("Write-Output 'hi'; return", 0),
+            ("cmd /c exit 7; return", 0),
+        )
+        for line, expected in cases:
+            with self.subTest(line=line):
+                self.assertEqual(run(line), expected, line)
+
+    def test_enclosing_git_dir_starts_at_the_root_itself(self):
+        # SBX-20: a workspace root that is itself a repository checkout gets
+        # its own .git, not just subfolders of one.
+        repo = self.project / "repo"
+        (repo / ".git").mkdir(parents=True)
+        sub = repo / "a" / "b"
+        sub.mkdir(parents=True)
+        self.assertEqual(policy.enclosing_git_dir(str(repo)), [policy._real(repo / ".git")])
+        self.assertEqual(policy.enclosing_git_dir(str(sub)), [policy._real(repo / ".git")])
+
+    def test_each_root_gets_its_own_enclosing_git_dir(self):
+        # SBX-20: every root contributes its nearest enclosing .git; a nested
+        # independent checkout must not fall back to the outer repository.
+        outer = self.project / "outer"
+        (outer / ".git").mkdir(parents=True)
+        checkout = outer / "checkout"
+        (checkout / ".git").mkdir(parents=True)
+        checkout_sub = checkout / "src"
+        checkout_sub.mkdir(parents=True)
+        plain = self.project / "plain"
+        plain.mkdir()
+        self.assertEqual(policy.enclosing_git_dir(str(checkout_sub)), [policy._real(checkout / ".git")])
+        value = policy.command_policy([str(plain), str(checkout_sub)], {})
+        self.assertIn(policy._real(checkout / ".git"), value.readonly)
+        self.assertNotIn(policy._real(outer / ".git"), value.readonly)
+
+    def test_nuget_packages_dir_is_a_readonly_toolchain_dir(self):
+        # SBX-22: the effective NuGet cache folder is a read grant.
+        nuget = self.root / "nuget-cache"
+        nuget.mkdir()
+        self.assertIn(str(nuget), policy.toolchain_dirs({"NUGET_PACKAGES": str(nuget)}))
+
     def test_nested_agent_config_files_are_pinned_read_only(self):
         app = self.project / "packages" / "app"
         app.mkdir(parents=True)
@@ -247,6 +309,51 @@ class LauncherTests(TempHome):
         replay = self.run_request(request)
         self.assertEqual(replay.returncode, 125)
         self.assertIn("already consumed", replay.stderr)
+
+    def test_prepare_failure_leaves_no_recovery_record(self):
+        # SBX-14: a failure before any child starts must not leave a recovery
+        # record that later quarantines the host's own changes.
+        class BrokenBackend:
+            def prepare(self, filesystem, command, executable, policy_path):
+                raise RuntimeError("fixture prepare failure")
+
+        with patch.object(launcher, "get_backend", return_value=BrokenBackend()), \
+                self.assertRaisesRegex(RuntimeError, "prepare failure"):
+            launcher.execute(Policy([str(self.project)]),
+                             Command([sys.executable, "-c", "pass"], str(self.project), {}),
+                             {"name": "broken", "command": [sys.executable]}, self.folder,
+                             parent_pid=os.getpid())
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_posix_quarantine_failure_removes_the_reserved_dir(self):
+        # SBX-27: when the POSIX rename fails, the empty reserved quarantine
+        # directory is removed again (as the Windows branch already does).
+        from contextlib import contextmanager
+
+        target = self.project / ".claude"
+        target.mkdir()
+        created, removed = [], []
+
+        @contextmanager
+        def fake_pin(parent, root):
+            yield 0
+
+        def fake_mkdir(name, mode=0o777, *, dir_fd=None):
+            created.append(name)
+
+        def fake_rmdir(name, *, dir_fd=None):
+            removed.append(name)
+
+        with patch.object(launcher, "_pin_posix_parent", fake_pin), \
+                patch.object(launcher.os, "name", "posix"), \
+                patch.object(os, "lstat", return_value=object()), \
+                patch.object(os, "mkdir", fake_mkdir), \
+                patch.object(os, "rename", side_effect=PermissionError("fixture locked")), \
+                patch.object(os, "rmdir", fake_rmdir), \
+                self.assertRaisesRegex(launcher.QuarantineError, "could not quarantine"):
+            launcher._quarantine_new_paths([(target, self.project)])
+        self.assertEqual(removed, created)
+        self.assertTrue(created)  # the reserved dir really was made first
 
     def test_backend_failure_never_runs_the_command(self):
         marker = self.project / "ran"
@@ -724,6 +831,24 @@ class IntegrationTests(GateBase):
         self.issue("npm install")
         self.assertEqual(self.calls(), 1)
 
+    def test_posix_wrapper_retains_the_supervising_shell(self):
+        # SBX-25: the POSIX wrapper must not exec the launcher with
+        # --parent-pid $$ (that is the launcher's own PID after exec); the
+        # shell stays as the supervised parent and propagates the exit code.
+        import types
+
+        # A fake os module for this integration only: patching os.name itself
+        # would also flip pathlib to PosixPath, which Windows cannot instantiate.
+        fake_os = types.SimpleNamespace(name="posix", path=os.path, environ=os.environ)
+        with patch.object(opencode, "os", fake_os):
+            prepared = self.issue("npm test", shell=str(self.project / "fake-sh"))
+        self.assertEqual(prepared["shell"], "/bin/sh")
+        command = prepared["command"]
+        self.assertFalse(command.startswith("exec "), command)
+        self.assertIn("--parent-pid", command)
+        self.assertIn("$$", command)
+        self.assertIn("exit $?", command)
+
     def issue(self, command, **values):
         event = {"command": command, "cwd": str(self.project), "timeout": 1000, "shell": "/bin/sh",
                  "env": {**os.environ, "OPENAI_API_KEY": "fixture-secret"}, **values}
@@ -799,6 +924,22 @@ class IntegrationTests(GateBase):
         self.write(secret_paths=[str(auth)])
         self.assertEqual(self.review("grep", {"path": str(folder), "pattern": "fixture"})["decision"], "deny")
         self.assertEqual(self.calls(), 0)
+
+    def test_host_programs_and_nuget_dirs_are_granted_despite_env_filtering(self):
+        # SBX-22: Programs tool dirs and the effective NuGet cache are
+        # discovered from the host env before env filtering drops
+        # APPDATA/LOCALAPPDATA.
+        local = self.root / "localappdata"
+        tool = local / "Programs" / "FixtureTool"
+        tool.mkdir(parents=True)
+        nuget = self.root / "nuget-cache"
+        nuget.mkdir()
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local), "NUGET_PACKAGES": str(nuget)}):
+            self.issue("npm test")
+        [request] = list((self.root / "sandbox").glob("command-*.json"))
+        issued_policy = json.loads(request.read_text(encoding="utf-8"))["policy"]
+        self.assertIn(str(tool), issued_policy["readonly"])
+        self.assertIn(str(nuget), issued_policy["readonly"])
 
     def test_opencode_refreshes_workspace_secrets_and_nested_git_before_launch(self):
         # Created after the job context was built, e.g. by an IDE or host edit.

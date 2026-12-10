@@ -120,6 +120,6 @@ def review_action(
             "--print-timeout=60s",
         ]
         exit_status, raw = run_pty(argv, str(workspace), 90)
-        if exit_status not in (0, None):
+        if exit_status != 0:  # AGY-21: None is a failure, never ok.
             raise RuntimeError(f"reviewer exited with status {exit_status}")
         return parse_reviewer_output(clean_terminal_output(raw))

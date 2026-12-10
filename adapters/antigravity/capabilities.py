@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
-from agy_pty import clean_terminal_output, run_pty
+from agy_pty import EXIT_LAUNCH_FAILURE, EXIT_TIMEOUT, clean_terminal_output, decode_stream, run_pty
 from reviewer_client import _write_deny_hook
 
 
@@ -20,7 +21,11 @@ _CACHE: dict[tuple[str, str, bool], tuple[float, dict[str, Any]]] = {}
 
 
 def _agy_cmd() -> str:
-    return os.environ.get("AGY_CMD", "agy")
+    raw = os.environ.get("AGY_CMD", "agy")
+    found = shutil.which(raw)
+    if found:
+        return str(Path(found).resolve())
+    return raw
 
 
 def _run_subprocess(argv: list[str], cwd: Path, timeout_seconds: float) -> tuple[int | None, str]:
@@ -35,14 +40,13 @@ def _run_subprocess(argv: list[str], cwd: Path, timeout_seconds: float) -> tuple
             timeout=timeout_seconds,
             check=False,
         )
-        return completed.returncode, (completed.stdout or "") + (completed.stderr or "")
+        return completed.returncode, decode_stream(completed.stdout) + decode_stream(completed.stderr)
     except subprocess.TimeoutExpired as exc:
-        output = (exc.stdout or "") + (exc.stderr or "")
-        if isinstance(output, bytes):
-            output = output.decode(errors="replace")
-        return None, output + f"\n[subprocess timeout after {timeout_seconds}s]"
-    except OSError as exc:
-        return None, f"{type(exc).__name__}: {exc}"
+        output = decode_stream(exc.stdout) + decode_stream(exc.stderr)
+        return EXIT_TIMEOUT, output + f"\n[subprocess timeout after {timeout_seconds}s]"
+    except OSError:
+        # AGY-21: launch failure = explicit status, no answer/version text.
+        return EXIT_LAUNCH_FAILURE, ""
 
 
 def _parse_flags(help_output: str) -> list[str]:
@@ -89,19 +93,19 @@ def _probe_live(cwd: Path, timeout_seconds: int) -> dict[str, Any]:
                 str(workspace),
                 timeout_seconds,
             )
-        except Exception as exc:  # pragma: no cover - defensive diagnostics.
-            pty_exit, pty_raw = None, f"{type(exc).__name__}: {exc}"
+        except Exception:  # pragma: no cover - defensive diagnostics.
+            pty_exit, pty_raw = EXIT_LAUNCH_FAILURE, ""
         pty_output = clean_terminal_output(pty_raw)
 
     return {
         "direct_stdout": {
             "exit_status": direct_exit,
-            "ok": direct_exit in (0, None) and direct_output == "CAPABILITY_OK",
+            "ok": direct_exit == 0 and direct_output == "CAPABILITY_OK",
             "output": direct_output,
         },
         "pty": {
             "exit_status": pty_exit,
-            "ok": pty_exit in (0, None) and pty_output == "CAPABILITY_OK",
+            "ok": pty_exit == 0 and pty_output == "CAPABILITY_OK",
             "output": pty_output,
         },
     }
@@ -131,8 +135,11 @@ def detect_capabilities(
 
     version_exit, version_raw = _run_subprocess([agy_cmd, "--version"], resolved_cwd, 15)
     help_exit, help_raw = _run_subprocess([agy_cmd, "--help"], resolved_cwd, 15)
-    version = clean_terminal_output(version_raw).splitlines()[0] if version_raw.strip() else None
-    help_output = clean_terminal_output(help_raw)
+    # AGY-21 remnant: only a successful probe's output is trusted. A timeout
+    # (124) or other nonzero/None exit may carry partial help/version text.
+    version_lines = clean_terminal_output(version_raw).splitlines() if version_exit == 0 else []
+    version = version_lines[0] if version_lines and version_lines[0].strip() else None
+    help_output = clean_terminal_output(help_raw) if help_exit == 0 else ""
     flags = _parse_flags(help_output)
     subcommands = _parse_subcommands(help_output)
 
@@ -157,7 +164,7 @@ def detect_capabilities(
             "Windows direct stdout for `agy -p` can be empty; prefer PTY backend."
         )
     if not supports["model_flag"]:
-        warnings.append("`--model` is unavailable; bridge must use settings fallback.")
+        warnings.append("`--model` is unavailable; requests naming a model will be rejected.")
     if supports["run_subcommand"]:
         warnings.append("`agy run` detected; bridge can add a future run backend.")
     if supports["app_server_subcommand"]:

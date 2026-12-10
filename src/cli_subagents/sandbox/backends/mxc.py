@@ -90,7 +90,7 @@ def request(argv: list[str], cwd: str, env: dict[str, str], grants: Grants) -> d
         "version": POLICY_VERSION,
         "containment": "processcontainer",
         "process": {
-            "commandLine": subprocess.list2cmdline(resolve_program(argv, env)),
+            "commandLine": subprocess.list2cmdline(resolve_program(argv, env, cwd)),
             "cwd": _real(cwd),
             "env": environment(env),
             "inheritDefaultEnv": True,

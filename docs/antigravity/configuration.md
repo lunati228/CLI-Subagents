@@ -9,9 +9,8 @@ The bootstrap script writes machine-specific config into `adapters/antigravity/.
 | `ANTIGRAVITY_BRIDGE_TRUSTED_ROOTS` | Extra trusted project roots, separated by `;` on Windows. Keep them narrow. |
 | `ANTIGRAVITY_BRIDGE_BROKER_SECRET` | Path to `broker-secret.bin` (not the secret itself). |
 | `ANTIGRAVITY_BRIDGE_BROKER_TOKENS` | Path to `broker-tokens.json`. |
-| `ANTIGRAVITY_BRIDGE_RUNTIME_SECRET_FILE` | Path to `runtime-secret.txt`, read by `launch_mcp.py`. |
 | `ANTIGRAVITY_BRIDGE_APPROVALS_DIR` | Path to the approvals folder. |
-| `ANTIGRAVITY_BRIDGE_RUNTIME_SECRET` | Set by `launch_mcp.py` at startup. Never put it in a config file. |
+| `ANTIGRAVITY_BRIDGE_RUNTIME_SECRET` | Per-launch runtime identity, generated fresh by `launch_mcp.py` at every start and inherited by the hook and broker children. Never put it in a config file. |
 | `AGY_PTY_ROWS`, `AGY_PTY_COLS` | ConPTY size. Defaults are 40 and 240. |
 
 A project counts as trusted if it is inside `ANTIGRAVITY_BRIDGE_WORKSPACE_ROOT`, inside one of `ANTIGRAVITY_BRIDGE_TRUSTED_ROOTS`, or marked `trust_level = "trusted"` in `~/.codex/config.toml`.

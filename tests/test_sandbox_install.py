@@ -246,6 +246,28 @@ class InstallTests(SandboxBase):
         report = self.ensure()
         self.assertIn("valid Microsoft signature", report.failed[0])
 
+    def test_verified_run_holds_the_install_lock_across_cleanup(self):
+        # SBX-15: the already-verified branch must hold the install lock while
+        # it cleans up, so it cannot delete a newer release another csa
+        # process is installing (or has just installed) under the same lock.
+        self.assert_ok(self.ensure())
+        ours = mxc.install_root() / "mxc-0.9.0" / "x64"
+        ours.mkdir(parents=True)
+        (ours / "wxc-exec.exe").write_bytes(b"old")
+        (ours / install.MARKER).write_text(json.dumps({"version": "0.9.0"}), encoding="utf-8")
+        lock = install.try_lock(mxc.install_root() / install.LOCK)
+        self.assertIsNotNone(lock)
+        try:
+            report = self.ensure()
+        finally:
+            install.unlock(lock)
+        self.assertTrue(report.failed, report)
+        self.assertIn("another csa is installing", report.failed[0])
+        self.assertTrue((ours / "wxc-exec.exe").is_file())
+        # With the lock free, the verified run cleans up older versions again.
+        self.assert_ok(self.ensure())
+        self.assertFalse(ours.exists())
+
     def test_other_csa_versions_are_removed_but_not_foreign_folders(self):
         ours = mxc.install_root() / "mxc-0.9.0" / "x64"
         ours.mkdir(parents=True)
@@ -301,6 +323,35 @@ class InstallTests(SandboxBase):
         self.assertIn("reuse the earlier download", report.done[0])
         self.assertIn("would delete the downloaded", "\n".join(report.done))
         self.assertEqual(self.signed, [])
+
+    def test_marker_for_another_architecture_is_not_verified(self):
+        # SBX-23: check_install must compare the marker's arch with this machine's.
+        self.assert_ok(self.ensure())
+        folder = mxc.install_dir(mxc.VERSION)
+        marker_path = folder / install.MARKER
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        marker["arch"] = "arm64"
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        check = install.check_install(folder, signatures=False)
+        self.assertFalse(check["ok"], check)
+        self.assertIn("architecture", check["reason"].lower())
+
+    def test_dry_run_does_not_probe_installed_or_configured_mxc(self):
+        # SBX-24: a dry run reports the probe as planned; it never runs wxc-exec --probe.
+        self.assert_ok(self.ensure())
+        with patch.object(mxc, "probe", side_effect=AssertionError("dry run must not probe")):
+            report = self.ensure(dry_run=True)
+        self.assert_ok(report)
+        self.assertTrue(any("probe" in text and "would" in text
+                            for text in [*report.done, *report.notes, *report.unchanged]), report)
+        custom = self.root / "own" / "wxc-exec.exe"
+        custom.parent.mkdir()
+        custom.write_bytes(b"own build")
+        with patch.object(mxc, "probe", side_effect=AssertionError("dry run must not probe")):
+            report = self.ensure(SandboxSettings(path=custom), dry_run=True)
+        self.assert_ok(report)
+        self.assertTrue(any("probe" in text and "would" in text
+                            for text in [*report.done, *report.notes, *report.unchanged]), report)
 
     def test_probe_problems_are_reported_after_install(self):
         os.environ["FAKE_WXC_PROBE"] = json.dumps({"tier": "appcontainer", "needsDaclAugmentation": True, "probes": {}})

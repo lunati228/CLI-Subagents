@@ -133,6 +133,40 @@ class ClaudeCommandSandboxTests(TempHome):
         with self.assertRaisesRegex(PolicyError, "outside"):
             claude.handle(self.event, "claude-sandbox")
 
+    def test_resume_revalidates_and_refreshes_the_backend_but_keeps_the_roots(self):
+        # SBX-21: a resumed session re-readies the backend and issues commands
+        # with the refreshed executable, while the stored roots stay fixed.
+        self.start()
+        refreshed = BackendInfo("mxc", [sys.executable, str(FAKE), "refreshed"], "fixture")
+        self.ready.return_value.ready.return_value = refreshed
+        self.event["cwd"] = str(self.root)
+        self.start()
+        self.assertEqual(self.ready.return_value.ready.call_count, 2)
+        self.event["cwd"] = str(self.project)
+        claude.handle(self.event, "claude-sandbox")
+        [request] = self.requests()
+        data = json.loads(request.read_text(encoding="utf-8"))
+        self.assertEqual(data["backend"]["command"], refreshed.command)
+        self.assertEqual(data["policy"]["workspaces"], [str(self.project)])
+
+    def test_programs_and_nuget_dirs_from_host_env_survive_env_filtering(self):
+        # SBX-22: Programs tool dirs and the effective NuGet cache are
+        # discovered from the trusted host env before filtering, so the
+        # per-command policy rebuild keeps those read grants.
+        local = self.root / "localappdata"
+        tool = local / "Programs" / "FixtureTool"
+        tool.mkdir(parents=True)
+        nuget = self.root / "nuget-cache"
+        nuget.mkdir()
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local), "NUGET_PACKAGES": str(nuget)}):
+            self.start()
+            claude.handle(self.event, "claude-sandbox")
+        [request] = self.requests()
+        data = json.loads(request.read_text(encoding="utf-8"))
+        self.assertIn(str(tool), data["policy"]["readonly"])
+        self.assertIn(str(nuget), data["policy"]["readonly"])
+        self.assertNotIn("LOCALAPPDATA", {key.upper() for key in data["command"]["env"]})
+
     def test_corrupt_resume_baseline_is_never_silently_replaced(self):
         self.start()
         path = claude._folder(self.event) / "session.json"
@@ -217,6 +251,39 @@ class ClaudeCommandSandboxTests(TempHome):
         with patch("sys.stdin", io.StringIO("{")), patch("sys.stdout", new_callable=io.StringIO) as output:
             self.assertEqual(hooks.main("claude-sandbox"), 0)
             self.assertEqual(json.loads(output.getvalue())["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_main_reads_hook_input_as_utf8_bytes(self):
+        # SBX-17: stdin is read as UTF-8 bytes, not locale text, so a non-ASCII
+        # command survives a non-UTF-8 console code page; the bound still holds.
+        event = {**self.event, "tool_input": {**self.event["tool_input"],
+                                              "command": "Write-Output 'café ☃'"}}
+        raw = json.dumps(event, ensure_ascii=False).encode("utf-8")
+
+        class FakeStdin:
+            def __init__(self, data):
+                self.buffer = io.BytesIO(data)
+
+            def read(self, *args):
+                return self.buffer.getvalue().decode("cp1252")  # what locale text read gives
+
+        seen = {}
+
+        def fake_handle(payload, action):
+            seen.update(payload)
+            return None
+
+        with patch.object(claude, "handle", side_effect=fake_handle), \
+                patch("sys.stdin", FakeStdin(raw)), \
+                patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(claude.main("claude-sandbox"), 0)
+        self.assertEqual(seen["tool_input"]["command"], "Write-Output 'café ☃'")
+        seen.clear()
+        with patch.object(claude, "handle", side_effect=fake_handle), \
+                patch("sys.stdin", FakeStdin(b"x" * (512 * 1024 + 1))), \
+                patch("sys.stdout", new_callable=io.StringIO), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(claude.main("claude-sandbox-start"), 2)
+        self.assertEqual(seen, {})
 
     def test_session_end_cleans_hard_killed_requests_even_after_quarantine(self):
         self.start()

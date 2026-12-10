@@ -1,9 +1,13 @@
 from pathlib import Path
 import json
+import stat
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
+import approved_exec
+import broker_security
 from review_gate import (
     _is_exact_request_write,
     _load_broker_request,
@@ -172,6 +176,34 @@ class ReviewGateTests(unittest.TestCase):
         ok_call = {"name": "run_command", "args": {"CommandLine": f"{broker} {aid}"}}
         _raw, _parsed, synthetic = _load_broker_request(ok_call, cfg, self.root)
         self.assertEqual(synthetic["args"].get("TimeoutSeconds"), 120)
+        # AGY-18: reviewer input names the shell the broker will execute under.
+        self.assertEqual(
+            synthetic["args"].get("Shell"), approved_exec.approved_shell_name()
+        )
+
+    def test_broker_request_rejects_symlinked_request_file(self):
+        # AGY-16: the original request entry is checked, not a resolved target.
+        broker = self.root / "reviewed_exec.cmd"
+        broker.write_text("@echo off\n", encoding="utf-8")
+        req_dir = self.root / "requests"
+        req_dir.mkdir()
+        aid = "a" * 32
+        (req_dir / f"{aid}.json").write_text(
+            json.dumps({"cwd": str(self.root), "command": "echo hi", "timeout_seconds": 120}),
+            encoding="utf-8",
+        )
+        cfg = {"broker_path": str(broker), "approval_id": aid, "request_dir": str(req_dir)}
+        ok_call = {"name": "run_command", "args": {"CommandLine": f"{broker} {aid}"}}
+        fake = types.SimpleNamespace(
+            st_mode=stat.S_IFLNK | 0o777,
+            st_dev=1,
+            st_ino=2,
+            st_size=10,
+            st_file_attributes=0,
+        )
+        with patch.object(broker_security.os, "lstat", return_value=fake):
+            with self.assertRaises(ValueError):
+                _load_broker_request(ok_call, cfg, self.root)
 
     def test_broad_content_reads_require_review(self):
         # AGY-5: recursive/glob content searches must not auto-approve.
@@ -206,6 +238,126 @@ class ReviewGateTests(unittest.TestCase):
                 with patch.object(Path, "resolve", side_effect=AssertionError("must not resolve UNC/device path")):
                     result = deterministic_decision(self.payload("read_file", {"path": unc}), self.root)
                 self.assertEqual(result[0], "deny")
+
+    def test_write_content_secret_like_text_is_not_a_secret_target(self):
+        # AGY-23: serialized content (e.g. `.keys()`, ".key" literals) must not deny an ordinary write.
+        target = str(self.root / "src" / "example.py")
+        content = "sorted(config.keys())\nopen('app.key')\nopen('.env')\npath = '/.ssh/id_rsa'\n"
+        result = deterministic_decision(
+            self.payload("write_to_file", {"TargetFile": target, "CodeContent": content}),
+            self.root,
+        )
+        self.assertEqual(result[0], "allow")
+
+    def test_secret_bearing_command_text_still_denied(self):
+        # AGY-23: command semantics stay scanned — secret paths in run_command text deny.
+        for cmd in ("cat ~/.ssh/id_rsa", "type .env", "copy secret.key out.txt", "powershell -EncodedCommand AAA"):
+            with self.subTest(cmd=cmd):
+                result = deterministic_decision(
+                    self.payload("run_command", {"CommandLine": cmd}), self.root
+                )
+                self.assertEqual(result[0], "deny")
+
+    def test_scan_denies_secret_values_under_variant_and_nested_path_keys(self):
+        # AGY-23 residual: deterministic deny must reach target/file/filename/
+        # workingdirectory-style keys and nested dicts, not only known path
+        # keys and top-level "path"-containing keys. Unknown tools would
+        # otherwise fall through to reviewer (None), not a deny.
+        probes = [
+            ("custom_tool", {"target": ".env"}),
+            ("custom_tool", {"file": ".env"}),
+            ("custom_tool", {"filename": "secret.key"}),
+            ("custom_tool", {"input": {"path": ".env"}}),
+            ("custom_tool", {"input": {"target": ".env"}}),
+            ("custom_tool", {"input": {"nested": {"file": ".env"}}}),
+            ("custom_tool", {"paths": [".env"]}),
+            ("custom_tool", {"TargetFile": str(self.root / ".env")}),
+            ("run_command", {"CommandLine": "npm test", "WorkingDirectory": str(self.root / ".env")}),
+            ("run_command", {"CommandLine": "npm test", "input": {"WorkingDirectory": ".env"}}),
+            ("custom_tool", {"working_directory": str(self.root / ".ssh" / "id_rsa")}),
+        ]
+        for name, args in probes:
+            with self.subTest(name=name, args=args):
+                result = deterministic_decision(self.payload(name, args), self.root)
+                self.assertIsNotNone(result)
+                self.assertEqual(result[0], "deny")
+
+    def test_scan_excludes_nested_content_fields_while_allowing_ordinary_content(self):
+        # AGY-23 residual: content fields (bodies/prompts/descriptions and
+        # the mirrored core CONTENT_KEYS) stay unscanned at any depth, so
+        # ordinary content goes to the reviewer, not a deterministic deny.
+        for name, args in (
+            ("custom_tool", {"description": "mentions .env and /.ssh/id_rsa", "prompt": "summarize the .env setup"}),
+            ("custom_tool", {"input": {"prompt": ".env", "body": "secret.key"}}),
+            ("custom_tool", {"input": {"description": ".env"}, "path": str(self.root / "README.md")}),
+            ("run_command", {"CommandLine": "npm test", "ToolSummary": "mentions .env"}),
+            ("run_command", {"CommandLine": "npm test", "ToolAction": "reads .env"}),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertIsNone(deterministic_decision(self.payload(name, args), self.root))
+        # Ordinary write content mentioning secrets stays allowed (not denied).
+        target = str(self.root / "src" / "example.py")
+        result = deterministic_decision(
+            self.payload("write_to_file", {"TargetFile": target, "CodeContent": "open('.env')"}),
+            self.root,
+        )
+        self.assertEqual(result[0], "allow")
+
+    def test_unknown_tools_deny_command_shaped_and_bare_secret_values(self):
+        # L-3 (round 2): a non-listed tool must not smuggle a command or a
+        # bare secret path past the gate under arbitrary argument names.
+        probes = [
+            # (a) command text under non-listed tool names / nested args
+            ("execute_custom", {"CommandLine": "cat ~/.ssh/id_rsa"}),
+            ("execute_custom", {"command": "type .env"}),
+            ("call_mcp_tool", {"arguments": {"CommandLine": "copy secret.key out.txt"}}),
+            ("execute_custom", {"script": "cat cert.pem"}),
+            ("execute_custom", {"command": "powershell -EncodedCommand AAA"}),
+            ("execute_custom", {"input": "run cat ~/.ssh/id_rsa"}),
+            # (b) command line nested under a content-word key
+            ("custom_tool", {"prompt": "run cat ~/.ssh/id_rsa"}),
+            ("custom_tool", {"input": {"prompt": "cat .env"}}),
+            # (c) path-shaped keys that also contain a content word
+            ("custom_tool", {"contentPath": ".env"}),
+            ("custom_tool", {"input": {"contentPath": "secret.key"}}),
+            ("custom_tool", {"promptPath": "~/.ssh/id_rsa"}),
+            # bare secret path under an arbitrary non-content key
+            ("execute_custom", {"input": "~/.ssh/id_rsa"}),
+        ]
+        for name, args in probes:
+            with self.subTest(name=name, args=args):
+                result = deterministic_decision(self.payload(name, args), self.root)
+                self.assertIsNotNone(result)
+                self.assertEqual(result[0], "deny")
+
+    def test_unknown_tool_prose_secret_mentions_go_to_review(self):
+        # L-3: ordinary prose mentioning secrets is a weak hit only -- it
+        # routes to the reviewer (None), never a deterministic deny. Only
+        # command-shaped values (known verb first, or a command segment
+        # after a shell separator) and bare secret paths deny.
+        probes = [
+            ("delegate", {"prompt": "Please review how the project documents its .env file and summarize the setup."}),
+            ("delegate", {"prompt": "Summarize the .env and id_rsa handling described in the README."}),
+            ("execute_custom", {"input": "Please summarize the .env documentation for the team."}),
+            ("custom_tool", {"description": "mentions .env and /.ssh/id_rsa"}),
+        ]
+        for name, args in probes:
+            with self.subTest(name=name, args=args):
+                self.assertIsNone(deterministic_decision(self.payload(name, args), self.root))
+
+    def test_real_secret_write_and_read_targets_still_denied(self):
+        # AGY-23: real secret paths as targets keep denying after the scan move.
+        for rel in ("app.key", "server.pem", ".env", ".env.local", "secrets.yaml", ".ssh/id_ed25519"):
+            with self.subTest(rel=rel):
+                target = str(self.root / rel)
+                self.assertEqual(
+                    deterministic_decision(self.payload("write_file", {"path": target}), self.root)[0],
+                    "deny",
+                )
+                self.assertEqual(
+                    deterministic_decision(self.payload("read_file", {"path": target}), self.root)[0],
+                    "deny",
+                )
 
 
 if __name__ == "__main__":

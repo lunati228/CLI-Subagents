@@ -21,10 +21,28 @@ import time
 
 
 ANSI_RE = re.compile(
-    r"\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
+    r"\x1b(?:\][\s\S]*?(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
 )
+
+
+class PtyLaunchError(RuntimeError):
+    """The PTY process definitely never started (import or spawn failed)."""
+
+
 DEFAULT_PTY_ROWS = 40
 DEFAULT_PTY_COLS = 240
+EXIT_TIMEOUT = 124
+EXIT_LAUNCH_FAILURE = 127
+
+
+def decode_stream(value: object) -> str:
+    """Decode one captured stream independently (None/bytes/str-safe, AGY-21)."""
+
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
 
 
 def clean_terminal_output(text: str) -> str:
@@ -51,12 +69,17 @@ def run_conpty(argv: list[str], cwd: str, timeout_seconds: float) -> tuple[int |
     try:
         from winpty import PtyProcess
     except ImportError as exc:  # pragma: no cover - exercised by the CLI user.
-        raise RuntimeError(
+        raise PtyLaunchError(
             "Missing dependency: pywinpty. Install it with "
             "`python -m pip install --user pywinpty`."
         ) from exc
 
-    proc = PtyProcess.spawn(argv, cwd=cwd, dimensions=_pty_dimensions())
+    try:
+        proc = PtyProcess.spawn(argv, cwd=cwd, dimensions=_pty_dimensions())
+    except Exception as exc:
+        raise PtyLaunchError(
+            f"PTY process could not be created: {type(exc).__name__}: {exc}"
+        ) from exc
     chunks: list[str] = []
     errors: list[str] = []
 
@@ -78,26 +101,36 @@ def run_conpty(argv: list[str], cwd: str, timeout_seconds: float) -> tuple[int |
     thread = threading.Thread(target=reader, daemon=True)
     thread.start()
 
+    # One deadline covers reading, termination and reaping.
     deadline = time.monotonic() + timeout_seconds
-    while thread.is_alive() and time.monotonic() < deadline:
-        thread.join(0.1)
+
+    def remaining() -> float:
+        return deadline - time.monotonic()
+
+    while thread.is_alive() and remaining() > 0:
+        thread.join(min(0.1, remaining()))
 
     timed_out = thread.is_alive()
     if timed_out:
         with contextlib.suppress(Exception):
             proc.terminate()
-        time.sleep(0.5)
+        thread.join(max(0.0, remaining()))
         if proc.isalive():
             with contextlib.suppress(Exception):
                 proc.kill()
-        thread.join(2)
+            thread.join(max(0.0, remaining()))
 
+    reap_timed_out = False
     if proc.isalive():
-        with contextlib.suppress(Exception):
-            proc.wait()
+        try:
+            proc.wait(timeout=max(0.0, remaining()))
+        except Exception:
+            reap_timed_out = True
+        if proc.isalive():
+            reap_timed_out = True
 
     output = "".join(chunks + errors)
-    if timed_out:
+    if timed_out or reap_timed_out:
         suffix = f"[pty timeout after {timeout_seconds}s]"
         output = "\n".join(part for part in (output, suffix) if part)
         return 124, output
@@ -116,21 +149,22 @@ def run_subprocess(argv: list[str], cwd: str, timeout_seconds: float) -> tuple[i
             timeout=timeout_seconds,
             check=False,
         )
-        return completed.returncode, (completed.stdout or "") + (completed.stderr or "")
+        return completed.returncode, decode_stream(completed.stdout) + decode_stream(completed.stderr)
     except subprocess.TimeoutExpired as exc:
-        output = (exc.stdout or "") + (exc.stderr or "")
-        if isinstance(output, bytes):
-            output = output.decode(errors="replace")
-        return None, output + f"\n[subprocess timeout after {timeout_seconds}s]"
-    except OSError as exc:
-        return None, f"{type(exc).__name__}: {exc}"
+        output = decode_stream(exc.stdout) + decode_stream(exc.stderr)
+        return EXIT_TIMEOUT, output + f"\n[subprocess timeout after {timeout_seconds}s]"
+    except OSError:
+        # AGY-21: launch failure is an explicit status with no answer text.
+        return EXIT_LAUNCH_FAILURE, ""
 
 
 def run_pty(argv: list[str], cwd: str, timeout_seconds: float) -> tuple[int | None, str]:
     if os.name == "nt":
         try:
             return run_conpty(argv, cwd, timeout_seconds)
-        except Exception as exc:  # Fallback keeps MCP diagnostics alive if pywinpty breaks.
+        except PtyLaunchError as exc:
+            # Only a definite launch failure may fall back to pipes; a
+            # post-launch capture/status error must never re-run the command.
             exitstatus, output = run_subprocess(argv, cwd, timeout_seconds)
             diagnostic = f"[pty unavailable: {type(exc).__name__}: {exc}]"
             return exitstatus, "\n".join(part for part in [diagnostic, output] if part)
@@ -150,7 +184,7 @@ def supports_model_flag(agy: str) -> bool:
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return "--model" in ((completed.stdout or "") + (completed.stderr or ""))
+    return "--model" in (decode_stream(completed.stdout) + decode_stream(completed.stderr))
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -222,7 +256,8 @@ def main() -> int:
     elif cleaned_output:
         print(cleaned_output)
 
-    return 0 if exitstatus in (0, None) else int(exitstatus)
+    # AGY-21: exitstatus None is a failure, never success.
+    return int(exitstatus) if exitstatus is not None else 1
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ This describes the code in [`adapters/antigravity/`](../../adapters/antigravity/
 ```text
 MCP host (Codex, Claude Code, any stdio MCP client)
   -> adapters/antigravity/.venv/Scripts/python.exe launch_mcp.py
-  -> runtime secret loaded from machine-local state
+  -> fresh per-launch runtime identity generated in memory
   -> FastMCP stdio server (mcp_server.py)
   -> validate project, prompt, model and requested directories
   -> settings_guard: trust the project, scope writes, disable AI-credit overages
@@ -40,7 +40,7 @@ OS file locks on a small pool of broker IDs stop two server processes from using
 
 | File | Purpose |
 |---|---|
-| `launch_mcp.py` | Entry point. Loads the runtime secret, then starts the stdio server. |
+| `launch_mcp.py` | Entry point. Generates a fresh per-launch runtime identity, then starts the stdio server. |
 | `mcp_server.py` | FastMCP tools, input validation, workspace trust, run records, async jobs. |
 | `agy_adapter.py` | Builds AGY arguments, appends the terminal execution contract, sets up the gated workspace. |
 | `agy_pty.py` | ConPTY capture and cleanup on Windows, subprocess fallback elsewhere. |
@@ -95,7 +95,7 @@ Use `antigravity_delegate_model` when you need to control both model and effort.
 | `%USERPROFILE%/.codex/config.toml` | Codex MCP registration; its trusted projects also count as trusted roots. |
 | `%USERPROFILE%/.gemini/antigravity-cli/settings.json` | AGY settings. The adapter adds project trust, a scoped write rule and broker command grants. |
 | `%LOCALAPPDATA%/agy/bin/agy.exe` | Usual AGY install location; `AGY_CMD` overrides it. |
-| `%LOCALAPPDATA%/Codex/antigravity-bridge/` | Broker secret, runtime secret, broker IDs, approvals, token leases and run records. Never commit this. |
+| `%LOCALAPPDATA%/Codex/antigravity-bridge/` | Broker secret, broker IDs, approvals, token leases and run records. Never commit this. |
 | `<project>/.codex-agy-*` | Short-lived worker and reviewer workspaces. Removed after each run. |
 
 Environment variables are listed in [configuration.md](configuration.md).

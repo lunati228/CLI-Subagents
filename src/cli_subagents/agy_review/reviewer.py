@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -161,6 +162,22 @@ def build_prompt(request: dict[str, Any], policy: str | None = None) -> str:
     return "\n\n".join(parts)
 
 
+def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """object_pairs_hook for parse_answer: a repeated key makes the answer unusable (GATE-22).
+
+    Plain json.loads collapses duplicate keys (last wins), so a deny-then-allow answer
+    would be read as allow. Raising here routes through the same ReviewError path as
+    malformed JSON.
+    """
+
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
 def parse_answer(text: str) -> dict[str, str]:
     """Strict parse: one JSON object with exactly decision, risk and reason. Raises ReviewError otherwise."""
 
@@ -172,7 +189,7 @@ def parse_answer(text: str) -> dict[str, str]:
             if body.lower().startswith("json"):
                 body = body[4:].strip()
     try:
-        value = json.loads(body)
+        value = json.loads(body, object_pairs_hook=_object_without_duplicates)
     except ValueError as exc:
         raise ReviewError("the reviewer did not answer with JSON") from exc
     if not isinstance(value, dict) or set(value) != {"decision", "risk", "reason"}:
@@ -190,23 +207,205 @@ def _no_window() -> dict[str, Any]:
     return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
+# After a timeout the kill is confirmed with a bounded wait, never an unbounded communicate (GATE-24).
+KILL_WAIT_SECONDS = 10
+
+
 def _own_session() -> dict[str, Any]:
-    """Popen arguments that give the reviewer its own process group, so a timeout stops its children too."""
+    """No new session for the reviewer: it stays in the hook check's process group.
 
-    return {} if os.name == "nt" else {"start_new_session": True}
+    The OpenCode plugin spawns the hook detached (its own group) and tree-kills
+    that group on timeout (opencode_review plugin_source); a reviewer in a
+    session of its own would sit outside that group and survive the kill
+    (GATE-24). The reviewer's own timeout below kills the reviewer process
+    itself; exact tree parity inside the hook is not attempted.
+    """
+
+    return {}
 
 
-def _kill(process: subprocess.Popen) -> None:
+_PROC_ROOT = "/proc"
+_KILL_POLL_SECONDS = 0.05
+
+
+def _proc_parents(proc_root: str | Path | None = None) -> dict[int, int] | None:
+    """{pid: ppid} from /proc/<pid>/stat, or None when /proc cannot be read (e.g. macOS).
+
+    Field 2 (the command name) may contain spaces or ')': split after the last
+    ')', where field 3 is the state and field 4 the parent pid (as in fsutil).
+    """
+
+    root = Path(_PROC_ROOT if proc_root is None else proc_root)
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return None
+    parents: dict[int, int] = {}
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="ascii", errors="replace")
+            parents[int(entry.name)] = int(raw[raw.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+    return parents
+
+
+def _descendants_bottom_up(root_pid: int, parents: dict[int, int]) -> list[int]:
+    """The reviewer and its descendants, leaves first (post-order), root last."""
+
+    children: dict[int, list[int]] = {}
+    for pid, ppid in parents.items():
+        children.setdefault(ppid, []).append(pid)
+    for siblings in children.values():
+        siblings.sort()
+    order: list[int] = []
+    visited: set[int] = set()
+    stack: list[tuple[int, bool]] = [(root_pid, False)]
+    while stack:
+        pid, expanded = stack.pop()
+        if expanded:
+            order.append(pid)
+            continue
+        if pid in visited:
+            continue
+        visited.add(pid)
+        stack.append((pid, True))
+        for child in reversed(children.get(pid, ())):
+            stack.append((child, False))
+    return order
+
+
+# GATE-24/L-4 (darwin): no /proc on macOS, so enumerate the reviewer tree
+# with repeated `pgrep -P <pid>`. Absolute /usr/bin/pgrep, never PATH-
+# resolved (a worker PATH can hold a planted pgrep; cf. absolute taskkill
+# on Windows). Residual, accepted: pgrep -P sees only current parent links;
+# a descendant that double-forks/reparents to pid 1 before/during
+# enumeration cannot be enumerated after reparenting without /proc.
+_PGREP_PATH = "/usr/bin/pgrep"
+_PGREP_TIMEOUT_SECONDS = 5
+_DARWIN_KILL_MAX_DEPTH = 32
+_DARWIN_KILL_MAX_PIDS = 1024
+
+
+def _pgrep_children(pid: int) -> list[int] | None:
+    """Direct children via `pgrep -P`; None on missing/failure (exit >1, timeout, OSError). Exit 1 = no matches = []."""
+    try:
+        result = subprocess.run([_PGREP_PATH, "-P", str(pid)], capture_output=True, check=False,
+                                timeout=_PGREP_TIMEOUT_SECONDS, **_no_window())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 1:
+        return []
+    if result.returncode != 0:
+        return None
+    out = result.stdout
+    if isinstance(out, bytes):
+        out = out.decode("ascii", errors="replace")
+    return [int(t) for line in str(out or "").splitlines() if (t := line.strip()).isdigit()]
+
+
+def _darwin_descendants_bottom_up(root_pid: int) -> list[int] | None:
+    """Descendants via repeated pgrep -P (bounded depth/count), leaves first; None if pgrep fails."""
+    parents: dict[int, int] = {}
+    seen = {root_pid}
+    frontier = [root_pid]
+    depth = 0
+    while frontier and depth < _DARWIN_KILL_MAX_DEPTH and len(parents) < _DARWIN_KILL_MAX_PIDS:
+        nxt: list[int] = []
+        for pid in frontier:
+            children = _pgrep_children(pid)
+            if children is None:
+                return None
+            for child in children:
+                if child in seen or child <= 0 or len(parents) >= _DARWIN_KILL_MAX_PIDS:
+                    continue
+                seen.add(child); parents[child] = pid; nxt.append(child)
+        frontier, depth = nxt, depth + 1
+    return _descendants_bottom_up(root_pid, parents)
+
+
+def _pid_alive(pid: int, process: subprocess.Popen) -> bool:
+    if pid == process.pid:
+        returned = process.poll()  # reaps a zombie root, so None means still running
+        if isinstance(returned, int):
+            return False
+        if returned is None:
+            return True
+        # A verdict that is neither None nor an int code (a test double): fall
+        # through to the kill(pid, 0) probe below.
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _wait_for_exit(pids: list[int], process: subprocess.Popen) -> list[int]:
+    """Poll until every pid is gone or KILL_WAIT_SECONDS passes; return the survivors."""
+
+    deadline = time.monotonic() + KILL_WAIT_SECONDS
+    while True:
+        alive = [pid for pid in pids if _pid_alive(pid, process)]
+        if not alive or time.monotonic() >= deadline:
+            return alive
+        time.sleep(min(_KILL_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+
+
+def _kill(process: subprocess.Popen) -> bool:
+    """Kill the reviewer (its tree on Windows). True only when the kill itself succeeded."""
+
     if os.name == "nt":
         # Never a bare name: worker PATH folders can hold a planted taskkill.
         taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
-        subprocess.run([taskkill, "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False, timeout=30,
-                       **_no_window())
-    else:
+        try:
+            result = subprocess.run([taskkill, "/PID", str(process.pid), "/T", "/F"], capture_output=True,
+                                    check=False, timeout=KILL_WAIT_SECONDS, **_no_window())
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0
+    # POSIX (GATE-24): the reviewer stays in the hook's process group (see
+    # _own_session), so it is not a group leader and killpg(process.pid) names
+    # a group that does not exist; only the direct child would die and its
+    # grandchildren would survive. Enumerate the /proc parent chain instead
+    # and terminate the tree leaves-first: SIGTERM, a bounded wait, SIGKILL.
+    parents = _proc_parents()
+    pids = _descendants_bottom_up(process.pid, parents) if parents is not None else None
+    if pids is None and sys.platform == "darwin":
+        pids = _darwin_descendants_bottom_up(process.pid)
+    if pids is None:
+        # No /proc (non-darwin Unix) or pgrep missing/failing (darwin): the
+        # documented fallback is the direct-child kill -- killpg attempt
+        # (in case the reviewer somehow is a group leader), then the child.
         try:
             os.killpg(process.pid, signal.SIGKILL)
+            return True
         except OSError:
+            pass
+        try:
             process.kill()
+            return True
+        except OSError:
+            return False
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass  # already gone, or the bounded waits below report it as a survivor
+    survivors = _wait_for_exit(pids, process)
+    if not survivors:
+        return True
+    for pid in survivors:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return not _wait_for_exit(survivors, process)
 
 
 def _run(argv: list[str], *, env: dict[str, str], cwd: str, stdin: str, timeout: float) -> str:
@@ -220,8 +419,13 @@ def _run(argv: list[str], *, env: dict[str, str], cwd: str, stdin: str, timeout:
     try:
         out, err = process.communicate(stdin.encode("utf-8"), timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        _kill(process)
-        process.communicate()
+        killed = _kill(process)
+        try:
+            process.communicate(timeout=KILL_WAIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            killed = False
+        if not killed:
+            raise ReviewError("the reviewer timed out and could not be stopped cleanly") from exc
         raise ReviewError(f"the reviewer gave no answer within {int(timeout)} seconds") from exc
     text = out.decode("utf-8", errors="replace")
     if process.returncode not in (0, None):

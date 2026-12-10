@@ -23,7 +23,7 @@ from cli_subagents.sandbox import add_shims, policy
 from cli_subagents.sandbox.launcher import recover
 from cli_subagents.sandbox.model import Command, Network, Policy, PolicyError
 
-from cli_subagents.sandbox.integrations.command import ENV_NAMES, literal, powershell, powershell_command
+from cli_subagents.sandbox.integrations.command import ENV_NAMES, host_discovery_env, literal, powershell, powershell_command
 
 
 def prepare(event: dict[str, Any], context_path: Path) -> dict[str, str]:
@@ -76,7 +76,9 @@ def prepare(event: dict[str, Any], context_path: Path) -> dict[str, str]:
         if not isinstance(shell, str) or not Path(shell).is_absolute():
             raise PolicyError("the shell must be an absolute executable path")
         command = Command([shell, "-c", line], cwd, env, network, milliseconds / 1000)
-    fresh = policy.command_policy(base_policy.workspaces, env, expected_ids=base_policy.workspace_ids)
+    # SBX-22: discover Programs/NuGet read grants from the host env before filtering.
+    fresh = policy.command_policy(base_policy.workspaces, host_discovery_env(env),
+                                  expected_ids=base_policy.workspace_ids)
     effective_policy = Policy(
         workspaces=base_policy.workspaces,
         readonly=policy._unique([*base_policy.readonly, *fresh.readonly]),
@@ -93,8 +95,11 @@ def prepare(event: dict[str, Any], context_path: Path) -> dict[str, str]:
                "'--parent-pid' $PID; exit $LASTEXITCODE")
     if os.name == "nt":
         return {"shell": powershell(), "command": wrapper, "approved": True}
-    wrapper = shlex.join(["exec", python_executable(), "-I", str(launcher), "--request", str(request), "--parent-pid"])
-    return {"shell": "/bin/sh", "command": wrapper + " $$", "approved": True}
+    # Do not exec (SBX-25): after exec $$ would be the launcher's own PID, so it
+    # could never notice its supervising shell dying. The shell stays as the
+    # parent the launcher watches, and propagates its exit code.
+    wrapper = shlex.join([python_executable(), "-I", str(launcher), "--request", str(request), "--parent-pid"])
+    return {"shell": "/bin/sh", "command": wrapper + " $$; exit $?", "approved": True}
 
 
 def hook_source() -> str:

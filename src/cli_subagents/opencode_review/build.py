@@ -136,6 +136,19 @@ def build_or_test(line: str, *, cwd: str, path_ok: Callable[[str], bool], sandbo
             option = re.split(r"[=:]", word, maxsplit=1)[0]
             if option.lower() in RISKY_OPTIONS or option in RISKY_OPTIONS:
                 return False
+            # GATE-23: an attached form (-pfoo, -execfoo, --configfoo) never equals the risky
+            # option it starts with, and a bundled cluster (-qpfoo) hides a risky short option
+            # behind safe ones. Both go to the reviewer. Separated forms keep their behaviour:
+            # -p foo and -p:foo hit the exact check above, --x=y splits the value off.
+            lowered_option = option.lower()
+            if any(lowered_option.startswith(risky) and len(lowered_option) > len(risky)
+                   for risky in RISKY_OPTIONS):
+                return False
+            if len(option) > 2 and not option.startswith("--"):
+                risky_shorts = {risky[1] for risky in RISKY_OPTIONS
+                                if len(risky) == 2 and risky[0] == "-" and risky[1] != "-"}
+                if any(char in risky_shorts for char in option[1:]):
+                    return False
             if not OPTION_VALUE_RE.fullmatch(word[len(option) + 1:] if len(word) > len(option) else ""):
                 return False  # a path, a nested NAME=value or spaces inside an option value
             if any(mark in option for mark in ("/", "\\", "..", "~")):

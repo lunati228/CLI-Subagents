@@ -300,7 +300,12 @@ def _quarantine_new_paths(missing: list[tuple[Path, Path]]) -> None:
                         continue
                     saved_name = f"{path.name}.csa-quarantine-{stamp}-{secrets.token_hex(6)}"
                     os.mkdir(saved_name, 0o700, dir_fd=parent_fd)
-                    os.rename(path.name, f"{saved_name}/item", src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                    try:
+                        os.rename(path.name, f"{saved_name}/item", src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                    except OSError:
+                        with suppress(OSError):
+                            os.rmdir(saved_name, dir_fd=parent_fd)
+                        raise
                     destination = path.parent / saved_name / "item"
             findings.append(f"moved {path} to quarantine {destination}")
         except (OSError, RuntimeError) as exc:
@@ -379,6 +384,11 @@ def execute(policy: Policy, command: Command, backend: dict[str, Any], folder: P
         # Only the launcher can read this folder; the container receives neither
         # its policy nor its authorization request as a filesystem grant.
         protected = replace(policy, pinned=_unique([*policy.pinned, *host_paths(argv)]))
+        # Prepare (and write the policy file) before the recovery record: a
+        # failure here starts no child, so it must leave no record behind for
+        # recover() to quarantine the host's own changes with (SBX-14).
+        prepared = adapter.prepare(protected, command, argv, path)
+        write_text(path, prepared.policy_text)
         baseline = snapshot(protected)
         # The check below compares against this command's own start, so entries the
         # host creates between commands (an approved edit, the user's git init) are
@@ -386,8 +396,6 @@ def execute(policy: Policy, command: Command, backend: dict[str, Any], folder: P
         # check, recover() runs it from this record.
         write_json(record, {"version": 1, "policy": protected.to_dict(), "baseline": baseline,
                             "pid": os.getpid(), "started": process_start_time(os.getpid())})
-        prepared = adapter.prepare(protected, command, argv, path)
-        write_text(path, prepared.policy_text)
         started = time.monotonic()
         try:
             with worker_process(prepared.argv, cwd=command.cwd, env=dict(os.environ),

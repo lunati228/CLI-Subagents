@@ -557,17 +557,30 @@ def recorded_process_alive(pid: Any, started: Any) -> bool:
         return False
 
 
-def find_program(name: str, path: str | None = None) -> str | None:
+def find_program(name: str, path: str | None = None, cwd: str | Path | None = None) -> str | None:
     """shutil.which() without the current folder or relative PATH entries.
 
     On Windows shutil.which() searches the current folder first, even with an
     explicit `path`, unless NoDefaultCurrentDirectoryInExePath is set. csa's
     own processes often run in a project a sandboxed command can write, so a
     planted claude.cmd or opencode.cmd there would run on the host. A name with
-    a folder part is checked as given.
+    a folder part is checked as given; with `cwd`, a relative folder part is
+    resolved against that folder instead of this process's (SBX-28).
     """
 
     if os.path.dirname(name):
+        if cwd and not os.path.isabs(name):
+            base = os.path.join(cwd, name)
+            if os.name == "nt":
+                extensions = [ext for ext in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
+                has_extension = os.path.splitext(name)[1].lower() in {ext.lower() for ext in extensions}
+                candidates = ([base] if has_extension else []) + [base + ext for ext in extensions]
+            else:
+                candidates = [base]
+            for full in candidates:
+                if os.path.isfile(full) and os.access(full, os.X_OK):
+                    return full
+            return None
         return shutil.which(name)
     if os.name == "nt":
         extensions = [ext for ext in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]

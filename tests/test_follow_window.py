@@ -193,7 +193,7 @@ class FollowWindowTests(TempHome):
                                  resume_cache_minutes=60, opus_resume_cache_minutes=5)
         fake_config = SimpleNamespace(runtime=lambda name: config)
         with patch("cli_subagents.jobs.read_spec", return_value=spec), \
-                patch("cli_subagents.cli.load_config", return_value=fake_config):
+                patch("cli_subagents.config.load_config", return_value=fake_config):
             wait = cli._sync_wait_seconds("job1")
         expected_min = created + 600 + math.ceil(cache_until - created) - time.time()
         self.assertGreaterEqual(wait, expected_min)

@@ -394,6 +394,207 @@ def _match(text: str, patterns: list[tuple[re.Pattern[str], str]] = DENY_RES, *,
     return None
 
 
+# Structural tier floor (GATE-30 round 2): positioned matching alone scored a
+# wrapper's operand (find -exec, fd -x, docker exec, ssh, wsl, ...) as a plain
+# argument and fell below main's anywhere-match tier. The floor restores main's
+# tier everywhere, except a match that is surely only an argument of a known
+# search/read statement -- the GATE-30 win that stays. Nothing else lowers: in
+# particular no wrapper word beyond the existing _WRAPPER_WORDS unwrapping is
+# chased, so saps/at/watch/parallel/... keep the floor automatically.
+_SEARCH_PROGRAMS = {"rg", "grep", "egrep", "fgrep"}
+_READ_PROGRAMS = {"cat", "echo"}
+# rg options whose value is a program rg runs (or a mode that runs one); a
+# statement using one never sure-lowers, however plain its other arguments look.
+_RG_EXEC_PREFIXES = ("--pre", "--hostname-bin", "--search-zip")
+
+
+def _floor_clauses(padded: str) -> list[dict]:
+    """Token clauses of `padded`, each with its effective executable (after the
+    existing wrappers) -- the clause scan `_command_starts` makes, recorded."""
+
+    clauses: list[dict] = []
+    tokens: list[tuple[int, int, str]] = []
+    effective_index: int | None = None
+    effective_program = ""
+    command_v_index: int | None = None
+    mode = "command"
+    wrapper = ""
+    pending_value = pending_is_command = needs_duration = False
+
+    def finish() -> None:
+        nonlocal tokens, effective_index, effective_program, command_v_index
+        nonlocal mode, wrapper, pending_value, pending_is_command, needs_duration
+        if tokens:
+            clauses.append({"tokens": tokens, "effective_index": effective_index,
+                            "effective_program": effective_program,
+                            "command_v_index": command_v_index})
+        tokens, effective_index, effective_program, command_v_index = [], None, "", None
+        mode, wrapper = "command", ""
+        pending_value = pending_is_command = needs_duration = False
+
+    def enter_command(word: str, index: int) -> None:
+        nonlocal mode, wrapper, pending_value, pending_is_command, needs_duration
+        nonlocal effective_index, effective_program
+        pending_value = pending_is_command = needs_duration = False
+        base = _program_basename(word.strip("\"'"))
+        if _ASSIGNMENT_RE.match(word) or base in _RESTART_KEYWORDS:
+            mode, wrapper = "command", ""
+        elif base in _WRAPPER_WORDS:
+            mode, wrapper = "wrapper", base
+            needs_duration = base == "timeout"
+            effective_index, effective_program = None, ""
+        else:
+            mode, wrapper = "args", ""
+            effective_index, effective_program = index, base
+
+    for found in _TOKEN_RE.finditer(padded):
+        token, pos = found.group(0), found.start()
+        if token in ("&&", "||") or (len(token) == 1 and token in _SEPARATOR_TOKENS):
+            finish()
+            continue
+        index = len(tokens)
+        tokens.append((pos, pos + len(token), token))
+        if mode == "args":
+            continue
+        if mode == "command":
+            enter_command(token, index)
+            continue
+        # Seeking the word a wrapper runs, as in _command_starts.
+        if pending_value:
+            pending_value = False
+            if pending_is_command:  # Start-Process -FilePath <program>
+                enter_command(token, index)
+            pending_is_command = False
+            continue
+        if token.startswith("-") and token != "-":
+            if wrapper == "command" and token in ("-v", "-V"):
+                mode, command_v_index = "args", index
+                continue
+            takes_value, attached = _wrapper_flag(wrapper, token)
+            if takes_value:
+                pending_value = True
+                pending_is_command = wrapper == "start-process" and token == "-filepath"
+            elif attached > 0 and wrapper == "start-process" \
+                    and token.split(":", 1)[0].split("=", 1)[0] == "-filepath":
+                effective_index, mode, wrapper = index, "args", ""
+                effective_program = _program_basename(token[attached:].strip("\"'"))
+            continue
+        if _ASSIGNMENT_RE.match(token):
+            continue
+        if needs_duration:
+            needs_duration = False
+            continue
+        enter_command(token, index)
+    finish()
+    return clauses
+
+
+def _git_subcommand(clause: dict) -> tuple[str, int] | None:
+    tokens, effective = clause["tokens"], clause["effective_index"]
+    if effective is None:
+        return None
+    pending = False
+    for index in range(effective + 1, len(tokens)):
+        text = tokens[index][2].strip("\"'")
+        if pending:
+            pending = False
+            continue
+        if text == "--":
+            return None
+        if text.startswith("-") and text != "-":
+            if text in ("-c", "-C", "--git-dir", "--work-tree", "--namespace"):
+                pending = True
+            continue
+        return _program_basename(text), index
+    return None
+
+
+def _clause_is_sure(clause: dict) -> bool:
+    """A clause whose argument words run nothing: a search/read tool, a `git log` /
+    `git grep` statement, or a `command -v/-V` lookup. Anything else is not sure."""
+
+    if clause["command_v_index"] is not None:
+        return True
+    effective, program = clause["effective_index"], clause["effective_program"]
+    if effective is None:
+        return False
+    tokens = clause["tokens"]
+    if program in _SEARCH_PROGRAMS:
+        return not any(text.startswith(prefix) for _s, _e, text in tokens[effective + 1:]
+                       for prefix in _RG_EXEC_PREFIXES)
+    if program in _READ_PROGRAMS:
+        return True
+    if program == "git":
+        subcommand = _git_subcommand(clause)
+        if subcommand is None:
+            return False
+        if subcommand[0] == "log":
+            return True
+        if subcommand[0] == "grep":
+            # --open-files-in-pager (also -O, lowered to -o) runs a program on matches.
+            return not any(text.startswith("--open-files-in-pager") or text == "-o"
+                           or (text.startswith("-o") and not text.startswith("--"))
+                           for _s, _e, text in tokens[subcommand[1] + 1:])
+    return False
+
+
+def _match_is_sure_argument(start: int, clauses: list[dict]) -> bool:
+    """Whether the match at `start` is strictly an argument of a sure statement."""
+
+    for clause in clauses:
+        for index, (token_start, token_end, text) in enumerate(clause["tokens"]):
+            if not token_start <= start < token_end:
+                continue
+            if clause["command_v_index"] is not None:
+                return index > clause["command_v_index"]
+            effective = clause["effective_index"]
+            if effective is None or index <= effective:
+                return False
+            program = clause["effective_program"]
+            if program in _SEARCH_PROGRAMS:
+                return _clause_is_sure(clause)
+            if program in _READ_PROGRAMS:
+                return True
+            if program == "git":
+                subcommand = _git_subcommand(clause)
+                if subcommand is None:
+                    return False
+                if subcommand[0] == "log":
+                    # Only the --grep term argument is sure: `--grep=<term>` value,
+                    # or the word following a bare --grep.
+                    if text.startswith("--grep="):
+                        return start >= token_start + len("--grep=")
+                    return index > 0 and clause["tokens"][index - 1][2] == "--grep"
+                if subcommand[0] == "grep":
+                    return index > subcommand[1] and _clause_is_sure(clause)
+            return False
+    return False
+
+
+def _anywhere_matches(padded: str, patterns: list[tuple[re.Pattern[str], str]]) -> list[tuple[int, str]]:
+    return [(match.start(), reason) for pattern, reason in patterns
+            for match in pattern.finditer(padded)]
+
+
+def _floor_tier(text: str) -> tuple[int, str | None]:
+    """Main's anywhere-match tier on the unquoted text, sure-lowered to 0 only when
+    every clause is a sure statement and every match is strictly its argument."""
+
+    padded = " " + text.lower().replace("\\", "/") + " "
+    deny_matches = _anywhere_matches(padded, DENY_RES)
+    review_matches = _anywhere_matches(padded, REVIEW_RES)
+    if not deny_matches and not review_matches:
+        return 0, None
+    clauses = _floor_clauses(padded)
+    every_match = deny_matches + review_matches
+    if all(_clause_is_sure(clause) for clause in clauses) \
+            and all(_match_is_sure_argument(start, clauses) for start, _reason in every_match):
+        return 0, None
+    if deny_matches:
+        return 2, deny_matches[0][1]
+    return 1, review_matches[0][1]
+
+
 # Interpreters whose -Command/-c argument is a command line of its own. Anywhere-match
 # for these (the old `suspicious`) kept flagging them for review, but at the wrong tier
 # for a denial pattern inside; evaluating the argument recursively restores the tier.
@@ -558,30 +759,42 @@ def _interpreter_command_strings(command: str) -> list[str]:
     return found
 
 
+def _tier_for(command: str, _depth: int = 0) -> tuple[int, str | None]:
+    """(tier, reason): 2 deny, 1 review, 0 plain -- the higher of the positioned
+    tier, the anywhere-match floor (sure-lowered only as in `_floor_tier`), and
+    the tier of any interpreter code argument evaluated recursively."""
+
+    text = unquoted(command)
+    tier, reason = 0, None
+    positioned_review = _match(text, REVIEW_RES, positioned=True)
+    if positioned_review:
+        tier, reason = 1, positioned_review
+    positioned_deny = _match(text, DENY_RES, positioned=True)
+    if positioned_deny:
+        tier, reason = 2, positioned_deny
+    floor_tier, floor_reason = _floor_tier(text)
+    if floor_tier > tier:
+        tier, reason = floor_tier, floor_reason
+    if tier < 2 and _depth < 3:
+        for inner in _interpreter_command_strings(command):
+            inner_tier, inner_reason = _tier_for(inner, _depth + 1)
+            if inner_tier > tier:
+                tier, reason = inner_tier, inner_reason
+    return tier, reason
+
+
 def denial(command: str, _depth: int = 0) -> str | None:
     """A reason this command must never run (unambiguous credential extraction), or None."""
 
-    reason = _match(unquoted(command), DENY_RES, positioned=True)
-    if reason or _depth >= 3:
-        return reason
-    for inner in _interpreter_command_strings(command):
-        reason = denial(inner, _depth + 1)
-        if reason:
-            return reason
-    return None
+    tier, reason = _tier_for(command, _depth)
+    return reason if tier == 2 else None
 
 
 def review_reason(command: str, _depth: int = 0) -> str | None:
     """A reason this command must go to the reviewer rather than be auto-approved, or None."""
 
-    reason = _match(unquoted(command), REVIEW_RES, positioned=True)
-    if reason or _depth >= 3:
-        return reason
-    for inner in _interpreter_command_strings(command):
-        reason = review_reason(inner, _depth + 1)
-        if reason:
-            return reason
-    return None
+    tier, reason = _tier_for(command, _depth)
+    return reason if tier == 1 else None
 
 
 INTERPRETER_RE = re.compile(

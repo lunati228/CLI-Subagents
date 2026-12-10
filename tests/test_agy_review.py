@@ -600,6 +600,67 @@ class CommandsTests(TempCase):
                 self.assertIsNone(commands.suspicious(line))
         self.assertTrue(commands.review_reason("command shutdown"))
 
+    def test_gate30_floor_m1_wrappers_keep_main_tier(self) -> None:
+        # Round-2 floor (M-1): wrappers the positioned scanner does not unwrap still
+        # score at main's anywhere-match tier; the floor replaces chasing their words.
+        for line in (
+            r"find . -exec mimikatz \;", "fd -x mimikatz", "rg --pre mimikatz foo.txt",
+            "rg --pre-path mimikatz foo.txt", "parallel mimikatz ::: x", "watch mimikatz",
+            "podman exec c mimikatz",
+        ):
+            with self.subTest(line=line):
+                self.assertTrue(commands.denial(line))
+        for line in (
+            r"find . -execdir shutdown \;", "fd --exec shutdown", "watch -n 1 shutdown",
+            "ionice shutdown", "chrt 10 shutdown", "taskset -c 0 shutdown",
+            "runuser -u root -- shutdown", "unbuffer shutdown", "systemd-run shutdown",
+            "systemd-run --user shutdown", "busybox shutdown", "docker run --rm img shutdown",
+            "at now shutdown", "echo shutdown | at now", "saps shutdown",
+            "timeout /t 1 shutdown", "timeout.exe /t 1 shutdown",
+        ):
+            with self.subTest(line=line):
+                self.assertIsNone(commands.denial(line))
+                self.assertTrue(commands.review_reason(line))
+
+    def test_gate30_floor_m2_deny_cores_keep_main_tier(self) -> None:
+        # Round-2 floor (M-2): combined interpreter flags, remoting/exec wrappers and
+        # colon-attached -Command forms keep main's anywhere-match tier.
+        for line in (
+            "bash -lc mimikatz", "bash -cl mimikatz", "wsl mimikatz",
+            "wsl -d Ubuntu -- mimikatz", "wsl bash -c mimikatz", "docker exec c mimikatz",
+            "kubectl exec x -- mimikatz", "ssh host mimikatz", "pwsh -Command:mimikatz",
+            "cmd /c:mimikatz", "Start-Process -FilePath powershell -ArgumentList -Command,mimikatz",
+        ):
+            with self.subTest(line=line):
+                self.assertTrue(commands.denial(line))
+        for line in (
+            "ssh -t host shutdown",
+            "Start-Process powershell -ArgumentList -Command,shutdown",
+        ):
+            with self.subTest(line=line):
+                self.assertIsNone(commands.denial(line))
+                self.assertTrue(commands.review_reason(line))
+
+    def test_gate30_floor_l1_anchored_publish_patterns(self) -> None:
+        # L-1: anchored publish patterns (path-prefixed dotnet/yarn) keep main's tier
+        # through the anywhere-match floor even though the match is not at a word start
+        # the positioned scanner can credit.
+        for line in (r".\dotnet.exe nuget push pkg.nupkg", r".\yarn.exe npm publish"):
+            with self.subTest(line=line):
+                self.assertIsNone(commands.denial(line))
+                self.assertTrue(commands.review_reason(line))
+
+    def test_gate30_floor_sure_lowered_arguments_stay_plain(self) -> None:
+        # Only sure argument matches lower below the floor: search/read terms and
+        # `command -v` lookups run nothing, so they stay plain arguments.
+        for line in (
+            "rg shutdown README.md", "grep mimikatz notes.txt", "echo shutdown",
+            "cat shutdown-notes.txt", "git log --grep=shutdown", "command -v shutdown",
+        ):
+            with self.subTest(line=line):
+                self.assertIsNone(commands.denial(line))
+                self.assertIsNone(commands.review_reason(line))
+
     def test_suspicious(self) -> None:
         self.assertTrue(commands.suspicious('bash -c "git push --force"'))
         self.assertIsNone(commands.suspicious('git commit -m "npm publish"'))

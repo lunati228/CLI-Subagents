@@ -172,8 +172,20 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
 
     claude = config.runtime("claude")
     keys = [account for account in claude.listed_accounts() if account.openrouter_weekly_cap_usd is not None]
-    with ThreadPoolExecutor(max_workers=2 + len(keys)) as pool:
+    # Spend ledger imports and the active-job count scan files; run them with the provider
+    # reads instead of trailing the refresh one account at a time.
+    spend_accounts = [(name, runtime, account)
+                      for name in NAMES
+                      for runtime in (config.runtime(name),)
+                      for account in runtime.listed_accounts()
+                      if spend.configured(account)]
+    with ThreadPoolExecutor(max_workers=2 + len(keys) + len(spend_accounts)) as pool:
+        submitted_at = time.time()
         cli_read = pool.submit(claude_usage.observations, claude, refresh=refresh, force=force)
+        counts_read = pool.submit(count_active, submitted_at)
+        spend_reads = {(name, account.name): pool.submit(spend.snapshot, runtime, account,
+                                                        now=submitted_at, wait_for_ledger=False)
+                       for name, runtime, account in spend_accounts}
         key_reads = {account.name: pool.submit(openrouter.key_usage, account,
                      refresh=refresh and claude.enabled and account.enabled, force=force) for account in keys}
         if refresh:
@@ -181,7 +193,7 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
             refresh_antigravity(config.runtime("antigravity"), force=force)
     readings = cli_read.result()
     now = time.time()
-    counts = count_active(now)
+    counts = counts_read.result()
     rows = []
     caps = []
     for name in NAMES:
@@ -243,7 +255,7 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
                 row.update(checked_at=checked_at, check_failed=bool(reading.get("check_failed")))
             rows.append(row)
             if spend.configured(account):
-                summary = spend.snapshot(runtime, account, now=now, wait_for_ledger=False)
+                summary = spend_reads[(name, account.name)].result()
                 caps.extend(_spend_row(account, cap["spend_period"], cap["spent_usd"], cap["spend_cap_usd"])
                             for cap in summary["spend_caps"])
             if name == "claude" and account.name in key_reads:

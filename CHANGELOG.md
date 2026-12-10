@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Every Claude subscription seat now gets its real plan figures, not only the CLI seat: `csa usage` reads `/usage` (Haiku 5.5 at low effort, 15 s, the same caching and 30-minute model-turn back-off) for each account signed in to claude.ai, and zones the Agents pane shows those seats in the Claude section under the CLI seat with the same checked/expired/refresh-failed notes. API-key and OpenRouter accounts (`api-key`, `deepseek`, `ember`, and any account with its own base URL or key) are skipped and keep their rate-limit-event figures. Proof: `docs/research/2026-12-10-pro-usage-row/README.md`.
+- Every Claude subscription seat now gets its real plan figures, not only the CLI seat: `csa usage` reads `/usage` (Haiku 5.5 at low effort, 15 s, the same caching and 30-minute model-turn back-off) for each account signed in to claude.ai, and the Agents pane shows those seats in the Claude section under the CLI seat with the same checked/expired/refresh-failed notes. API-key and OpenRouter accounts (`api-key`, `deepseek`, `ember`, and any account with its own base URL or key) are skipped and keep their rate-limit-event figures. Proof: `docs/research/2026-12-10-pro-usage-row/README.md`.
+- A usage refresh reads every subscription seat in parallel behind one shared version probe, so its slowest part is the slowest seat (15 s timeout) instead of the seats one after another (30 s): the pane's 22 s refresh budget now covers a cold refresh. Proof: `docs/research/2026-12-10-usage-speed/README.md`.
 
 ## 0.2.75
 

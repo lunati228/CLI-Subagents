@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
 import re
 import subprocess
+import threading
 import time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -136,20 +138,47 @@ def _state_path(home: Any):
     return state_dir() / f"claude-plan-usage-{digest}.json"
 
 
-def _read(config: RuntimeConfig, account: Account) -> dict[str, Any]:
-    runtime = ClaudeRuntime()
-    command = runtime.find_binary(config)
-    if not command:
-        return {}
-    env = runtime.account_env(config, account)
+def _options(config: RuntimeConfig, account: Account) -> dict[str, Any]:
+    env = ClaudeRuntime().account_env(config, account)
     env.pop("TZ", None)
     env.update(CLAUDE_CONFIG_DIR=str(account.home), MSYS_NO_PATHCONV="1", DISABLE_AUTOUPDATER="1")
-    options = dict(capture_output=True, stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
-                   cwd=state_dir(), env=env, **no_window_kwargs())
-    version = subprocess.run([*command, "--version"], timeout=2, **options)
-    release = re.match(r"(\d+)\.(\d+)\.(\d+)\b", version.stdout)
+    return dict(capture_output=True, stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+                cwd=state_dir(), env=env, **no_window_kwargs())
+
+
+def _probe_command(config: RuntimeConfig, account: Account) -> list[str] | None:
+    """The claude binary, if this release prints `/usage` itself; one probe serves every seat."""
+
+    command = ClaudeRuntime().find_binary(config)
+    if not command:
+        return None
+    version = subprocess.run([*command, "--version"], timeout=2, **_options(config, account))
+    release = re.match(r"(\d+)\.(\d+)\.(\d+)\b", version.stdout or "")
     if version.returncode or not release or tuple(map(int, release.groups())) < MIN_PRINTED_USAGE:
+        return None
+    return command
+
+
+class _ProbeOnce:
+    """Probes the binary on first use only, so cached seats cost no probe at all."""
+
+    def __init__(self, config: RuntimeConfig, account: Account):
+        self._config, self._account = config, account
+        self._lock = threading.Lock()
+        self._command: list[str] | bool | None = None
+
+    def command(self) -> list[str] | bool:
+        with self._lock:
+            if self._command is None:
+                self._command = _probe_command(self._config, self._account) or False
+            return self._command
+
+
+def _read(config: RuntimeConfig, account: Account, shared: _ProbeOnce | None = None) -> dict[str, Any]:
+    command = shared.command() if shared is not None else _probe_command(config, account)
+    if not command:
         return {}
+    options = _options(config, account)
     result = subprocess.run([*command, "-p", "/usage", "--output-format", "json", "--no-session-persistence",
                              "--strict-mcp-config", "--tools", "", "--setting-sources", "", *USAGE_MODEL],
                             timeout=USAGE_TIMEOUT_SECONDS, **options)
@@ -166,7 +195,7 @@ def _read(config: RuntimeConfig, account: Account) -> dict[str, Any]:
 
 
 def observation(config: RuntimeConfig, *, refresh: bool, force: bool = False,
-                account: Account | None = None) -> dict[str, Any]:
+                account: Account | None = None, shared: _ProbeOnce | None = None) -> dict[str, Any]:
     """Keep one seat's plan reading separate from the runner's rate-limit events."""
 
     account = account if account is not None else config.primary_account()
@@ -200,7 +229,7 @@ def observation(config: RuntimeConfig, *, refresh: bool, force: bool = False,
                 return record
             model_turn = False
             try:
-                windows = _read(config, account)
+                windows = _read(config, account, shared)
             except ModelTurn:
                 windows, model_turn = {}, True
             except (OSError, ValueError, TypeError, subprocess.SubprocessError):
@@ -216,7 +245,23 @@ def observation(config: RuntimeConfig, *, refresh: bool, force: bool = False,
 
 
 def observations(config: RuntimeConfig, *, refresh: bool, force: bool = False) -> dict[str, dict[str, Any]]:
-    """Every subscription seat's reading, by account name. One `/usage` at a time, in listed order."""
+    """Every subscription seat's reading, by account name, in listed order.
 
-    return {account.name: observation(config, refresh=refresh, force=force, account=account)
-            for account in subscription_accounts(config)}
+    Seats read in parallel (each still one `/usage` at a time behind its own home's lock) behind
+    one shared version probe, so a refresh costs the slowest seat, not their sum.
+    """
+
+    accounts = subscription_accounts(config)
+    if not accounts:
+        return {}
+    shared = _ProbeOnce(config, accounts[0])
+
+    def read(account: Account) -> dict[str, Any]:
+        try:
+            return observation(config, refresh=refresh, force=force, account=account, shared=shared)
+        except Exception:
+            return {}
+
+    with ThreadPoolExecutor(max_workers=len(accounts)) as pool:
+        futures = {account.name: pool.submit(read, account) for account in accounts}
+    return {account.name: futures[account.name].result() for account in accounts}

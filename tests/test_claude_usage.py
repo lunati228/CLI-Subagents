@@ -4,6 +4,8 @@ from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import patch
 
+import threading
+
 from helpers import TempHome
 from cli_subagents import accounts, claude_usage, usage_view
 from cli_subagents.config import load_config
@@ -104,6 +106,41 @@ class ClaudeUsageTests(TempHome):
             prompts_so_far = len(prompts)
             claude_usage.observation(runtime, refresh=True, force=True, account=personal)
             self.assertEqual(len(prompts), prompts_so_far)
+
+    def test_seats_read_together_behind_one_version_probe(self):
+        self.write_config(accounts=("personal",), extra="include_primary = true")
+        self._oauth(self.root / "homes" / "personal", "default_claude_pro")
+        runtime = load_config().runtime("claude")
+        barrier = threading.Barrier(2)
+        versions = []
+
+        def fake(argv, **kwargs):
+            if argv[-1] == "--version":
+                versions.append(argv)
+                return CompletedProcess(argv, 0, "2.1.332 (Claude Code)\n", "")
+            # Both seats must be in flight together; a sequential read times out here.
+            barrier.wait(timeout=10)
+            return CompletedProcess(argv, 0, json.dumps({
+                "is_error": False, "num_turns": 0, "total_cost_usd": 0, "result": FIXTURE,
+            }), "")
+
+        with (patch.object(claude_usage.subprocess, "run", side_effect=fake),
+              patch.object(claude_usage.time, "time", return_value=NOW)):
+            readings = claude_usage.observations(runtime, refresh=True)
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(readings["primary"]["windows"]["seven_day"]["utilization"], 1.0)
+        self.assertEqual(readings["personal"]["windows"]["seven_day"]["utilization"], 1.0)
+
+    def test_an_unusable_cli_probes_once_and_reads_no_seat(self):
+        self.write_config(accounts=("personal",), extra="include_primary = true")
+        self._oauth(self.root / "homes" / "personal", "default_claude_pro")
+        runtime = load_config().runtime("claude")
+        with patch.object(claude_usage.subprocess, "run",
+                          return_value=CompletedProcess([], 0, "2.1.117 (Claude Code)", "")) as run:
+            readings = claude_usage.observations(runtime, refresh=True)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual({name: row["check_failed"] for name, row in readings.items()},
+                         {"primary": True, "personal": True})
 
     def test_usage_wins_over_the_job_event_and_observations_are_cached(self):
         accounts.record_rate_limit_event("claude", "primary", {

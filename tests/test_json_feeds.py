@@ -87,7 +87,8 @@ class UsageFeedTests(TempHome):
         rows = {(row["runtime"], row["account"]): row for row in data["accounts"]}
         claude = rows["claude", "deepseek"]
         self.assertEqual(set(claude), {"runtime", "provider", "label", "account", "plan", "state", "cooldown_until",
-                                      "running_jobs", "max_jobs", "source", "updated_at", "windows"})
+                                      "pool_cooldowns", "running_jobs", "max_jobs", "source", "updated_at", "windows"})
+        self.assertEqual(claude["pool_cooldowns"], {})
         self.assertEqual(claude["windows"], [{"name": "5h", "group": None, "left_percent": 10.0, "resets_at": None}])
         self.assertEqual(claude["state"], "ok")
         self.assertIsNotNone(claude["updated_at"])

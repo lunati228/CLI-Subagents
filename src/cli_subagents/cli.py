@@ -14,13 +14,17 @@ import sys
 import time
 from typing import Any
 
-from cli_subagents import __version__, context, rules
+from cli_subagents import __version__
 from cli_subagents.constants import DEFAULT_MAX_WAIT, DEFAULT_WINDOW
 from cli_subagents.errors import ToolError
-from cli_subagents.config import NAME_RE, Account, config_lock, homes_dir, load_config, save_config
-from cli_subagents.fsutil import batch_argument_problem, make_private_dir
-from cli_subagents.runtimes import AVAILABLE as RUNTIMES, get_runtime
-from cli_subagents.runtimes.base import ACCESS_LEVELS, JobSpec
+
+# Parser choices and the account-name pattern, valued here so building the parser (and printing
+# --version) does not import config or the runtime adapters. Same values as cli_subagents.config
+# (RUNTIMES, NAME_RE) and cli_subagents.runtimes.base.ACCESS_LEVELS; command functions import the
+# real modules when they run.
+RUNTIMES = ("claude", "codex", "antigravity", "opencode")
+ACCESS_LEVELS = ("read", "edit", "full")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def _print(value: Any) -> None:
@@ -206,6 +210,9 @@ def _relay_prompt(text: str) -> tuple[dict[str, Any], str]:
 
 def cmd_accounts(args: argparse.Namespace) -> int:
     from cli_subagents import accounts, setup, tools
+    from cli_subagents.config import config_lock, homes_dir, load_config, save_config
+    from cli_subagents.fsutil import make_private_dir
+    from cli_subagents.runtimes import get_runtime
 
     config = load_config()
     runtime_config = config.runtime(args.runtime)
@@ -294,6 +301,8 @@ def cmd_accounts(args: argparse.Namespace) -> int:
 
 
 def _probe_spec(runtime: str, cwd: str | None = None) -> JobSpec:
+    from cli_subagents.runtimes.base import JobSpec
+
     return JobSpec(job_id="probe", runtime=runtime, prompt="", cwd=str(Path(cwd or os.getcwd()).resolve()))
 
 
@@ -324,6 +333,7 @@ def _login(runtime_config, runtime, account: Account) -> int:
 
 def cmd_setup(args: argparse.Namespace) -> int:
     from cli_subagents import setup
+    from cli_subagents.config import load_config
 
     code, report = setup.run_setup(
         load_config(), args.host or ["auto"], args.account, dry_run=args.dry_run, claude_route=args.claude_route,
@@ -336,6 +346,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
 def cmd_update(args: argparse.Namespace) -> int:
     from cli_subagents import setup
+    from cli_subagents.config import load_config
 
     code, report = setup.run_update(load_config(), args.host or ["auto"], dry_run=args.dry_run, package=not args.no_package,
                                     sandbox=not args.no_sandbox)
@@ -349,6 +360,8 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     from cli_subagents import jobs, limits, setup, spend, sync, tools
+    from cli_subagents.config import load_config
+    from cli_subagents.runtimes import get_runtime
 
     config = load_config()
     runtime_config = config.runtime(args.runtime)
@@ -542,6 +555,7 @@ def _follow_wait(args: argparse.Namespace) -> float:
 def _runner_deadline(spec: Any) -> float:
     """The runner's effective deadline for a job: created + timeout + queue wait (runner.Runner)."""
 
+    from cli_subagents.config import load_config
     from cli_subagents.runner import CONTINUATION_QUEUE_SECONDS, QUEUE_TIMEOUT_SECONDS
 
     queue = CONTINUATION_QUEUE_SECONDS if getattr(spec, "resume_session", None) else QUEUE_TIMEOUT_SECONDS
@@ -763,6 +777,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
 def cmd_usage(args: argparse.Namespace) -> int:
     from cli_subagents import usage_view
+    from cli_subagents.config import load_config
 
     if args.json:
         _print(usage_view.json_snapshot(load_config, cached=args.cached, force=args.refresh))
@@ -808,6 +823,9 @@ def cmd_jobs(args: argparse.Namespace) -> int:
 def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
     """Open an interactive CLI on the account with the most room, with the shared setup."""
     from cli_subagents import accounts
+    from cli_subagents.config import load_config
+    from cli_subagents.fsutil import batch_argument_problem
+    from cli_subagents.runtimes import get_runtime
 
     config = load_config()
     runtime_config = config.runtime(args.runtime)
@@ -854,13 +872,22 @@ def _positive_seconds(value: str) -> int:
     return seconds
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="csa", description="CLI Subagents: run tasks in other agent CLIs under your own accounts.")
     parser.add_argument("--version", action="version", version=f"cli-subagents {__version__}")
     parser.add_argument("--home", dest="csa_home", help="Use this folder instead of ~/.cli-subagents (sets CLI_SUBAGENTS_HOME).")
     sub = parser.add_subparsers(dest="command", required=True)
-    rules.add_parser(sub)
-    context.add_parser(sub)
+    if full_commands:
+        from cli_subagents import context, rules
+
+        rules.add_parser(sub)
+        context.add_parser(sub)
+    else:
+        # Same names and help lines as rules.add_parser / context.add_parser, without importing
+        # those modules (they pull in config and fsutil). parse_args asks for the full parsers
+        # whenever the command actually is rules or context, so their options parse as before.
+        sub.add_parser("rules", help="Show, install or remove optional delegation rules.")
+        sub.add_parser("context", help="Show, install or remove the shared-context block in Codex's and Antigravity's instruction files.")
 
     mcp_parser = sub.add_parser("mcp", help="Run the MCP server on stdio.")
     mcp_parser.add_argument("--worker", help=argparse.SUPPRESS)
@@ -1092,10 +1119,72 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _prescan(argv: list[str]) -> tuple[str | None, str | None]:
+    """The first of --version/-h/--help before the subcommand, and the subcommand token.
+
+    Mirrors argparse's order well enough to answer --version (and to know whether the full
+    rules/context parsers are needed) before the parser exists: global options come first,
+    `--home` takes the next token as its value, and `--` ends option scanning. Long options
+    may be abbreviated to any unique prefix (`--ver`, `--he`, `--hom`), as argparse allows;
+    an ambiguous prefix (`--h`) or an explicit value on --help/--version is an error in
+    argparse, so it blocks any later --version fast path and the real parser reports it.
+    """
+
+    long_globals = ("--help", "--version", "--home")
+    special: str | None = None
+    blocked = False  # an error-firing token came first; argparse would exit 2 there
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            return special, argv[index + 1] if index + 1 < len(argv) else None
+        if token.startswith("--"):
+            name, separator, _value = token.partition("=")
+            matches = [option for option in long_globals if option.startswith(name)]
+            if len(matches) > 1:
+                blocked = True
+                index += 1
+                continue
+            if matches == ["--home"]:
+                if separator:
+                    index += 1  # --home=<v> is one token
+                elif index + 1 < len(argv) and argv[index + 1] == "--":
+                    blocked = True  # `--` is the separator, not a value: argparse errors (rc2)
+                    index += 1
+                else:
+                    index += 2  # --home eats the next token as its value
+                continue
+            if matches == ["--version"]:
+                if separator:
+                    blocked = True
+                elif special is None and not blocked:
+                    special = "version"
+            elif matches == ["--help"]:
+                if separator:
+                    blocked = True
+                elif special is None and not blocked:
+                    special = "help"
+            index += 1  # unique --version/--help above, or an unknown long option argparse collects
+            continue
+        if token.startswith("-") and token != "-":
+            if special is None and not blocked and "h" in token[1:]:
+                special = "help"  # -h, alone or in a short cluster, fires when argparse reaches it
+            index += 1
+            continue
+        return special, token
+    return special, None
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse csa's arguments the same way on every supported Python."""
 
-    parser = build_parser()
+    special, subcommand = _prescan(argv)
+    if special == "version":
+        # The argparse version action, answered without building the parser (or importing
+        # what the parser's subcommands pull in) just to print the version.
+        print(f"cli-subagents {__version__}")
+        raise SystemExit(0)
+    parser = build_parser(full_commands=subcommand in ("rules", "context"))
     args, unknown = parser.parse_known_args(argv)
     # Python 3.11's argparse fills `message`'s optional text before later options, so in
     # `csa message JOB --follow -` the trailing text comes back unparsed. Take it back here.
@@ -1132,6 +1221,18 @@ def _split_launch_passthrough(argv: list[str]) -> tuple[list[str], list[str]]:
     return argv[:cut], argv[cut + 1 :]
 
 
+def _rules_command(args: argparse.Namespace) -> int:
+    from cli_subagents import rules
+
+    return rules.command(args)
+
+
+def _context_command(args: argparse.Namespace) -> int:
+    from cli_subagents import context
+
+    return context.command(args)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     for stream in (sys.stdout, sys.stderr):
@@ -1164,8 +1265,8 @@ def main(argv: list[str] | None = None) -> int:
 
             return run_job(args.job_id)
         handlers = {
-            "rules": rules.command,
-            "context": context.command,
+            "rules": _rules_command,
+            "context": _context_command,
             "accounts": cmd_accounts,
             "setup": cmd_setup,
             "update": cmd_update,

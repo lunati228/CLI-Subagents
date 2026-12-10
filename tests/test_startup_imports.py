@@ -63,5 +63,79 @@ class StartupImportTests(TempHome):
         self.assertIn("cli_subagents.openrouter", self.loaded("usage", "--json"))
 
 
+class VersionImportTests(unittest.TestCase):
+    def test_version_prints_version_without_importing_context(self):
+        # `csa --version` is an argparse action that spawns nothing, so it must not pay for the
+        # heavy module chain (context pulls in config and fsutil) just to print the version.
+        from pathlib import Path
+
+        from cli_subagents import __version__
+
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        probe = (
+            "import sys\n"
+            "from cli_subagents import cli\n"
+            "try:\n"
+            "    cli.main(['--version'])\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "sys.stdout.flush()\n"
+            "print('CONTEXT_LOADED' if 'cli_subagents.context' in sys.modules else 'CONTEXT_ABSENT')\n"
+        )
+        env = {**os.environ, "PYTHONPATH": src}
+        done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = done.stdout.strip().splitlines()
+        self.assertEqual(lines[0], f"cli-subagents {__version__}")
+        self.assertEqual(lines[1], "CONTEXT_ABSENT")
+
+    def _run_csa(self, *argv):
+        from pathlib import Path
+
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        env = {**os.environ, "PYTHONPATH": src}
+        return subprocess.run([sys.executable, "-m", "cli_subagents", *argv],
+                              capture_output=True, text=True, env=env)
+
+    def test_abbreviated_global_options_match_argparse(self):
+        # argparse allows unique-prefix abbreviations of long options and acts on them in
+        # order: --hom consumes the next token as --home's value, --h is ambiguous (error),
+        # --he is --help, --ver is --version. The --version fast path must reproduce the
+        # old parser's outcome for every one of these, not just the exact spellings.
+        from cli_subagents import __version__
+
+        version_out = f"cli-subagents {__version__}\n"
+        cases = [
+            # (argv, exit code, stdout kind: "version" | "help" | "empty")
+            (("--hom", "--version"), 2, "empty"),
+            (("--ho", "--version"), 2, "empty"),
+            (("--h", "--version"), 2, "empty"),
+            (("--he", "--version"), 0, "help"),
+            (("--hel", "--version"), 0, "help"),
+            (("--ver",), 0, "version"),
+            (("--v", "--version"), 0, "version"),
+            (("--version",), 0, "version"),
+            (("--home", "--version"), 2, "empty"),
+            (("--home", "--", "--version"), 2, "empty"),
+            (("--hom", "--", "--ver"), 2, "empty"),
+            (("--hom=x", "--version"), 0, "version"),
+            (("--bogus", "--version"), 0, "version"),
+            (("--ver=x", "--version"), 2, "empty"),
+            (("--he",), 0, "help"),
+            (("--h",), 2, "empty"),
+        ]
+        for argv, code, kind in cases:
+            with self.subTest(argv=argv):
+                done = self._run_csa(*argv)
+                self.assertEqual(done.returncode, code, f"stdout={done.stdout!r} stderr={done.stderr!r}")
+                if kind == "version":
+                    self.assertEqual(done.stdout, version_out)
+                elif kind == "help":
+                    self.assertTrue(done.stdout.startswith("usage: csa"), done.stdout[:80])
+                    self.assertNotIn("cli-subagents", done.stdout.splitlines()[0])
+                else:
+                    self.assertEqual(done.stdout, "")
+
+
 if __name__ == "__main__":
     unittest.main()

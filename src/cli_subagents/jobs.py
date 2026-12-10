@@ -50,6 +50,11 @@ from cli_subagents.runtimes.base import ACCESS_LEVELS, CANCELLED, ERROR, LOST, S
 from cli_subagents.worktrees import repository_checkouts
 
 ACTIVE_STATES = ("queued", "starting", "running")
+# A queued job with no runner pid is a launcher that died between writing status.json
+# and recording the spawned runner's pid, an immediate next step; a runner waiting for
+# a slot already has its pid. 120s is far past that immediate spawn, so older pid-less
+# queued jobs are recovered as lost instead of staying queued forever.
+QUEUED_LAUNCH_GRACE_SECONDS = 120
 JOB_ID_CHARS = set("0123456789abcdefghijklmnopqrstuvwxyz-")
 NOTIFY_PENDING = "notify.pending"
 NOTIFY_CLAIMED = "notify.claimed"
@@ -193,6 +198,8 @@ def _create_job(
     timeout_seconds = int(timeout_seconds)
     if not 30 <= timeout_seconds <= 6 * 3600:
         raise ValueError("timeout_seconds must be between 30 and 21600")
+    if max_turns is not None and (type(max_turns) is not int or max_turns < 1):
+        raise ValueError("max_turns must be a positive integer")
     path, directories = _checked_access(access, cwd, add_dirs, depth, parent_job)
     resolved_cwd = path.resolve()
 
@@ -297,7 +304,7 @@ def _create_job(
         effort=effort or None,
         override=override,
         access=access,
-        max_turns=int(max_turns) if max_turns else None,
+        max_turns=int(max_turns) if max_turns is not None else None,
         timeout_seconds=timeout_seconds,
         add_dirs=directories,
         resume_session=resume_session,
@@ -695,13 +702,27 @@ def read_status(job_id: str) -> dict[str, Any]:
     if status.get("state") in ACTIVE_STATES:
         pid = status.get("runner_pid") or _runner_pid(folder)
         stale = time.time() - float(status.get("updated_at") or 0) > 15
+        message = None
         if pid and stale and not _runner_alive(status, pid):
+            message = "the runner process stopped unexpectedly"
+        elif status.get("state") == "queued" and not pid:
+            # The launcher died after writing the queued record but before recording
+            # the runner's pid (or the spawn itself never happened): no runner exists
+            # to ever move this job on. Fresh records are left alone (the spawn is the
+            # launcher's immediate next step); past the grace period it is lost.
+            try:
+                created = float(status.get("created_at") or 0)
+            except (TypeError, ValueError):
+                created = 0.0
+            if created and time.time() - created > QUEUED_LAUNCH_GRACE_SECONDS:
+                message = "the runner never started: no runner pid was recorded within the launch grace period"
+        if message:
             _stop_orphan(status)
             finished = time.time()
             recovery = {
                 "state": "done",
                 "outcome": LOST,
-                "message": "the runner process stopped unexpectedly",
+                "message": message,
                 "finished_at": finished,
                 "child_pid": None,
                 "child_started": None,
@@ -884,6 +905,26 @@ def cancel(job_id: str) -> dict[str, Any]:
     return update_status(job_id, state="done", outcome=CANCELLED, message="cancelled", finished_at=time.time())
 
 
+def _job_created_at(folder: Path, job_id: str) -> float:
+    """A job's stored creation time, for ordering: status.json, then spec.json, then
+    the timestamp prefix of the job id (older records), else 0."""
+
+    for name, key in (("status.json", "created_at"), ("spec.json", "created")):
+        try:
+            record = read_json(folder / job_id / name, {})
+            if not isinstance(record, dict):
+                continue  # valid JSON of the wrong type: no fields to read, try the next source
+            created = float(record.get(key) or 0)
+        except (ValueError, TypeError, OSError):
+            continue
+        if created:
+            return created
+    try:
+        return time.mktime(time.strptime(job_id[:15], "%Y%m%d-%H%M%S"))
+    except (ValueError, OverflowError, OSError):
+        return 0.0
+
+
 def list_jobs(limit: int = 20, *, resumable_only: bool = False,
               helper_root: str | None = None) -> list[dict[str, Any]]:
     """Recent jobs, newest first, with what a caller needs to continue one.
@@ -897,8 +938,11 @@ def list_jobs(limit: int = 20, *, resumable_only: bool = False,
     folder = jobs_dir()
     if not folder.is_dir():
         return []
+    # Newest first by the stored numeric created_at; jobs created within the same
+    # second (1s timestamp plus a random suffix in the id) must not order by suffix.
     every = sorted((path.name for path in folder.iterdir()
-                    if path.is_dir() and job_visible(path.name, helper_root)), reverse=True)
+                    if path.is_dir() and job_visible(path.name, helper_root)),
+                   key=lambda job_id: (_job_created_at(folder, job_id), job_id), reverse=True)
     visible = set(every) if helper_root is not None else None
     continued_by: dict[str, str] = {}
     for job_id in reversed(every):  # oldest first, so the newest continuation wins

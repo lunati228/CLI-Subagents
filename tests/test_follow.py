@@ -19,6 +19,7 @@ from cli_subagents.follow import (
     RUNTIME_LABELS,
     describer_for,
     follow,
+    iter_lines,
     read_lines,
 )
 
@@ -255,6 +256,18 @@ class ReadLinesTests(unittest.TestCase):
             lines, end = read_lines(path, 18, final=True)
             self.assertEqual((lines, end), ([(18, b'{"c"')], 22))
             self.assertEqual(read_lines(Path(folder) / "missing", 5), ([], 5))
+
+    def test_iter_lines_matches_read_lines_offsets(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "events.jsonl"
+            path.write_bytes(b'{"a": 1}\n{"b": 2}\n{"c"')
+            self.assertEqual(list(iter_lines(path, 0)), [(0, b'{"a": 1}\n'), (9, b'{"b": 2}\n')])
+            self.assertEqual(list(iter_lines(path, 9, final=True)),
+                             [(9, b'{"b": 2}\n'), (18, b'{"c"')])
+            self.assertEqual(list(iter_lines(Path(folder) / "missing", 5)), [])
 
 
 class FollowTests(TempHome):
@@ -513,6 +526,39 @@ class FollowTests(TempHome):
         self.assertNotIn("| says: hello", lines)
         self.assertTrue(lines[-1].startswith("[csa] DONE · success · 1m 15s · 0 tool calls · account a1 · job "))
         self.assertFalse(jobs.is_pending(job_id))
+
+    def test_late_offset_follow_does_not_read_the_whole_file(self):
+        # CORE-27 guard: replaying the prefix before `--from` streams it; the
+        # whole-file helper must not be used on this path at all.
+        self.write_config(accounts=("a1",))
+        job_id = jobs.create_job(runtime="claude", prompt="x", cwd=str(self.project), start=False)["job_id"]
+        events = jobs.job_dir(job_id) / "events.jsonl"
+        init = json.dumps({"type": "system", "subtype": "init", "model": "m"}) + "\n"
+        said = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "tail"}]}}) + "\n"
+        events.write_bytes((init + said).encode())
+        out = io.StringIO()
+        with patch("cli_subagents.follow.read_lines", side_effect=AssertionError("whole-file read")):
+            self.assertEqual(follow(job_id, len(init.encode()), 0, out), 0)
+        lines = out.getvalue().splitlines()
+        self.assertIn("| says: tail", lines)
+        self.assertNotIn("| started: Claude Code · m", lines)
+
+    def test_large_log_follow_from_late_offset_returns_correct_tail(self):
+        self.write_config(accounts=("a1",))
+        job_id = jobs.create_job(runtime="claude", prompt="x", cwd=str(self.project), start=False)["job_id"]
+        events = jobs.job_dir(job_id) / "events.jsonl"
+        filler = json.dumps({"type": "system", "subtype": "init", "model": "m", "pad": "x" * 120}) + "\n"
+        said = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "deep tail"}]}}) + "\n"
+        prefix = filler * 30_000
+        self.assertGreater(len(prefix.encode()), 4_000_000)
+        events.write_bytes((prefix + said).encode())
+        out = io.StringIO()
+        self.assertEqual(follow(job_id, len(prefix.encode()), 0, out), 0)
+        lines = out.getvalue().splitlines()
+        self.assertIn("| says: deep tail", lines)
+        self.assertNotIn("| started: Claude Code · m", lines)
+        offset = int(FOLLOW_RE.search(out.getvalue()).group(2))
+        self.assertEqual(offset, events.stat().st_size)
 
     def test_antigravity_run(self):
         fake = os.path.join(os.path.dirname(__file__), "fake_agy.py")

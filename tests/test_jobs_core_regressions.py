@@ -177,5 +177,98 @@ class ReadResultBoundedTests(TempHome):
         self.assertFalse(result["result_truncated"])
 
 
+class MaxTurnsValidationTests(TempHome):
+    """CORE-33: a supplied max_turns of 0 must not silently become None."""
+
+    def create(self, **kwargs):
+        return jobs.create_job(runtime="codex", prompt="go", cwd=str(self.project), start=False, **kwargs)
+
+    def test_zero_max_turns_raises(self):
+        with self.assertRaisesRegex(ValueError, "max_turns must be a positive integer"):
+            self.create(max_turns=0)
+
+    def test_negative_max_turns_raises(self):
+        with self.assertRaisesRegex(ValueError, "max_turns must be a positive integer"):
+            self.create(max_turns=-1)
+
+    def test_positive_max_turns_is_preserved(self):
+        job = self.create(max_turns=3)["job_id"]
+        self.assertEqual(jobs.read_spec(job).max_turns, 3)
+
+    def test_omitted_max_turns_stays_none(self):
+        job = self.create()["job_id"]
+        self.assertIsNone(jobs.read_spec(job).max_turns)
+
+
+class ListOrderingTests(TempHome):
+    """CORE-32: order by the stored created_at, not by the random job-id suffix."""
+
+    def two_jobs(self):
+        # Name order and created_at order deliberately disagree: the job whose
+        # id sorts first carries the newer created_at.
+        first = bare_job(self)
+        second = bare_job(self)
+        small, large = sorted((first, second))
+        now = time.time()
+        jobs.update_status(small, created_at=now + 1000)
+        jobs.update_status(large, created_at=now)
+        return small, large
+
+    def test_list_is_sorted_by_created_at_not_suffix(self):
+        small, large = self.two_jobs()
+        listed = [entry["job_id"] for entry in jobs.list_jobs(limit=10)]
+        self.assertEqual(listed, [small, large])
+
+    def test_continued_by_picks_newest_by_created_at(self):
+        parent = bare_job(self)
+        small, large = self.two_jobs()
+        for child in (small, large):
+            jobs.update_status(child, continues=parent)
+        entries = {entry["job_id"]: entry for entry in jobs.list_jobs(limit=10)}
+        self.assertEqual(entries[parent]["continued_by"], small)
+
+    def test_non_dict_status_record_falls_back_without_crashing(self):
+        # status.json holding valid JSON of the wrong type ("x", not an object):
+        # ordering falls through to spec.json, and the job is still listed,
+        # rebuilt as damaged like any other unreadable record.
+        job = bare_job(self)
+        write_text(jobs.job_dir(job) / "status.json", '"x"')
+        listed = jobs.list_jobs(limit=10)
+        entry = next((item for item in listed if item["job_id"] == job), None)
+        self.assertIsNotNone(entry)
+        self.assertTrue(entry.get("damaged"))
+
+
+class QueuedLaunchRecoveryTests(TempHome):
+    """CORE-14: a queued job whose launcher died before recording a runner pid
+    is recovered as lost after the grace period, not queued forever."""
+
+    def queued_job(self, age_seconds):
+        status = jobs.create_job(runtime="codex", prompt="task", cwd=str(self.project), start=False)
+        jobs.update_status(status["job_id"], created_at=time.time() - age_seconds)
+        return status["job_id"]
+
+    def test_old_queued_without_pid_is_lost(self):
+        job = self.queued_job(3600)
+        status = jobs.read_status(job)
+        self.assertEqual(status["state"], "done")
+        self.assertEqual(status["outcome"], jobs.LOST)
+        # The recovery is persisted, not re-derived on every read.
+        self.assertEqual(jobs.load_status(jobs.job_dir(job))["state"], "done")
+
+    def test_young_queued_without_pid_stays_queued(self):
+        job = self.queued_job(0)
+        status = jobs.read_status(job)
+        self.assertEqual(status["state"], "queued")
+        self.assertIsNone(status["outcome"])
+
+    def test_old_queued_with_pid_is_unchanged(self):
+        job = self.queued_job(3600)
+        write_text(jobs.job_dir(job) / "runner.pid", "999999")
+        status = jobs.read_status(job)
+        self.assertEqual(status["state"], "queued")
+        self.assertIsNone(status["outcome"])
+
+
 if __name__ == "__main__":
     unittest.main()

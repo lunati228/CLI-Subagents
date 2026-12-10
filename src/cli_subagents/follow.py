@@ -39,7 +39,7 @@ import sys
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Callable, TextIO
+from typing import Any, Callable, Iterator, TextIO
 
 from cli_subagents import identity, jobs, messages
 from cli_subagents.config import load_config
@@ -927,6 +927,31 @@ def review_line(record: dict[str, Any]) -> str:
 # Reading events.jsonl -------------------------------------------------------------
 
 
+def iter_lines(path: Path, start: int = 0, final: bool = False) -> Iterator[tuple[int, bytes]]:
+    """Complete lines from byte `start` on, with their offsets, one at a time.
+
+    A last line without its newline is still being written: it is not yielded,
+    unless `final` (the job is done). Only one line is held in memory, however
+    long the file is, so replaying a prefix costs O(1) memory in its length.
+    """
+
+    try:
+        handle = open(path, "rb")
+    except OSError:
+        return
+    with handle:
+        try:
+            handle.seek(start)
+            offset = start
+            for raw in handle:
+                if not raw.endswith(b"\n") and not final:
+                    break
+                yield offset, raw
+                offset += len(raw)
+        except OSError:
+            return
+
+
 def read_lines(path: Path, start: int, final: bool = False) -> tuple[list[tuple[int, bytes]], int]:
     """Complete lines from byte `start` on, with their offsets, and the offset after them.
 
@@ -934,21 +959,9 @@ def read_lines(path: Path, start: int, final: bool = False) -> tuple[list[tuple[
     next read, unless `final` (the job is done).
     """
 
-    try:
-        with open(path, "rb") as handle:
-            handle.seek(start)
-            data = handle.read()
-    except OSError:
-        return [], start
-    end = len(data) if final else data.rfind(b"\n") + 1
-    lines: list[tuple[int, bytes]] = []
-    position = 0
-    while position < end:
-        cut = data.find(b"\n", position, end)
-        cut = end if cut < 0 else cut + 1
-        lines.append((start + position, data[position:cut]))
-        position = cut
-    return lines, start + end
+    lines = list(iter_lines(path, start, final))
+    end = lines[-1][0] + len(lines[-1][1]) if lines else start
+    return lines, end
 
 
 def decode(raw: bytes) -> dict[str, Any] | None:
@@ -1208,13 +1221,14 @@ class Follower:
 
         if not self.position:
             return
-        lines, _ = read_lines(self.events, 0)
-        for offset, raw in lines:
+        # Stream the prefix and stop at the requested offset: the whole log is
+        # never materialized just to rebuild state from the part before it.
+        for offset, raw in iter_lines(self.events, 0):
             if offset >= self.position:
                 break
-            lines = self._feed(offset, raw)
+            fed = self._feed(offset, raw)
             if self.neutral:
-                self.activity.observe(decode(raw), lines)  # the step count and pending tool calls
+                self.activity.observe(decode(raw), fed)  # the step count and pending tool calls
         self.activity.steps, self.activity.tests, self.activity.errors = [], None, 0  # reported before this call
         self.describer.drop_pending()  # everything before the offset was printed already
         attempts = self.status.get("attempts") or []
@@ -1268,8 +1282,8 @@ class Follower:
         return lines
 
     def read_events(self, final: bool) -> None:
-        lines, self.position = read_lines(self.events, self.position, final)
-        for offset, raw in lines:
+        for offset, raw in iter_lines(self.events, self.position, final):
+            self.position = offset + len(raw)
             event = decode(raw)
             if event and event.get("type") == "csa.capacity_retry":
                 # Worker JSON alone cannot produce a control line. The runner records
@@ -1506,13 +1520,15 @@ class Follower:
     def run(self) -> int:
         self.status = jobs.read_status(self.job_id)
         self.header()
-        self.catch_up()
+        # The call's wait starts before the replay below, so rebuilding state
+        # from a long log counts against this call's window, not after it.
         self.call_started = time.monotonic()
+        deadline = self.call_started + self.max_wait
+        self.catch_up()
         if self.relay and not self.quiet and not self.neutral:
             missed = self.missed_block()
             if missed is not None:
                 return self.reask(missed)
-        deadline = time.monotonic() + self.max_wait
         while True:
             # Status first: once it says done, every event is already in the file.
             self.status = jobs.read_status(self.job_id)

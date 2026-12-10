@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
-from cli_subagents.config import RuntimeConfig
+from cli_subagents.config import RuntimeConfig, account_kind
 from cli_subagents.follow import decode
 from cli_subagents.identity import clean, rollout_settings
 from cli_subagents.runtimes.base import EFFORT_SUFFIX_RE
@@ -287,18 +287,21 @@ class JobCost:
     def _claude_result(self, event: dict) -> None:
         session = event.get("session_id")
         account = self.claude_accounts.get(session, self.account) if isinstance(session, str) else self.account
+        configured = self.config.find(account or "primary") if self.config else None
+        # API-key and OpenRouter accounts are billed per token; a subscription's dollars are an estimate.
+        billing = account_kind(configured) if configured else "subscription"
         tokens = _tokens(event.get("usage"), CLAUDE_KEYS)
         breakdown = _object(event.get("modelUsage"))
-        rates = OPENROUTER if account == "deepseek" else ANTHROPIC
+        rates = OPENROUTER if billing == "openrouter" else ANTHROPIC
         models = [_model_id(name) for name in breakdown] or [_model_id(self.model)]
         if event.get("subtype") == "error_during_execution" and not any(tokens.values()) and not breakdown:
             return
-        if account != "deepseek" and all(model in rates for model in models):
+        if billing != "openrouter" and all(model in rates for model in models):
             recorded = _money(event.get("total_cost_usd"))
             if recorded is not None and any(value is not None for value in tokens.values()):
-                self._add(tokens, recorded, "billed" if account == "api-key" else "api_estimate")
+                self._add(tokens, recorded, "billed" if billing == "api" else "api_estimate")
                 return
-        kind = "billed" if account in ("deepseek", "api-key") else "api_estimate"
+        kind = "api_estimate" if billing == "subscription" else "billed"
         if len(models) == 1 and any(value is not None for value in tokens.values()):
             self._add(tokens, _price(rates.get(models[0]), tokens), kind)
         else:

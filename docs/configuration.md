@@ -39,7 +39,7 @@ Antigravity and OpenCode `read` and `edit` jobs run behind csa's review gate. Fi
 
 The reviewers are tried in order. csa asks the next one only when the previous one gave no verdict: a usage limit, a missing login, binary or account, an error, a timeout or an answer that isn't the expected JSON. A verdict ends the chain. A denial is final, and so is an approval rated high or critical risk, which counts as a denial. When no reviewer gives a verdict, the action is denied. Each reviewer gets an even share of the time left for that check: 80 seconds per check for Antigravity (agy gives its hook 90) and 240 seconds per tool call for OpenCode (its plugin waits 300). Each reviewer is also capped at its own `timeout`, 75 seconds by default. The job's `review.jsonl` records which reviewer decided and why the ones before it didn't. The per-job decision cache remembers which reviewer gave each answer.
 
-The default chain is Claude Haiku at medium effort, then GPT-6 Luna at medium effort on `codex-2`, then GPT-6 Luna at medium effort on the primary Codex account. If a default reviewer's CLI isn't installed or set up, csa leaves it out without a warning. `csa doctor --runtime antigravity` and `--runtime opencode` list each reviewer as ready or skipped, with the reason. The same chain written out:
+The default chain is Claude Haiku at medium effort, then GPT-6 Luna at medium effort on the primary Codex account. If a default reviewer's CLI isn't installed or set up, csa leaves it out without a warning. To add a second Codex account (here one called `spare`) between them, write the chain out: `csa doctor --runtime antigravity` and `--runtime opencode` list each reviewer as ready or skipped, with the reason.
 
 ```toml
 [[review.reviewers]]          # shared by the Antigravity and OpenCode gates
@@ -53,7 +53,7 @@ effort = "medium"             # optional, claude and codex only: reasoning level
 [[review.reviewers]]
 provider = "codex"
 model = "gpt-6-luna"
-account = "codex-2"
+account = "spare"
 effort = "medium"
 
 [[review.reviewers]]
@@ -146,6 +146,24 @@ Set `explicit_only = true` in an account entry to keep it out of automatic selec
 
 `csa accounts list`, `subagent_accounts` and the `Room:` line show the flag. It defaults to `false`. `override` does not make an explicit-only account eligible for an unpinned job.
 
+## Account kind, label and pane section
+
+Each account entry can describe itself; csa never treats an account differently because of its name.
+
+```toml
+[[claude.accounts]]
+name = "deepseek"
+kind = "openrouter"                 # "subscription", "api" or "openrouter"
+label = "DeepSeek"                  # shown in `csa usage` and the status pane instead of the name
+section = "DeepSeek (OpenRouter)"   # the pane shows this key's OpenRouter spend under its own heading
+```
+
+| Key | Meaning |
+|---|---|
+| `kind` | How the account is paid for. `subscription` is a plan login whose limits `/usage` reads. `api` is a pay-per-token key: no plan reading, and job costs count as billed. `openrouter` is a key used through OpenRouter: job costs use OpenRouter prices. Unset: csa reads the account folder's `settings.json`; an OpenRouter `ANTHROPIC_BASE_URL` means `openrouter`, any other base URL, API key, auth token or `apiKeyHelper` means `api`, and anything else `subscription`. |
+| `label` | Display name for the account's row. Unset: the account name. |
+| `section` | Heading for the account's OpenRouter key spend (this month, and this week against `openrouter_weekly_cap_usd`) in the pane, shown after the Antigravity rows. Unset: the spend goes under Other accounts. |
+
 ## Account spend caps
 
 Spend caps currently enforce budgets for Claude workers; other runtimes reject these spend settings. Add these lines to an existing `[[claude.accounts]]` entry, keeping its `name`, `home` and `enabled` settings:
@@ -187,6 +205,7 @@ name = "deepseek"
 home = "C:/Users/me/.claude-deepseek"
 explicit_only = true
 openrouter_weekly_cap_usd = 20
+section = "DeepSeek (OpenRouter)"   # optional: its own heading in the status pane
 ```
 
 Before a start on that account, csa asks OpenRouter (`GET /api/v1/key`) how much the key has spent in the current UTC week, Monday to Sunday, and caches the answer for a minute. The figure is the key's total, so use outside csa counts too. At or above the cap, csa refuses the start; `override=<the user's words>` lets one through, as with `max_jobs_by_room`. Running jobs are never stopped. If OpenRouter can't be reached, the job starts with a warning. The `Room:` line shows the spend, for example `deepseek explicit-only [OpenRouter key $7.25 / $20.00 this week, soft cap]`. This setting is for Claude accounts only and never changes the key's own limit on OpenRouter.

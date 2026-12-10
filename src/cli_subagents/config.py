@@ -113,6 +113,12 @@ class Account:
     max_effort: str | None = None
     models: list[str] | None = None
     explicit_only: bool = False  # only a start that names this account may use it
+    # How the account is paid for (see account_kind): "subscription", "api" or "openrouter".
+    # None: detected from the account's settings.json.
+    kind: str | None = None
+    label: str | None = None  # display name in `csa usage` and the pane; None: the account name
+    # Pane section for the account's OpenRouter key spend, e.g. "DeepSeek (OpenRouter)"; None: "Other accounts".
+    section: str | None = None
     spend_cap_usd: float | None = None
     spend_period: str = "month"
     spend_since: str | None = None  # UTC date or ISO datetime; starts a new accounting window
@@ -122,6 +128,43 @@ class Account:
     openrouter_weekly_cap_usd: float | None = None
     # Most one job may spend: its --max-budget-usd, so one job can't reserve the whole cap.
     job_budget_usd: float | None = None
+
+
+ACCOUNT_KINDS = ("subscription", "api", "openrouter")
+_API_ENV_KEYS = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+_detected_kinds: dict[str, tuple[int, str]] = {}
+
+
+def account_kind(account: Account) -> str:
+    """How an account is paid for: its configured kind, else what its settings.json says.
+
+    An OpenRouter base URL means "openrouter", any other API endpoint, key or key helper
+    means "api", and anything else is a subscription login.
+    """
+
+    if account.kind:
+        return account.kind
+    path = account.home.expanduser() / "settings.json"
+    try:
+        stamp = path.stat().st_mtime_ns
+    except OSError:
+        return "subscription"
+    cached = _detected_kinds.get(str(path))
+    if cached and cached[0] == stamp:
+        return cached[1]
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        settings = None
+    kind = "subscription"
+    if isinstance(settings, dict):
+        env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
+        if "openrouter.ai" in str(env.get("ANTHROPIC_BASE_URL") or "").lower():
+            kind = "openrouter"
+        elif any(str(env.get(key) or "").strip() for key in _API_ENV_KEYS) or settings.get("apiKeyHelper"):
+            kind = "api"
+    _detected_kinds[str(path)] = (stamp, kind)
+    return kind
 
 
 @dataclass
@@ -154,7 +197,6 @@ REVIEW_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 # Entries whose CLI or account is unavailable are skipped quietly (`csa doctor` lists them).
 DEFAULT_REVIEWERS = (
     ReviewerEntry("claude", "haiku", effort="medium"),
-    ReviewerEntry("codex", "gpt-6-luna", account="codex-2", effort="medium"),
     ReviewerEntry("codex", "gpt-6-luna", account="primary", effort="medium"),
 )
 
@@ -475,6 +517,9 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
         explicit_only = item.get("explicit_only", False)
         if not isinstance(explicit_only, bool):
             raise ValueError(f"[{name}] account '{account_name}' explicit_only must be true or false")
+        kind = _opt_trimmed(item.get("kind"))
+        if kind is not None and kind not in ACCOUNT_KINDS:
+            raise ValueError(f"[{name}] account '{account_name}' kind must be one of {ACCOUNT_KINDS}")
         accounts.append(
             Account(
                 name=account_name,
@@ -486,6 +531,9 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
                 max_effort=_opt_text(item.get("max_effort")),
                 models=_opt_models(item.get("models")),
                 explicit_only=explicit_only,
+                kind=kind,
+                label=_opt_trimmed(item.get("label")),
+                section=_opt_trimmed(item.get("section")),
                 **_account_spend(name, account_name, item),
             )
         )
@@ -834,6 +882,9 @@ def dump_config(config: Config) -> str:
                 lines.append("fallback = true")
             if account.explicit_only:
                 lines.append("explicit_only = true")
+            for key in ("kind", "label", "section"):
+                if getattr(account, key) is not None:
+                    lines.append(f"{key} = {_toml_value(getattr(account, key))}")
             if account.spend_cap_usd is not None:
                 lines.append(f"spend_cap_usd = {_toml_value(account.spend_cap_usd)}")
             if account.spend_period != "month":

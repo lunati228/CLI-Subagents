@@ -10,7 +10,7 @@ import re
 import time
 from typing import Any, BinaryIO
 
-from cli_subagents.config import Account, QuotaPool, RuntimeConfig, default_primary, state_dir
+from cli_subagents.config import Account, QuotaPool, RuntimeConfig, account_kind, default_primary, state_dir
 from cli_subagents.plans import account_cap, account_limits, claude_account_id, claude_account_label, claude_caller_id, model_allowed
 from cli_subagents.fsutil import file_lock, read_json, same_path, same_process, try_lock, unlock, write_json
 
@@ -52,7 +52,7 @@ def caller_accounts(runtime: RuntimeConfig, candidates: list[Account]) -> set[st
     for candidate in candidates:
         home = candidate.home.expanduser()
         if name == "claude":
-            if candidate.name in ("deepseek", "api-key"):
+            if account_kind(candidate) != "subscription":
                 continue
             if caller_id:
                 # The adapter uses the global .claude.json only for the default primary.

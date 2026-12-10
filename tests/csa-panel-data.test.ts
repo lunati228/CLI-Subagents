@@ -93,7 +93,7 @@ test('usage hides key-only accounts and treats a passed timestamped reset as ref
   const feed = {
     accounts: [
       ...usage.accounts,
-      { ...usage.accounts[0]!, runtime: 'claude', account: 'api-key', label: 'api-key', windows: [] },
+      { ...usage.accounts[0]!, runtime: 'claude', account: 'api-key', label: 'api-key', kind: 'api', windows: [] },
       { ...usage.accounts[0]!, runtime: 'claude', account: 'primary', label: null, plan: 'plan unknown',
         checked_at: now - 61, updated_at: now - 61,
         windows: [{ name: '5h', group: null, left_percent: 75, resets_at: now - 60 }] },
@@ -101,7 +101,7 @@ test('usage hides key-only accounts and treats a passed timestamped reset as ref
     spend: [...usage.spend, { account: 'api-key', period: '36500d', used_usd: 12.00, cap_usd: 300 }],
   }
   const view = usageView(parseUsage(feed), [{ kind: 'five_hour', percent: 6, resetsAt: new Date((now + 3600) * 1000).toISOString() }], now * 1000)
-  expect(view.sections.map(s => s.key)).toEqual(['claude', 'codex', 'neon', 'deepseek', 'other'])
+  expect(view.sections.map(s => s.key)).toEqual(['claude', 'codex', 'neon', 'key:DeepSeek (OpenRouter)', 'other'])
   const claude = view.sections[0]!.items.filter(item => item.kind === 'row')
   expect(claude.map(item => item.name)).toEqual(['This app', 'CLI seat'])
   const seat = claude[1]!
@@ -116,12 +116,12 @@ test('usage hides key-only accounts and treats a passed timestamped reset as ref
 test('usage puts important pools first and leaves muted pools out of the closest-limit summary', () => {
   const view = usageView({ ...fullUsage, accounts: [...fullUsage.accounts].reverse() }, [], now * 1000)
   expect(view.sections.map(section => [section.key, section.muted])).toEqual([
-    ['claude', false], ['codex', false], ['neon', false], ['deepseek', false], ['agy-claude', true], ['other', true],
+    ['claude', false], ['codex', false], ['neon', false], ['key:DeepSeek (OpenRouter)', false], ['agy-claude', true], ['other', true],
   ])
   expect(view.sections.map(section => section.items.map(item => item.kind === 'row' ? item.name : item.label))).toEqual([
     ['This app', 'CLI seat', 'Fable'], ['Main'], ['agy-2', 'secondary'],
     ['This month', 'This week · soft cap'], ['agy-2', 'secondary'],
-    ['codex-2 · Luna', 'api-key · 7 days', 'api-key · all time'],
+    ['spare · Luna', 'api-key · 7 days', 'api-key · all time'],
   ])
   expect(view.tightest?.name).toBe('Codex Main')
   const seat = fullUsage.accounts[0]!
@@ -167,7 +167,7 @@ test('usage shows extra subscription seats under the CLI seat with its refresh n
 })
 
 test('spend over its cap stands out, and app windows convert percent used', () => {
-  const view = usageView({ accounts: [], spend: [{ account: 'deepseek', period: 'week', used_usd: 24.50, cap_usd: 20, label: 'DeepSeek · this week', over_cap: true }] }, [], now * 1000)
+  const view = usageView({ accounts: [], spend: [{ account: 'router', period: 'week', used_usd: 24.50, cap_usd: 20, label: 'router · this week', over_cap: true, source: 'openrouter', section: 'Router key' }] }, [], now * 1000)
   expect(view.sections[1]!.items[0]).toMatchObject({ isOver: true, detail: '$24.50 of $20.00 · $4.50 over' })
   expect(appRow([
     { kind: 'five_hour', percent: 40, resetsAt: new Date((now + 7200) * 1000).toISOString() },
@@ -373,4 +373,24 @@ test('a job this session started that stopped is named once; helpers, context an
   expect(endedJobs(before, before)).toEqual([])
   // Waiting on an answer is no end.
   expect(endedJobs(before, [{ ...running, state: 'waiting' }])).toEqual([])
+})
+
+test('usage files accounts by their config, not by their names', () => {
+  const view = usageView({
+    accounts: [
+      { ...usage.accounts[0]!, runtime: 'claude', account: 'deepseek', label: 'deepseek', kind: 'subscription', checked_at: null,
+        windows: [{ name: 'week', group: null, left_percent: 50, resets_at: now + 1000 }] },
+      { ...usage.accounts[0]!, runtime: 'codex', account: 'codex-2', label: 'codex-2', plan: 'free', windows: [] },
+      { ...usage.accounts[0]!, runtime: 'claude', account: 'my-router', label: 'my-router', kind: 'openrouter', windows: [] },
+    ],
+    spend: [
+      { account: 'my-router', period: 'month', used_usd: 1, cap_usd: 10, source: 'openrouter', section: 'My key' },
+      { account: 'deepseek', period: 'week', used_usd: 1, cap_usd: 10, source: 'openrouter' },
+    ],
+  }, [], now * 1000)
+  expect(view.sections.map(s => s.key)).toEqual(['claude', 'key:My key', 'other'])
+  const names = view.sections.flatMap(s => s.items.map(item => item.kind === 'row' ? item.name : item.label))
+  expect(names).toContain('codex-2')
+  expect(names).not.toContain('codex-2 · Luna')
+  expect(names).not.toContain('my-router')
 })

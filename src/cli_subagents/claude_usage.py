@@ -14,7 +14,7 @@ import time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from cli_subagents.config import Account, RuntimeConfig, state_dir
+from cli_subagents.config import Account, RuntimeConfig, account_kind, state_dir
 from cli_subagents.fsutil import file_lock, no_window_kwargs, read_json, write_json
 from cli_subagents.runtimes.claude import ClaudeRuntime
 
@@ -26,11 +26,6 @@ MODEL_TURN_BACKOFF_SECONDS = 1800
 # If Claude Code ever sends `/usage` to a model, it goes to the cheapest one at low effort.
 USAGE_MODEL = ("--model", "claude-haiku-5-5", "--effort", "low")
 USAGE_TIMEOUT_SECONDS = 15
-# Accounts that talk to an API endpoint instead of a claude.ai subscription: /usage has nothing
-# to read for them, and asking would only spend a request. Any other account whose own
-# settings.json gives it a base URL or an API key is skipped the same way.
-API_ACCOUNTS = frozenset({"api-key", "deepseek", "ember"})
-API_ENV_KEYS = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
 
 class ModelTurn(Exception):
@@ -120,11 +115,9 @@ def _has_oauth_account(home: Any) -> bool:
 def is_subscription(account: Account) -> bool:
     """Whether `/usage` can read this account's plan limits: a subscription login, no API endpoint."""
 
-    if account.name in API_ACCOUNTS:
-        return False
-    settings = read_json(account.home / "settings.json", {}) or {}
-    env = settings.get("env") if isinstance(settings, dict) else None
-    if isinstance(env, dict) and any(str(env.get(key) or "").strip() for key in API_ENV_KEYS):
+    # An API-key or OpenRouter account (configured `kind`, or a base URL or key in its own
+    # settings.json) has no plan limits: asking would only spend a request.
+    if account_kind(account) != "subscription":
         return False
     return _has_oauth_account(account.home)
 

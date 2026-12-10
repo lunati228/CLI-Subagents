@@ -47,8 +47,7 @@ emit({"type": "turn.completed", "usage": {}})
 
 
 E = ReviewerEntry
-DEFAULTS = [E("claude", "haiku", effort="medium"), E("codex", "gpt-6-luna", "codex-2", effort="medium"),
-            E("codex", "gpt-6-luna", "primary", effort="medium")]
+DEFAULTS = [E("claude", "haiku", effort="medium"), E("codex", "gpt-6-luna", "primary", effort="medium")]
 
 
 class ReviewerConfigTests(OpenCodeHome):
@@ -66,7 +65,7 @@ class ReviewerConfigTests(OpenCodeHome):
     def chains(self, config):
         return {name: config.runtime(name).review_chain() for name in ("antigravity", "opencode")}
 
-    def test_defaults_are_haiku_then_luna_on_two_accounts_for_both_gates(self):
+    def test_defaults_are_haiku_then_luna_for_both_gates(self):
         self.assertEqual(self.chains(self.config_text("")), {"antigravity": (DEFAULTS, True), "opencode": (DEFAULTS, True)})
         self.assertEqual(RuntimeConfig(runtime="opencode", primary=self.root).review_chain(), (DEFAULTS, True))
 
@@ -132,24 +131,25 @@ class ReviewerLaunchTests(OpenCodeHome):
     def with_agy(self):
         return patch.dict(os.environ, {"CLI_SUBAGENTS_AGY_COMMAND": json.dumps(self.FAKE_AGY)})
 
-    def test_default_chain_is_haiku_then_luna_on_two_accounts_and_fits_the_backstop(self):
+    def test_default_chain_is_haiku_then_luna_and_fits_the_backstop(self):
         primary_home = self.root / "parent-codex"
         secondary_home = self.root / "secondary-codex"
         for folder in (primary_home, secondary_home):
             folder.mkdir()
+        # A second Codex account joins the chain only when [review] names it.
         with (self.home / "config.toml").open("a", encoding="utf-8") as config:
-            config.write('\n[[codex.accounts]]\nname = "codex-2"\n'
+            config.write('\n[[codex.accounts]]\nname = "spare"\n'
                          f'home = {json.dumps(str(secondary_home))}\n')
         launch = self.launch(access="edit")
         context, settings = self.context_of(launch)
-        claude, secondary, primary = context["reviewers"]
+        claude, primary = context["reviewers"]
         self.assertEqual((claude["kind"], claude["model"], claude["timeout"]), ("claude", "haiku", 75))
         python, *args = json.loads(os.environ["CLI_SUBAGENTS_CLAUDE_COMMAND"])
         self.assertEqual(claude["command"], [str(Path(python).resolve()), *args])
         self.assertEqual(claude["env"], {"CLAUDE_CONFIG_DIR": str(self.root / "parent-claude")})
         self.assertTrue(Path(claude["work_dir"]).is_dir())
         self.assertEqual(claude["effort"], "medium")
-        for entry, name, folder in ((secondary, "codex-2", secondary_home), (primary, "primary", primary_home)):
+        for entry, name, folder in ((primary, "primary", primary_home),):
             self.assertEqual((entry["kind"], entry["model"], entry["account"], entry["effort"]),
                              ("codex", "gpt-6-luna", name, "medium"))
             self.assertEqual(entry["env"], {"CODEX_HOME": str(folder)})
@@ -170,9 +170,8 @@ class ReviewerLaunchTests(OpenCodeHome):
         self.assertEqual((context["reviewers"], settings["reviewMs"]), ([], 10000))
         self.assertTrue(any("no reviewer is available" in warning for warning in launch.warnings))
         self.assertIn("1. claude haiku: skipped, the claude CLI isn't installed", lines)
-        self.assertIn("2. codex gpt-6-luna (account codex-2): skipped, 'codex-2' is not a Codex account", lines)
         (self.root / "parent-codex").mkdir()
-        self.assertIn("3. codex gpt-6-luna (account primary): ready", "\n".join(chain_setup.describe_chain(self.config)))
+        self.assertIn("2. codex gpt-6-luna (account primary): ready", "\n".join(chain_setup.describe_chain(self.config)))
 
     def test_configured_reviewers_that_cant_run_are_named(self):
         self.config.reviewers = [E("claude", "sonnet", "nobody"), E("agy"), E("claude", "sonnet")]

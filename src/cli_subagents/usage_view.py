@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from cli_subagents import accounts, plans, quota, spend
-from cli_subagents.config import Account, Config, RuntimeConfig, state_dir
+from cli_subagents.config import Account, Config, RuntimeConfig, account_kind, state_dir
 from cli_subagents.fsutil import file_lock, read_json, try_lock, unlock, write_json
 from cli_subagents.limits import NAMES
 
@@ -352,11 +352,15 @@ def _spend_row(account: Account, period: str, used: float | None, cap: float | N
         amount = period[:-1]
         unit = "day" if period.endswith("d") else "hour"
         label = f"{amount} {unit}{'' if amount == '1' else 's'}"
-    name = "DeepSeek (OpenRouter)" if account.name == "deepseek" and source == "openrouter" else account.name
+    # An OpenRouter key's own figures go under the account's pane section, when it has one.
+    section = account.section if source == "openrouter" else None
+    name = section or account.name
     row = {"account": account.name, "period": period, "label": f"{name} · {label}",
            "used_usd": used, "cap_usd": cap, "over_cap": used is not None and cap is not None and used >= cap}
     if source:
         row["source"] = source
+    if section:
+        row["section"] = section
     return row
 
 
@@ -443,12 +447,12 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
                     if reset_passed:
                         row["reset_passed"] = True
                     windows.append(row)
-            label = "OpenCode free" if name == "opencode" else account.name
+            label = "OpenCode free" if name == "opencode" else account.label or account.name
             if account.is_primary:
                 label = PRIMARY_LABELS.get(name, label)
             row = {
                 "runtime": name, "account": account.name, "plan": plan, "state": state,
-                "provider": name, "label": label,
+                "provider": name, "label": label, "kind": account_kind(account),
                 "cooldown_until": _epoch(until), "pool_cooldowns": pool_cooldowns,
                 "running_jobs": running, "max_jobs": maximum,
                 "source": ("claude /usage" if plan_seat else SOURCES.get(name)) if windows else None,

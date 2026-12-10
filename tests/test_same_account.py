@@ -93,10 +93,11 @@ class SameAccountTests(TempHome):
         self.configure("claude")
         config = self.config.runtime("claude")
         config.accounts += [
-            Account("deepseek", self.claude_home), Account("api-key", self.claude_home, explicit_only=True),
+            Account("router", self.claude_home, kind="openrouter"),
+            Account("api-key", self.claude_home, explicit_only=True, kind="api"),
         ]
         save_config(self.config)
-        for account in ("deepseek", "api-key"):
+        for account in ("router", "api-key"):
             self.assertEqual(self.start("claude", account=account)["assigned_account"], account)
 
     def test_opencode_profile_is_allowed(self):

@@ -1079,7 +1079,7 @@ test('Usage opens on the shared snapshot at once and refreshes in the background
   await band.press({ key: 'csa-quota' })
   const quota = await mountPane($, 'csa-quota')
   const text = await paneText(quota)
-  for (const seat of ['Claude', 'This app', 'CLI seat', 'Codex', 'Main', 'codex-2 · Luna', 'Antigravity · Neon', 'secondary', 'agy-2']) {
+  for (const seat of ['Claude', 'This app', 'CLI seat', 'Codex', 'Main', 'spare · Luna', 'Antigravity · Neon', 'secondary', 'agy-2']) {
     expect(text).toContain(seat)
   }
   expect(text).toContain('40%')

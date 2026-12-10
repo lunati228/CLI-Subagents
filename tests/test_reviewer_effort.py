@@ -16,11 +16,11 @@ class ConfigTests(unittest.TestCase):
     def test_effort_is_optional_and_lowercased(self):
         haiku, luna, hydrogen = self.entries(
             {"provider": "claude", "model": "haiku", "effort": "Medium"},
-            {"provider": "codex", "model": "gpt-6-luna", "account": "codex-2", "effort": "medium"},
+            {"provider": "codex", "model": "gpt-6-luna", "account": "spare", "effort": "medium"},
             {"provider": "antigravity", "model": "gemini-4-hydrogen-medium"},
         )
         self.assertEqual((haiku.effort, luna.effort, hydrogen.effort), ("medium", "medium", None))
-        self.assertEqual(luna.account, "codex-2")
+        self.assertEqual(luna.account, "spare")
 
     def test_antigravity_reviewers_take_the_level_from_the_model_id(self):
         with self.assertRaisesRegex(ValueError, "model ID"):

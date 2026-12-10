@@ -46,7 +46,7 @@ class GateJobTests(AgyHome):
     def reviewer_records(self):
         return [record for record in self.records() if record.get("reviewer")]
 
-    def test_default_chain_falls_back_from_haiku_and_secondary_luna_to_primary_luna(self):
+    def test_review_chain_falls_back_from_haiku_and_secondary_luna_to_primary_luna(self):
         call = {"name": "run_command", "args": {"CommandLine": "npm install", "Cwd": str(self.project), "BypassSandbox": True}}
         self.tools(call)
         super().write_agy_config()
@@ -56,7 +56,11 @@ class GateJobTests(AgyHome):
         secondary.mkdir()
         with (self.home / "config.toml").open("a", encoding="utf-8") as config:
             config.write(f'\n[codex]\nprimary = {json.dumps(str(primary))}\n[[codex.accounts]]\n'
-                         f'name = "codex-2"\nhome = {json.dumps(str(secondary))}\n')
+                         f'name = "spare"\nhome = {json.dumps(str(secondary))}\n')
+            for account in ("", "spare", "primary"):
+                config.write('\n[[review.reviewers]]\n' + (
+                    'provider = "claude"\nmodel = "haiku"\neffort = "medium"\n' if not account else
+                    f'provider = "codex"\nmodel = "gpt-6-luna"\naccount = "{account}"\neffort = "medium"\n'))
         with patch.dict(os.environ, {"FAKE_CODEX_REVIEW_ACCOUNT": primary.name}):
             status = self.run_job(access="edit")
         self.assertEqual(self.answer_lines(status), ["run_command: auto_approve"])
@@ -69,7 +73,7 @@ class GateJobTests(AgyHome):
         self.assertEqual(self.reviewer_records(), [])
         entry = self.review_log(status)[0]
         self.assertEqual((entry["source"], entry["reviewer"]), ("reviewer", "codex/gpt-6-luna@primary"))
-        self.assertEqual([item["reviewer"] for item in entry["failed"]], ["claude/haiku", "codex/gpt-6-luna@codex-2"])
+        self.assertEqual([item["reviewer"] for item in entry["failed"]], ["claude/haiku", "codex/gpt-6-luna@spare"])
 
     def review_log(self, status):
         path = jobs.job_dir(status["job_id"]) / "review.jsonl"

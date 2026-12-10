@@ -48,6 +48,7 @@ export type Account = {
   windows: QuotaWindow[]
   label?: string | null
   provider?: string | null
+  kind?: string | null
 }
 
 export type Spend = {
@@ -58,6 +59,7 @@ export type Spend = {
   label?: string | null
   over_cap?: boolean
   source?: string
+  section?: string | null
 }
 export type Usage = { accounts: Account[]; spend: Spend[] }
 // `failed`: the last read failed and `data` is the one before it.

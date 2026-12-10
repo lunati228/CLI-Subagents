@@ -124,7 +124,7 @@ The gate is a `PreToolUse` hook in the worker's folder. `agy` calls it before ev
 1. Fixed rules decide the clear cases at once, with no model call.
    - Approved: reads inside the project (`add_dirs` included), ordinary workspace edits in edit jobs, reading the instruction files and skill folders of the session that started the job (so a worker started from Claude Code can read your `CLAUDE.md`), the `csa-parent` tools, the job's own `subagents` tools when it may start helpers, and plainly read-only commands such as `git status` or `ls`. In edit jobs, sandboxed commands pass unless the rules flag something risky. Edits to instruction files, `settings.json`, `hooks.json`, `.mcp.json`, CI workflows and editor or container configuration go to review unless a deny rule applies.
    - Denied: logins, keys and tokens (`~/.ssh`, `.env`, `*.pem`, credential stores, agent login files), CLI Subagents' own state, edits to `.git` and to agent configuration (`.agents`, `.gemini`, `.claude`, `.codex`), force pushes, publishing and deploying, deletes outside the project, credential tools, and encoded or downloaded code. In read jobs: every edit.
-2. A chain of reviewers judges the rest. Each is a separate model call with no tools that sees the action, a few facts about the job the original task, recent tool-call summaries and a written policy, and answers with one JSON object. The default chain is Claude Haiku at medium effort, then GPT-6 Luna at medium effort on `codex-2`, then GPT-6 Luna at medium effort on the primary Codex account. The next reviewer is asked only when one gives no verdict (a limit, a missing login or CLI, an error, a timeout or an answer that isn't the JSON). A denial is final, and so is an approval rated high or critical risk, which counts as a denial. If no reviewer gives a verdict, the action is denied.
+2. A chain of reviewers judges the rest. Each is a separate model call with no tools that sees the action, a few facts about the job the original task, recent tool-call summaries and a written policy, and answers with one JSON object. The default chain is Claude Haiku at medium effort, then GPT-6 Luna at medium effort on the primary Codex account. The next reviewer is asked only when one gives no verdict (a limit, a missing login or CLI, an error, a timeout or an answer that isn't the JSON). A denial is final, and so is an approval rated high or critical risk, which counts as a denial. If no reviewer gives a verdict, the action is denied.
 
 A denial goes back to the worker with its reason, and the worker carries on another way. A shell command is reviewed every time it runs, because the scripts and manifests it runs may have changed since. Any other action is reviewed once per job, and a repeat with the same arguments (for an edit, the same content) reuses the answer.
 
@@ -169,7 +169,7 @@ effort = "medium"
 [[review.reviewers]]
 provider = "codex"
 model = "gpt-6-luna"
-account = "codex-2"
+account = "spare"   # optional: a second Codex account of yours
 effort = "medium"
 
 [[review.reviewers]]

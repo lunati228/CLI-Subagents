@@ -48,12 +48,14 @@ const isAccount = (row: unknown): row is Account =>
   text(row.state) && nullableNumber(row.cooldown_until) && nullableNumber(row.updated_at) &&
   optional(row.checked_at, nullableNumber) && optional(row.check_failed, v => typeof v === 'boolean') &&
   optional(row.max_jobs, nullableNumber) &&
-  arrayOf(row.windows, isWindow) && optional(row.label, nullableText) && optional(row.provider, nullableText)
+  arrayOf(row.windows, isWindow) && optional(row.label, nullableText) && optional(row.provider, nullableText) &&
+  optional(row.kind, nullableText)
 
 const isSpend = (row: unknown): row is Spend =>
   record(row) && text(row.account) && text(row.period) && nullableNumber(row.used_usd) && nullableNumber(row.cap_usd) &&
   optional(row.source, text) &&
-  optional(row.label, nullableText) && optional(row.over_cap, v => typeof v === 'boolean')
+  optional(row.label, nullableText) && optional(row.over_cap, v => typeof v === 'boolean') &&
+  optional(row.section, nullableText)
 
 export const parseJobs = (payload: unknown): Job[] | null =>
   record(payload) && arrayOf(payload.jobs, isJob) ? payload.jobs : null
@@ -428,7 +430,6 @@ const USAGE_PRIORITY = [
   { key: 'claude', title: 'Claude', muted: false },
   { key: 'codex', title: 'Codex', muted: false },
   { key: 'neon', title: 'Antigravity · Neon', muted: false },
-  { key: 'deepseek', title: 'DeepSeek (OpenRouter)', muted: false },
   { key: 'agy-claude', title: 'Claude & GPT models', muted: true },
   { key: 'other', title: 'Other accounts', muted: true },
 ] as const
@@ -469,7 +470,7 @@ const accountNote = (account: Account, now: number): { note: string | null; tone
 
 const spendLabel = (item: Spend) => {
   if (present(item.label)) return item.label!
-  const name = item.account === 'deepseek' ? 'DeepSeek' : item.account
+  const name = item.account
   const days = /^(\d+)d$/.exec(item.period)?.[1]
   const period = item.period === 'week' ? 'this week' : days ? Number(days) >= 3650 ? 'all time' : `${days} days` : item.period
   return `${name} · ${period}`
@@ -491,8 +492,15 @@ export const appRow = (limits: Limit[], nowMs: number): QuotaRow => {
 export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) => {
   const now = nowMs / 1000
   const spendAccounts = new Set(usage?.spend.map(item => item.account) ?? [])
-  const sections = USAGE_PRIORITY.map(section => ({ ...section, items: [] as QuotaSection['items'] }))
-  const add = (key: typeof USAGE_PRIORITY[number]['key'], item: QuotaRow | SpendRow) =>
+  // An account's `section` in config gives its OpenRouter key figures a section of their own, after Neon.
+  const keySections = [...new Set((usage?.spend ?? []).map(item => present(item.section)).filter(Boolean) as string[])]
+  const order = [
+    ...USAGE_PRIORITY.slice(0, 3),
+    ...keySections.map(title => ({ key: `key:${title}`, title, muted: false })),
+    ...USAGE_PRIORITY.slice(3),
+  ]
+  const sections: QuotaSection[] = order.map(section => ({ ...section, items: [] as QuotaSection['items'] }))
+  const add = (key: string, item: QuotaRow | SpendRow) =>
     sections.find(section => section.key === key)!.items.push(item)
   add('claude', appRow(limits, nowMs))
   for (const account of usage?.accounts ?? []) {
@@ -500,7 +508,7 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
     // A seat csa read with /usage carries checked_at (possibly null); the primary is one even in
     // older feeds that predate the field.
     const planSeat = provider === 'claude' && (account.account === 'primary' || account.checked_at !== undefined)
-    const spendOnly = ['deepseek', 'api-key'].includes(account.account) || account.windows.length === 0
+    const spendOnly = (account.kind != null && account.kind !== 'subscription') || account.windows.length === 0
     if (!planSeat && provider === 'claude' && spendOnly && spendAccounts.has(account.account)) continue
     if (provider === 'opencode') continue
     const name = accountName(account)
@@ -540,25 +548,27 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
         }))
       }
     } else {
-      add('other', row(account.account === 'codex-2' ? `${name} · Luna` : name, account.windows))
+      add('other', row(name, account.windows))
     }
   }
 
   const spend = usage?.spend ?? []
   for (const item of spend) {
-    const deepseek = item.account === 'deepseek' && (item.source === 'openrouter' || item.source === undefined)
+    const section = present(item.section)
     const isOver = item.over_cap ?? (item.used_usd !== null && item.cap_usd !== null && item.used_usd > item.cap_usd)
     const used = item.used_usd === null ? 'unknown' : usd(item.used_usd)
     const detail = item.cap_usd === null ? used
       : isOver && item.used_usd !== null ? `${used} of ${usd(item.cap_usd)} · ${item.used_usd === item.cap_usd ? 'at cap' : `${usd(item.used_usd - item.cap_usd)} over`}`
       : `${used} of ${usd(item.cap_usd)}`
-    const label = deepseek ? item.period === 'month' ? 'This month' : 'This week · soft cap' : spendLabel(item)
-    add(deepseek ? 'deepseek' : 'other', { kind: 'spend', key: `${item.account}-${item.source ?? 'local'}-${item.period}`,
-      label, used: item.used_usd, cap: item.cap_usd, isOver, detail, secondary: deepseek && item.period !== 'month' })
+    const label = section ? item.period === 'month' ? 'This month' : 'This week · soft cap' : spendLabel(item)
+    add(section ? `key:${section}` : 'other', { kind: 'spend', key: `${item.account}-${item.source ?? 'local'}-${item.period}`,
+      label, used: item.used_usd, cap: item.cap_usd, isOver, detail, secondary: Boolean(section) && item.period !== 'month' })
   }
-  sections.find(section => section.key === 'deepseek')!.items.sort(
-    (a, b) => Number(a.kind === 'spend' && a.secondary) - Number(b.kind === 'spend' && b.secondary),
-  )
+  for (const title of keySections) {
+    sections.find(section => section.key === `key:${title}`)!.items.sort(
+      (a, b) => Number(a.kind === 'spend' && a.secondary) - Number(b.kind === 'spend' && b.secondary),
+    )
+  }
 
   let tightest: Tightest | null = null
   for (const section of sections) {

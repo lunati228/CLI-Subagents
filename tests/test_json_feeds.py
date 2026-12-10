@@ -95,7 +95,7 @@ class UsageFeedTests(TempHome):
     def test_usage_feed_shape_and_cached_spend(self):
         self.write_config(accounts=("deepseek",))
         with (self.home / "config.toml").open("a", encoding="utf-8") as config:
-            config.write('openrouter_weekly_cap_usd = 20\n[opencode]\nenabled = false\n')
+            config.write('openrouter_weekly_cap_usd = 20\nsection = "DeepSeek (OpenRouter)"\n[opencode]\nenabled = false\n')
         accounts.record_rate_limit_event("claude", "deepseek", {
             "rateLimitType": "five_hour", "utilization": 0.9,
         })
@@ -112,7 +112,7 @@ class UsageFeedTests(TempHome):
         rows = {(row["runtime"], row["account"]): row for row in data["accounts"]}
         claude = rows["claude", "deepseek"]
         self.assertEqual(set(claude), {"runtime", "provider", "label", "account", "plan", "state", "cooldown_until",
-                                      "pool_cooldowns", "running_jobs", "max_jobs", "source", "updated_at", "windows"})
+                                      "pool_cooldowns", "running_jobs", "max_jobs", "source", "updated_at", "windows", "kind"})
         self.assertEqual(claude["pool_cooldowns"], {})
         self.assertEqual(claude["windows"], [{"name": "5h", "group": None, "left_percent": 10.0, "resets_at": None}])
         self.assertEqual(claude["state"], "ok")
@@ -131,9 +131,11 @@ class UsageFeedTests(TempHome):
         self.assertEqual(rows["opencode", "primary"]["label"], "OpenCode free")
         self.assertEqual(data["spend"], [
             {"account": "deepseek", "period": "month", "used_usd": None, "cap_usd": None,
-             "label": "DeepSeek (OpenRouter) · this month", "over_cap": False, "source": "openrouter"},
+             "label": "DeepSeek (OpenRouter) · this month", "over_cap": False, "source": "openrouter",
+             "section": "DeepSeek (OpenRouter)"},
             {"account": "deepseek", "period": "week", "used_usd": 3.2, "cap_usd": 20.0,
-             "label": "DeepSeek (OpenRouter) · this week", "over_cap": False, "source": "openrouter"},
+             "label": "DeepSeek (OpenRouter) · this week", "over_cap": False, "source": "openrouter",
+             "section": "DeepSeek (OpenRouter)"},
         ])
 
     def test_usage_feed_resets_labels_and_plans(self):
@@ -444,6 +446,9 @@ class JobsFeedTests(JobFiles):
         self.assertIn("starting a helper", rows[claude]["heartbeat"])
 
     def test_job_cost_for_subscriptions_deepseek_and_missing_usage(self):
+        self.write_config(accounts=("deepseek",))
+        with (self.home / "config.toml").open("a", encoding="utf-8") as config:
+            config.write('kind = "openrouter"\n')
         claude_usage = {"input_tokens": 1000, "output_tokens": 200, "cache_read_input_tokens": 4000,
                         "cache_creation_input_tokens": 2000}
         claude_result = {"type": "result", "usage": claude_usage, "total_cost_usd": 0.14}

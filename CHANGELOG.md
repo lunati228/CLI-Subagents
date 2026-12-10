@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.77
+
+- Accounts can now say what they are, so csa no longer gives particular account names special treatment. `kind` is `subscription`, `api` or `openrouter`; when it is unset, csa reads it from the account's `settings.json` (an OpenRouter base URL means `openrouter`, any other base URL, API key, auth token or `apiKeyHelper` means `api`). `kind` decides caller matching, the `/usage` check, job cost kinds and OpenRouter prices. `label` sets the name the status pane shows, and `section` files an OpenRouter key's spend under its own pane heading. See `docs/configuration.md`, "Account kind, label and pane section". Proof: `docs/research/2026-12-10-account-kinds/README.md`.
+- The default review chain is now Haiku, then Luna on the primary Codex account. It used to include a second Codex account by name. If you relied on that, add a `[review]` chain to your config.
+- Docs, tests and research notes no longer hold the maintainer's paths, host name, private project names or spend totals, and 55 status pane screenshots that showed them were removed. `docs/research/REDACTIONS.md` lists the replacements; measurements and conclusions are unchanged.
+- README: says what csa is for and how it compares with multi-agent apps.
+
 ## 0.2.76
 
 - Relay-start modes removed: `csa run --relay` / `--relay-file`, `csa relay-path`, the `--window` follow mode, the `[relay] worker_text` setting and the plugin's `relay-write` hook are gone, and `csa follow` streams every event again. Proof: `docs/research/2026-12-10-remove-relay-start/README.md`.

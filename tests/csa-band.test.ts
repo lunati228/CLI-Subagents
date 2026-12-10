@@ -5,7 +5,7 @@ import type { Job } from '../types'
 import { fullUsage, job, now, peek } from './csa-panel-fixtures'
 
 type World = {
-  beneath?: string; agents: AgentInfo[]; weekly: number; appLimits?: SessionRateLimit[]
+  beneath?: string; agents: AgentInfo[]; weekly: number; appLimits?: SessionRateLimit[]; cwd?: string
   isNotifySent: boolean; toasts: string[]; notes: string[]
   helpers?: Job[]
   activeJob?: Job
@@ -26,7 +26,7 @@ type World = {
 const world = (on: On, w: World, time = 1_000_000) => {
   const clock = mock.clock(on, { now: time })
   on('session.surfaces', () => ({ value: ['desktop'] }) as never)
-  on('session.cwd', () => ({ value: '/p/repo' }) as never)
+  on('session.cwd', () => ({ value: w.cwd ?? '/p/repo' }) as never)
   on('session.turns', () => ({ value: 3 }) as never)
   on('session.usage', () =>
     ({
@@ -1254,6 +1254,37 @@ test('attaching waits on no csa process, and the band draws its rows before any 
   // The reads start on the next tick of the clock.
   await clock.advance(1)
   expect(calls.some(call => call.startsWith('csa jobs'))).toBe(true)
+})
+
+// While the Usage pane shows, git status repeats every 30s but rev-parse (depends only on cwd)
+// runs once per cwd; returning to a seen cwd needs no new rev-parse.
+test('git rev-parse is read once per cwd while status repeats', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
+  const { calls, clock } = panelWorld(on, w)
+  const revParse = () => calls.filter(call => call === 'git rev-parse --git-dir --git-common-dir').length
+  const status = () => calls.filter(call => call === 'git status --porcelain=v2 --branch').length
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-quota' })
+  await clock.advance(50)
+  expect(status()).toBe(1)
+  expect(revParse()).toBe(1)
+  // Step tick by tick to the next status read (the 30s git cadence on the 10s tick grid), so the
+  // counts at that read are exact however the grid aligns.
+  const untilStatus = async (target: number) => {
+    for (let i = 0; i < 10 && status() < target; i++) await clock.advance(10_000)
+    expect(status()).toBe(target)
+  }
+  await untilStatus(2)
+  expect(revParse()).toBe(1)
+  await untilStatus(3)
+  expect(revParse()).toBe(1)
+  w.cwd = '/p/other'
+  await untilStatus(4)
+  expect(revParse()).toBe(2)
+  w.cwd = '/p/repo'
+  await untilStatus(5)
+  expect(revParse()).toBe(2)
 })
 
 // csa processes started per 10 minutes (the proof note's spawn counts): idle with no pane, with the

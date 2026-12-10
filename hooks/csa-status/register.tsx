@@ -542,11 +542,20 @@ const dismissCancel = async ($: EngineInterface, id: string) => {
   await update($, jobControl, prev => prev?.id === id ? { ...prev, confirmCancel: false } : prev)
 }
 
+// rev-parse's answer depends only on the cwd, so it is kept per cwd and read once; status still
+// repeats. A git that never answered (undefined) is not kept: a later read may succeed.
+const gitDirs = new Map<string, string | null>()
+
 const readGit = async ($: EngineInterface, now: number) => {
   const cwd = await $.session.cwd()
   const [status, dirs] = await Promise.all([
     output(() => $.process.run(['git', 'status', '--porcelain=v2', '--branch'], { cwd, timeoutMs: 5000 })),
-    output(() => $.process.run(['git', 'rev-parse', '--git-dir', '--git-common-dir'], { cwd, timeoutMs: 5000 })),
+    gitDirs.has(cwd) ? Promise.resolve(gitDirs.get(cwd))
+      : output(() => $.process.run(['git', 'rev-parse', '--git-dir', '--git-common-dir'], { cwd, timeoutMs: 5000 }))
+        .then(answer => {
+          if (answer !== undefined) gitDirs.set(cwd, answer)
+          return answer
+        }),
   ])
   // A git that never answered leaves the branch shown; one that answered "no repository" clears it.
   if (status === undefined) return update($, git, prev => prev && { ...prev, at: now })

@@ -28,7 +28,7 @@ In Claude Code, or any host whose shell runs commands in the background:
 
 Options: `--runtime` (`claude` by default, `codex`, `antigravity`, `opencode`), `--model`, `--effort`, `--access read|edit` (`full` only when the user asked), `--account NAME` only when needed, `--timeout SECONDS` (default 1800), `--override "<user's words>"` under the Limits rule below. In a `-p` run, background commands stop after 30 minutes: add `--max-wait 1700` and run `csa watch <JOB>` again after its STILL RUNNING line.
 
-If the user explicitly asks for a csa job on the current account, pass their own words with `--allow-same-account "<user's words>"` on `csa run` or `csa start`, or in the `allow_same_account` field on `subagent_start`. Job and quota limits still apply.
+csa never starts a job on a seat signed in to your own session's account, not even when asked: it is not a separate seat. If it refuses with "same account as this session", use your native subagent tool, or tell the user the seat needs `claude auth login` with another account.
 
 ## What the user sees
 

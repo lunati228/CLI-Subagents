@@ -17,6 +17,16 @@ from cli_subagents.runtimes.claude import ClaudeRuntime
 
 CACHE_SECONDS = 180
 RETRY_SECONDS = 60
+# When `/usage` reached a model instead of being answered locally, wait this long before asking again,
+# so a Claude Code that stops treating it as a local command cannot spend a request every minute.
+MODEL_TURN_BACKOFF_SECONDS = 1800
+# If Claude Code ever sends `/usage` to a model, it goes to the cheapest one at low effort.
+USAGE_MODEL = ("--model", "claude-haiku-5-5", "--effort", "low")
+USAGE_TIMEOUT_SECONDS = 15
+
+
+class ModelTurn(Exception):
+    """`/usage` was answered by a model, not locally."""
 # Earlier releases may send the text as a model prompt.
 MIN_PRINTED_USAGE = (2, 1, 178)
 USAGE_LINE = re.compile(
@@ -95,12 +105,16 @@ def _read(config: RuntimeConfig) -> dict[str, Any]:
     if version.returncode or not release or tuple(map(int, release.groups())) < MIN_PRINTED_USAGE:
         return {}
     result = subprocess.run([*command, "-p", "/usage", "--output-format", "json", "--no-session-persistence",
-                             "--strict-mcp-config", "--tools", "", "--setting-sources", ""], timeout=7, **options)
+                             "--strict-mcp-config", "--tools", "", "--setting-sources", "", *USAGE_MODEL],
+                            timeout=USAGE_TIMEOUT_SECONDS, **options)
     if result.returncode:
         return {}
     reply = json.loads(result.stdout)
-    if (not isinstance(reply, dict) or reply.get("is_error") or reply.get("num_turns") != 0
-            or reply.get("total_cost_usd") != 0 or not isinstance(reply.get("result"), str)):
+    if not isinstance(reply, dict):
+        return {}
+    if reply.get("num_turns") or reply.get("total_cost_usd") or reply.get("modelUsage"):
+        raise ModelTurn()
+    if reply.get("is_error") or reply.get("num_turns") != 0 or not isinstance(reply.get("result"), str):
         return {}
     return parse_windows(reply["result"], time.time())
 
@@ -123,15 +137,22 @@ def observation(config: RuntimeConfig, *, refresh: bool, force: bool = False) ->
         with file_lock(path.with_suffix(".lock"), timeout=0):
             record = saved()
             interval = RETRY_SECONDS if record.get("check_failed") else CACHE_SECONDS
+            if record.get("model_turn"):
+                interval = MODEL_TURN_BACKOFF_SECONDS
             checked_at = record.get("checked_at")
-            if not force and isinstance(checked_at, (int, float)) and 0 <= time.time() - checked_at < interval:
+            # Even a forced refresh waits out the back-off: each try after a model turn costs a request.
+            if ((not force or record.get("model_turn")) and isinstance(checked_at, (int, float))
+                    and 0 <= time.time() - checked_at < interval):
                 return record
+            model_turn = False
             try:
                 windows = _read(config)
+            except ModelTurn:
+                windows, model_turn = {}, True
             except (OSError, ValueError, TypeError, subprocess.SubprocessError):
                 windows = {}
             now = time.time()
-            record.update(home=home, checked_at=now, check_failed=not windows)
+            record.update(home=home, checked_at=now, check_failed=not windows, model_turn=model_turn)
             if windows:
                 record.update(windows, observed_at=now)
             write_json(path, record)

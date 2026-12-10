@@ -24,11 +24,14 @@ class ClaudeUsageTests(TempHome):
             calls.append(argv)
             self.assertEqual(kwargs["env"]["CLAUDE_CONFIG_DIR"], str(self.primary))
             self.assertEqual(kwargs["env"]["MSYS_NO_PATHCONV"], "1")
-            self.assertLess(kwargs["timeout"], 10)
+            self.assertLessEqual(kwargs["timeout"], 15)
             if argv[-1] == "--version":
                 return CompletedProcess(argv, 0, "2.1.332 (Claude Code)\n", "")
             self.assertEqual(argv[argv.index("-p") + 1], "/usage")
             self.assertIn("--no-session-persistence", argv)
+            # Should Claude Code ever answer `/usage` with a model, it is the cheapest one at low effort.
+            self.assertEqual(argv[argv.index("--model") + 1], "claude-haiku-5-5")
+            self.assertEqual(argv[argv.index("--effort") + 1], "low")
             return CompletedProcess(argv, 0, json.dumps({
                 "is_error": False, "num_turns": 0, "total_cost_usd": 0, "result": FIXTURE,
             }), "")
@@ -72,6 +75,34 @@ class ClaudeUsageTests(TempHome):
         self.assertIn("checked_at", row)
         self.assertEqual(run.call_count, 1)
         self.assertEqual(run.call_args.args[0][-1], "--version")
+
+    def test_a_model_turn_backs_off_for_half_an_hour_even_when_forced(self):
+        self.write_config(accounts=())
+        runtime = load_config().runtime("claude")
+        calls = []
+
+        def fake(argv, **kwargs):
+            calls.append(argv)
+            if argv[-1] == "--version":
+                return CompletedProcess(argv, 0, "2.1.332 (Claude Code)\n", "")
+            return CompletedProcess(argv, 0, json.dumps({
+                "is_error": False, "num_turns": 1, "total_cost_usd": 0.0001, "result": "a model's answer",
+                "modelUsage": {"claude-haiku-5-5": {}},
+            }), "")
+
+        with (patch.object(claude_usage.subprocess, "run", side_effect=fake),
+              patch.object(claude_usage.time, "time", return_value=NOW) as clock):
+            record = claude_usage.observation(runtime, refresh=True)
+            self.assertTrue(record["check_failed"])
+            self.assertTrue(record["model_turn"])
+            prompts = lambda: sum(1 for argv in calls if "-p" in argv)
+            self.assertEqual(prompts(), 1)
+            clock.return_value += claude_usage.RETRY_SECONDS + 1
+            claude_usage.observation(runtime, refresh=True, force=True)
+            self.assertEqual(prompts(), 1)
+            clock.return_value += claude_usage.MODEL_TURN_BACKOFF_SECONDS
+            claude_usage.observation(runtime, refresh=True)
+            self.assertEqual(prompts(), 2)
 
     def test_timeout_keeps_the_previous_timestamp_and_retries_with_backoff(self):
         self.write_config(accounts=())

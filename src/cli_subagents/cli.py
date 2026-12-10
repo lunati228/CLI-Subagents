@@ -53,8 +53,8 @@ def _job_arguments(parser: argparse.ArgumentParser, *, optional_prompt: bool = F
     parser.add_argument("--effort")
     parser.add_argument(
         "--allow-same-account", metavar="USER_WORDS",
-        help="Permit a new job on the calling session's account, only when the user explicitly asks for it. "
-        "Pass the user's own words. Job and quota limits still apply.",
+        help="No longer starts anything: a seat signed in to the calling session's own account is always "
+        "refused, because it is not a separate seat. Accepted so older callers keep working.",
     )
     parser.add_argument(
         "--override", metavar="USER_WORDS",

@@ -11,6 +11,7 @@ our estimate and not a published figure, docs/research/limits.md says so.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 
@@ -102,17 +103,52 @@ def _claude_oauth_account(path: Path) -> dict[str, object]:
     return account if isinstance(account, dict) else {}
 
 
+def _seat_id(account: object, organization: object) -> str | None:
+    if not isinstance(account, str) or not account.strip():
+        return None
+    org = organization.strip().lower() if isinstance(organization, str) else ""
+    # One person can hold seats in several organizations (a Team seat and a personal Pro plan);
+    # each has its own quota, so a seat is the account and the organization together.
+    return f"{account.strip().lower()}|{org}"
+
+
 def claude_account_id(home: Path, *, default_location: bool) -> str | None:
-    """Local sign-in metadata for one Claude home. The UUID is for comparison only."""
+    """Local sign-in metadata for one Claude home: account and organization, for comparison only."""
 
     paths = [home / ".claude.json"]
     if default_location:
         paths.insert(0, Path.home() / ".claude.json")
     for path in paths:
-        value = _claude_oauth_account(path).get("accountUuid")
-        if isinstance(value, str) and value.strip():
-            return value.strip().lower()
+        account = _claude_oauth_account(path)
+        seat = _seat_id(account.get("accountUuid"), account.get("organizationUuid"))
+        if seat:
+            return seat
     return None
+
+
+def claude_caller_id() -> str | None:
+    """The seat of the Claude Code session that runs csa, from the variables Claude Code sets.
+
+    The Claude desktop app signs its sessions in itself and passes the account and organization
+    in these variables; its sign-in is not in ~/.claude.json, which holds the CLI seat's own login.
+    """
+
+    return _seat_id(os.environ.get("CLAUDE_CODE_ACCOUNT_UUID"), os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID"))
+
+
+def claude_account_label(home: Path, *, default_location: bool) -> str:
+    """Email and organization name of a Claude home's login, for messages to the user."""
+
+    paths = [home / ".claude.json"]
+    if default_location:
+        paths.insert(0, Path.home() / ".claude.json")
+    for path in paths:
+        account = _claude_oauth_account(path)
+        email = account.get("emailAddress")
+        if isinstance(email, str) and email.strip():
+            org = account.get("organizationName")
+            return f"{email.strip()} ({org.strip()})" if isinstance(org, str) and org.strip() else email.strip()
+    return "an unknown account"
 
 
 def detect_claude_plan(home: Path) -> str | None:

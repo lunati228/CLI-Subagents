@@ -11,7 +11,7 @@ import time
 from typing import Any, BinaryIO
 
 from cli_subagents.config import Account, QuotaPool, RuntimeConfig, default_primary, state_dir
-from cli_subagents.plans import account_cap, account_limits, claude_account_id, model_allowed
+from cli_subagents.plans import account_cap, account_limits, claude_account_id, claude_account_label, claude_caller_id, model_allowed
 from cli_subagents.fsutil import file_lock, read_json, same_path, same_process, try_lock, unlock, write_json
 
 # Default for `usage_ceiling`: above this utilization (0..1) an account gets no new jobs
@@ -46,7 +46,8 @@ def caller_accounts(runtime: RuntimeConfig, candidates: list[Account]) -> set[st
     caller_home = default_primary(name)
     caller_id = None
     if name == "claude":
-        caller_id = claude_account_id(caller_home, default_location=not os.environ.get("CLAUDE_CONFIG_DIR"))
+        caller_id = claude_caller_id() or claude_account_id(
+            caller_home, default_location=not os.environ.get("CLAUDE_CONFIG_DIR"))
     matches: set[str] = set()
     for candidate in candidates:
         home = candidate.home.expanduser()
@@ -69,6 +70,27 @@ def caller_accounts(runtime: RuntimeConfig, candidates: list[Account]) -> set[st
         if _same_login_home(caller_home, home):
             matches.add(candidate.name)
     return matches
+
+
+def same_account_refusal(runtime: RuntimeConfig, names: list[str], native_tool: str, *, overridden: bool) -> str:
+    """Say plainly that a seat is this session's own account, so nobody mistakes it for another."""
+
+    parts = []
+    for name in names:
+        account = runtime.find(name)
+        label = ""
+        if account is not None and runtime.runtime == "claude":
+            home = account.home.expanduser()
+            is_default = account.is_primary and same_path(home, Path.home() / ".claude")
+            label = f" ({claude_account_label(home, default_location=is_default)})"
+        parts.append(f"'{name}'{label}")
+    seats = ", ".join(parts)
+    text = (f"Account {seats} is signed in to the same account as this session, so it is not a separate seat: "
+            f"a job there would spend this session's own quota. Use {native_tool} instead, or sign that seat in "
+            f"to another account (for the CLI seat: `claude auth login` in a terminal).")
+    if overridden:
+        text += " --allow-same-account cannot change this: the same account is never a second seat."
+    return text
 
 
 def _usage_path(runtime: str):

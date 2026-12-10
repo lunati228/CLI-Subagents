@@ -31,20 +31,19 @@ SPEND_PERIOD_LABELS = {"day": "today", "week": "this week", "month": "this month
 
 
 def newest_rollouts(home: Path, limit: int = MAX_ROLLOUTS_TRIED) -> list[Path]:
-    """Newest rollout files first: <home>/sessions/YYYY/MM/DD/rollout-*.jsonl, newest day folders first."""
+    """Newest rollout files first: <home>/sessions/YYYY/MM/DD/rollout-*.jsonl, by mtime across all days (ACCT-19)."""
 
-    found: list[Path] = []
-    root = home / "sessions"
+    def mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
     try:
-        for year in sorted((p for p in root.iterdir() if p.is_dir()), reverse=True):
-            for month in sorted((p for p in year.iterdir() if p.is_dir()), reverse=True):
-                for day in sorted((p for p in month.iterdir() if p.is_dir()), reverse=True):
-                    files = sorted(day.glob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-                    found.extend(files)
-                    if len(found) >= limit:
-                        return found[:limit]
+        found = list((home / "sessions").glob("*/*/*/rollout-*.jsonl"))
     except OSError:
-        pass
+        return []
+    found.sort(key=lambda p: (mtime(p), str(p)), reverse=True)
     return found[:limit]
 
 
@@ -60,7 +59,25 @@ def refresh_codex(config: Config) -> None:
             record = usage.get(account.name) or {}
             detected_plan = None
             for path in newest_rollouts(account.home):
+                # ACCT-20: stat before reading and re-stat after; if the rollout
+                # changed while being read, retry once so observed_at binds to
+                # the content actually read. Cross-refresh races are settled by
+                # update_usage's stale guard under its lock.
+                try:
+                    before = path.stat()
+                except OSError:
+                    continue
                 limits = last_rate_limits(path)
+                try:
+                    after = path.stat()
+                except OSError:
+                    after = None
+                if after is not None and (after.st_mtime, after.st_size) != (before.st_mtime, before.st_size):
+                    try:
+                        before = path.stat()
+                    except OSError:
+                        continue
+                    limits = last_rate_limits(path)
                 if not limits:
                     continue
                 raw_plan = limits.get("plan_type")
@@ -69,8 +86,12 @@ def refresh_codex(config: Config) -> None:
                 windows = usage_windows(limits)
                 if not windows:
                     continue
-                observed = path.stat().st_mtime
-                if observed > float(record.get("observed_at") or record.get("updated") or 0):
+                observed = before.st_mtime
+                stored_at = record.get("observed_at")
+                stored_at = float(stored_at) if isinstance(stored_at, (int, float)) else None
+                stored_windows = record.get("windows") if isinstance(record.get("windows"), dict) else {}
+                changed = any(stored_windows.get(key) != value for key, value in windows.items())
+                if stored_at is None or observed > stored_at or (observed == stored_at and changed):
                     accounts.update_usage("codex", account.name, windows=windows, observed_at=observed,
                                           plan=detected_plan)
                     detected_plan = None
@@ -154,8 +175,11 @@ def refresh_claude(config: Config) -> None:
         pass  # a refresh must never prevent admission; the stored figure still applies
 
 
-def _age(record: dict[str, Any], now: float) -> float:
-    return now - float(record.get("observed_at") or record.get("updated") or now)
+def _age(record: dict[str, Any], now: float) -> float | None:
+    # ACCT-31: only a real observation ages a reading. `updated` moves whenever
+    # any field is written, so falling back to it would hide a stale figure.
+    observed = record.get("observed_at")
+    return now - float(observed) if isinstance(observed, (int, float)) and not isinstance(observed, bool) else None
 
 
 def recorded_windows(record: dict[str, Any]):
@@ -401,7 +425,7 @@ def _account_text(runtime: RuntimeConfig, account: Any, record: dict[str, Any], 
     if isinstance(resets, (int, float)):
         detail.append(f"resets {time.strftime('%H:%M', time.localtime(resets))}")
     age = _age(record, now)
-    if age > STALE_AFTER_SECONDS:
+    if age is not None and age > STALE_AFTER_SECONDS:
         detail.append(f"as of {_hours(age)} ago")
     return f"{account.name}{tag} {left}% left ({', '.join(detail)})"
 

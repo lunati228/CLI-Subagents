@@ -460,6 +460,78 @@ class UsageViewTests(TempHome):
         self.assertTrue(usage_view.reset_text(now + 20 * 60, now).endswith("(in 20 min)"))
         self.assertIn("passed", usage_view.reset_text(now - 60, now))
 
+    def test_usage_age_ignores_the_updated_fallback(self):
+        # ACCT-31: no observed_at means the age is unknown, however fresh `updated` is.
+        now = time.time()
+        self.assertIsNone(usage_view._age({"updated": now}, now))
+        self.assertAlmostEqual(
+            usage_view._age({"observed_at": now - 7200, "updated": now}, now), 7200)
+
+    def test_count_active_falls_back_to_status_runner_pid(self):
+        # ACCT-23: no runner.pid file, but status.json names a live runner.
+        from cli_subagents.fsutil import process_start_time
+
+        folder = jobs.jobs_dir() / "fallback-job"
+        folder.mkdir(parents=True)
+        now = time.time()
+        (folder / "status.json").write_text(json.dumps({
+            "job_id": "fallback-job", "runtime": "codex", "state": "running", "account": "primary",
+            "created_at": now, "updated_at": now - 3600,  # stale: the alive check must run
+            "runner_pid": os.getpid(), "runner_started": process_start_time(os.getpid()),
+        }), encoding="utf-8")
+        (folder / "spec.json").write_text("{}", encoding="utf-8")
+        counts = limits.count_active(now)
+        self.assertEqual(counts.total, 1)
+        self.assertEqual(counts.on_account("codex", "primary"), 1)
+
+    def test_codex_refresh_applies_changed_content_at_same_mtime(self):
+        # ACCT-20: equal observed_at with different windows is not discarded.
+        codex_home = self.root / "codex"
+        (self.home / "config.toml").write_text(f'[codex]\nprimary = {json.dumps(str(codex_home))}\n', encoding="utf-8")
+        path = self.rollout(codex_home, 20.0, day="16")
+        stamp = 1_700_000_000.0
+        os.utime(path, (stamp, stamp))
+        config = load_config()
+        usage_view.refresh_codex(config)
+        record = accounts.load_usage("codex")["primary"]
+        self.assertAlmostEqual(record["windows"]["five_hour"]["utilization"], 0.20)
+        self.rollout(codex_home, 80.0, day="16")  # same path, different content
+        os.utime(path, (stamp, stamp))
+        usage_view.refresh_codex(config)
+        record = accounts.load_usage("codex")["primary"]
+        self.assertAlmostEqual(record["windows"]["five_hour"]["utilization"], 0.80)
+
+    def test_codex_refresh_retries_when_rollout_changes_during_read(self):
+        # ACCT-20: stat before reading, re-stat after; a change retries once
+        # and observed_at binds to the content actually read.
+        from cli_subagents.runtimes.codex import last_rate_limits as real_last_rate_limits
+
+        codex_home = self.root / "codex"
+        (self.home / "config.toml").write_text(f'[codex]\nprimary = {json.dumps(str(codex_home))}\n', encoding="utf-8")
+        path = self.rollout(codex_home, 20.0, day="16")
+        stamp = 1_700_000_000.0
+        os.utime(path, (stamp, stamp))
+        calls = []
+
+        def flaky(p):
+            calls.append(p)
+            if len(calls) == 1:
+                with open(p, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+                        "primary": {"used_percent": 80.0, "window_minutes": 300,
+                                    "resets_at": time.time() + 3600}}}}) + "\n")
+                os.utime(p, (stamp + 100, stamp + 100))
+                return {"primary": {"used_percent": 20.0, "window_minutes": 300,
+                                     "resets_at": time.time() + 3600}}
+            return real_last_rate_limits(p)
+
+        with patch("cli_subagents.runtimes.codex.last_rate_limits", flaky):
+            usage_view.refresh_codex(load_config())
+        self.assertEqual(len(calls), 2)
+        record = accounts.load_usage("codex")["primary"]
+        self.assertAlmostEqual(record["windows"]["five_hour"]["utilization"], 0.80)
+        self.assertAlmostEqual(record["observed_at"], stamp + 100, delta=1)
+
     def test_stale_data_shows_its_age_and_unknown_accounts_are_left_out(self):
         (self.home / "config.toml").write_text(
             f'[claude]\nprimary = {json.dumps(str(self.primary))}\n[[claude.accounts]]\nname = "a2"\nhome = {json.dumps(str(self.root / "a2"))}\n'

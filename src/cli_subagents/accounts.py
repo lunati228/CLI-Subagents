@@ -281,6 +281,36 @@ def cooldown_end(error_text: str, resets_at: float | None, cooldown_minutes: int
     return min(until, now + MAX_COOLDOWN_SECONDS)
 
 
+def _merge_cooldown(entry: dict[str, Any], until: float, reason: str, probe_at: float | None) -> None:
+    """Store a cooldown on an account/pool entry (ACCT-18).
+
+    An overlapping shorter limit response (e.g. a 60s Retry-After seen during the
+    probe of a weekly cooldown) must not shorten the active cooldown: while the
+    old deadline still governs, the deadline stays and the probe never moves
+    earlier than the stored one. Once the old cooldown has expired, the new
+    values win immediately. Probe successes clear through `update_usage`.
+    """
+
+    def stamp(value: Any) -> float | None:
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    old_until, old_probe = stamp(entry.get("cooldown_until")), stamp(entry.get("cooldown_probe_at"))
+    if old_until is not None and old_until > time.time() and old_until >= float(until):
+        entry["cooldown_until"] = old_until
+        entry["cooldown_reason"] = entry.get("cooldown_reason") or reason
+        merged_probe = max((value for value in (old_probe, stamp(probe_at)) if value is not None), default=None)
+        if merged_probe is None:
+            entry.pop("cooldown_probe_at", None)
+        else:
+            entry["cooldown_probe_at"] = merged_probe
+        return
+    entry.update(cooldown_until=until, cooldown_reason=reason)
+    if probe_at is None:
+        entry.pop("cooldown_probe_at", None)
+    else:
+        entry["cooldown_probe_at"] = probe_at
+
+
 def set_cooldown(runtime: str, account: str, until: float, reason: str, probe_at: float | None = None) -> None:
     """Record a cooldown. With `probe_at`, starts may try again from then on, before `until`."""
 
@@ -288,11 +318,8 @@ def set_cooldown(runtime: str, account: str, until: float, reason: str, probe_at
     with file_lock(path.with_suffix(".lock")):
         data = load_usage(runtime)
         record = dict(data.get(account) or {})
-        record.update(cooldown_until=until, cooldown_reason=reason, updated=time.time())
-        if probe_at is None:
-            record.pop("cooldown_probe_at", None)
-        else:
-            record["cooldown_probe_at"] = probe_at
+        _merge_cooldown(record, until, reason, probe_at)
+        record["updated"] = time.time()
         data[account] = record
         write_json(path, data)
 
@@ -308,11 +335,7 @@ def set_pool_cooldown(runtime: str, account: str, pool: str, until: float, reaso
         data = load_usage(runtime)
         record = data.setdefault(account, {})
         entry = record.setdefault("pools", {}).setdefault(pool, {})
-        entry.update(cooldown_until=until, cooldown_reason=reason)
-        if probe_at is None:
-            entry.pop("cooldown_probe_at", None)
-        else:
-            entry["cooldown_probe_at"] = probe_at
+        _merge_cooldown(entry, until, reason, probe_at)
         record["updated"] = time.time()
         write_json(path, data)
 

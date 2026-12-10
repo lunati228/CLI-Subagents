@@ -7,6 +7,7 @@ from helpers import TempHome
 
 from cli_subagents import accounts
 from cli_subagents.runtimes.codex import CodexParser, find_rollout, last_rate_limits, usage_windows
+from cli_subagents.usage_view import newest_rollouts
 
 THREAD = "01a141dd-7dbd-73d2-bc93-bd302ca72586"
 
@@ -39,6 +40,20 @@ class RolloutTests(TempHome):
         windows = usage_windows(found)
         self.assertEqual(windows["five_hour"], {"utilization": 0.92, "resets_at": 1792106822.0})
         self.assertAlmostEqual(windows["seven_day"]["utilization"], 0.27)
+
+    def test_newest_rollouts_sort_globally_by_mtime_not_day_folder(self):
+        # ACCT-19: a Tuesday-morning file whose mtime is older than a
+        # Monday-evening file ranks after it.
+        import os
+
+        mon = self.primary / "sessions" / "2026" / "10" / "12" / "rollout-mon.jsonl"
+        tue = self.primary / "sessions" / "2026" / "10" / "13" / "rollout-tue.jsonl"
+        for path in (mon, tue):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}\n", encoding="utf-8")
+        os.utime(mon, (1_700_000_200, 1_700_000_200))
+        os.utime(tue, (1_700_000_100, 1_700_000_100))
+        self.assertEqual(newest_rollouts(self.primary, limit=2), [mon, tue])
 
     def test_parser_records_usage_for_ranking(self):
         self.rollout(limits(92.0, 27.0))

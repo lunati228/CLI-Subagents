@@ -615,6 +615,53 @@ class CooldownRunnerTests(TempHome):
         self.assertEqual(limits.utilization(record, now), 0.1)
         self.assertIn("cooldown_probe_at", accounts.load_usage("claude")["a2"])
 
+    def test_overlapping_shorter_cooldown_does_not_shorten_active_one(self):
+        # ACCT-18: a 60s Retry-After overlapping a weekly cooldown (probe +1h)
+        # must not move the deadline or the probe earlier.
+        self.write_config(accounts=("a1",))
+        now = time.time()
+        weekly, probe = now + 7 * 86400, now + 3600
+        accounts.set_cooldown("claude", "a1", weekly, "weekly limit", probe_at=probe)
+        accounts.set_pool_cooldown("claude", "a1", "mypool", weekly, "weekly limit", probe_at=probe)
+        accounts.set_cooldown("claude", "a1", now + 60, "retry after 60s", probe_at=now + 60)
+        accounts.set_pool_cooldown("claude", "a1", "mypool", now + 60, "retry after 60s", probe_at=now + 60)
+        record = accounts.load_usage("claude")["a1"]
+        self.assertEqual(record["cooldown_until"], weekly)
+        self.assertEqual(record["cooldown_probe_at"], probe)
+        self.assertEqual(record["pools"]["mypool"]["cooldown_until"], weekly)
+        self.assertEqual(record["pools"]["mypool"]["cooldown_probe_at"], probe)
+        # A probe success (fresh windows at the probe time) still clears it (ACCT-7).
+        accounts.update_usage("claude", "a1", windows={"five_hour": {
+            "utilization": 0.1, "resets_at": now + 1000}}, observed_at=probe)
+        record = accounts.load_usage("claude")["a1"]
+        self.assertNotIn("cooldown_until", record)
+        self.assertNotIn("cooldown_probe_at", record["pools"]["mypool"])
+
+    def test_expired_cooldown_is_replaced_immediately(self):
+        # ACCT-18: once the old cooldown has expired, the new values win at once.
+        self.write_config(accounts=("a1",))
+        now = time.time()
+        accounts.set_cooldown("claude", "a1", now - 10, "old", probe_at=now - 5)
+        accounts.set_pool_cooldown("claude", "a1", "mypool", now - 10, "old", probe_at=now - 5)
+        accounts.set_cooldown("claude", "a1", now + 600, "new", probe_at=now + 60)
+        accounts.set_pool_cooldown("claude", "a1", "mypool", now + 600, "new", probe_at=now + 60)
+        record = accounts.load_usage("claude")["a1"]
+        self.assertEqual((record["cooldown_until"], record["cooldown_probe_at"]), (now + 600, now + 60))
+        self.assertEqual((record["pools"]["mypool"]["cooldown_until"],
+                          record["pools"]["mypool"]["cooldown_probe_at"]), (now + 600, now + 60))
+
+    def test_equal_observed_at_new_windows_are_not_discarded(self):
+        # ACCT-20: the stale guard drops only strictly older observations;
+        # different content at the same observed_at applies.
+        self.write_config(accounts=("a1",))
+        now = time.time()
+        window = lambda used: {"five_hour": {"utilization": used, "resets_at": now + 100}}
+        accounts.update_usage("claude", "a1", windows=window(0.9), observed_at=now)
+        accounts.update_usage("claude", "a1", windows=window(0.1), observed_at=now)
+        self.assertEqual(accounts.load_usage("claude")["a1"]["windows"]["five_hour"]["utilization"], 0.1)
+        accounts.update_usage("claude", "a1", windows=window(0.5), observed_at=now - 1)
+        self.assertEqual(accounts.load_usage("claude")["a1"]["windows"]["five_hour"]["utilization"], 0.1)
+
     def test_runner_uses_the_reset_time_of_the_event(self):
         self.write_config(accounts=("a1", "a2"))
         os.environ["FAKE_CLAUDE_LIMITED"] = "a1"

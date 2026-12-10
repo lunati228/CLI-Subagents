@@ -118,9 +118,19 @@ def count_active(now: float | None = None) -> Counts:
         if now - float(status.get("created_at") or 0) > IGNORE_JOBS_OLDER_THAN:
             continue
         try:
-            pid = int(_read_text(path / "runner.pid"))
+            pid: int | None = int(_read_text(path / "runner.pid"))
         except ValueError:
-            continue  # never started (start=False): no runner, no worker
+            pid = None
+        if pid is None:
+            # ACCT-23: no (usable) runner.pid — fall back to the runner status.json
+            # recorded, validated by its start stamp like the other pid checks.
+            # Missing both means the job never started (start=False).
+            try:
+                pid = int(status.get("runner_pid")) if status.get("runner_pid") else None
+            except (TypeError, ValueError, OverflowError):
+                pid = None
+            if pid is None:
+                continue
         started = status.get("runner_started") if status.get("runner_pid") == pid else None
         if now - float(status.get("updated_at") or 0) > STALE_RUNNER_SECONDS and not recorded_process_alive(pid, started):
             continue  # the runner died; its PID may belong to another process by now

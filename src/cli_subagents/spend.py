@@ -202,12 +202,15 @@ def _import_attempts(runtime: RuntimeConfig | str, ledger: dict[str, Any], now: 
             if previous and (same_process(previous.get("runner_pid"), previous.get("runner_started"))
                              or same_process(previous.get("worker_pid"), previous.get("worker_started"))):
                 continue  # only the live owner can atomically settle its reservation
-            if previous and not attempt.get("ended_at"):
-                continue
             entry = dict(previous or {})
             ended = attempt.get("ended_at")
             if not ended and status.get("state") not in ("queued", "starting", "running"):
+                # ACCT-14: a missing attempt ended_at on a terminal job settles the
+                # previous reservation at the job's finished_at, not at read time;
+                # the reserved grant is preserved, so the charge stays conservative.
                 ended = status.get("finished_at") or status.get("updated_at") or now
+            if previous and not ended:
+                continue  # still running: leave the reservation to its owner/_recover
             acct_obj = runtime_cfg.find(attempt["account"]) if runtime_cfg else None
             entry.update(
                 account=attempt["account"],
@@ -379,6 +382,32 @@ def reserve(runtime: RuntimeConfig | str, account: Account, job_id: str, attempt
     with file_lock(path.with_suffix(".lock"), timeout=30):
         explicit_time = now is not None
         now = time.time() if now is None else now
+        if not configured(account):
+            # ACCT-13: with no dollar cap, a corrupt ledger must not block the job.
+            # A lone job_budget_usd still applies; recording the attempt row is
+            # best-effort here — skip it rather than raise. Capped accounts below
+            # still fail closed on a corrupt ledger.
+            budget = account.job_budget_usd
+            if budget is not None:
+                budget = math.floor(round(budget, 6) * 1_000_000) / 1_000_000
+                if budget <= 0:
+                    raise SpendLimitError(f"Account '{account.name}' job_budget_usd is below the CLI's $0.000001 precision")
+            try:
+                ledger = _load(runtime)
+                _refresh(runtime, ledger, now)
+            except SpendLimitError:
+                return budget
+            key = f"{job_id}:{attempt_index}"
+            if key in ledger["attempts"]:
+                raise SpendLimitError(f"Attempt {key} already has a spend record")
+            ledger["attempts"][key] = {
+                "account": account.name, "account_id": _account_key(account),
+                "state": "reserved", "started_at": now,
+                "budget_usd": budget, "cost_usd": None, "before_start": False,
+                "runner_pid": os.getpid(), "runner_started": process_start_time(os.getpid()),
+            }
+            write_json(path, ledger)
+            return budget
         ledger = _load(runtime)
         _refresh(runtime, ledger, now)
         now = now if explicit_time else time.time()
@@ -409,8 +438,14 @@ def reserve(runtime: RuntimeConfig | str, account: Account, job_id: str, attempt
 def started(runtime: RuntimeConfig | str, job_id: str, attempt_index: int, pid: int, stamp: int | None) -> None:
     path = _path(runtime)
     with file_lock(path.with_suffix(".lock"), timeout=30):
-        ledger = _load(runtime)
-        ledger["attempts"][f"{job_id}:{attempt_index}"].update(worker_pid=pid, worker_started=stamp)
+        try:
+            ledger = _load(runtime)
+        except SpendLimitError:
+            return  # ACCT-13: never block a running attempt over the ledger
+        entry = ledger["attempts"].get(f"{job_id}:{attempt_index}")
+        if entry is None:
+            return  # the reservation was skipped (e.g. a corrupt ledger); nothing to stamp
+        entry.update(worker_pid=pid, worker_started=stamp)
         write_json(path, ledger)
 
 
@@ -421,7 +456,12 @@ def settle(runtime: RuntimeConfig | str, account: Account, job_id: str, attempt_
     path = _path(runtime)
     with file_lock(path.with_suffix(".lock"), timeout=30):
         now = time.time() if now is None else now
-        ledger = _load(runtime)
+        try:
+            ledger = _load(runtime)
+        except SpendLimitError:
+            if not configured(account):
+                return  # ACCT-13: uncapped execution proceeds; skip recording
+            raise
         key = f"{job_id}:{attempt_index}"
         entry = ledger["attempts"].get(key)
         if entry is None:

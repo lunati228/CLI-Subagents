@@ -75,9 +75,62 @@ def _usage_path(runtime: str):
     return state_dir() / f"{runtime}-usage.json"
 
 
-def load_usage(runtime: str) -> dict[str, dict[str, Any]]:
+def _read_usage(runtime: str) -> dict[str, dict[str, Any]]:
     data = read_json(_usage_path(runtime), {})
     return data if isinstance(data, dict) else {}
+
+
+def _backfill_observed_at(data: dict[str, Any]) -> bool:
+    """L5: one-time backfill for legacy records written before observed_at existed.
+
+    A record with no usable observed_at but a numeric `updated` gets
+    observed_at := updated. `updated` itself is left unmoved and no windows
+    are touched, so a backfill never clears a cooldown probe (B1/B2) — probe
+    clearing stays with update_usage's fresh-window path. Returns True when
+    anything changed.
+    """
+
+    changed = False
+    for record in data.values():
+        if not isinstance(record, dict):
+            continue
+        observed = record.get("observed_at")
+        if isinstance(observed, (int, float)) and not isinstance(observed, bool):
+            continue
+        updated = record.get("updated")
+        if isinstance(updated, (int, float)) and not isinstance(updated, bool):
+            record["observed_at"] = updated
+            changed = True
+    return changed
+
+
+def load_usage(runtime: str) -> dict[str, dict[str, Any]]:
+    data = _read_usage(runtime)
+    if not _backfill_observed_at(data):
+        return data
+    # Persist the backfill once, under the usage lock, so later loads are
+    # read-only. Non-blocking try: if a writer in another process holds the
+    # lock, keep the in-memory backfill instead of failing or blocking the
+    # read (a later load persists it). Writers under the lock read raw via
+    # _read_usage: update_usage's stale guard must judge the stamp actually
+    # stored, not a backfilled one masquerading as a stamped window.
+    path = _usage_path(runtime)
+    try:
+        handle = try_lock(path.with_suffix(".lock"), timeout=0)
+    except OSError:
+        return data
+    if handle is None:
+        return data
+    try:
+        fresh = _read_usage(runtime)
+        if _backfill_observed_at(fresh):
+            try:
+                write_json(path, fresh)
+            except OSError:
+                pass  # a read must not fail over the backfill; next load retries
+        return fresh
+    finally:
+        unlock(handle)
 
 
 def update_usage(runtime: str, account: str, **fields: Any) -> dict[str, Any]:
@@ -85,9 +138,54 @@ def update_usage(runtime: str, account: str, **fields: Any) -> dict[str, Any]:
 
     path = _usage_path(runtime)
     with file_lock(path.with_suffix(".lock")):
-        data = load_usage(runtime)
+        data = _read_usage(runtime)  # writers judge the stored stamp as written; see load_usage
         record = dict(data.get(account) or {})
-        record.update({key: value for key, value in fields.items() if value is not None})
+        updates = {key: value for key, value in fields.items() if value is not None}
+        # X-1 race: a stale observation must not overwrite windows a newer event already
+        # stored. Judged here, under the lock, against the stored observed_at.
+        incoming = fields.get("observed_at")
+        stored_at = record.get("observed_at")
+        if (isinstance(updates.get("windows"), dict) and isinstance(incoming, (int, float))
+                and isinstance(stored_at, (int, float)) and stored_at > incoming):
+            for stale in ("windows", "groups", "observed_at"):
+                updates.pop(stale, None)
+        elif isinstance(updates.get("windows"), dict) and isinstance(stored_at, (int, float)):
+            # An unstamped incoming window cannot displace a stamped stored one.
+            stored_windows = record.get("windows") if isinstance(record.get("windows"), dict) else {}
+            kept = {}
+            for key, window in updates["windows"].items():
+                stamp = incoming if isinstance(incoming, (int, float)) else (
+                    window.get("observed_at") if isinstance(window, dict) else None)
+                if key in stored_windows and not isinstance(stamp, (int, float)):
+                    continue
+                kept[key] = window
+            if kept:
+                updates["windows"] = kept
+            else:
+                updates.pop("windows", None)
+        # ACCT-17: a partial windows update merges by window name instead of
+        # erasing windows an event did not mention.
+        new_windows = updates.get("windows")
+        if isinstance(new_windows, dict) and isinstance(record.get("windows"), dict):
+            updates["windows"] = {**record["windows"], **new_windows}
+        record.update(updates)
+        # ACCT-7: fresh windows observed at or after a cooldown's probe time
+        # satisfy that probe (utilization applies again, the cooldown lifts).
+        # A newer probe recorded concurrently (probe_at after the observation)
+        # is preserved.
+        observed = fields.get("observed_at")
+        if isinstance(new_windows, dict) and new_windows and isinstance(observed, (int, float)):
+            def _satisfied(entry: dict[str, Any]) -> None:
+                probe = entry.get("cooldown_probe_at")
+                if isinstance(probe, (int, float)) and probe <= observed:
+                    entry.pop("cooldown_probe_at", None)
+                    entry.pop("cooldown_until", None)
+                    entry.pop("cooldown_reason", None)
+
+            _satisfied(record)
+            for entry in (record.get("pools") or {}).values():
+                if isinstance(entry, dict):
+                    _satisfied(entry)
         record["updated"] = time.time()
         data[account] = record
         write_json(path, data)
@@ -124,29 +222,52 @@ def record_rate_limit_event(runtime: str, account: str, info: dict[str, Any]) ->
                  observed_at=time.time() if windows else None)
 
 
-def retry_after_seconds(text: str) -> float | None:
-    """A Retry-After value in error text: "Retry-After: 120" or "retry after 5 minutes"."""
+RETRY_AFTER_DATE_RE = re.compile(r"retry[- ]after\b[\s:=]*([^\n;]+)", re.IGNORECASE)
+# X-2 residual wordings: "will reset in 5h", "resets in 4 hours 12 minutes".
+# L1: components may be joined by "and" or a comma ("5 hours and 12 minutes");
+# every component sums.
+RESET_IN_RE = re.compile(
+    # (?![A-Za-z]) after the unit: "2 months" must not parse as "2 m" (minutes);
+    # month durations fall back to the configured cooldown instead of a wrong deadline.
+    r"\b(?:will\s+reset|resets?|resetting)\s+in\s+((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])(?![A-Za-z])\s*(?:and|,)?\s*)+)",
+    re.IGNORECASE,
+)
+# L2: an optional trailing "tomorrow"/"yesterday" ("will reset at 5:34 PM tomorrow").
+RESET_AT_RE = re.compile(
+    r"\b(?:will\s+reset|resets?|resetting)\s+at\s+(?:(?P<month>[A-Za-z]{3,9})\.? (?P<day>\d{1,2})(?:st|nd|rd|th)?,? (?P<year>\d{4}),? (?:at )?)?"
+    r"(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*(?P<half>[AaPp])?\.?[Mm]?\.?(?:\s+(?P<when>tomorrow|yesterday)\b)?", re.IGNORECASE
+)
+
+
+def retry_after_seconds(text: str, now: float | None = None) -> float | None:
+    """A Retry-After value in error text: "Retry-After: 120", "retry after 5 minutes",
+    or an HTTP-date ("Retry-After: Wed, 21 Oct 2015 07:28:00 GMT"). ACCT-25."""
 
     match = RETRY_AFTER_RE.search(text or "")
-    if not match:
-        return None
-    unit = (match.group(2) or "s").lower()
-    scale = 3600 if unit.startswith("h") else 60 if unit.startswith("m") else 1
-    return float(match.group(1)) * scale
+    if match:
+        unit = (match.group(2) or "s").lower()
+        scale = 3600 if unit.startswith("h") else 60 if unit.startswith("m") else 1
+        return float(match.group(1)) * scale
+    date_match = RETRY_AFTER_DATE_RE.search(text or "")
+    if date_match:
+        from datetime import timezone
+        from email.utils import parsedate_to_datetime
+
+        try:
+            moment = parsedate_to_datetime(date_match.group(1).strip())
+        except (TypeError, ValueError):
+            return None
+        if moment is None:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return max(0.0, moment.timestamp() - (now or time.time()))
+    return None
 
 
-def stated_reset(text: str, now: float | None = None) -> float | None:
-    """The local time a "try again at ..." message names, or None.
-
-    A bare clock time that has already passed means the same time tomorrow.
-    """
-
+def _clock_reset(match: Any, now: float) -> float | None:
     from datetime import datetime, timedelta
 
-    match = TRY_AGAIN_RE.search(text or "")
-    if not match:
-        return None
-    now = now or time.time()
     hour, minute = int(match["hour"]), int(match["minute"])
     if match["half"]:
         if not 1 <= hour <= 12:
@@ -159,9 +280,45 @@ def stated_reset(text: str, now: float | None = None) -> float | None:
         moment = datetime.fromtimestamp(now).replace(hour=hour, minute=minute, second=0, microsecond=0)
     except ValueError:
         return None
-    if moment.timestamp() < now - 60:
+    # L2: TRY_AGAIN_RE has no `when` group; groupdict().get covers both patterns.
+    when = (match.groupdict().get("when") or "").lower()
+    if when == "yesterday":
+        return None  # a reset stated for yesterday is already past; never read it as today
+    if when == "tomorrow":
+        moment += timedelta(days=1)
+    elif moment.timestamp() < now - 60:
         moment += timedelta(days=1)
     return moment.timestamp()
+
+
+def stated_reset(text: str, now: float | None = None) -> float | None:
+    """The local time a "try again at ..." message names, or None.
+
+    A bare clock time that has already passed means the same time tomorrow.
+    X-2 residual: also "will reset in 5h" / "resets in 4 hours 12 minutes"
+    durations and "will reset at 5:34 PM" clock times.
+    """
+
+    now = now or time.time()
+    match = TRY_AGAIN_RE.search(text or "")
+    if match:
+        return _clock_reset(match, now)
+    duration = RESET_IN_RE.search(text or "")
+    if duration:
+        unit_seconds = {"d": 86400, "day": 86400, "days": 86400, "h": 3600, "hr": 3600, "hrs": 3600,
+                        "hour": 3600, "hours": 3600, "m": 60, "min": 60, "mins": 60, "minute": 60,
+                        "minutes": 60, "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1}
+        seconds = 0
+        for amount, unit in re.findall(r"(\d+)\s*([A-Za-z]+)", duration.group(1)):
+            scale = unit_seconds.get(unit.lower())
+            if scale is None:  # e.g. a month word: never guess it as minutes
+                return None
+            seconds += int(amount) * scale
+        return now + seconds if seconds else None
+    clock = RESET_AT_RE.search(text or "")
+    if clock:
+        return _clock_reset(clock, now)
+    return None
 
 
 def cooldown_end(error_text: str, resets_at: float | None, cooldown_minutes: int, now: float | None = None) -> float:
@@ -173,9 +330,9 @@ def cooldown_end(error_text: str, resets_at: float | None, cooldown_minutes: int
     """
 
     now = now or time.time()
-    retry = retry_after_seconds(error_text)
+    retry = retry_after_seconds(error_text, now)
     stated = stated_reset(error_text, now)
-    if retry is not None and retry > 0:
+    if retry is not None and retry >= 0:
         until = now + retry
     elif stated and stated > now:
         until = stated
@@ -186,18 +343,45 @@ def cooldown_end(error_text: str, resets_at: float | None, cooldown_minutes: int
     return min(until, now + MAX_COOLDOWN_SECONDS)
 
 
+def _merge_cooldown(entry: dict[str, Any], until: float, reason: str, probe_at: float | None) -> None:
+    """Store a cooldown on an account/pool entry (ACCT-18).
+
+    An overlapping shorter limit response (e.g. a 60s Retry-After seen during the
+    probe of a weekly cooldown) must not shorten the active cooldown: while the
+    old deadline still governs, the deadline stays and the probe never moves
+    earlier than the stored one. Once the old cooldown has expired, the new
+    values win immediately. Probe successes clear through `update_usage`.
+    """
+
+    def stamp(value: Any) -> float | None:
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    old_until, old_probe = stamp(entry.get("cooldown_until")), stamp(entry.get("cooldown_probe_at"))
+    if old_until is not None and old_until > time.time() and old_until >= float(until):
+        entry["cooldown_until"] = old_until
+        entry["cooldown_reason"] = entry.get("cooldown_reason") or reason
+        merged_probe = max((value for value in (old_probe, stamp(probe_at)) if value is not None), default=None)
+        if merged_probe is None:
+            entry.pop("cooldown_probe_at", None)
+        else:
+            entry["cooldown_probe_at"] = merged_probe
+        return
+    entry.update(cooldown_until=until, cooldown_reason=reason)
+    if probe_at is None:
+        entry.pop("cooldown_probe_at", None)
+    else:
+        entry["cooldown_probe_at"] = probe_at
+
+
 def set_cooldown(runtime: str, account: str, until: float, reason: str, probe_at: float | None = None) -> None:
     """Record a cooldown. With `probe_at`, starts may try again from then on, before `until`."""
 
     path = _usage_path(runtime)
     with file_lock(path.with_suffix(".lock")):
-        data = load_usage(runtime)
+        data = _read_usage(runtime)  # writers judge the stored stamp as written; see load_usage
         record = dict(data.get(account) or {})
-        record.update(cooldown_until=until, cooldown_reason=reason, updated=time.time())
-        if probe_at is None:
-            record.pop("cooldown_probe_at", None)
-        else:
-            record["cooldown_probe_at"] = probe_at
+        _merge_cooldown(record, until, reason, probe_at)
+        record["updated"] = time.time()
         data[account] = record
         write_json(path, data)
 
@@ -210,14 +394,10 @@ def set_pool_cooldown(runtime: str, account: str, pool: str, until: float, reaso
                       probe_at: float | None = None) -> None:
     path = _usage_path(runtime)
     with file_lock(path.with_suffix(".lock")):
-        data = load_usage(runtime)
+        data = _read_usage(runtime)  # writers judge the stored stamp as written; see load_usage
         record = data.setdefault(account, {})
         entry = record.setdefault("pools", {}).setdefault(pool, {})
-        entry.update(cooldown_until=until, cooldown_reason=reason)
-        if probe_at is None:
-            entry.pop("cooldown_probe_at", None)
-        else:
-            entry["cooldown_probe_at"] = probe_at
+        _merge_cooldown(entry, until, reason, probe_at)
         record["updated"] = time.time()
         write_json(path, data)
 
@@ -227,7 +407,7 @@ def clear_cooldown(runtime: str, account: str) -> bool:
 
     path = _usage_path(runtime)
     with file_lock(path.with_suffix(".lock")):
-        data = load_usage(runtime)
+        data = _read_usage(runtime)  # writers judge the stored stamp as written; see load_usage
         record = data.get(account)
         if not isinstance(record, dict) or ("cooldown_until" not in record and not record.get("pools")):
             return False
@@ -492,14 +672,15 @@ def ranked_accounts(
     def key(account: Account) -> tuple[bool, bool, bool, float, float]:
         record = usage.get(account.name) or {}
         unknown = 0.0
-        if runtime.runtime == "antigravity":
-            from cli_subagents.limits import utilization as open_utilization
+        from cli_subagents.limits import utilization as open_utilization
 
+        if runtime.runtime == "antigravity":
             windows = antigravity_group_windows(record, model or runtime.default_model)
             utilization = open_utilization({"windows": windows}, now, runtime.usage_ceiling_windows)
             unknown = runtime.usage_ceiling
         else:
-            utilization = max_utilization(record, windows=runtime.usage_ceiling_windows)
+            # ACCT-24: rank by the same expiry-aware figure admission uses, not raw stored values.
+            utilization = open_utilization(record, now, runtime.usage_ceiling_windows)
         nearly_full = utilization is not None and utilization >= runtime.usage_ceiling
         return (
             account.fallback,  # fallback accounts only after every regular one

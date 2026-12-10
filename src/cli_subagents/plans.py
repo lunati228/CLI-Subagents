@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 
 from cli_subagents.config import Account, RuntimeConfig
-from cli_subagents.fsutil import read_json
+from cli_subagents.fsutil import read_json, same_path
 
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
@@ -124,9 +124,13 @@ def detect_claude_plan(home: Path) -> str | None:
     """
 
     home = Path(home).expanduser()
+    # ACCT-30: same precedence as runtimes/claude._state_files (mirrored here; importing
+    # the runtime from plans would cycle). For the default folder the worker runs
+    # without CLAUDE_CONFIG_DIR and uses the sibling ~/.claude.json, so it comes
+    # first; an extra account's home keeps only its own file.
     candidates = [home / ".claude.json"]
-    if home == Path.home() / ".claude":
-        candidates.append(Path.home() / ".claude.json")
+    if same_path(home, Path.home() / ".claude"):
+        candidates.insert(0, Path.home() / ".claude.json")
     for path in candidates:
         account = _claude_oauth_account(path)
         for key in ("userRateLimitTier", "organizationRateLimitTier"):
@@ -173,9 +177,56 @@ def account_cap(runtime: RuntimeConfig, account: Account) -> int:
     return account_limits(runtime, account).max_jobs
 
 
-def normalize_model(runtime: str, model: str | None, effort: str | None = None) -> tuple[str | None, str | None]:
-    """Normalize runtime-specific model spellings (e.g. OpenCode's `provider/model#variant`)."""
+EFFORT_SUFFIX_RE = re.compile(r"-(minimal|low|medium|high|xhigh|max)$")
 
+
+def effort_suffix(model: str | None) -> str | None:
+    """The effort encoded at the end of an Antigravity model id (`gemini-…-high`), if any."""
+
+    match = EFFORT_SUFFIX_RE.search(model or "")
+    return match.group(1) if match else None
+
+
+# Only these suffix levels are known to exist as model ids; rewriting to minimal/xhigh
+# could name a model that does not exist, so those caps refuse suffixed models instead.
+REWRITABLE_EFFORTS = ("low", "medium", "high")
+
+
+def replace_effort_suffix(model: str | None, effort: str | None) -> str | None:
+    """Rewrite an Antigravity model id's effort suffix; unchanged without a suffix or effort.
+
+    Only rewrites to a plausible level (`REWRITABLE_EFFORTS`); anything else is left
+    alone so callers can refuse instead of inventing a model id.
+    """
+
+    if not model or effort not in REWRITABLE_EFFORTS:
+        return model
+    match = EFFORT_SUFFIX_RE.search(model)
+    return f"{model[:match.start()]}-{effort}" if match else model
+
+
+def suffix_cap_problem(model: str | None, capped: str | None) -> bool:
+    """True when a suffixed model's fixed effort exceeds the cap and cannot be rewritten."""
+
+    suffix = effort_suffix(model)
+    if not suffix or capped not in EFFORTS:
+        return False
+    return EFFORTS.index(suffix) > EFFORTS.index(capped) and capped not in REWRITABLE_EFFORTS
+
+
+def normalize_model(runtime: str, model: str | None, effort: str | None = None) -> tuple[str | None, str | None]:
+    """Normalize runtime-specific model spellings (e.g. OpenCode's `provider/model#variant`).
+
+    Antigravity model ids carry their effort as a suffix (`gemini-…-high`); surface it as the
+    effort (an explicit effort argument still wins) so account effort caps can apply (ACCT-6).
+    """
+
+    if runtime == "antigravity":
+        raw = (model or "").strip()
+        if not raw:
+            return None, (effort.strip() if isinstance(effort, str) and effort.strip() else effort)
+        eff = effort.strip() if isinstance(effort, str) and effort.strip() else None
+        return raw, (eff or effort_suffix(raw))
     if runtime != "opencode":
         return model, effort
     raw = (model or "").strip()

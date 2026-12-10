@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Verified and fixed the accounts/limits/spend/runtime-adapter review findings (issue 2, acct-rt area): 46 real findings fixed, 2 already fixed upstream, grades re-assessed in `docs/research/2026-12-09-issue2-acct-rt/verdicts.md`; proof and test counts in that folder's `README.md`. Highlights: the refusal `Room:` line now refreshes Claude usage instead of showing days-old figures; queued jobs reserve their weekly start; spend/ceiling refusals no longer fire because of an unrelated account; account effort caps now cover effort encoded in the model (agy `-high` suffixes, OpenCode `#variant`); a corrupt spend ledger no longer blocks uncapped runtimes; disk-quota errors no longer cool down provider accounts; terminal auth failures are no longer misread as quota limits; final-depth Codex workers can no longer spawn native subagents; disabled or broken optional reviewers no longer block or get used.
+- Antigravity reset parsing accepts more wordings ("will reset in 5h", word units, clock times); OpenCode workers receive the env vars their provider config explicitly references.
+
 ## 0.2.74
 
 - Antigravity jobs in a git worktree no longer end when the model reads the worktree's `.git` file: the settings csa generates now allow `read_file` for exactly the `.git` entry of the job's folder and its added folders (nothing else; secrets stay with the review gate). A folder whose path contains parentheses gets no such rule — agy's rule syntax cannot express it.

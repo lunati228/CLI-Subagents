@@ -984,7 +984,14 @@ class Follower:
         model, worker_text = self.spec.model, "auto"
         try:
             config = load_config()
-            model = model or config.runtime(self.spec.runtime).default_model
+            runtime_config = config.runtime(self.spec.runtime)
+            model = model or runtime_config.default_model
+            if self.spec.runtime == "opencode" and not model:
+                # RT-35: no explicit model still resolves in the plugin (native default,
+                # else csa's DeepSeek fallback); judge the relay policy on that model.
+                from cli_subagents.runtimes.opencode import effective_model
+
+                model = effective_model(runtime_config, self.spec.model)
             worker_text = config.relay_worker_text
         except Exception:  # a config problem never stops a follow
             pass
@@ -1090,14 +1097,25 @@ class Follower:
         try:
             transcript = (identity.relay_transcript(self.markers)
                           if self.status.get("state") in jobs.ACTIVE_STATES else None)
-            for item in pending if transcript else []:
+            # ACCT-27: judge in delivery order, each block against its own tool
+            # result (written_after_each consumes deliveries with a cursor).
+            # Legacy entries (no seq, written before ACCT-27) were delivered
+            # before any seq'd entry, so they always sort first, by position;
+            # seq'd entries then follow by seq. Sorting both together would
+            # interleave a new seq=1 block among legacy positions 0,1,2.
+            def order(pair):
+                index, item = pair
+                return (1, item["seq"], index) if isinstance(item.get("seq"), int) else (0, index, index)
+
+            ordered = [item for _, item in sorted(enumerate(pending), key=order)] if transcript else []
+            needles = ["\n".join(WORKER_PREFIX + line.translate(_DISPLAY_ESCAPES) for line in str(item["text"]).split("\n"))
+                       for item in ordered]
+            for item, written in zip(ordered, identity.written_after_each(transcript, needles) if transcript else []):
                 text = str(item["text"])
                 if missed is not None:
                     keep.append(item)
                     continue
                 # The whole block as printed: two blocks can share a first line (a code fence, a bullet).
-                needle = "\n".join(WORKER_PREFIX + line.translate(_DISPLAY_ESCAPES) for line in text.split("\n"))
-                written = identity.written_after(transcript, needle)
                 if written is None:
                     keep.append(item)  # its turn isn't closed yet
                 elif not identity.copied(ATTRIBUTION.sub("", text), written) and not item.get("asked"):
@@ -1120,8 +1138,13 @@ class Follower:
         path = self.folder / RELAY_PENDING
         pending = read_json(path, [])
         pending = [pending] if isinstance(pending, dict) else pending if isinstance(pending, list) else []
+        # Seed past the existing entries so a new seq cannot collide with the
+        # positions of legacy (seq-less) entries still in the file.
+        seq = max(max((item["seq"] for item in pending
+                       if isinstance(item, dict) and isinstance(item.get("seq"), int)), default=0),
+                  len(pending)) + 1
         try:
-            write_json(path, (pending + [{"text": body}])[-RELAY_PENDING_KEEP:])
+            write_json(path, (pending + [{"text": body, "seq": seq}])[-RELAY_PENDING_KEEP:])
         except OSError:
             pass  # then this block just isn't checked
 
@@ -1151,7 +1174,14 @@ class Follower:
             if worker is None:
                 return  # the worker's records aren't written yet
             relay = identity.relay_identity(self.markers)
-            self.identity_line = identity.sentence(relay, worker, self.spec.runtime, self.spec.model, self.spec.effort)
+            # Ship-gate defect 1: compare against what the current attempt launched
+            # with (the runner records its capped/rewritten values on the attempt).
+            effective = next((item for item in reversed(attempts) if isinstance(item, dict)
+                              and not item.get("before_start")
+                              and (item.get("effective_model") or item.get("effective_effort"))), {})
+            self.identity_line = identity.sentence(relay, worker, self.spec.runtime,
+                                                   effective.get("effective_model") or self.spec.model,
+                                                   effective.get("effective_effort") or self.spec.effort)
         except Exception:
             pass  # identity is display text; it never stops a follow
         self.identity_shown = True

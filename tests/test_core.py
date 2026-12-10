@@ -15,10 +15,10 @@ from helpers import TempHome
 import re
 
 from cli_subagents import accounts, fsutil, jobs, mcp_server, runner, sync
-from cli_subagents.config import load_config
+from cli_subagents.config import Account, load_config
 from cli_subagents.fsutil import is_link, read_json, write_json
 from cli_subagents.runtimes.base import clean_environment
-from cli_subagents.runtimes.claude import ClaudeParser, ClaudeRuntime
+from cli_subagents.runtimes.claude import ClaudeParser, ClaudeRuntime, _project_dir_name
 
 
 class EnvironmentTests(unittest.TestCase):
@@ -138,6 +138,63 @@ class ParserTests(unittest.TestCase):
     def test_no_result_is_an_error(self):
         self.assertEqual(ClaudeParser().finish(3, "boom").outcome, "error")
 
+    def test_terminal_auth_beats_retry_rate_limit(self):
+        # RT-25: a recoverable rate-limit retry must not mask a terminal 401.
+        parser = self.feed(
+            {"type": "system", "subtype": "api_retry", "error": "You've hit your usage limit"},
+            {"type": "result", "is_error": True, "api_error_status": 401, "result": "401 Unauthorized: Invalid bearer token"},
+        )
+        self.assertEqual(parser.finish(1, "").outcome, "auth")
+
+    def test_quota_only_in_errors_array_is_usage_limit(self):
+        # RT-25: the terminal errors[] array counts for quota (and auth) classification.
+        parser = self.feed({"type": "result", "is_error": True, "errors": ["You've hit your weekly limit"]})
+        self.assertEqual(parser.finish(1, "").outcome, "usage_limit")
+
+    def test_terminal_401_text_beats_retry_rate_limit(self):
+        # RT-25 residual: terminal result text "401 Unauthorized" (no api_error_status)
+        # is an auth diagnosis, ahead of the api_retry quota fallback.
+        parser = self.feed(
+            {"type": "system", "subtype": "api_retry", "error": "You've hit your usage limit"},
+            {"type": "result", "is_error": True, "result": "401 Unauthorized"},
+        )
+        self.assertEqual(parser.finish(1, "").outcome, "auth")
+
+    def test_terminal_unauthorized_in_errors_beats_retry_rate_limit(self):
+        # RT-25 residual: same, with the 401 wording only in the terminal errors[] array.
+        parser = self.feed(
+            {"type": "system", "subtype": "api_retry", "error": "You've hit your usage limit"},
+            {"type": "result", "is_error": True, "errors": ["401 Unauthorized"]},
+        )
+        self.assertEqual(parser.finish(1, "").outcome, "auth")
+
+    def test_retry_quota_is_fallback_when_terminal_has_no_diagnosis(self):
+        # RT-25: with no terminal diagnosis, retry diagnostics still classify.
+        parser = self.feed(
+            {"type": "system", "subtype": "api_retry", "error": "You've hit your usage limit"},
+            {"type": "result", "is_error": True, "api_error_status": 400, "result": "unrelated failure"},
+        )
+        self.assertEqual(parser.finish(1, "").outcome, "usage_limit")
+
+
+class AuthStatusTests(unittest.TestCase):
+    def status(self, streams):
+        runtime = ClaudeRuntime()
+        account = Account("a1", Path("unused"))
+        with patch.object(runtime, "_run_quiet_streams", return_value=streams), \
+                patch.object(runtime, "account_env", return_value={}):
+            return runtime.auth_status(None, account)
+
+    def test_valid_json_on_stdout_with_warning_on_stderr_is_logged_in(self):
+        # RT-32: stderr warnings must not corrupt the stdout JSON parse.
+        payload = json.dumps({"loggedIn": True, "authMethod": "oauth", "subscriptionType": "max"})
+        self.assertTrue(self.status((0, payload, "warning: update available"))["loggedIn"])
+
+    def test_logged_out_json_stays_logged_out(self):
+        payload = json.dumps({"loggedIn": False, "authMethod": None})
+        self.assertFalse(self.status((0, payload, "warning: update available"))["loggedIn"])
+        self.assertFalse(self.status((1, "not json", "boom"))["loggedIn"])
+
 
 class SharedSetupTests(TempHome):
     def make_primary(self):
@@ -203,6 +260,116 @@ class SharedSetupTests(TempHome):
         self.assertEqual(sorted(servers), ["local-one", "shared"])
         self.assertEqual(report["plugin_dirs"], [str(plugin)])
         self.assertFalse(report["conflicts"])
+
+    def test_project_disabled_mcp_server_is_not_shared(self):
+        # RT-20: the primary project's disabledMcpServers must apply to the job config.
+        self.write_config()
+        self.make_primary()
+        state_path = self.primary / ".claude.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["projects"][str(self.project).replace("\\", "/")]["disabledMcpServers"] = ["shared"]
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        _account, report = self.prepare()
+        servers = json.loads(Path(report["mcp_config_path"]).read_text(encoding="utf-8"))["mcpServers"]
+        self.assertEqual(sorted(servers), ["local-one"])
+        self.assertEqual(report["mcp_servers"], ["local-one"])
+
+    def test_session_transfer_merges_sidecars_on_every_transfer(self):
+        # RT-23: A -> B, new sidecars appear on B, B -> A must bring them back merged.
+        session = "0123456789abcdef"
+        name = _project_dir_name(str(self.project))
+        a = Account("a1", self.root / "homes" / "a1")
+        b = Account("a2", self.root / "homes" / "a2")
+        a_project = a.home / "projects" / name
+        (a_project / session / "tool-results").mkdir(parents=True)
+        (a_project / f"{session}.jsonl").write_text("v1", encoding="utf-8")
+        (a_project / session / "tool-results" / "r1.txt").write_text("one", encoding="utf-8")
+        runtime = ClaudeRuntime()
+        self.assertTrue(runtime.transfer_session(a, b, session, str(self.project)))
+        b_project = b.home / "projects" / name
+        (b_project / f"{session}.jsonl").write_text("v2", encoding="utf-8")
+        (b_project / session / "subagents").mkdir(parents=True)
+        (b_project / session / "subagents" / "agent-1.jsonl").write_text("child", encoding="utf-8")
+        (b_project / session / "tool-results" / "r2.txt").write_text("two", encoding="utf-8")
+        self.assertTrue(runtime.transfer_session(b, a, session, str(self.project)))
+        self.assertEqual((a_project / f"{session}.jsonl").read_text(encoding="utf-8"), "v2")
+        self.assertEqual((a_project / session / "tool-results" / "r1.txt").read_text(encoding="utf-8"), "one")
+        self.assertEqual((a_project / session / "tool-results" / "r2.txt").read_text(encoding="utf-8"), "two")
+        self.assertEqual((a_project / session / "subagents" / "agent-1.jsonl").read_text(encoding="utf-8"), "child")
+
+    def test_transfer_ignores_dest_sidecar_link_without_source_sidecar(self):
+        # L4(a): a destination sidecar link must not fail a transfer that has
+        # no source sidecar to merge (main returned True).
+        session = "0123456789abcdef"
+        name = _project_dir_name(str(self.project))
+        a = Account("a1", self.root / "homes" / "a1")
+        b = Account("a2", self.root / "homes" / "a2")
+        a_project = a.home / "projects" / name
+        a_project.mkdir(parents=True)
+        (a_project / f"{session}.jsonl").write_text("v1", encoding="utf-8")
+        dest_sidecar = b.home / "projects" / name / session
+        real_is_link = fsutil.is_link
+
+        def fake_is_link(path):
+            return str(path) == str(dest_sidecar) or real_is_link(path)
+
+        with patch("cli_subagents.runtimes.claude.is_link", side_effect=fake_is_link):
+            self.assertTrue(ClaudeRuntime().transfer_session(a, b, session, str(self.project)))
+        b_project = b.home / "projects" / name
+        self.assertEqual((b_project / f"{session}.jsonl").read_text(encoding="utf-8"), "v1")
+
+    def test_transfer_dest_sidecar_link_fails_before_copying_transcript(self):
+        # L4(a): with a source sidecar, a destination sidecar link fails the
+        # transfer pre-flight, so the transcript is not copied either.
+        session = "0123456789abcdef"
+        name = _project_dir_name(str(self.project))
+        a = Account("a1", self.root / "homes" / "a1")
+        b = Account("a2", self.root / "homes" / "a2")
+        a_project = a.home / "projects" / name
+        (a_project / session).mkdir(parents=True)
+        (a_project / f"{session}.jsonl").write_text("v1", encoding="utf-8")
+        (a_project / session / "r1.txt").write_text("one", encoding="utf-8")
+        b_project = b.home / "projects" / name
+        b_project.mkdir(parents=True)
+        (b_project / f"{session}.jsonl").write_text("old", encoding="utf-8")
+        dest_sidecar = b_project / session
+        real_is_link = fsutil.is_link
+
+        def fake_is_link(path):
+            return str(path) == str(dest_sidecar) or real_is_link(path)
+
+        with patch("cli_subagents.runtimes.claude.is_link", side_effect=fake_is_link):
+            self.assertFalse(ClaudeRuntime().transfer_session(a, b, session, str(self.project)))
+        self.assertEqual((b_project / f"{session}.jsonl").read_text(encoding="utf-8"), "old")
+
+    def test_transfer_refuses_linked_entry_inside_dest_sidecar(self):
+        # L4(b): a linked entry inside the destination sidecar would be written
+        # through by copytree/copy2; refuse before copying anything.
+        session = "0123456789abcdef"
+        name = _project_dir_name(str(self.project))
+        a = Account("a1", self.root / "homes" / "a1")
+        b = Account("a2", self.root / "homes" / "a2")
+        a_project = a.home / "projects" / name
+        (a_project / session).mkdir(parents=True)
+        (a_project / f"{session}.jsonl").write_text("v1", encoding="utf-8")
+        (a_project / session / "r1.txt").write_text("one", encoding="utf-8")
+        b_project = b.home / "projects" / name
+        (b_project / session).mkdir(parents=True)
+        (b_project / f"{session}.jsonl").write_text("old", encoding="utf-8")
+        victim = self.root / "victim.txt"
+        victim.write_text("secret-target", encoding="utf-8")
+        linked_entry = b_project / session / "r1.txt"
+        linked_entry.write_text("secret-target", encoding="utf-8")
+        real_is_link = fsutil.is_link
+
+        def fake_is_link(path):
+            return str(path) == str(linked_entry) or real_is_link(path)
+
+        with patch("cli_subagents.runtimes.claude.is_link", side_effect=fake_is_link):
+            self.assertFalse(ClaudeRuntime().transfer_session(a, b, session, str(self.project)))
+        self.assertEqual((b_project / f"{session}.jsonl").read_text(encoding="utf-8"), "old")
+        self.assertEqual(linked_entry.read_text(encoding="utf-8"), "secret-target")
+        self.assertEqual(victim.read_text(encoding="utf-8"), "secret-target")
 
     def test_one_shared_pool_not_copies(self):
         self.write_config()

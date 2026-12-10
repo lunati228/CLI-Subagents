@@ -51,12 +51,58 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(result.outcome, "usage_limit")
         self.assertEqual(result.resets_at, 1_795_900_000 + 147 * 3600 + 42 * 60)
 
+    def test_relative_reset_wordings(self):
+        # X-2 residual: "will reset in 5h" and word units.
+        for message, delta in (("Resource exhausted. Will reset in 5h", 5 * 3600),
+                               ("Resource exhausted. Resets in 4 hours 12 minutes", 4 * 3600 + 12 * 60)):
+            with self.subTest(message=message):
+                parser = AntigravityParser()
+                parser.feed({"event": "result", "result": {"status": "ERROR", "error": message}})
+                with patch("time.time", return_value=1_795_900_000):
+                    self.assertEqual(parser.finish(1, "").resets_at, 1_795_900_000 + delta)
+
     def test_partial_model_output_about_quota_is_not_a_quota_signal(self):
         parser = AntigravityParser()
         parser.feed({"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response",
                      "text_delta": "Third-party quota reached. Resets in 147h42m"}})
         parser.feed({"event": "result", "result": {"status": "ERROR", "error": "unrelated failure"}})
         self.assertEqual(parser.finish(1, "").outcome, "error")
+
+    def test_denied_action_with_progress_and_empty_response_is_error_not_success(self):
+        # RT-24: progress text must not defeat the denied_actions check.
+        parser = AntigravityParser()
+        parser.feed({"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response",
+                     "text_delta": "I will check files."}})
+        parser.feed({"event": "result", "result": {"status": "SUCCESS", "response": "",
+                     "denied_actions": [{"action": "run_command", "display_name": "RunCommand"}]}})
+        result = parser.finish(0, "")
+        self.assertEqual(result.outcome, "error")
+        self.assertIn("I will check files.", result.text)
+
+    def test_success_with_real_response_and_no_denied_actions(self):
+        parser = AntigravityParser()
+        parser.feed({"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response",
+                     "text_delta": "I will check files."}})
+        parser.feed({"event": "result", "result": {"status": "SUCCESS", "response": "real answer"}})
+        result = parser.finish(0, "")
+        self.assertEqual((result.outcome, result.text), ("success", "real answer"))
+
+    def test_disk_quota_is_not_a_provider_usage_limit(self):
+        # RT-26: OS storage errors must not classify as usage_limit.
+        self.assertNotEqual(AntigravityParser().finish(1, "could not write session: disk quota exceeded").outcome,
+                            "usage_limit")
+        self.assertEqual(AntigravityParser().finish(1, "provider quota exceeded").outcome, "usage_limit")
+
+    def test_windows_cmdline_guard_counts_utf16_units(self):
+        # RT-34: 17,000 emoji pass the 24,000-char guard but exceed 32,000 UTF-16 units quoted.
+        from cli_subagents.runtimes import antigravity as agy
+
+        argv = ["agy", f"--print={'\U0001f600' * 17_000}"]
+        with patch.object(agy, "_on_windows", return_value=True):
+            self.assertTrue(agy.windows_cmdline_too_long(argv))
+            self.assertFalse(agy.windows_cmdline_too_long(["agy", "--print=hi"]))
+        with patch.object(agy, "_on_windows", return_value=False):
+            self.assertFalse(agy.windows_cmdline_too_long(argv))
 
     def test_check_stderr_stops_on_login_prompt(self):
         runtime = AntigravityRuntime()
@@ -146,6 +192,36 @@ class ConfigAndEnvTests(AgyHome):
         self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", extra)
         if os.name != "nt":
             self.assertTrue(extra["XDG_CONFIG_HOME"].startswith(folder))
+
+    def test_extra_account_env_drops_the_adc_selector(self):
+        # RT-19: AGY_ADC_AUTH selects Application Default Credentials; an extra
+        # account with a file login must not inherit it. Reviewers unset the same list.
+        self.write_agy_config()
+        config = self.runtime_config()
+        runtime = AntigravityRuntime()
+        with patch.dict(os.environ, {"AGY_ADC_AUTH": "true"}):
+            primary = runtime.account_env(config, config.primary_account())
+            extra = runtime.account_env(config, config.find("a1"))
+        self.assertEqual(primary.get("AGY_ADC_AUTH"), "true")
+        self.assertNotIn("AGY_ADC_AUTH", extra)
+        from cli_subagents.agy_review.reviewer import reviewer_env
+        from cli_subagents.runtimes.antigravity import GOOGLE_LOGIN_ENV
+
+        env = reviewer_env({"unset_env": [*GOOGLE_LOGIN_ENV]}, base={"AGY_ADC_AUTH": "true", "PATH": "p"})
+        self.assertNotIn("AGY_ADC_AUTH", env)
+
+    def test_launch_rejects_oversized_windows_command_line_before_start(self):
+        # RT-34, launch level: an emoji-heavy prompt is refused on the win32 branch, a normal one launches.
+        self.write_agy_config()
+        config = self.runtime_config()
+        account = config.primary_account()
+        spec = JobSpec("test-job", "antigravity", "task", str(self.project), access="full")
+        runtime = AntigravityRuntime()
+        with patch("cli_subagents.runtimes.antigravity._on_windows", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "Windows command line"):
+                runtime.launch(config, account, spec, "\U0001f600" * 17_000, {})
+            launch = runtime.launch(config, account, spec, "task", {})
+        self.assertTrue(launch.argv[-1].endswith("task"))
 
     def test_logged_in_check_by_file_name(self):
         self.write_agy_config()

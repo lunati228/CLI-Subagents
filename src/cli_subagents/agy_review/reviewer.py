@@ -338,10 +338,15 @@ CODEX_HOST_MODE_ITEMS = {"agent_message", "reasoning", "error"}
 
 
 def codex_argv(config: dict[str, Any], *, code_mode_host: bool = False) -> list[str]:
+    # RT-31 defense in depth (this gate module runs standalone, so it does not import
+    # runtimes.codex.codex_effort): Codex has no "max"; its highest level is "xhigh".
+    effort = str(config.get("effort") or "low")
+    if effort == "max":
+        effort = "xhigh"
     argv = [
         *config.get("command"), "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
         "--ignore-rules", "-s", "read-only", "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
-        "-c", f'model_reasoning_effort="{config.get("effort") or "low"}"', "-c", "mcp_servers={}",
+        "-c", f'model_reasoning_effort="{effort}"', "-c", "mcp_servers={}",
     ]
     for feature in CODEX_OFF_FEATURES:
         if code_mode_host and feature == "code_mode_host":

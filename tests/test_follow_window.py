@@ -76,6 +76,31 @@ class FollowWindowTests(TempHome):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parser.parse_args(["follow", "job", "--window", value])
 
+    def test_opencode_default_model_gets_the_deepseek_relay_policy(self):
+        # RT-35: with no explicit/native model the plugin selects csa's DeepSeek
+        # fallback, so the relay must use the neutral (status-only) policy for it.
+        import json as _json
+
+        opencode_dir = self.root / "opencode-config"
+        opencode_dir.mkdir()
+        config_path = self.home / "config.toml"
+        config_path.write_text(
+            config_path.read_text(encoding="utf-8")
+            + f'[opencode]\nprimary = {_json.dumps(str(opencode_dir))}\n',
+            encoding="utf-8",
+        )
+        job_id = jobs.create_job(runtime="opencode", prompt="p", cwd=str(self.project), start=False)["job_id"]
+        follower = Follower(job_id, None, 0, window=60)
+        self.assertTrue(follower.neutral)
+        self.assertEqual(follower.name, "DeepSeek")
+        other = jobs.create_job(
+            runtime="opencode", prompt="p", cwd=str(self.project),
+            model="provider/glm-5.3-flash-free", start=False)["job_id"]
+        self.assertFalse(Follower(other, None, 0, window=60).neutral)
+        (opencode_dir / "opencode.json").write_text(
+            _json.dumps({"model": "provider/native-glm"}), encoding="utf-8")
+        self.assertFalse(Follower(job_id, None, 0, window=60).neutral)
+
     def test_codex_reasoning_is_one_short_line(self):
         describer = CodexDescriber()
         for text, expected in (

@@ -6,9 +6,11 @@ Nothing here calls a model or starts a job.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from collections.abc import Callable
+import heapq
 import math
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -21,6 +23,9 @@ from cli_subagents.limits import NAMES
 
 STALE_AFTER_SECONDS = 1800
 MAX_ROLLOUTS_TRIED = 5
+# L6 review: the date-end bound may only stop the rollout scan after this
+# many day folders have been scanned (see newest_rollouts).
+MIN_DAY_FOLDERS_SCANNED = 7
 WINDOW_LABELS = {"five_hour": "5h", "seven_day": "week", "primary": "5h", "secondary": "week"}
 SOURCES = {"claude": "claude rate-limit event", "codex": "codex rollout", "antigravity": "agy usage"}
 AGY_CACHE_SECONDS = 180
@@ -31,21 +36,111 @@ SPEND_PERIOD_LABELS = {"day": "today", "week": "this week", "month": "this month
 
 
 def newest_rollouts(home: Path, limit: int = MAX_ROLLOUTS_TRIED) -> list[Path]:
-    """Newest rollout files first: <home>/sessions/YYYY/MM/DD/rollout-*.jsonl, newest day folders first."""
+    """Newest rollout files first: <home>/sessions/YYYY/MM/DD/rollout-*.jsonl, by mtime across all days (ACCT-19).
 
-    found: list[Path] = []
-    root = home / "sessions"
+    L6: admission refreshes this on every start, so the scan is bounded. Day
+    folders are walked newest first into a heap capped at `limit`. The walk
+    stops only when the heap is full, at least MIN_DAY_FOLDERS_SCANNED day
+    folders have been scanned, and the next folder's date end (+1 day of
+    slack) cannot beat the heap's smallest mtime. The bound is therefore
+    folder-count+date based, not a guarantee: a long-lived session still
+    writing into a folder more than that many folder-days behind the newest
+    folders — a session spanning several midnights, or writes landing under
+    a western timezone's date — can be missed until newer folders accumulate
+    past it in the walk. Any tree whose folder naming is not YYYY/MM/DD
+    (or a flat YYYY-MM-DD) falls back to the full glob+sort over both layouts.
+    """
+
+    if limit <= 0:
+        return []
+    sessions = home / "sessions"
+
+    def mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def scan_all() -> list[Path]:
+        try:
+            # Both layouts: YYYY/MM/DD and flat YYYY-MM-DD day folders. The
+            # patterns match at different depths, so no path appears twice.
+            found = list(sessions.glob("*/*/*/rollout-*.jsonl")) + list(sessions.glob("*/rollout-*.jsonl"))
+        except OSError:
+            return []
+        found.sort(key=lambda p: (mtime(p), str(p)), reverse=True)
+        return found[:limit]
+
+    def flat_day(name: str) -> date | None:
+        parts = name.split("-")
+        if len(parts) != 3 or len(parts[0]) != 4 or not all(part.isdigit() for part in parts):
+            return None
+        try:
+            return date(int(parts[0]), int(parts[1]), int(parts[2]))
+        except ValueError:
+            return None
+
     try:
-        for year in sorted((p for p in root.iterdir() if p.is_dir()), reverse=True):
-            for month in sorted((p for p in year.iterdir() if p.is_dir()), reverse=True):
-                for day in sorted((p for p in month.iterdir() if p.is_dir()), reverse=True):
-                    files = sorted(day.glob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-                    found.extend(files)
-                    if len(found) >= limit:
-                        return found[:limit]
+        top_level = list(os.scandir(sessions))
     except OSError:
-        pass
-    return found[:limit]
+        return []
+    days: list[tuple[date, Path]] = []
+    for entry in top_level:
+        if not entry.is_dir():
+            continue
+        flat = flat_day(entry.name)
+        if flat is not None:
+            days.append((flat, Path(entry.path)))
+            continue
+        if not (len(entry.name) == 4 and entry.name.isdigit()):
+            return scan_all()
+        try:
+            months = list(os.scandir(entry.path))
+        except OSError:
+            continue
+        for month_entry in months:
+            if not month_entry.is_dir():
+                continue
+            if not (month_entry.name.isdigit() and len(month_entry.name) <= 2):
+                return scan_all()
+            try:
+                month_days = list(os.scandir(month_entry.path))
+            except OSError:
+                continue
+            for day_entry in month_days:
+                if not day_entry.is_dir():
+                    continue
+                if not (day_entry.name.isdigit() and len(day_entry.name) <= 2):
+                    return scan_all()
+                try:
+                    day = date(int(entry.name), int(month_entry.name), int(day_entry.name))
+                except ValueError:
+                    return scan_all()
+                days.append((day, Path(day_entry.path)))
+    days.sort(key=lambda item: item[0], reverse=True)
+    heap: list[tuple[float, str, Path]] = []  # capped at `limit`, smallest first
+    scanned = 0
+    for day, folder in days:
+        if len(heap) == limit and scanned >= MIN_DAY_FOLDERS_SCANNED:
+            date_end = datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp() + timedelta(days=2).total_seconds()
+            if date_end <= heap[0][0]:
+                break
+        scanned += 1
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for entry in entries:
+            lowered = entry.name.lower()
+            if not (lowered.startswith("rollout-") and lowered.endswith(".jsonl")) or not entry.is_file():
+                continue
+            path = Path(entry.path)
+            heapq.heappush(heap, (mtime(path), str(path), path))
+            if len(heap) > limit:
+                heapq.heappop(heap)
+    # Same ordering as the old sort: mtime descending, then path descending.
+    heap.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [path for _, _, path in heap]
 
 
 def refresh_codex(config: Config) -> None:
@@ -60,7 +155,25 @@ def refresh_codex(config: Config) -> None:
             record = usage.get(account.name) or {}
             detected_plan = None
             for path in newest_rollouts(account.home):
+                # ACCT-20: stat before reading and re-stat after; if the rollout
+                # changed while being read, retry once so observed_at binds to
+                # the content actually read. Cross-refresh races are settled by
+                # update_usage's stale guard under its lock.
+                try:
+                    before = path.stat()
+                except OSError:
+                    continue
                 limits = last_rate_limits(path)
+                try:
+                    after = path.stat()
+                except OSError:
+                    after = None
+                if after is not None and (after.st_mtime, after.st_size) != (before.st_mtime, before.st_size):
+                    try:
+                        before = path.stat()
+                    except OSError:
+                        continue
+                    limits = last_rate_limits(path)
                 if not limits:
                     continue
                 raw_plan = limits.get("plan_type")
@@ -69,8 +182,12 @@ def refresh_codex(config: Config) -> None:
                 windows = usage_windows(limits)
                 if not windows:
                     continue
-                observed = path.stat().st_mtime
-                if observed > float(record.get("observed_at") or record.get("updated") or 0):
+                observed = before.st_mtime
+                stored_at = record.get("observed_at")
+                stored_at = float(stored_at) if isinstance(stored_at, (int, float)) else None
+                stored_windows = record.get("windows") if isinstance(record.get("windows"), dict) else {}
+                changed = any(stored_windows.get(key) != value for key, value in windows.items())
+                if stored_at is None or observed > stored_at or (observed == stored_at and changed):
                     accounts.update_usage("codex", account.name, windows=windows, observed_at=observed,
                                           plan=detected_plan)
                     detected_plan = None
@@ -128,8 +245,37 @@ def refresh_antigravity(config: RuntimeConfig, *, account: Account | None = None
         pass  # a refresh must never prevent admission
 
 
-def _age(record: dict[str, Any], now: float) -> float:
-    return now - float(record.get("observed_at") or record.get("updated") or now)
+def refresh_claude(config: Config) -> None:
+    """X-1: merge the CLI seat's fresh /usage reading into the stored Claude record.
+
+    `claude_usage.observation(refresh=True)` is throttled (180s cache, 60s after a failed
+    check) and degrades to the last reading on any failure. The merge happens under
+    `update_usage`'s lock, which refuses to overwrite windows newer than this reading
+    (a runner rate-limit event may have landed while the CLI was being asked).
+    Admission then judges (and its Room line shows) fresh figures.
+    """
+
+    from cli_subagents import claude_usage
+
+    try:
+        runtime = config.runtime("claude")
+        observation = claude_usage.observation(runtime, refresh=True)
+        windows = observation.get("windows") if isinstance(observation, dict) else None
+        observed_at = observation.get("observed_at") if isinstance(observation, dict) else None
+        if not windows:
+            return
+        account = runtime.primary_account()
+        accounts.update_usage("claude", account.name, windows=windows,
+                              groups=observation.get("groups") or None, observed_at=observed_at)
+    except Exception:
+        pass  # a refresh must never prevent admission; the stored figure still applies
+
+
+def _age(record: dict[str, Any], now: float) -> float | None:
+    # ACCT-31: only a real observation ages a reading. `updated` moves whenever
+    # any field is written, so falling back to it would hide a stale figure.
+    observed = record.get("observed_at")
+    return now - float(observed) if isinstance(observed, (int, float)) and not isinstance(observed, bool) else None
 
 
 def recorded_windows(record: dict[str, Any]):
@@ -210,7 +356,8 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
             cli_seat = name == "claude" and account.is_primary
             reading = cli_plan if cli_seat else record
             checked_at = _epoch(reading.get("checked_at"))
-            observed_at = _epoch(reading.get("observed_at") or reading.get("updated"))
+            # ACCT-31: `updated` moves on any write; only a real observation counts.
+            observed_at = _epoch(reading.get("observed_at"))
             if name != "opencode":
                 for group, key, window in recorded_windows(reading):
                     label = WINDOW_LABELS.get(key)
@@ -375,7 +522,7 @@ def _account_text(runtime: RuntimeConfig, account: Any, record: dict[str, Any], 
     if isinstance(resets, (int, float)):
         detail.append(f"resets {time.strftime('%H:%M', time.localtime(resets))}")
     age = _age(record, now)
-    if age > STALE_AFTER_SECONDS:
+    if age is not None and age > STALE_AFTER_SECONDS:
         detail.append(f"as of {_hours(age)} ago")
     return f"{account.name}{tag} {left}% left ({', '.join(detail)})"
 

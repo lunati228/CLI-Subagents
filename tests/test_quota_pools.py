@@ -176,6 +176,46 @@ class QuotaTests(TempHome):
         self.assertEqual(quota.room_cap(item, self.now, "luna", pinned="primary"), (0, 1))
         self.assertEqual(quota.room_cap(item, self.now, "sol", pinned="spare"), (4, None))  # model not allowed there
 
+    def test_room_cap_skips_pool_cooled_account(self):
+        # ACCT-11: A has 90% left but its pool is cooling; only B's 10% counts.
+        config = self.configure(pools=True)
+        item = config.runtime("antigravity")
+        item.max_jobs_by_room = [[75, 4], [5, 1], [0, 0]]
+        accounts.update_usage("antigravity", "a1", windows={"five_hour": {"utilization": 0.1, "resets_at": self.now + 1000}})
+        accounts.update_usage("antigravity", "a2", windows={"five_hour": {"utilization": 0.9, "resets_at": self.now + 1000}})
+        accounts.set_pool_cooldown("antigravity", "a1", "argon", self.now + 1000, "quota")
+        self.assertEqual(quota.room_cap(item, self.now, ARGON), (1, 10.0))
+
+    def test_job_pool_uses_stored_pool_even_when_none(self):
+        # ACCT-16: a stored pool of None must not be recomputed from the default model.
+        item = self.configure(pools=True).runtime("antigravity")
+        item.default_model = ARGON
+        self.assertIsNone(quota.job_pool(item, {"pool": None}, {"model": None}))
+        self.assertIsNone(quota.job_pool(item, {"pool": None}, {"model": ARGON}))
+        self.assertIsNone(quota.job_pool(item, {}, {"model": None}))
+        self.assertEqual(quota.job_pool(item, {}, {"model": ARGON}), "argon")
+        self.assertEqual(quota.job_pool(item, {"pool": "hydrogen"}, {"model": ARGON}), "hydrogen")
+
+    def test_pool_state_counts_from_first_start_per_account(self):
+        # ACCT-33: a follow-up attempt inside the week must not extend a charge
+        # whose first start on that account/pool was before the cutoff.
+        item = self.configure(pools=True).runtime("antigravity")
+        self.job_record(attempts=[
+            {"account": "a1", "started_at": self.now - quota.WEEK - 100},
+            {"account": "a1", "started_at": self.now - 10},
+            {"account": "a2", "started_at": self.now - 20},
+        ])
+        state = quota.pool_state(item, limits.count_active(self.now), self.now)
+        self.assertEqual(state.weekly, {("a2", "argon"): 1})
+
+    def test_pool_names_colliding_under_casefold_are_rejected(self):
+        # ACCT-32
+        (self.home / "config.toml").write_text(
+            '[[codex.pools]]\nname = "Fast"\nmodels = ["*"]\n[[codex.pools]]\nname = "fast"\nmodels = ["*"]',
+            encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "pool"):
+            load_config()
+
     def test_unknown_or_reset_usage_uses_top_step(self):
         item = self.configure(steps=True).runtime("codex")
         self.assertEqual(quota.room_cap(item, self.now), (4, None))
@@ -320,6 +360,23 @@ class QuotaTests(TempHome):
         self.assertEqual(self.admit().account, "a2")
         with self.assertRaisesRegex(limits.LimitError, "weekly_jobs in pool argon"):
             self.admit(account="a1")
+
+    def test_queued_job_reserves_its_weekly_start_on_the_assigned_account(self):
+        # ACCT-8: per_account=1 busy, weekly_jobs=2 with one started → queued job assigned + reserved.
+        config = self.configure(pools=True, accounts_list=("a1",))
+        item = config.runtime("antigravity")
+        item.when_full = "queue"
+        item.pools[0].weekly_jobs = 2
+        item.pools[0].total = None
+        save_config(config)
+        self.job_record(account="a1", active=True, started=self.now - 2)
+        admission = self.admit()
+        self.assertEqual(admission.account, "a1")
+        self.job_record(account=None, assigned=admission.account, active=True)
+        state = quota.pool_state(load_config().runtime("antigravity"), limits.count_active(self.now), self.now)
+        self.assertEqual(state.budget_used("a1", "argon"), 2)
+        with self.assertRaisesRegex(limits.LimitError, "weekly_jobs in pool argon"):
+            self.admit()
 
     def test_leases_enforce_per_account_and_total_caps(self):
         item = self.configure(pools=True, accounts_list=("a1", "a2", "a3")).runtime("antigravity")

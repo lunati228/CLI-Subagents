@@ -31,7 +31,8 @@ from cli_subagents.runtimes.base import (
 )
 from cli_subagents.runtimes.reviewers import OPENCODE_REVIEW_BUDGET, build_chain
 
-DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free"
+# RT-35: single source in opencode_review (the plugin's fallback default).
+DEFAULT_MODEL = opencode_review.DEFAULT_MODEL
 # Every run starts on this unavailable model. Only csa's plugin switches the
 # session to the real model, so a plugin that fails to load stops the job with
 # "Model unavailable" before any provider request (OpenCode only logs plugin
@@ -63,6 +64,163 @@ SANDBOX_GATE_NOTE = (
     "Fixed-rule builds and tests have no internet access (host loopback is allowed); reviewed "
     "commands may use egress. Files outside the workspaces and credential stores are not writable."
 )
+# RT-35: the model the plugin will actually select. The plugin resolves, in order: the
+# job/csa-config model, the build agent's model, OpenCode's native default, then csa's
+# DEFAULT_MODEL fallback (opencode_review.plugin_source). The adapter can only see the
+# first two from files/env (OPENCODE_CONFIG_CONTENT as `generated`, the user config under
+# the runtime primary, and the host env when follow recomputes), which mirrors what the
+# plugin's merged editor sees for guarded jobs (project config disabled there).
+
+
+def _configured_model(data: Any) -> str | None:
+    """The model a parsed OpenCode config dict selects (build agent first, then top level)."""
+
+    if not isinstance(data, dict):
+        return None
+    for key in ("agent", "agents"):
+        agents = data.get(key)
+        if isinstance(agents, dict):
+            build = agents.get("build")
+            if isinstance(build, dict):
+                model = build.get("model")
+                if isinstance(model, str) and model.strip():
+                    return model.strip().partition("#")[0]
+    model = data.get("model")
+    return model.strip().partition("#")[0] if isinstance(model, str) and model.strip() else None
+
+
+def _loads_jsonc(text: str) -> Any:
+    """Parse JSON, tolerating // and /* */ comments and trailing commas (opencode.jsonc)."""
+
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    out: list[str] = []
+    index = 0
+    in_string = False
+    escaped = False
+    while index < len(text):
+        char = text[index]
+        if in_string:
+            out.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            index += 1
+        elif text.startswith("//", index):
+            end = text.find("\n", index)
+            index = len(text) if end < 0 else end
+        elif text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            index = len(text) if end < 0 else end + 2
+        else:
+            out.append(char)
+            index += 1
+    stripped = "".join(out)
+    try:
+        return json.loads(stripped)
+    except ValueError:
+        return json.loads(re.sub(r",(\s*[}\]])", r"\1", stripped))
+
+
+ENV_REF_RE = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _collect_env_refs(value: Any, found: set[str]) -> None:
+    if isinstance(value, str):
+        found.update(ENV_REF_RE.findall(value))
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _collect_env_refs(key, found)
+            _collect_env_refs(item, found)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_env_refs(item, found)
+
+
+def referenced_provider_env(config: RuntimeConfig) -> set[str]:
+    """Env names the user's OpenCode provider config references as {env:NAME} (RT-29).
+
+    Reuses native_default_model's sources: the host OPENCODE_CONFIG_CONTENT and the
+    user config files under the runtime primary. Only the `provider` subtree is
+    scanned (options/apiKey-style fields), recursively.
+    """
+
+    found: set[str] = set()
+    data_items: list[Any] = []
+    content = os.environ.get("OPENCODE_CONFIG_CONTENT")
+    if content:
+        try:
+            data_items.append(_loads_jsonc(content))
+        except ValueError:
+            pass
+    for name in ("opencode.json", "opencode.jsonc"):
+        try:
+            text = (config.primary / name).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        try:
+            data_items.append(_loads_jsonc(text))
+        except ValueError:
+            continue
+    for data in data_items:
+        if isinstance(data, dict):
+            _collect_env_refs(data.get("provider"), found)
+    return found
+
+
+def native_default_model(config: RuntimeConfig, generated: dict[str, Any] | None = None) -> str | None:
+    """OpenCode's own model choice as the adapter/follow can read it, or None.
+
+    `generated` (the OPENCODE_CONFIG_CONTENT dict launch built) wins when given;
+    otherwise the host env copy and the user config files under the runtime primary.
+    """
+
+    if generated is not None:
+        model = _configured_model(generated)
+        if model:
+            return model
+    content = os.environ.get("OPENCODE_CONFIG_CONTENT")
+    if content:
+        try:
+            model = _configured_model(json.loads(content))
+        except ValueError:
+            model = None
+        if model:
+            return model
+    for name in ("opencode.json", "opencode.jsonc"):
+        try:
+            text = (config.primary / name).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        try:
+            model = _configured_model(_loads_jsonc(text))
+        except ValueError:
+            continue
+        if model:
+            return model
+    return None
+
+
+def effective_model(config: RuntimeConfig, explicit: str | None = None,
+                    generated: dict[str, Any] | None = None) -> str:
+    """The model the plugin will select for this job: explicit, else native, else DEFAULT_MODEL."""
+
+    given = (explicit or config.default_model or "").strip()
+    if given:
+        return given.partition("#")[0]
+    return native_default_model(config, generated) or DEFAULT_MODEL
+
+
 # The plugin's backstop for one gate check. The whole reviewer chain for one tool
 # call (a patch touching several reviewed files makes one chain per file) shares
 # OPENCODE_REVIEW_BUDGET (240 s); each reviewer gets an even share of what is left.
@@ -70,6 +228,21 @@ REVIEW_HOOK_SECONDS = 300
 # v2.1.4 prints "opencode v2.1.4"; without the optional "v", \b would skip to "1.4".
 VERSION_RE = re.compile(r"\bv?(\d+)\.\d+(?:\.\d+)?")
 LIMIT_RE = re.compile(r"rate.?limit|usage limit|quota|too many requests|\b429\b", re.IGNORECASE)
+# RT-26: OS storage failures mention quota too, but they are not provider exhaustion.
+# Typed provider kinds (provider.rate-limit / provider.quota) bypass this text guard.
+STORAGE_RE = re.compile(
+    r"disk quota|storage quota|no space left|\benospc\b|\bedquot\b|disk full"
+    r"|not enough (?:disk )?space|insufficient (?:disk )?space"
+    r"|(?:disk|storage|device)[^\n]{0,40}quota exceeded"
+    r"|quota exceeded[^\n]{0,40}(?:disk|storage|device|enospc|edquot)"
+    r"|(?:could not|couldn't|failed to|cannot|can't|unable to) write[^\n]{0,60}(?:session|disk|storage|file)"
+    r"|write[^\n]{0,40}session[^\n]{0,40}(?:disk|storage|space|quota|failed|error)",
+    re.IGNORECASE,
+)
+
+
+def _without_storage_errors(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not STORAGE_RE.search(line))
 AUTH_RE = re.compile(r"\b401\b|unauthorized|authentication (?:failed|required)|invalid (?:api )?key|not logged in", re.IGNORECASE)
 CAPACITY_RE = re.compile(r"\boverloaded\b|\bat capacity\b|no capacity|high demand|\b503\b.*unavailable", re.IGNORECASE)
 MODEL_UNAVAILABLE_RE = re.compile(r"Model unavailable: (\S+)")
@@ -430,7 +603,7 @@ class OpenCodeParser:
         if kind in ("provider.internal", "unknown", "") and CAPACITY_RE.search(details):
             return AttemptResult(ERROR, message=message or "OpenCode model is at capacity", at_capacity=True,
                                  error_text=details[-4000:], **common)
-        if kind in ("provider.rate-limit", "provider.quota") or LIMIT_RE.search(details):
+        if kind in ("provider.rate-limit", "provider.quota") or LIMIT_RE.search(_without_storage_errors(details)):
             delay = error.get("retryAfterMs")
             reset = time.time() + float(delay) / 1000 if _numeric(delay) and delay > 0 else None
             return AttemptResult(USAGE_LIMIT, message=message or "OpenCode provider usage limit reached", resets_at=reset,
@@ -480,6 +653,20 @@ class OpenCodeRuntime:
         # This runtime deliberately uses the user's own providers/config and XDG state.
         # Other runtimes scrub these variables; restore them only for OpenCode.
         env.update({key: value for key, value in os.environ.items() if key.upper().startswith("OPENCODE_")})
+        # RT-29: also restore variables the user's provider config explicitly
+        # references as {env:NAME} (e.g. OPENAI_API_KEY for a native provider),
+        # which clean_environment scrubbed. OpenCode only: the shared scrub for
+        # every other runtime/account is unchanged. Missing vars stay missing.
+        for name in referenced_provider_env(config):
+            if name in env:
+                continue
+            if name in os.environ:
+                env[name] = os.environ[name]
+                continue
+            for key, value in os.environ.items():
+                if key.upper() == name.upper():
+                    env[name] = value
+                    break
         return env
 
     def version(self, config: RuntimeConfig) -> str | None:
@@ -527,7 +714,9 @@ class OpenCodeRuntime:
         return command, self.account_env(config, account)
 
     def prepare(self, config: RuntimeConfig, account: Account, spec: JobSpec) -> dict[str, Any]:
-        return {"warnings": [], "conflicts": []}
+        # RT-35: resolve the model the plugin will select (launch recomputes it with the
+        # generated OPENCODE_CONFIG_CONTENT, which only exists there).
+        return {"warnings": [], "conflicts": [], "effective_model": effective_model(config, spec.model)}
 
     def _permissions(self, spec: JobSpec) -> list[dict[str, str]]:
         def rule(action: str, effect: str, resource: str = "*") -> dict[str, str]:
@@ -730,7 +919,9 @@ class OpenCodeRuntime:
         env["CLI_SUBAGENTS_DEPTH"] = str(spec.depth)
         env["CLI_SUBAGENTS_JOB_ID"] = spec.job_id
         gate_note = (SANDBOX_GATE_NOTE if spec.sandbox else GATE_NOTE) if spec.access in ("read", "edit") else ""
-        note = WORKER_NOTE + (STATUS_NOTE if thinks_aloud(model) else "") + WORKER_TOOLS_NOTE + gate_note + "]\n\n"
+        # RT-35: gate on the model the plugin will select, not only the explicit one.
+        note = WORKER_NOTE + (STATUS_NOTE if thinks_aloud(effective_model(config, model, generated)) else "") \
+            + WORKER_TOOLS_NOTE + gate_note + "]\n\n"
         # OpenCode keeps its normal state and logins. Only shell invocations are wrapped.
         return Launch(argv=argv, env=env, stdin=note + prompt, session_id=spec.resume_session, warnings=warnings)
 

@@ -11,6 +11,7 @@ Claude Code's own cost estimate is not used: it prices unknown models far too hi
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -84,10 +85,21 @@ def _number(value: Any) -> float | None:
     return number if math.isfinite(number) and number >= 0 else None
 
 
+def _fingerprint(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+
 def _entry(path: Path, account: Account) -> dict[str, Any]:
     cache = read_json(path, {}) or {}
     entry = cache.get(account.name) if isinstance(cache, dict) else None
-    return entry if isinstance(entry, dict) else {}
+    if not isinstance(entry, dict):
+        return {}
+    if "fingerprint" not in entry:
+        return entry  # legacy pre-ACCT-21 entry: accepted as before (migration)
+    key = api_key(account)
+    if not key or entry.get("fingerprint") != _fingerprint(key):
+        return {}  # ACCT-21: no key, or the cached figure belongs to another key
+    return entry
 
 
 def _refresh(path: Path, account: Account, now: float) -> dict[str, Any]:
@@ -96,7 +108,9 @@ def _refresh(path: Path, account: Account, now: float) -> dict[str, Any]:
         if not key:
             return {}
         data = _fetch(key)
+        fingerprint = _fingerprint(key)
         entry = {
+            "fingerprint": fingerprint, "week": _period_start(now, "weekly"),
             "at": now, "usage_weekly": _number(data.get("usage_weekly")),
             "usage_monthly": _number(data.get("usage_monthly")),
             "monthly_limit": _number(data.get("limit")) if data.get("limit_reset") == "monthly" else None,
@@ -108,7 +122,8 @@ def _refresh(path: Path, account: Account, now: float) -> dict[str, Any]:
             cache = read_json(path, {}) or {}
             cache = cache if isinstance(cache, dict) else {}
             previous = cache.get(account.name)
-            if isinstance(previous, dict) and (_number(previous.get("at")) or 0) > now:
+            if (isinstance(previous, dict) and previous.get("fingerprint") == fingerprint
+                    and (_number(previous.get("at")) or 0) > now):
                 return previous
             cache[account.name] = entry
             write_json(path, cache)

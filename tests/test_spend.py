@@ -194,6 +194,12 @@ class SpendAccountingTests(SpendHome):
         self.history(cost=9)
         self.assertEqual(spend.reserve("claude", self.account, "minimum", 0), 1)
 
+    def test_float_remainder_of_one_dollar_is_not_refused(self):
+        # ACCT-15: 2.30 - 1.30 is 0.9999999999999998 in binary floats.
+        self.account.spend_cap_usd = 2.30
+        self.history(cost=1.30)
+        self.assertEqual(spend.reserve("claude", self.account, "float-minimum", 0), 1.0)
+
     def test_cleaning_job_folders_does_not_reset_account_spend(self):
         job_id = self.history(at=time.time() - 3 * 86400, cost=4)
         self.account.spend_period = "total"
@@ -269,6 +275,53 @@ class SpendAccountingTests(SpendHome):
             self.snapshot()
         with self.assertRaisesRegex(spend.SpendLimitError, "ledger"):
             spend.reserve("claude", self.account, "corrupt", 0)
+
+    def test_corrupt_ledger_does_not_block_an_uncapped_account(self):
+        # ACCT-13: no dollar cap configured, a corrupt ledger must not stop the job.
+        ledger = self.home / "state" / "claude-spend.json"
+        ledger.parent.mkdir(parents=True)
+        ledger.write_text('{"version": 1, "attempts": ', encoding="utf-8")
+        self.account.spend_cap_usd = None
+        self.assertIsNone(spend.reserve("claude", self.account, "uncapped-corrupt", 0))
+        spend.settle("claude", self.account, "uncapped-corrupt", 0, AttemptResult("success", cost_usd=1.0))
+        spend.started("claude", "uncapped-corrupt", 0, os.getpid(), None)
+        # A lone job budget still applies, without recording against the corrupt ledger.
+        self.account.job_budget_usd = 1.5
+        self.assertEqual(spend.reserve("claude", self.account, "uncapped-budget", 0), 1.5)
+        # Capped accounts still fail closed on the same corrupt ledger.
+        self.account.job_budget_usd = None
+        self.account.spend_cap_usd = 10
+        with self.assertRaisesRegex(spend.SpendLimitError, "ledger"):
+            spend.reserve("claude", self.account, "capped-corrupt", 0)
+        with self.assertRaisesRegex(spend.SpendLimitError, "ledger"):
+            spend.settle("claude", self.account, "capped-corrupt", 0, AttemptResult("success", cost_usd=1.0))
+
+    def test_recovery_settles_previous_reservation_at_job_finished_at(self):
+        # ACCT-14: the attempt lacks ended_at, but the job ended yesterday;
+        # the previous entry settles at finished_at, not at read time.
+        import json
+
+        self.account.spend_period = "day"
+        started = utc("2026-10-15T08:00:00")
+        finished = utc("2026-10-15T23:00:00")
+        today = utc("2026-10-16T01:00:00")
+        spend.reserve("claude", self.account, "overnight-job", 0, now=started)
+        folder = jobs.job_dir("overnight-job")
+        folder.mkdir(parents=True)
+        write_json(folder / "spec.json", {"runtime": "claude", "account": "paid"})
+        write_json(folder / "status.json", {
+            "job_id": "overnight-job", "runtime": "claude", "account": "paid",
+            "state": "done", "outcome": "error",
+            "attempts": [{"account": "paid", "started_at": started, "cost_usd": None}],
+            "created_at": started, "updated_at": finished, "finished_at": finished,
+        })
+        with patch.object(spend, "same_process", return_value=False):
+            state = spend.snapshot("claude", self.account, now=finished + 60)
+        # No recorded cost: the whole reserved grant is charged (conservative), yesterday.
+        self.assertEqual((state["spent_usd"], state["reserved_usd"]), (10, 0))
+        ledger = json.loads((self.home / "state" / "claude-spend.json").read_text(encoding="utf-8"))
+        self.assertEqual(ledger["attempts"]["overnight-job:0"]["ended_at"], finished)
+        self.assertEqual(spend.snapshot("claude", self.account, now=today)["spent_usd"], 0)
 
     def test_renaming_an_account_preserves_settled_and_reserved_spend(self):
         now = utc("2026-10-15T12:00:00")

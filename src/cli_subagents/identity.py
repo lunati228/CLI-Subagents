@@ -114,8 +114,9 @@ def rollout_settings(path: Path) -> tuple[str, str | None] | None:
 def opencode_settings(session: str) -> tuple[str, str | None] | None:
     """(provider/model, variant) of the last answer in OpenCode v2's session store, read-only.
 
-    OpenCode keeps sessions in `<XDG_DATA_HOME or ~/.local/share>/opencode/opencode.db`; each
-    assistant message's JSON names the model it used (`{"model": {"providerID", "id", "variant"}}`).
+    OpenCode keeps sessions in `<XDG_DATA_HOME or ~/.local/share>/opencode/opencode.db` (or the
+    file `OPENCODE_DB` names, which the worker inherits too); each assistant message's JSON names
+    the model it used (`{"model": {"providerID", "id", "variant"}}`).
     Only the `session_message` rows of this session are read. A missing file or another schema
     means the model stays unreported.
     """
@@ -124,25 +125,36 @@ def opencode_settings(session: str) -> tuple[str, str | None] | None:
         return None
     import sqlite3
 
-    base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-    path = base / "opencode" / "opencode.db"
-    if not path.is_file():
-        return None
-    try:
-        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)) as db:
-            rows = db.execute("select data from session_message where session_id = ? order by seq desc limit 50",
-                              (session,)).fetchall()
-    except (sqlite3.Error, OSError, ValueError):
-        return None
-    for (data,) in rows:
-        try:
-            model = json.loads(data).get("model") if isinstance(data, str) else None
-        except (ValueError, AttributeError):
+    # ACCT-28: the worker's database wins. Mirrors sandbox/policy.opencode_db_paths
+    # (OPENCODE_DB, then the XDG and default stores) without importing the sandbox
+    # package into this display-only module.
+    candidates: list[Path] = []
+    override = (os.environ.get("OPENCODE_DB") or "").strip()
+    if override and override != ":memory:":
+        candidates.append(Path(os.path.expandvars(override)).expanduser())
+    candidates.append(Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+                      / "opencode" / "opencode.db")
+    candidates.append(Path.home() / ".local" / "share" / "opencode" / "opencode.db")
+    for path in dict.fromkeys(candidates):
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        if not path.is_file():
             continue
-        if isinstance(model, dict) and clean(model.get("id")):
-            provider = clean(model.get("providerID"))
-            name = f"{provider}/{clean(model['id'])}" if provider else clean(model["id"])
-            return clean(name) or name, clean(model.get("variant"))
+        try:
+            with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)) as db:
+                rows = db.execute("select data from session_message where session_id = ? order by seq desc limit 50",
+                                  (session,)).fetchall()
+        except (sqlite3.Error, OSError, ValueError):
+            continue
+        for (data,) in rows:
+            try:
+                model = json.loads(data).get("model") if isinstance(data, str) else None
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(model, dict) and clean(model.get("id")):
+                provider = clean(model.get("providerID"))
+                name = f"{provider}/{clean(model['id'])}" if provider else clean(model["id"])
+                return clean(name) or name, clean(model.get("variant"))
     return None
 
 
@@ -205,6 +217,89 @@ def _block_key(text: str) -> str:
     return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").split("\n"))
 
 
+def _entries(path: Path) -> list[tuple[str, list[Any]]]:
+    entries: list[tuple[str, list[Any]]] = []
+    for raw in _tail_lines(path):
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        message = entry.get("message") if isinstance(entry, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list) and entry.get("type") in ("user", "assistant"):
+            entries.append((entry["type"], content))
+    return entries
+
+
+def _deliveries(entries: list[tuple[str, list[Any]]]) -> list[tuple[list[str], str | None]]:
+    """(tool-result texts, relay text after it) per tool result, in transcript order.
+
+    A delivery's written text is None until a later tool result closes its turn,
+    as in `written_after`.
+    """
+
+    deliveries: list[list[Any]] = []
+    for kind, content in entries:
+        if kind == "user" and _results(content):
+            deliveries.append([_results(content), []])
+        elif kind == "assistant" and deliveries:
+            deliveries[-1][1] += [str(item.get("text") or "") for item in content
+                                  if isinstance(item, dict) and item.get("type") == "text"]
+    # Only a delivery followed by another one is closed; the last turn may be unwritten yet.
+    return [(texts, "\n".join(written) if index + 1 < len(deliveries) else None)
+            for index, (texts, written) in enumerate(deliveries)]
+
+
+def _framed_runs(text: str) -> list[str]:
+    """Maximal runs of `| `-prefixed lines (follow.WORKER_PREFIX) in a tool result."""
+
+    runs, current = [], []
+    for line in _block_key(text).split("\n"):
+        if line == "|" or line.startswith("| "):
+            current.append(line)
+        elif current:
+            runs.append("\n".join(current))
+            current = []
+    if current:
+        runs.append("\n".join(current))
+    return runs
+
+
+def written_after_each(path: Path, needles: list[str]) -> list[str | None]:
+    """The relay's text after each needle's own delivery, in order; None while unclosed or unseen.
+
+    ACCT-27: `written_after` searches backward for the newest result containing the
+    needle, so a later block that begins with an earlier block's line acknowledged
+    the skipped earlier block. Here deliveries are consumed in order (a cursor):
+    each needle binds a distinct delivery, preferring an exact framed run (the
+    needle as a whole `| `-block) over a mere substring, so a block that is only a
+    prefix of a later block cannot steal the later block's delivery.
+    """
+
+    try:
+        deliveries = _deliveries(_entries(path))
+    except OSError:
+        return [None] * len(needles)
+    framed = [
+        ([_block_key(text) for text in texts], [run for text in texts for run in _framed_runs(text)], written)
+        for texts, written in deliveries
+    ]
+    written_texts: list[str | None] = []
+    cursor = 0
+    for needle in needles:
+        key = _block_key(needle)
+        chosen = next((index for index in range(cursor, len(framed)) if key in framed[index][1]), None)
+        if chosen is None:
+            chosen = next((index for index in range(cursor, len(framed))
+                           if any(key in text for text in framed[index][0])), None)
+        if chosen is None:
+            written_texts.append(None)
+        else:
+            written_texts.append(framed[chosen][2])
+            cursor = chosen + 1
+    return written_texts
+
+
 def written_after(path: Path, needle: str) -> str | None:
     """The relay's own text between the last tool result containing `needle` and the next tool result.
 
@@ -215,19 +310,9 @@ def written_after(path: Path, needle: str) -> str | None:
     """
 
     try:
-        lines = _tail_lines(path)
+        entries = _entries(path)
     except OSError:
         return None
-    entries: list[tuple[str, list[Any]]] = []
-    for raw in lines:
-        try:
-            entry = json.loads(raw)
-        except ValueError:
-            continue
-        message = entry.get("message") if isinstance(entry, dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
-        if isinstance(content, list) and entry.get("type") in ("user", "assistant"):
-            entries.append((entry["type"], content))
     needle = _block_key(needle)
     start = next((index for index in range(len(entries) - 1, -1, -1) if entries[index][0] == "user"
                   and any(needle in text for text in _results(entries[index][1]))), None)
@@ -252,14 +337,15 @@ def _plain(text: str) -> str:
 
 
 def copied(block: str, written: str) -> bool:
-    """Whether the relay wrote the block, allowing straight quotes and changed spacing."""
+    """Whether the relay wrote the block, allowing straight quotes and changed spacing.
+
+    ACCT-26: no similarity fallback. A 90% character match accepted "Do deploy…"
+    as a copy of "Do not deploy…", reversing the meaning; only the full
+    normalized block appearing in the written text counts as a copy.
+    """
 
     want, got = _plain(block), _plain(written)
-    if not want or want in got:
-        return True
-    from difflib import SequenceMatcher
-
-    return len(got) >= len(want) * 0.8 and SequenceMatcher(None, want, got, autojunk=False).ratio() >= 0.9
+    return not want or want in got
 
 
 class WorkerRecord:
@@ -367,14 +453,31 @@ def sentence(relay: tuple[str, str | None] | None, worker: Worker, runtime: str,
     sources = (["my transcript"] if relay else []) + ([worker.source] if worker.model and worker.source else [])
     if sources:
         text += " Read from " + " and ".join(sources) + "."
+    # ACCT-29: compare what the adapter sent, not the user's spelling (Codex "max"
+    # goes out as "xhigh"; OpenCode "provider/model#max" runs provider/model at
+    # variant "max"). Normalize the raw spelling first, because clean() drops the
+    # `#` variant separator. A mismatch is still reported in the original spelling.
+    raw_model = str(asked_model or "").strip()
     asked_model, asked_effort = clean(asked_model), clean(asked_effort)
+    compare_model, compare_effort, effort_shown, model_shown = asked_model, asked_effort, asked_effort, asked_model
+    if runtime == "opencode" and raw_model:
+        from cli_subagents.plans import normalize_model
+
+        normalized_model, normalized_effort = normalize_model(runtime, raw_model, asked_effort)
+        compare_model, compare_effort = clean(normalized_model), clean(normalized_effort)
+        effort_shown = compare_effort
+        model_shown = re.sub(r"[^A-Za-z0-9._:/@+#-]", "", raw_model)[:80] or asked_model
+    elif runtime == "codex" and asked_effort:
+        from cli_subagents.runtimes.codex import codex_effort
+
+        compare_effort = codex_effort(asked_effort.lower())
     if not worker.model:
-        text += f" {label} didn't report which model it runs" + (f"; asked for {asked_model}." if asked_model else ".")
+        text += f" {label} didn't report which model it runs" + (f"; asked for {model_shown}." if model_shown else ".")
     else:
-        if asked_model and _letters(asked_model) not in _letters(worker.model):
-            text += f" Asked for {asked_model}, but the worker reports {worker.model}."
-        if asked_effort and worker.effort and asked_effort.lower() != worker.effort.lower():
-            text += f" Asked for effort {asked_effort}, but the worker reports {worker.effort}."
+        if compare_model and _letters(compare_model) not in _letters(worker.model):
+            text += f" Asked for {model_shown}, but the worker reports {worker.model}."
+        if compare_effort and worker.effort and compare_effort.lower() != worker.effort.lower():
+            text += f" Asked for effort {effort_shown}, but the worker reports {worker.effort}."
     if not relay:
         text += " My own model isn't visible from here."
     return text

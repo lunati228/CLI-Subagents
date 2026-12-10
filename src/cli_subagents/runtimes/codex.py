@@ -44,6 +44,16 @@ from cli_subagents.runtimes.base import (
 
 SYNC_PLAN = sync.SyncPlan(folders=("skills", "plugins"), files=("AGENTS.md",))  # entries linked, file hard-linked
 FILE_AUTH = "cli_auth_credentials_store=file"
+
+
+def codex_effort(effort: str) -> str:
+    """Codex has no "max"; its highest level is "xhigh" (shared by workers and reviewers, RT-31)."""
+
+    return "xhigh" if effort == "max" else effort
+# RT-17: native spawning features, as named in the reviewer's CODEX_OFF_FEATURES
+# (agy_review/reviewer.py). Only these two: the reviewer's full list also turns
+# off shell/tools, which a worker needs.
+NATIVE_AGENT_FEATURES = ("multi_agent", "multi_agent_v2")
 SELF_COMMANDS = {"csa", "csa.exe", "cli-subagents-mcp", "cli-subagents-mcp.exe"}
 PLUGIN_SERVER = "cli-subagents"  # this tool's server name in its plugin manifests
 JOB_TOOLS = ("subagent_start", "subagent_wait", "subagent_message", "subagent_status", "subagent_result",
@@ -57,6 +67,20 @@ WORKER_NOTE = (
 )
 
 LIMIT_RE = re.compile(r"usage limit|rate limit|too many requests|\b429\b|quota|try again at", re.IGNORECASE)
+# RT-26: OS storage failures mention quota too, but they are not provider exhaustion.
+STORAGE_RE = re.compile(
+    r"disk quota|storage quota|no space left|\benospc\b|\bedquot\b|disk full"
+    r"|not enough (?:disk )?space|insufficient (?:disk )?space"
+    r"|(?:disk|storage|device)[^\n]{0,40}quota exceeded"
+    r"|quota exceeded[^\n]{0,40}(?:disk|storage|device|enospc|edquot)"
+    r"|(?:could not|couldn't|failed to|cannot|can't|unable to) write[^\n]{0,60}(?:session|disk|storage|file)"
+    r"|write[^\n]{0,40}session[^\n]{0,40}(?:disk|storage|space|quota|failed|error)",
+    re.IGNORECASE,
+)
+
+
+def _without_storage_errors(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not STORAGE_RE.search(line))
 CAPACITY_RE = re.compile(r"selected model is at capacity|\bserver(?:[ _]is)?[ _]overloaded\b", re.IGNORECASE)
 AUTH_RE = re.compile(r"not logged in|\b401\b|unauthorized|log ?in again|token (has )?expired|refresh token", re.IGNORECASE)
 TOOL_ITEMS = {"command_execution", "file_change", "mcp_tool_call", "web_search"}
@@ -239,7 +263,9 @@ def self_server_overrides(files: list[Path], delegate_env: dict[str, str] | None
             overrides += ["-c", f"mcp_servers.{name}.enabled=false"]
             continue
         for key, value in sorted(delegate_env.items()):
-            overrides += ["-c", f"mcp_servers.{name}.env.{key}={json.dumps(value)}"]
+            # RT-33: TOML strings via _toml_value (ensure_ascii=False); json.dumps escapes
+            # non-BMP characters as surrogate pairs that TOML rejects.
+            overrides += ["-c", f"mcp_servers.{name}.env.{key}={_toml_value(value)}"]
         # A headless worker can't approve tool calls (approval policy "never"), and Codex 0.162
         # still asks for unannotated MCP tools in Auto: approve only csa's own job tools by name.
         for tool in JOB_TOOLS:
@@ -299,7 +325,11 @@ def reasoning_summary_args(config: RuntimeConfig, files: list[Path]) -> list[str
     profile = None
     profiles: dict[str, Any] = {}
     for path in files:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        try:
+            # RT-21: a malformed (e.g. untrusted) project file must not abort the launch here.
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue
         if "model_reasoning_summary" in data:
             return []
         profile = data.get("profile", profile)
@@ -308,7 +338,7 @@ def reasoning_summary_args(config: RuntimeConfig, files: list[Path]) -> list[str
                 profiles.setdefault(name, {}).update(settings)
     if isinstance(profile, str) and "model_reasoning_summary" in profiles.get(profile, {}):
         return []
-    return ["-c", f"model_reasoning_summary={json.dumps(config.reasoning_summary)}"]
+    return ["-c", f"model_reasoning_summary={_toml_value(config.reasoning_summary)}"]  # RT-33
 
 
 def configured_windows_sandbox(home: Path) -> str | None:
@@ -334,7 +364,7 @@ def windows_sandbox_args(config: RuntimeConfig, home: Path, access: str) -> list
         return []
     if configured_windows_sandbox(home) is not None:
         return []
-    return ["-c", f'windows.sandbox="{config.windows_sandbox}"']
+    return ["-c", f"windows.sandbox={_toml_value(config.windows_sandbox)}"]  # RT-33
 
 
 def windows_sandbox_summary(config: RuntimeConfig) -> str:
@@ -350,7 +380,9 @@ def windows_sandbox_summary(config: RuntimeConfig) -> str:
 
 
 def _toml_literal(value: str) -> str:
-    return "'" + value + "'" if "'" not in value else json.dumps(value)
+    # RT-33: delegate to the TOML string encoder (ensure_ascii=False) so non-BMP
+    # characters stay literal instead of becoming TOML-rejected surrogate escapes.
+    return _toml_value(value)
 
 
 def _parent_overrides(job_id: str) -> list[str]:
@@ -705,10 +737,30 @@ class CodexParser:
         details = "\n".join(part for part in (haystack, *self.error_events, *self.error_items, stderr_tail) if part)
         message = next((line.strip() for line in details.splitlines() if line.strip()), "")[:300]
         terminal = self.failures[-1:] or self.error_events[self._completed_error_count:][-1:]
+        terminal_text = "\n".join(terminal)
         if CAPACITY_RE.search("\n".join([*terminal, stderr_tail])):
             return AttemptResult(ERROR, message=message or "model at capacity", text=self.last_text,
                                  error_text=details[-4000:], at_capacity=True, **common)
-        if LIMIT_RE.search(haystack):
+        # RT-25: the terminal failure carries the diagnosis; earlier retry diagnostics
+        # (recovered error events still in `haystack`) only count as a fallback below.
+        # Terminal auth may live only in stderr; storage lines are stripped first (RT-26).
+        # L3: a turn.failed usage-limit diagnosis beats a stderr 401. Only the
+        # turn.failed text pre-empts stderr auth, so a retry quota that merely
+        # fell back into `terminal_text` still loses to a stderr-only 401.
+        failure_text = "\n".join(self.failures[-1:])
+        if AUTH_RE.search(failure_text):
+            return AttemptResult(AUTH, message=message or "authentication failed", text=self.last_text, **common)
+        if LIMIT_RE.search(_without_storage_errors(failure_text)):
+            return AttemptResult(
+                USAGE_LIMIT, message=message or "usage limit reached", text=self.last_text, error_text=details[-4000:], **common
+            )
+        if AUTH_RE.search(terminal_text) or AUTH_RE.search(_without_storage_errors(stderr_tail)):
+            return AttemptResult(AUTH, message=message or "authentication failed", text=self.last_text, **common)
+        if LIMIT_RE.search(_without_storage_errors(terminal_text)):
+            return AttemptResult(
+                USAGE_LIMIT, message=message or "usage limit reached", text=self.last_text, error_text=details[-4000:], **common
+            )
+        if LIMIT_RE.search(_without_storage_errors(haystack)):
             return AttemptResult(
                 USAGE_LIMIT, message=message or "usage limit reached", text=self.last_text, error_text=details[-4000:], **common
             )
@@ -756,18 +808,26 @@ class CodexRuntime:
     def _auth_args(self, account: Account) -> list[str]:
         return [] if account.is_primary else ["-c", FILE_AUTH]
 
-    def _run_quiet(self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None) -> tuple[int, str]:
+    def _run_quiet_streams(
+        self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None
+    ) -> tuple[int, str, str]:
+        """Run quietly, keeping stdout and stderr separate (RT-32)."""
+
         command = self.find_binary(config)
         if not command:
-            return 127, "codex binary not found"
+            return 127, "codex binary not found", ""
         try:
             completed = subprocess.run(
                 [*command, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=60, env=env, stdin=subprocess.DEVNULL, **no_window_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return 1, f"{type(exc).__name__}: {exc}"
-        return completed.returncode, (completed.stdout or "") + (completed.stderr or "")
+            return 1, f"{type(exc).__name__}: {exc}", ""
+        return completed.returncode, completed.stdout or "", completed.stderr or ""
+
+    def _run_quiet(self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None) -> tuple[int, str]:
+        code, stdout, stderr = self._run_quiet_streams(config, args, env)
+        return code, stdout + stderr
 
     def version(self, config: RuntimeConfig) -> str | None:
         code, output = self._run_quiet(config, ["--version"], env=clean_environment())
@@ -776,15 +836,23 @@ class CodexRuntime:
     def auth_status(self, config: RuntimeConfig, account: Account) -> dict[str, Any]:
         """`codex login status` for one account. Makes no model request."""
 
-        code, output = self._run_quiet(config, ["login", "status", *self._auth_args(account)], env=self.account_env(config, account))
-        text = output.strip()
-        logged_in = code == 0 and text.lower().startswith("logged in")
+        code, stdout, stderr = self._run_quiet_streams(
+            config, ["login", "status", *self._auth_args(account)], env=self.account_env(config, account))
+        # RT-32: find the complete status line within stdout (a warning may precede it);
+        # stderr is searched line-wise too, but never glued onto stdout's first line.
+        lines = [line.strip() for line in (stdout or "").splitlines() if line.strip()]
+        logged_in = code == 0 and any(line.lower().startswith("logged in") for line in lines)
+        if not logged_in and code == 0:
+            logged_in = any(line.strip().lower().startswith("logged in")
+                            for line in (stderr or "").splitlines() if line.strip())
+        combined = (stdout or "") + (stderr or "")
         method = None
-        if "chatgpt" in text.lower():
+        if "chatgpt" in combined.lower():
             method = "chatgpt"
-        elif "api key" in text.lower():
+        elif "api key" in combined.lower():
             method = "api_key"
-        return {"loggedIn": logged_in, "authMethod": method, "detail": text.splitlines()[-1][:200] if text else None}
+        detail_lines = lines or [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+        return {"loggedIn": logged_in, "authMethod": method, "detail": detail_lines[-1][:200] if detail_lines else None}
 
     def login_command(self, config: RuntimeConfig, account: Account) -> tuple[list[str], dict[str, str]]:
         command = self.find_binary(config)
@@ -810,14 +878,27 @@ class CodexRuntime:
             report["conflicts"].append("config.toml: is a link in the account folder, left in place")
             return
         # launch() turns this tool's own server off with -c overrides.
-        primary_text = source.read_text(encoding="utf-8") if source.is_file() else ""
+        # RT-15: parse the primary before merging or writing. A malformed primary leaves
+        # the destination untouched: never overwrite a valid account config with
+        # unvalidated TOML, and never create one from it either.
+        try:
+            primary_text = source.read_text(encoding="utf-8") if source.is_file() else ""
+            tomllib.loads(primary_text)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            report["conflicts"].append(
+                f"config.toml: primary config is not valid TOML ({exc}); left the account config untouched"
+            )
+            return
         current = destination.read_text(encoding="utf-8") if destination.is_file() else None
         content = primary_text
         if current is not None:
             try:
                 content = merge_config(primary_text, current)
                 tomllib.loads(content)
-            except tomllib.TOMLDecodeError as exc:
+            except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+                # The primary was validated above, so writing it as is is a validated
+                # fallback for a merge conflict (the pre-RT-15 behaviour), not an
+                # unvalidated write.
                 content = primary_text
                 report["warnings"].append(
                     f"config.toml: could not keep the account's own trust and notice settings ({exc}); "
@@ -858,7 +939,8 @@ class CodexRuntime:
         command = self.find_binary(config)
         if not command:
             raise RuntimeError("codex binary not found; install Codex or set [codex] binary in config.toml")
-        files = config_files(account.home, spec.cwd)
+        # RT-21: Codex loads project .codex/config.toml layers only for trusted projects.
+        files = config_files(account.home, spec.cwd, trusted_only=True)
         delegate_env = None
         if spec.can_delegate:
             from cli_subagents.config import home as csa_home
@@ -883,16 +965,14 @@ class CodexRuntime:
         elif spec.access == "edit":
             # Without explicit roots a resumed thread restores its saved writable folders, so extra
             # folders a continuation dropped would stay writable. Naming them replaces that list.
-            argv += ["-c", f"sandbox_workspace_write.writable_roots={json.dumps(list(spec.add_dirs))}"]
+            argv += ["-c", f"sandbox_workspace_write.writable_roots={_toml_value(list(spec.add_dirs))}"]  # RT-33
         model = spec.model or config.default_model
         if model:
             argv += ["-m", model]
         if spec.effort:
-            # Codex has no "max"; its highest level is "xhigh".
-            effort = "xhigh" if spec.effort == "max" else spec.effort
-            argv += ["-c", f"model_reasoning_effort={effort}"]
+            argv += ["-c", f"model_reasoning_effort={codex_effort(spec.effort)}"]
         if config.web_search is not None:
-            argv += ["-c", f"web_search={json.dumps(config.web_search)}"]
+            argv += ["-c", f"web_search={_toml_value(config.web_search)}"]  # RT-33
         argv += reasoning_summary_args(config, files)
         argv += windows_sandbox_args(config, account.home, spec.access)
         if spec.access == "edit" and config.network_access:
@@ -900,6 +980,11 @@ class CodexRuntime:
             # local sockets, so test runners such as VSTest hang. Claude edit jobs have network too.
             argv += ["-c", "sandbox_workspace_write.network_access=true"]
         argv += no_nesting
+        if not spec.can_delegate:
+            # RT-17: the CSA server is off above; native spawning must be off too, or the
+            # worker can start helpers below the final depth outside csa's admission.
+            for feature in NATIVE_AGENT_FEATURES:
+                argv += ["-c", f"features.{feature}=false"]
         argv += _parent_overrides(spec.job_id)
         env = self.account_env(config, account)
         warnings: list[str] = []

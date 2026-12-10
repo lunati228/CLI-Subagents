@@ -18,7 +18,7 @@ from cli_subagents import accounts, jobs, limits, messages, quota, tools
 from cli_subagents.config import Account, QuotaPool, load_config, save_config
 from cli_subagents.fsutil import kill_tree, process_start_time, same_process
 from cli_subagents.runner import Runner
-from cli_subagents.runtimes.base import AUTH, SUCCESS, USAGE_LIMIT, AttemptResult, JobSpec
+from cli_subagents.runtimes.base import AUTH, ERROR, NO_ACCOUNT, SUCCESS, USAGE_LIMIT, AttemptResult, JobSpec
 from cli_subagents.runtimes.codex import CodexRuntime
 
 HERE = Path(__file__).resolve().parent
@@ -402,6 +402,175 @@ class ExecutionCapTests(RobustnessBase):
             other_lease.release()
         finally:
             lease.release()
+
+
+class SuffixRewriteAllowanceTests(RobustnessBase):
+    def test_rewritten_model_disallowed_on_leased_account_never_reaches_prepare(self):
+        # ACCT-6 follow-up: admission never saw this lease (failover/queued path), so the
+        # runner re-checks the rewritten model id before prepare()/launch().
+        config = load_config()
+        account = config.runtime("antigravity").find("a1")
+        account.models = ["gemini-4-hydrogen-high"]
+        account.max_effort = "low"
+        save_config(config)
+        runner = self.runner(runtime="antigravity", model="gemini-4-hydrogen-high")
+        prepared = []
+        launched = []
+
+        def fake_prepare(cfg, acct, spec):
+            prepared.append(spec.model)
+            return {}
+
+        def fake_launch(cfg, acct, spec, prompt, setup):
+            launched.append(spec.model)
+            raise AssertionError("launch must not be reached")
+
+        runner.runtime = type("StubRuntime", (), {"prepare": staticmethod(fake_prepare),
+                                                  "launch": staticmethod(fake_launch)})()
+        lease = runner._wait_for_account(set(), pinned="a1")
+        self.assertIsNotNone(lease)
+        try:
+            with contextlib.ExitStack() as resources:
+                result = runner._execute_attempt(resources, lease, "task", None, None, None)
+        finally:
+            lease.release()
+        self.assertEqual(prepared, [])
+        self.assertEqual(launched, [])
+        # M1: NO_ACCOUNT (not a terminal ERROR) so the run loop excludes this
+        # account and fails over to the next one.
+        self.assertEqual(result.outcome, NO_ACCOUNT)
+        self.assertTrue(result.before_start)
+        self.assertIn("gemini-4-hydrogen-low", result.message)
+        self.assertIn("a1", result.message)
+        self.assertEqual(runner.attempts[0]["outcome"], NO_ACCOUNT)
+
+    def test_suffix_cap_refusal_is_no_account_not_terminal_error(self):
+        # M1: a failover lease whose cap (minimal) cannot rewrite the suffixed
+        # model must also fail over, not end the job.
+        config = load_config()
+        account = config.runtime("antigravity").find("a1")
+        account.models = ["gemini-4-hydrogen-high"]
+        account.max_effort = "minimal"
+        save_config(config)
+        runner = self.runner(runtime="antigravity", model="gemini-4-hydrogen-high")
+        prepared = []
+
+        def fake_prepare(cfg, acct, spec):
+            prepared.append(spec.model)
+            return {}
+
+        runner.runtime = type("StubRuntime", (), {"prepare": staticmethod(fake_prepare)})()
+        lease = runner._wait_for_account(set(), pinned="a1")
+        self.assertIsNotNone(lease)
+        try:
+            with contextlib.ExitStack() as resources:
+                result = runner._execute_attempt(resources, lease, "task", None, None, None)
+        finally:
+            lease.release()
+        self.assertEqual(prepared, [])
+        self.assertEqual(result.outcome, NO_ACCOUNT)
+        self.assertTrue(result.before_start)
+        self.assertIn("gemini-4-hydrogen-high", result.message)
+        self.assertIn("a1", result.message)
+        self.assertEqual(runner.attempts[0]["outcome"], NO_ACCOUNT)
+
+    def test_rewrite_refusal_fails_over_to_a_compatible_account(self):
+        # M1 end to end: a1 cannot take the rewritten model, a2 can; the job
+        # must run on a2 instead of dying on a1's refusal.
+        config = load_config()
+        runtime = config.runtime("antigravity")
+        a1 = runtime.find("a1")
+        a1.models = ["gemini-4-hydrogen-high"]
+        a1.max_effort = "low"
+        a2 = runtime.find("a2")
+        a2.models = ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low"]
+        for account in (a1, a2):
+            token = Path(account.home) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+            token.parent.mkdir(parents=True, exist_ok=True)
+            token.write_text("fake", encoding="utf-8")
+        save_config(config)
+        runner = self.runner(runtime="antigravity", model="gemini-4-hydrogen-high")
+        self.assertEqual(runner.run(), 0)
+        self.assertEqual([attempt["account"] for attempt in runner.attempts], ["a1", "a2"])
+        self.assertEqual(runner.attempts[0]["outcome"], NO_ACCOUNT)
+        self.assertEqual(runner.attempts[1]["effective_model"], "gemini-4-hydrogen-high")
+
+
+class EffectiveAttemptTests(RobustnessBase):
+    """Ship-gate defect 1: the runner records the effective (capped/rewritten)
+    effort and model on the attempt, so identity can compare against those."""
+
+    def execute(self, runner):
+        prepared = []
+
+        def fake_prepare(cfg, acct, spec):
+            prepared.append((spec.model, spec.effort))
+            return {}
+
+        def fake_launch(cfg, acct, spec, prompt, setup):
+            raise AssertionError("launch must not be reached")
+
+        runner.runtime = type("StubRuntime", (), {"prepare": staticmethod(fake_prepare),
+                                                  "launch": staticmethod(fake_launch)})()
+        lease = runner._wait_for_account(set(), pinned="a1")
+        self.assertIsNotNone(lease)
+        try:
+            with contextlib.ExitStack() as resources:
+                runner._execute_attempt(resources, lease, "task", None, None, None)
+        finally:
+            lease.release()
+        return prepared
+
+    def test_capped_effort_is_recorded_as_effective_on_the_attempt(self):
+        import dataclasses
+
+        config = load_config()
+        config.runtime("codex").find("a1").max_effort = "high"
+        save_config(config)
+        runner = self.runner(account="a1", model="gpt-test")
+        runner.spec = dataclasses.replace(runner.spec, effort="max")
+        self.assertEqual(self.execute(runner), [("gpt-test", "high")])
+        self.assertEqual(runner.attempts[0]["effective_effort"], "high")
+        self.assertEqual(runner.attempts[0]["effective_model"], "gpt-test")
+
+    def test_rewritten_antigravity_model_is_recorded_as_effective_on_the_attempt(self):
+        config = load_config()
+        account = config.runtime("antigravity").find("a1")
+        account.models = ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low"]
+        account.max_effort = "low"
+        save_config(config)
+        runner = self.runner(runtime="antigravity", model="gemini-4-hydrogen-high")
+        self.assertEqual(self.execute(runner), [("gemini-4-hydrogen-low", "low")])
+        self.assertEqual(runner.attempts[0]["effective_model"], "gemini-4-hydrogen-low")
+        self.assertEqual(runner.attempts[0]["effective_effort"], "low")
+
+    def test_preflight_blocked_attempt_carries_no_effective_values(self):
+        # L7: recording effective_* before preflight let a blocked attempt win
+        # follow's identity comparison. A blocked attempt never launched, so
+        # it must carry neither field.
+        runner = self.runner(account="a1", model="gpt-test")
+
+        def fake_preflight(cfg, acct):
+            return AttemptResult(AUTH, message="login needed")
+
+        def fake_prepare(cfg, acct, spec):
+            raise AssertionError("prepare must not be reached")
+
+        runner.runtime = type("StubRuntime", (), {
+            "preflight": staticmethod(fake_preflight),
+            "prepare": staticmethod(fake_prepare),
+        })()
+        lease = runner._wait_for_account(set(), pinned="a1")
+        self.assertIsNotNone(lease)
+        try:
+            with contextlib.ExitStack() as resources:
+                result = runner._execute_attempt(resources, lease, "task", None, None, None)
+        finally:
+            lease.release()
+        self.assertEqual(result.outcome, AUTH)
+        self.assertTrue(result.before_start)
+        self.assertNotIn("effective_model", runner.attempts[0])
+        self.assertNotIn("effective_effort", runner.attempts[0])
 
 
 class StartedBudgetTests(RobustnessBase):

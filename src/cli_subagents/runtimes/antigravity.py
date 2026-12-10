@@ -80,7 +80,22 @@ from cli_subagents.runtimes.base import (
 from cli_subagents.runtimes.reviewers import AGY_REVIEW_BUDGET, build_chain
 
 MAX_PROMPT_CHARS = 24_000  # the prompt travels as one command-line argument
+MAX_WINDOWS_CMDLINE_UTF16 = 32_000  # Windows limits the whole quoted command line, in UTF-16 code units
 USAGE_TIMEOUT_SECONDS = 5
+
+
+def _on_windows() -> bool:
+    return os.name == "nt"
+
+
+def _utf16_units(text: str) -> int:
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def windows_cmdline_too_long(argv: list[str]) -> bool:
+    """RT-34: on Windows the limit counts UTF-16 units of the quoted argv, not Python characters."""
+
+    return _on_windows() and _utf16_units(subprocess.list2cmdline(argv)) > MAX_WINDOWS_CMDLINE_UTF16
 
 # agy rejects --effort for third-party models ("--effort is not supported for model ...", checked with
 # claude-sonnet-4-6 in agy 1.4.0), and ids like gemini-4-hydrogen-high or gpt-oss-120b-medium carry their level.
@@ -115,6 +130,20 @@ SANDBOX_NOTE = (
 )
 
 LIMIT_RE = re.compile(r"quota|resource exhausted|rate limit|usage limit|\b429\b", re.IGNORECASE)
+# RT-26: OS storage failures mention quota too, but they are not provider exhaustion.
+STORAGE_RE = re.compile(
+    r"disk quota|storage quota|no space left|\benospc\b|\bedquot\b|disk full"
+    r"|not enough (?:disk )?space|insufficient (?:disk )?space"
+    r"|(?:disk|storage|device)[^\n]{0,40}quota exceeded"
+    r"|quota exceeded[^\n]{0,40}(?:disk|storage|device|enospc|edquot)"
+    r"|(?:could not|couldn't|failed to|cannot|can't|unable to) write[^\n]{0,60}(?:session|disk|storage|file)"
+    r"|write[^\n]{0,40}session[^\n]{0,40}(?:disk|storage|space|quota|failed|error)",
+    re.IGNORECASE,
+)
+
+
+def _without_storage_errors(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not STORAGE_RE.search(line))
 THIRD_PARTY_QUOTA_RE = re.compile(r"\bthird-party quota reached\b", re.IGNORECASE)
 RELATIVE_RESET_RE = re.compile(r"\bresets in\s+((?:\d{1,9}\s*[dhms]\s*)+)(?!\w)", re.IGNORECASE)
 CAPACITY_RE = re.compile(
@@ -169,6 +198,9 @@ GOOGLE_LOGIN_ENV = (
     "GOOGLE_GENAI_USE_GCA",
     "GOOGLE_CLOUD_ACCESS_TOKEN",
     "CLOUDSDK_CONFIG",
+    # RT-19: selects Application Default Credentials, so an extra account would
+    # otherwise authenticate with machine credentials instead of its file login.
+    "AGY_ADC_AUTH",
 )
 
 
@@ -410,7 +442,10 @@ def _reset_time(result: dict[str, Any], error: Any, text: str) -> float | None:
         units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
         seconds = sum(int(amount) * units[unit] for amount, unit in re.findall(r"(\d+)\s*([dhms])", relative[1].lower()))
         return time.time() + seconds if seconds else None
-    return None
+    # X-2 residual: "will reset in 5h", word-unit durations, clock times.
+    from cli_subagents.accounts import stated_reset
+
+    return stated_reset(text or "")
 
 
 class AntigravityParser:
@@ -479,12 +514,14 @@ class AntigravityParser:
     def finish(self, exit_code: int | None, stderr_tail: str) -> AttemptResult:
         result = self.result or {}
         common = {"session_id": self.session_id, "usage": result.get("usage"), "num_turns": result.get("num_turns")}
-        response = self.final_text((str(result.get("response") or "") or self.last_text).strip())
+        raw_response = str(result.get("response") or "").strip()
+        response = self.final_text((raw_response or self.last_text).strip())
         if result.get("status") == "SUCCESS" and exit_code == 0:
             denied = [item for item in result.get("denied_actions") or [] if isinstance(item, dict)]
-            if not response and denied:
-                # Headless agy refused a tool it couldn't ask about and stopped without an answer.
-                return AttemptResult(ERROR, message=self._denied_message(denied, stderr_tail), **common)
+            if denied and not raw_response:
+                # RT-24: judge denied actions against the raw response, before progress text is
+                # substituted for it; keep that progress text as the error's partial output.
+                return AttemptResult(ERROR, message=self._denied_message(denied, stderr_tail), text=self.last_text, **common)
             return AttemptResult(SUCCESS, text=response, **common)
         text = response  # retain the response even if the CLI failed after emitting it
         error = result.get("error")
@@ -500,7 +537,7 @@ class AntigravityParser:
         if not third_party_quota and code != 429 and (code == 503 or CAPACITY_RE.search(haystack)):
             return AttemptResult(ERROR, message=message or "model at capacity (HTTP 503)", text=text,
                                  error_text=haystack[-4000:], at_capacity=True, **common)
-        if code == 429 or LIMIT_RE.search(haystack):
+        if code == 429 or LIMIT_RE.search(_without_storage_errors(haystack)):
             return AttemptResult(
                 USAGE_LIMIT, message=message or "quota reached", text=text, error_text=haystack[-4000:],
                 resets_at=_reset_time(result, error, haystack), **common
@@ -1321,6 +1358,11 @@ class AntigravityRuntime:
             argv += ["--conversation", str(spec.resume_session)]
         argv.append(f"--print-timeout={spec.timeout_seconds}s")
         argv.append(f"--print={text}")
+        if windows_cmdline_too_long(argv):
+            raise RuntimeError(
+                f"command line exceeds {MAX_WINDOWS_CMDLINE_UTF16} UTF-16 units (the Windows command line limit); "
+                "shorten the prompt or point to files instead of pasting them."
+            )
         env = self.worker_env(config, account, home)
         env["CLI_SUBAGENTS_DEPTH"] = str(spec.depth)
         env["CLI_SUBAGENTS_JOB_ID"] = spec.job_id

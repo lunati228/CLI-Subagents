@@ -170,6 +170,55 @@ def _previous_agy_usage(parent: Any, session: str) -> Tokens | None:
     return None
 
 
+def _snapshot_tokens(value: Any) -> Tokens | None:
+    # Exactly the four token keys: a missing key would silently zero that
+    # counter on restore instead of taking the recount fallback.
+    if not isinstance(value, dict) or set(value) != set(TOKEN_KEYS):
+        return None
+    checked = {}
+    for key in TOKEN_KEYS:
+        count = value.get(key)
+        if count is not None and (type(count) is not int or count < 0):
+            return None
+        checked[key] = count
+    return checked
+
+
+def _checked_snapshot(state: Any) -> dict[str, Any] | None:
+    if not isinstance(state, dict) or not {"t", "kind", "usd", "model", "thread", "cu", "agy", "seen"} <= set(state):
+        return None
+    tokens = _snapshot_tokens(state.get("t"))
+    pending = state.get("cu")
+    pending = None if pending is None else _snapshot_tokens(pending)
+    if tokens is None or (state.get("cu") is not None and pending is None):
+        return None
+    usd = state.get("usd")
+    if type(usd) not in (int, float) or not math.isfinite(usd) or usd < 0:
+        return None
+    if state.get("kind") not in (None, "api_estimate", "billed", "none"):
+        return None  # the only kinds JobCost._add/finish can hold
+    if any(state.get(key) is not None and not isinstance(state.get(key), str) for key in ("model", "thread")):
+        return None
+    agy = state.get("agy")
+    if not isinstance(agy, dict) or any(not isinstance(session, str) for session in agy):
+        return None
+    checked_agy = {}
+    for session, counts in agy.items():
+        parsed = _snapshot_tokens(counts)
+        if parsed is None:
+            return None
+        checked_agy[session] = parsed
+    seen = state.get("seen")
+    if not isinstance(seen, list) or any(not isinstance(step, str) for step in seen):
+        return None
+    return {"t": tokens, "kind": state.get("kind"), "usd": float(usd), "model": state.get("model"),
+            "thread": state.get("thread"), "cu": pending, "agy": checked_agy, "seen": list(seen)}
+
+
+def valid_cost_snapshot(state: Any) -> bool:
+    return _checked_snapshot(state) is not None
+
+
 class JobCost:
     def __init__(self, runtime: str, account: str | None, model: str | None,
                  status: dict, spec: dict, config: RuntimeConfig | None):
@@ -186,6 +235,40 @@ class JobCost:
             entry["session_id"]: entry.get("account") for entry in status.get("attempts") or ()
             if isinstance(entry, dict) and isinstance(entry.get("session_id"), str)
         }
+
+    def snapshot(self) -> dict[str, Any]:
+        """JSON-safe copy of the mutable observe() state.
+
+        Taken before finish(): a pending Codex turn stays pending in the
+        snapshot, so the copy that displays it flushes it for display while
+        the next restored copy still flushes it exactly once for real.
+        """
+
+        return {
+            "t": dict(self.tokens),
+            "kind": self.kind,
+            "usd": self.usd,
+            "model": self.model,
+            "thread": self.thread,
+            "cu": dict(self.codex_usage) if self.codex_usage is not None else None,
+            "agy": {session: dict(counts) for session, counts in self.agy_usage.items()},
+            # Uncapped on purpose: dropping ids could re-count a repeated
+            # step_finish after a long gap, costing exactness for cursor size.
+            "seen": sorted(self.seen_steps),
+        }
+
+    def restore(self, state: Any) -> bool:
+        """Adopt a snapshot() state; False (state untouched) for anything malformed."""
+
+        checked = _checked_snapshot(state)
+        if checked is None:
+            return False
+        self.tokens, self.kind, self.usd = checked["t"], checked["kind"], checked["usd"]
+        if checked["model"] is not None:
+            self.model = checked["model"]  # None means no init ever won: keep the caller's model
+        self.thread, self.codex_usage = checked["thread"], checked["cu"]
+        self.agy_usage, self.seen_steps = checked["agy"], set(checked["seen"])
+        return True
 
     def _add(self, tokens: Tokens, usd: float | None, kind: str = "api_estimate") -> None:
         if all(value is None for value in tokens.values()):

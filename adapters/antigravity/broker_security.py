@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
@@ -9,9 +10,10 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import threading
 import time
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Iterator
 
 if os.name == "nt":
     import msvcrt
@@ -20,6 +22,7 @@ else:  # pragma: no cover - the supported installation target is Windows.
 
 
 MAX_REQUEST_BYTES = 64 * 1024
+MAX_APPROVAL_BYTES = 64 * 1024
 MAX_COMMAND_CHARS = 32_000
 MAX_TIMEOUT_SECONDS = 1_800
 APPROVAL_TTL_SECONDS = 60
@@ -183,13 +186,74 @@ def is_inside(path: Path, root: Path) -> bool:
         return False
 
 
-def read_request_bytes(path: Path) -> bytes:
-    if path.is_symlink() or not path.is_file():
+def _stat_identity(value: Any) -> tuple[int, int]:
+    return (value.st_dev, value.st_ino)
+
+
+def lstat_identity(path: Path) -> tuple[int, int]:
+    return _stat_identity(os.lstat(path))
+
+
+def _is_link_or_reparse(value: Any) -> bool:
+    if stat.S_ISLNK(value.st_mode):
+        return True
+    # FILE_ATTRIBUTE_REPARSE_POINT: Windows symlinks/junctions can lstat as
+    # directories, so check the reparse attribute when the platform sets it.
+    return bool(getattr(value, "st_file_attributes", 0) & 0x400)
+
+
+def _read_capped(handle: BinaryIO, limit: int = MAX_REQUEST_BYTES) -> bytes:
+    data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("command request is oversized")
+    return data
+
+
+def read_request_bytes_and_identity(path: Path) -> tuple[bytes, tuple[int, int]]:
+    """Read the original request entry without following a planted link (AGY-16).
+
+    Uses O_NOFOLLOW where the platform offers it; elsewhere (Windows CPython
+    has no O_NOFOLLOW) the lstat/fstat identity must match across open, so a
+    link swapped in after the check opens a different object and is rejected.
+    """
+
+    path = Path(path)
+    before = os.lstat(path)
+    if _is_link_or_reparse(before) or not stat.S_ISREG(before.st_mode):
         raise ValueError("command request must be a regular non-symlink file")
-    size = path.stat().st_size
-    if size <= 0 or size > MAX_REQUEST_BYTES:
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError("command request cannot be opened without following links") from exc
+    with os.fdopen(fd, "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if _is_link_or_reparse(opened) or not stat.S_ISREG(opened.st_mode):
+            raise ValueError("command request must be a regular non-symlink file")
+        if (
+            opened.st_ino
+            and before.st_ino
+            and _stat_identity(opened) != _stat_identity(before)
+        ):
+            raise ValueError("command request changed while opening")
+        if opened.st_size <= 0 or opened.st_size > MAX_REQUEST_BYTES:
+            raise ValueError("command request is empty or oversized")
+        data = _read_capped(handle)
+        after = os.lstat(path)
+        if _is_link_or_reparse(after) or (
+            after.st_ino
+            and opened.st_ino
+            and _stat_identity(after) != _stat_identity(opened)
+        ):
+            raise ValueError("command request changed while reading")
+        identity = _stat_identity(opened)
+    if not data:
         raise ValueError("command request is empty or oversized")
-    return path.read_bytes()
+    return data, identity
+
+
+def read_request_bytes(path: Path) -> bytes:
+    return read_request_bytes_and_identity(path)[0]
 
 
 def parse_request(
@@ -250,6 +314,18 @@ def runtime_secret_hash() -> str:
     return hashlib.sha256(secret.encode("ascii")).hexdigest()
 
 
+def new_runtime_secret() -> str:
+    """Fresh per-launch runtime identity (AGY-14).
+
+    Distinct from the persistent installation signing key (broker-secret.bin,
+    loaded via load_secret) and from every other launch: launch_mcp generates
+    one per server start and exports it in the environment, which the server
+    passes to AGY and AGY passes to the hook and broker children.
+    """
+
+    return secrets.token_hex(32)
+
+
 def _canonical(payload: dict[str, Any]) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -262,6 +338,54 @@ def validate_approval_id(value: str) -> str:
 
 def _approval_path(approval_dir: Path, approval_id: str) -> Path:
     return approval_dir / f"{validate_approval_id(approval_id)}.json"
+
+
+def _lock_blocking(handle: BinaryIO) -> None:
+    deadline = time.monotonic() + 30.0
+    while True:
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:  # pragma: no cover - the supported installation target is Windows.
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timed out waiting for the approval slot lock")
+            time.sleep(0.01)
+
+
+def _unlock_blocking(handle: BinaryIO) -> None:
+    try:
+        handle.seek(0)
+        if os.name == "nt":
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:  # pragma: no cover - the supported installation target is Windows.
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+@contextmanager
+def _approval_slot_lock(approval_dir: Path, approval_id: str) -> Iterator[None]:
+    """Serialize issue/consume per approval slot across processes (AGY-15)."""
+
+    approval_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = approval_dir / f".{validate_approval_id(approval_id)}.lock"
+    handle = lock_path.open("a+b")
+    try:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        _lock_blocking(handle)
+        try:
+            yield
+        finally:
+            _unlock_blocking(handle)
+    finally:
+        handle.close()
 
 
 def issue_approval(
@@ -291,8 +415,10 @@ def issue_approval(
     approval_dir.mkdir(parents=True, exist_ok=True)
     final = _approval_path(approval_dir, approval_id)
     temporary = approval_dir / f".{approval_id}.{secrets.token_hex(8)}.tmp"
-    temporary.write_text(_canonical(payload).decode("utf-8"), encoding="utf-8")
-    os.replace(temporary, final)
+    # AGY-15: never republish a slot while a consumer is mid-check.
+    with _approval_slot_lock(approval_dir, approval_id):
+        temporary.write_text(_canonical(payload).decode("utf-8"), encoding="utf-8")
+        os.replace(temporary, final)
     return final
 
 
@@ -301,7 +427,21 @@ def consume_approval(
 ) -> dict[str, Any]:
     approval_id = validate_approval_id(approval_id)
     path = _approval_path(approval_dir, approval_id)
-    raw_record = path.read_bytes()
+    # AGY-15: hold the slot lock across read/validate/unlink so a consumer can
+    # never delete a newer approval published after it read the old one.
+    with _approval_slot_lock(approval_dir, approval_id):
+        return _consume_approval_locked(approval_id, secret_path, path)
+
+
+def _consume_approval_locked(
+    approval_id: str, secret_path: Path, path: Path
+) -> dict[str, Any]:
+    with path.open("rb") as handle:
+        try:
+            raw_record = _read_capped(handle, MAX_APPROVAL_BYTES)
+        except ValueError as exc:
+            raise ValueError("approval record is oversized") from exc
+        opened = os.fstat(handle.fileno())
     record = json.loads(raw_record.decode("utf-8"))
     expected = {
         "version",
@@ -339,5 +479,14 @@ def consume_approval(
         raise ValueError("approval has expired")
     # Consume only after signature/runtime validation. A process outside the
     # Codex MCP runtime cannot steal an approval merely by guessing its token.
+    # Belt-and-braces behind the slot lock: refuse to unlink a different file
+    # object than the one that was validated (non-cooperating replacement).
+    current = os.lstat(path)
+    if (
+        current.st_ino
+        and opened.st_ino
+        and _stat_identity(current) != _stat_identity(opened)
+    ):
+        raise ValueError("approval changed during consumption")
     path.unlink()
     return record

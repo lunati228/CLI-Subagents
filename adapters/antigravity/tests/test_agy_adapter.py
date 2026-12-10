@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import agy_adapter
+import approved_exec
 from agy_adapter import _with_execution_contract, run_agy_print
 import capabilities
 
@@ -30,6 +31,8 @@ class AgyAdapterTests(unittest.TestCase):
             "C:/Users/Example/.codex/tools/bridge/reviewed_exec.cmd " + "a" * 32,
             contract,
         )
+        # AGY-18: the execution contract names the shell explicitly.
+        self.assertIn(approved_exec.approved_shell_name(), contract)
 
     def test_live_capability_probe_uses_plan_mode_and_deny_all_hook_workspace(self):
         # AGY-13: live capability probes must run inside a temporary deny-all hook workspace with --mode=plan.

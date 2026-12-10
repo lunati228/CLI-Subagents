@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from agy_pty import clean_terminal_output, run_pty
+from approved_exec import approved_shell_name
 from capabilities import detect_capabilities
 from executor_workspace import gated_executor_workspace
 
@@ -58,6 +59,8 @@ Mandatory terminal execution contract:
 - Wait for that call to finish before creating the next request. The broker
   removes the request after consuming a separate reviewer's signed one-use
   approval. If the reviewer denies it, do not bypass or rephrase the command.
+- Write each command for {approved_shell_name()}, the shell the broker
+  executes approved commands under.
 """
 
 

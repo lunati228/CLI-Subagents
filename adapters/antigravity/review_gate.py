@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from approved_exec import approved_shell_name
 from broker_security import (
     is_inside as broker_is_inside,
     is_network_or_device_path,
@@ -342,8 +343,10 @@ def _load_broker_request(
             if not _is_inside(outer_cwd, project_root):
                 raise ValueError("reviewed command broker outer cwd is outside the active project")
     request_dir = Path(config["request_dir"]).resolve(strict=True)
-    request_path = (request_dir / f"{approval_id}.json").resolve()
-    if request_path.parent != request_dir or not broker_is_inside(request_path, request_dir):
+    # AGY-16: keep the original entry path (no resolve); the reader rejects
+    # a symlinked entry instead of reading (and later acting on) its target.
+    request_path = request_dir / f"{approval_id}.json"
+    if request_path.parent != request_dir:
         raise ValueError("command request is outside the active request directory")
     raw = read_request_bytes(request_path)
     parsed = parse_command_request(
@@ -357,6 +360,7 @@ def _load_broker_request(
             "CommandLine": parsed["command"],
             "Cwd": parsed["cwd"],
             "TimeoutSeconds": parsed["timeout_seconds"],
+            "Shell": approved_shell_name(),
             "WaitMsBeforeAsync": 30_000,
             "RunPersistent": False,
         },

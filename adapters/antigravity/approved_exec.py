@@ -13,9 +13,9 @@ from broker_security import (
     consume_approval,
     default_approval_dir,
     default_secret_path,
-    is_inside,
+    lstat_identity,
     parse_request,
-    read_request_bytes,
+    read_request_bytes_and_identity,
     request_digest,
     validate_approval_id,
 )
@@ -79,18 +79,43 @@ def _windows_taskkill() -> str:
     return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
 
 
+def approved_shell_name() -> str:
+    """The shell AGY run_command actions are written for (AGY-18)."""
+
+    return "PowerShell" if os.name == "nt" else "/bin/sh"
+
+
+def _powershell_path() -> str:
+    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    return os.path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+
+
+def approved_shell_argv(command: str) -> list[str]:
+    """Explicit argv for the pinned shell; never an implicit shell=True."""
+
+    if os.name == "nt":
+        return [
+            _powershell_path(),
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            command,
+        ]
+    return ["/bin/sh", "-c", command]
+
+
 def run_approved_command(command: str, cwd: str, timeout_seconds: int) -> int:
     env = sanitized_environment()
     kwargs = {
         "cwd": cwd,
-        "shell": True,
+        "shell": False,
         "env": env,
     }
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
-    process = subprocess.Popen(command, **kwargs)
+    process = subprocess.Popen(approved_shell_argv(command), **kwargs)
     try:
         return int(process.wait(timeout=timeout_seconds))
     except subprocess.TimeoutExpired:
@@ -125,10 +150,12 @@ def main() -> int:
         )
         project_root = Path(approval["project_root"]).resolve(strict=True)
         request_dir = Path(approval["request_dir"]).resolve(strict=True)
-        request_path = (request_dir / f"{approval_id}.json").resolve()
-        if not is_inside(request_path, request_dir) or request_path.parent != request_dir:
+        # AGY-16: keep the original entry path (no resolve) so a planted link
+        # is rejected by the reader instead of being followed and unlinked.
+        request_path = request_dir / f"{approval_id}.json"
+        if request_path.parent != request_dir:
             raise ValueError("command request path is outside its approved request directory")
-        raw = read_request_bytes(request_path)
+        raw, identity = read_request_bytes_and_identity(request_path)
         if request_digest(raw) != approval["request_sha256"]:
             raise ValueError("command request changed after review")
         request = parse_request(
@@ -136,6 +163,9 @@ def main() -> int:
         )
         if request["cwd"] != approval["cwd"]:
             raise ValueError("command request cwd target changed after review")
+        # Unlink the request entry itself, only if it is still the file read.
+        if lstat_identity(request_path) != identity:
+            raise ValueError("command request changed after review")
         request_path.unlink()
         return run_approved_command(
             request["command"],

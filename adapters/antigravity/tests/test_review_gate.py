@@ -1,9 +1,13 @@
 from pathlib import Path
 import json
+import stat
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
+import approved_exec
+import broker_security
 from review_gate import (
     _is_exact_request_write,
     _load_broker_request,
@@ -172,6 +176,34 @@ class ReviewGateTests(unittest.TestCase):
         ok_call = {"name": "run_command", "args": {"CommandLine": f"{broker} {aid}"}}
         _raw, _parsed, synthetic = _load_broker_request(ok_call, cfg, self.root)
         self.assertEqual(synthetic["args"].get("TimeoutSeconds"), 120)
+        # AGY-18: reviewer input names the shell the broker will execute under.
+        self.assertEqual(
+            synthetic["args"].get("Shell"), approved_exec.approved_shell_name()
+        )
+
+    def test_broker_request_rejects_symlinked_request_file(self):
+        # AGY-16: the original request entry is checked, not a resolved target.
+        broker = self.root / "reviewed_exec.cmd"
+        broker.write_text("@echo off\n", encoding="utf-8")
+        req_dir = self.root / "requests"
+        req_dir.mkdir()
+        aid = "a" * 32
+        (req_dir / f"{aid}.json").write_text(
+            json.dumps({"cwd": str(self.root), "command": "echo hi", "timeout_seconds": 120}),
+            encoding="utf-8",
+        )
+        cfg = {"broker_path": str(broker), "approval_id": aid, "request_dir": str(req_dir)}
+        ok_call = {"name": "run_command", "args": {"CommandLine": f"{broker} {aid}"}}
+        fake = types.SimpleNamespace(
+            st_mode=stat.S_IFLNK | 0o777,
+            st_dev=1,
+            st_ino=2,
+            st_size=10,
+            st_file_attributes=0,
+        )
+        with patch.object(broker_security.os, "lstat", return_value=fake):
+            with self.assertRaises(ValueError):
+                _load_broker_request(ok_call, cfg, self.root)
 
     def test_broad_content_reads_require_review(self):
         # AGY-5: recursive/glob content searches must not auto-approve.

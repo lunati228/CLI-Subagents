@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Antigravity jobs in a git worktree no longer end when the model reads the worktree's `.git` file: the settings csa generates now allow `read_file` for the job's folder, its added folders and their `.git` entries (reads only; secrets stay with the review gate). A folder whose path contains parentheses gets no such rule — agy's rule syntax cannot express it.
+
 ## 0.2.72
 
 - New live feed: `csa peek <job> --json --since <cursor>` returns only what is new since the last read: the worker's thinking, messages, steps, notes and questions, with state, heartbeat, step count and cost. It reads from the cursor's byte offset, so a poll costs about 1 ms of work at any log size (the full snapshot: 57 ms at 5,000 events, 190 ms at 20,000). Shape: `docs/live-feed.md`. Plain `peek --json` is unchanged. Proof: `docs/research/2026-12-08-live-view/README.md`.

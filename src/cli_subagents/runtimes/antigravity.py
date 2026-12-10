@@ -38,7 +38,7 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 import time
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from cli_subagents import agy_review, mcp_translate, sync
 from cli_subagents.agy_review import store as review_store
@@ -914,7 +914,11 @@ class AntigravityRuntime:
             for folder, plan in shared_plans:
                 if worker is None or folder == "antigravity-cli":
                     self._sync_folder(root, gemini, folder, plan, report)
-            self._write_settings(root, gemini, account, report)
+            # Per-job folders go into the generated settings only for a real job attempt (a worker
+            # folder), rebuilt from the user's own settings each time: an account sync or interactive
+            # launch keeps the plain gated settings, and no earlier job's folders linger here.
+            read_folders = [spec.cwd, *spec.add_dirs] if worker is not None else ()
+            self._write_settings(root, gemini, account, report, read_folders)
             if worker is not None:
                 self._link_worker_state(gemini, worker / ".gemini")
                 if self._uses_own_agy_reviewer(config):
@@ -1014,8 +1018,16 @@ class AntigravityRuntime:
         )
         return gate and written
 
-    def _write_settings(self, root: Path, gemini: Path, account: Account, report: dict[str, Any]) -> None:
-        """antigravity-cli/settings.json: the user's settings with the permission mode the gate relies on."""
+    def _write_settings(
+        self, root: Path, gemini: Path, account: Account, report: dict[str, Any],
+        read_folders: Iterable[str] = (),
+    ) -> None:
+        """antigravity-cli/settings.json: the user's settings with the permission mode the gate relies on.
+
+        `read_folders` (the job's cwd and added folders) also become read_file permissions.allow
+        rules there, so agy's builtin .git protection can't abort a headless job whose model reads
+        its own worktree's .git file.
+        """
 
         source = root / "antigravity-cli" / "settings.json"
         user: Any = {}
@@ -1030,7 +1042,7 @@ class AntigravityRuntime:
                 )
             else:
                 user = data
-        wanted = agy_review.gated_settings(user)
+        wanted = agy_review.gated_settings(user, read_folders)
         content = json.dumps(wanted, indent=2) + "\n"
         self._write_generated(
             gemini / "antigravity-cli" / "settings.json",

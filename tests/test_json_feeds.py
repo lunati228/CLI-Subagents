@@ -244,6 +244,32 @@ class JobsFeedTests(JobFiles):
             "input": 1000, "output": 200, "cache_read": 4000, "cache_write": 2000,
         }})
 
+    # L4: parallel calls. A second call starting must not drop the first
+    # call's pending entry: its later result still sets the test counts,
+    # exactly as in the non-streaming `_read_activity` pass.
+    def test_stream_activity_keeps_parallel_pending_call_result(self):
+        events = [
+            claude_tool("call1", "Bash", {"command": "python -m pytest -q"}),
+            claude_tool("call2", "Read", {"file_path": str(self.project / "app.py")}),
+            claude_result("call1", "5 passed in 0.10s"),
+        ]
+        job = self.make_job(events=events)
+        events_path = jobs.job_dir(job) / "events.jsonl"
+
+        streamed = peek.PanelActivity("claude", "")
+        peek._stream_activity(events_path, streamed, None)
+        self.assertEqual(streamed.tests, "5 passed")
+        self.assertEqual(streamed.total, 2)
+        self.assertLessEqual(len(streamed.steps), 1)  # steps stay pruned to the latest
+        self.assertEqual(set(streamed._calls), {"call2"})  # call1 popped by its result
+
+        whole = peek.PanelActivity("claude", "")
+        peek._read_activity(events_path, whole, include_text=False)
+        self.assertEqual(streamed.title("Haiku"), whole.title("Haiku"))
+        self.assertEqual(streamed.tests, whole.tests)
+        self.assertEqual(streamed.errors, whole.errors)
+        self.assertEqual(streamed.total, whole.total)
+
     def test_nested_job_identifies_its_parent(self):
         config = self.home / "config.toml"
         config.write_text("max_depth = 2\n" + config.read_text(encoding="utf-8"), encoding="utf-8")

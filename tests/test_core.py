@@ -569,6 +569,24 @@ class McpTests(TempHome):
         server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"}, cancel_after_seq=second_capture)
         self.assertEqual(writes, [])  # second honors its cancel: never delivered
 
+    # L6: a method-less frame carrying an id (a response to something we never
+    # send) must not leak its spawn capture: serve() registers one for every
+    # dict item, and handle()'s early return used to skip the release, so the
+    # pending capture blocked eviction of that id's cancel entry forever.
+    def test_methodless_frame_with_id_does_not_leak_pending_capture(self):
+        writes = []
+        server = mcp_server.Server(writes.append)
+        captured = server._capture_cancel_seq(7)  # what serve() does at spawn
+        server.handle({"jsonrpc": "2.0", "id": 7}, cancel_after_seq=captured)
+        self.assertEqual(writes, [])
+        self.assertEqual(server._pending_captures, {})
+        self.assertEqual(server._cancel_seq, {})
+        self.assertEqual(server._cancelled, set())
+        # The id stays fully reusable: a ping is answered and evicts cleanly.
+        server.handle({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+        self.assertEqual(writes, [{"jsonrpc": "2.0", "id": 7, "result": {}}])
+        self.assertEqual(server._pending_captures, {})
+
     def test_serve_cancel_between_reused_ids_answers_only_the_reuse(self):
         messages = [
             {"jsonrpc": "2.0", "id": 7, "method": "ping"},

@@ -141,6 +141,9 @@ class Server:
         method = message.get("method")
         request_id = message.get("id")
         if method is None:
+            # A capture handed in by serve() must still be released here:
+            # skipping it would strand the pending capture and block eviction.
+            self._release_cancel_capture(request_id, cancel_after_seq)
             return  # a response to something we never send
         if request_id is None:
             if method == "notifications/cancelled":
@@ -271,7 +274,9 @@ def serve(stdin=None, stdout=None, worker_job: str | None = None, *, host: str |
                     if isinstance(params, dict):
                         server._record_cancelled(params.get("requestId"))
                     continue
-                captured = server._capture_cancel_seq(item.get("id"))
+                # No method: handle() ignores the frame, so registering a
+                # capture for it would only leak a pending entry.
+                captured = server._capture_cancel_seq(item.get("id")) if item.get("method") is not None else None
                 thread = threading.Thread(target=server.handle, args=(item,),
                                           kwargs={"cancel_after_seq": captured}, daemon=True)
                 thread.start()

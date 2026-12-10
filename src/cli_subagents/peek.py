@@ -228,9 +228,13 @@ def _stream_activity(path: Path, activity: Activity, cost: JobCost | None = None
 
     Every decoded event still feeds the cost account and the describer exactly
     as `_read_activity` feeds them, so heartbeat and cost are unchanged; but
-    only the latest step (and the call id waiting on it) is kept, so memory
-    stays flat however long the log grows. `title()` reads the latest step and
-    `_lines` touches only the last one, so superseded steps are safe to drop.
+    only the latest step is kept, so the step list stays flat however long the
+    log grows. `title()` reads the latest step and `_lines` touches only the
+    last one, so superseded steps are safe to drop. Pending calls are NOT
+    pruned with them: a call can still be in flight when a later one starts
+    (parallel tool calls), and its result must still attach (test counts,
+    errors) exactly as in `_read_activity`. `_calls` entries remove
+    themselves as results arrive, so the map holds only calls in flight.
     """
 
     describer = describer_for(activity.runtime)
@@ -254,9 +258,6 @@ def _stream_activity(path: Path, activity: Activity, cost: JobCost | None = None
             except Exception:
                 continue
             del activity.steps[:-1]
-            if activity.latest is not None:
-                activity._calls = {call_id: step for call_id, step in activity._calls.items()
-                                   if step is activity.latest}
     return record
 
 

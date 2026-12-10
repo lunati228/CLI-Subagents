@@ -432,6 +432,11 @@ def _matching_signatures(source: Path, destination: Path) -> tuple[str, str] | N
 
 def _sync_dir(source: Path, destination: Path, relative: str, items: dict, report: dict,
               save_manifest: Callable[[], None] | None = None) -> None:
+    # Sweep here too, not only at refresh/place start: a crash inside
+    # _refresh_copydir's save (which precedes the backup removal) leaves the
+    # backup sibling behind, and the adoption/unchanged returns below would
+    # otherwise strand it forever.
+    _sweep_stale_siblings(destination, relative, report)
     info = items.get(relative)
     if is_link(destination):
         current = link_target(destination)

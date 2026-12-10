@@ -315,6 +315,42 @@ class SyncSafetyTests(TempHome):
         self.assertEqual(keep_file.read_text(encoding="utf-8"), "mine")
         self.assertTrue(other.is_dir())
 
+    # L5: a crash inside the incremental save after a copydir swap leaves the
+    # superseded backup sibling behind (the save precedes the backup removal).
+    # The next sync adopts the placed tree and returns early, so it must sweep
+    # that orphan on the adoption path too; non-matching siblings stay.
+    def test_crash_at_save_orphan_backup_is_swept_on_adoption(self):
+        self.make_copydir()
+        account_dir = self.target / "skills" / "alpha"
+        (self.alpha_src / "SKILL.md").write_text("v2-new", encoding="utf-8")
+        real_write_json = sync.write_json
+        saves = []
+
+        def crash_first_save(path, value):
+            saves.append(path)
+            if len(saves) == 1:  # incremental save after the swap: crash before backup removal
+                raise KeyboardInterrupt("crash after rename, during save")
+            return real_write_json(path, value)
+
+        with patch.object(sync, "write_json", side_effect=crash_first_save):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_sync()
+        self.assertEqual((account_dir / "SKILL.md").read_text(encoding="utf-8"), "v2-new")
+        skills = self.target / "skills"
+        orphans = [p for p in skills.iterdir() if p.name != "alpha"]
+        self.assertEqual(len(orphans), 1, [p.name for p in skills.iterdir()])  # the backup tree
+        orphan = orphans[0]
+        self.assertRegex(orphan.name, r"^\.alpha\.[0-9a-f]{12}\.tmp$")
+        keep = skills / ".alpha.keep.tmp"
+        keep.mkdir()
+        report = self.run_sync()  # adoption path: placed tree matches the source
+        self.assertEqual(report["conflicts"], [])
+        self.assertEqual(report["warnings"], [])
+        self.assertFalse(orphan.exists())
+        self.assertTrue(keep.is_dir())
+        self.assertEqual(
+            {p.name for p in skills.iterdir()}, {"alpha", ".alpha.keep.tmp"})
+
 
 if __name__ == "__main__":
     unittest.main()

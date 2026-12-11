@@ -1,0 +1,21 @@
+RED run on unchanged code (74a1c4f), before the fix:
+$env:PYTHONPATH="src;tests"; python -m unittest tests.test_admission_queue -v
+Ran 4 tests in 10.388s - FAILED (failures=4)
+
+test_many_concurrent_starts_queue_without_timeout
+  tests/test_admission_queue.py:97 AssertionError: 5 != 0
+  expected TimeoutError count 0, received 5 (of 8 concurrent starts; 3 ok)
+
+test_caps_exact_under_concurrency
+  tests/test_admission_queue.py:108 AssertionError: 5 != 0
+  expected TimeoutError count 0, received 5 (of 8 concurrent starts; 3 ok,
+  the cap itself was never reached by the timed-out tail)
+
+test_pooled_acquire_queues_without_timeout
+  tests/test_admission_queue.py:194 AssertionError: 3 != 0
+  expected TimeoutError count 0, received 3 (of 6 pooled acquires; 2 leases, 1 busy)
+
+test_stuck_holder_times_out_naming_pid
+  tests/test_admission_queue.py:152 AssertionError: holder pid not found
+  expected the TimeoutError message to contain the holder pid,
+  received 'timed out waiting for lock admission.lock'

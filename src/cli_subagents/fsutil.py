@@ -223,6 +223,95 @@ def unlock(handle: BinaryIO) -> None:
         handle.close()
 
 
+# How long one holder may sit on a progress lock (the admission lock) before
+# a waiter gives up. The clock resets whenever the holder changes, so a queue
+# of short holders never trips it however long the queue is.
+ADMISSION_STALL_TIMEOUT_S = 30.0
+
+# Width of the holder-token field written at offset 1 (byte 0 stays the lock
+# byte). Fixed width, space padded: a waiter reading any point of a rewrite
+# sees either the old token, the new one, or a mix of both - never a token
+# that grows or shrinks the file.
+_LOCK_TOKEN_FIELD = 64
+
+
+def _read_lock_token(handle: BinaryIO) -> str:
+    """The holder token at offset >= 1, best effort ('' when unreadable)."""
+
+    try:
+        handle.seek(1)
+        raw = handle.read(_LOCK_TOKEN_FIELD)
+    except (OSError, ValueError):
+        return ""
+    return raw.decode("ascii", errors="ignore").strip()
+
+
+def _write_lock_token(handle: BinaryIO) -> None:
+    token = f"{os.getpid()}:{secrets.token_hex(8)}".encode("ascii")
+    handle.seek(1)
+    handle.truncate(1)  # append handles write at EOF; cut the old token first
+    handle.write(token.ljust(_LOCK_TOKEN_FIELD, b" "))
+    handle.flush()
+
+
+def _lock_holder_pid(token: str) -> str:
+    head = token.split(":", 1)[0].strip()
+    return head if head.isdigit() else "unknown"
+
+
+@contextlib.contextmanager
+def progress_file_lock(path: Path, stall_timeout: float = ADMISSION_STALL_TIMEOUT_S) -> Iterator[None]:
+    """Hold an exclusive OS lock, queueing behind changing holders.
+
+    Like file_lock, but the timeout counts only one holder sitting still:
+    the holder writes a ``pid:token`` marker at offset >= 1 (byte 0 remains
+    the lock byte, readable/writable by others while locked), and each poll
+    that sees a different marker starts a fresh stall_timeout deadline. A
+    queue of normal holders therefore waits however long it takes, while a
+    single stuck holder still raises TimeoutError naming its pid. Empty or
+    partial reads neither reset the deadline nor fail. A crashed holder's
+    OS lock releases itself, so the next poll simply acquires.
+    """
+
+    make_private_dir(path.parent)
+    deadline = time.monotonic() + stall_timeout
+    seen_token = ""
+    while True:
+        handle = path.open("a+b")
+        try:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:  # pragma: no cover
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            token = _read_lock_token(handle)
+            handle.close()
+            if token and token != seen_token:
+                seen_token = token
+                deadline = time.monotonic() + stall_timeout
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"timed out waiting for lock {path.name}: held by pid "
+                    f"{_lock_holder_pid(seen_token)} for over {stall_timeout:g}s without progress"
+                )
+            time.sleep(0.05)
+            continue
+        try:
+            _write_lock_token(handle)
+        except BaseException:
+            unlock(handle)
+            raise
+        break
+    try:
+        yield
+    finally:
+        unlock(handle)
+
 # Links -----------------------------------------------------------------------
 
 

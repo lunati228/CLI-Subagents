@@ -12,7 +12,17 @@ from typing import Any, BinaryIO
 
 from cli_subagents.config import Account, QuotaPool, RuntimeConfig, account_kind, default_primary, state_dir
 from cli_subagents.plans import account_cap, account_limits, claude_account_id, claude_account_label, claude_caller_id, model_allowed
-from cli_subagents.fsutil import file_lock, read_json, same_path, same_process, try_lock, unlock, write_json
+from cli_subagents.fsutil import (
+    ADMISSION_STALL_TIMEOUT_S,
+    file_lock,
+    progress_file_lock,
+    read_json,
+    same_path,
+    same_process,
+    try_lock,
+    unlock,
+    write_json,
+)
 
 # Default for `usage_ceiling`: above this utilization (0..1) an account gets no new jobs
 # (admission) and sorts after every other account (ranking).
@@ -831,6 +841,6 @@ def _acquire(
 def acquire(runtime: RuntimeConfig, **kwargs: Any) -> tuple[Lease | None, float | None, bool]:
     if runtime.pools:
         # Share admission's lock: a lease and a new job cannot both reserve the last weekly start.
-        with file_lock(state_dir() / "admission.lock", timeout=30):
+        with progress_file_lock(state_dir() / "admission.lock", stall_timeout=ADMISSION_STALL_TIMEOUT_S):
             return _acquire(runtime, **kwargs)
     return _acquire(runtime, **kwargs)

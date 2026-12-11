@@ -1,0 +1,12 @@
+hold_runs=1 hold_median_s=0.0630 hold_times_s=[0.063]
+N=4 D=0s succeeded=4 timeout=0 other=0 wall_s=0.578
+N=8 D=0s succeeded=8 timeout=0 other=0 wall_s=0.828
+N=16 D=0s succeeded=16 timeout=0 other=0 wall_s=1.453
+hold_runs=1 hold_median_s=0.0620 hold_times_s=[0.062]
+N=4 D=0s succeeded=4 timeout=0 other=0 wall_s=0.516
+N=8 D=0s succeeded=8 timeout=0 other=0 wall_s=0.828
+N=16 D=0s succeeded=16 timeout=0 other=0 wall_s=1.531
+hold_runs=1 hold_median_s=0.0620 hold_times_s=[0.062]
+N=4 D=0s succeeded=4 timeout=0 other=0 wall_s=0.515
+N=8 D=0s succeeded=8 timeout=0 other=0 wall_s=0.813
+N=16 D=0s succeeded=16 timeout=0 other=0 wall_s=1.641

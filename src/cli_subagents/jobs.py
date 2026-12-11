@@ -29,7 +29,9 @@ from typing import Any
 from cli_subagents import accounts, limits, plans, quota
 from cli_subagents.config import RUNTIMES, jobs_dir, load_config, state_dir
 from cli_subagents.fsutil import (
+    ADMISSION_STALL_TIMEOUT_S,
     file_lock,
+    progress_file_lock,
     kill_tree,
     make_private_dir,
     pid_alive,
@@ -157,7 +159,7 @@ def create_job(**kwargs: Any) -> dict[str, Any]:
 
     if not kwargs.get("start", True):
         return _create_job(**kwargs)
-    with file_lock(state_dir() / "admission.lock", timeout=30):
+    with progress_file_lock(state_dir() / "admission.lock", stall_timeout=ADMISSION_STALL_TIMEOUT_S):
         return _create_job(**kwargs)
 
 

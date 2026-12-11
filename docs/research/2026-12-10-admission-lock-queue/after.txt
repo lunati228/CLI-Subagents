@@ -1,0 +1,9 @@
+hold_runs=7 hold_median_s=0.0470 hold_times_s=[0.219,0.047,0.046,0.047,0.032,0.046,0.063]
+N=4 D=0s succeeded=4 timeout=0 other=0 wall_s=1.031
+N=4 D=3s succeeded=4 timeout=0 other=0 wall_s=12.969
+N=8 D=0s succeeded=8 timeout=0 other=0 wall_s=1.547
+N=8 D=3s succeeded=8 timeout=0 other=0 wall_s=25.391
+N=12 D=0s succeeded=12 timeout=0 other=0 wall_s=2.016
+N=12 D=3s succeeded=12 timeout=0 other=0 wall_s=37.937
+N=16 D=0s succeeded=16 timeout=0 other=0 wall_s=1.672
+N=16 D=3s succeeded=16 timeout=0 other=0 wall_s=49.907

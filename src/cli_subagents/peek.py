@@ -181,6 +181,29 @@ def _liveness(job_id: str, status: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _active_helpers(status: dict[str, Any]) -> list[dict[str, Any]]:
+    """The helpers recorded at this job's last automatic continue that are still active, read-only.
+
+    Only those recorded job ids are checked, never every job folder: the pane's live view reads
+    this on every poll. A child whose runner died collapses to `lost` under `_liveness` (its
+    stored state may still say running) and is not listed.
+    """
+
+    helpers = []
+    for item in status.get("auto_continue_helpers") or []:
+        child = item.get("job_id") if isinstance(item, dict) else None
+        if not isinstance(child, str):
+            continue
+        try:
+            child_status = jobs.load_status(jobs.job_dir(child), repair=False) or {}
+        except (OSError, ValueError):
+            continue
+        state = child_status.get("state")
+        if state in jobs.ACTIVE_STATES and _liveness(child, child_status)["state"] in jobs.ACTIVE_STATES:
+            helpers.append({"job_id": child, "state": state})
+    return helpers
+
+
 def _effective_state(job_id: str, status: dict[str, Any]) -> Any:
     """The state a feed row shows: an active raw state may collapse to `lost`."""
 
@@ -532,6 +555,10 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
         "tool_calls": [{key: step[key] for key in ("tool", "summary", "status", "result", "error") if step.get(key)}
                        for step in log.log[-count:]],
         "files_edited": log.files[:MAX_FILES],
+        "auto_continue_turns": status.get("auto_continue_turns") if type(status.get("auto_continue_turns")) is int else 0,
+        "auto_continue_helpers": [item for item in status.get("auto_continue_helpers") or []
+                                  if isinstance(item, dict)] if isinstance(status.get("auto_continue_helpers"), list) else [],
+        "active_helpers": _active_helpers(status) if isinstance(status.get("auto_continue_helpers"), list) else [],
         "open_questions": [{"id": item.get("id"), "text": item.get("text")} for item in messages.open_questions(job_id)],
         "paths": {"job": str(folder), "events": str(folder / "events.jsonl")},
     }
@@ -582,6 +609,11 @@ def render(data: dict[str, Any]) -> str:
     lines.append(data["verdict"])
     if data.get("queued"):
         lines.append("Queued: " + first_line(data["queued"], 300))
+    if data.get("auto_continue_turns"):
+        helpers = data.get("active_helpers") or []
+        listing = ", ".join(f"{item['job_id']} ({item['state']})" for item in helpers)
+        lines.append(f"Auto-continued {plural(data['auto_continue_turns'], 'time')}"
+                     + (f" for helper(s) still running: {listing}" if listing else ""))
     if data.get("now"):
         lines.append(f"Now: {data['now']} ({plural(data['steps'], 'step')} so far)")
     elif data.get("steps"):

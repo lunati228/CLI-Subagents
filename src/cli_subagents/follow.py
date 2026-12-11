@@ -1053,6 +1053,13 @@ class Follower:
                     self.control(f"model at capacity, retrying in {retry['seconds']} s "
                                  f"({retry['number']} of {retry['total']})")
                     continue
+            if event and event.get("type") == "csa.auto_continue":
+                self.status = jobs.read_status(self.job_id)
+                record = next((item for item in self.status.get("auto_continue_events") or []
+                               if isinstance(item, dict) and item.get("event_offset") == offset), None)
+                if record:
+                    self.control(record.get("message") or "auto-continuing: helper jobs still running")
+                    continue
             if event and event.get("type") == "csa.resume_decision":
                 self.status = jobs.read_status(self.job_id)
                 decision = next((item for item in self.status.get("resume_decisions") or []

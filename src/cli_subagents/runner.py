@@ -20,7 +20,7 @@ from typing import Any
 from cli_subagents import accounts, limits, messages, openrouter, plans, quota, sandbox, spend
 from cli_subagents.config import OPT_IN_FAILOVER, Account, RuntimeConfig, load_config
 from cli_subagents.fsutil import kill_tree, open_private, process_start_time, read_json, unlock, worker_process, write_text
-from cli_subagents.jobs import job_dir, mark_pending, read_spec, record_continuation, update_status
+from cli_subagents.jobs import active_children, job_dir, mark_pending, read_spec, record_continuation, update_status
 from cli_subagents.runtimes import get_runtime
 from cli_subagents.runtimes.base import (
     AUTH,
@@ -93,6 +93,16 @@ class Runner:
         self._early: AttemptResult | None = None  # set when check_stderr stops a worker early
         self._spend_error: str | None = None
         self.follow_ups = 0  # follow-up turns taken from the inbox
+        # Automatic continues (helpers still running), restored from status so a runner
+        # restart keeps counting against the same cap instead of starting over.
+        saved = read_json(self.folder / "status.json", {}) or {}
+        saved_turns = saved.get("auto_continue_turns")
+        self.auto_continues = saved_turns if type(saved_turns) is int and saved_turns > 0 else 0
+        saved_events = saved.get("auto_continue_events")
+        self.auto_continue_events: list[dict[str, Any]] = (
+            [item for item in saved_events if isinstance(item, dict)] if isinstance(saved_events, list) else [])
+        if self.auto_continue_events and self.auto_continues < len(self.auto_continue_events):
+            self.auto_continues = len(self.auto_continue_events)
         self._pending_follow_up_ids: set[str] = set()
         # What the current fallback prompt actually contains, for truthful warnings:
         # (has the original task text, has a non-empty previous-output tail).
@@ -120,6 +130,8 @@ class Runner:
         # The start time tells this runner from a later process that reuses its PID.
         if self.resume_decisions:
             fields["resume_decisions"] = self.resume_decisions
+        if self.auto_continue_events:
+            fields["auto_continue_events"] = self.auto_continue_events
         update_status(self.job_id, runner_pid=os.getpid(), runner_started=self.started, attempts=self.attempts,
                       warnings=self.warnings, **fields)
 
@@ -173,6 +185,12 @@ class Runner:
         if dropped:
             self.warnings.append(dropped)
             text = f"{text}\n\n{dropped}" if text else dropped
+        # Report-only: a job never auto-continues past its timeout or its auto-continue cap to
+        # wait for helpers, so name the ones still running (they keep running after this job ends).
+        still = self._still_running_note(outcome)
+        if still:
+            self.warnings.append(still)
+            text = f"{text}\n\n{still}" if text else still
         if text:
             write_text(self.folder / "result.md", text)
         reported = [float(item["cost_usd"]) for item in self.attempts if item.get("cost_usd") is not None]
@@ -234,6 +252,68 @@ class Runner:
         count = "1 message sent to this job was" if len(dropped) == 1 else f"{len(dropped)} messages sent to this job were"
         return (f"Note from CLI Subagents: {count} never read by the worker, because {why}: {quoted}. Resend "
                 "with subagent_message (a finished job with a session continues in a new job) or start a new job.")
+
+    def _still_running_note(self, outcome: str) -> str | None:
+        """A note naming helper jobs still running when this job ends, or None (mirrors _undelivered_note).
+
+        Only the timeout and the auto-continue cap end a successful turn with helpers still
+        running on purpose; other endings name them too, because they keep running either way.
+        """
+
+        try:
+            helpers = active_children(self.job_id)
+        except Exception:
+            return None
+        if not helpers:
+            return None
+        listed = ", ".join(f"{item['job_id']} ({item['state']})" for item in helpers)
+        if outcome == TIMEOUT:
+            why = "this job timed out, so it was not continued to wait for them"
+        elif outcome == SUCCESS and self.runtime_config.auto_continue_max_turns > 0 \
+                and self.auto_continues >= self.runtime_config.auto_continue_max_turns:
+            why = f"this job already took its {self.runtime_config.auto_continue_max_turns} automatic continues"
+        elif outcome == SUCCESS and not self.runtime_config.auto_continue_with_helpers:
+            why = "auto-continue with helpers is off in this runtime's config"
+        else:
+            why = f"this job ended with outcome {outcome}"
+        return (f"Note from CLI Subagents: helper job(s) started by this job are still running: {listed}, "
+                f"because {why}. They keep running after this job ends; check them with `csa peek <job>` "
+                "or wait for them with subagent_wait from a session that can see them.")
+
+    def _auto_continue_helpers(self) -> list[dict[str, Any]]:
+        """Helpers that justify one more turn in place, or [] when the turn may end.
+
+        Auto-continues are counted separately from follow-up turns: the follow-up cap
+        (MAX_FOLLOW_UP_TURNS) never blocks them, and their own cap bounds the loop.
+        An open question to the parent also blocks: the turn ends and the parent's
+        answer continues the job through the normal path.
+        """
+
+        if not self.runtime_config.auto_continue_with_helpers:
+            return []
+        if self.auto_continues >= self.runtime_config.auto_continue_max_turns:
+            return []
+        try:
+            if messages.open_questions(self.job_id):
+                return []
+            return active_children(self.job_id)
+        except Exception:
+            return []
+
+    def _log_auto_continue(self, helpers: list[dict[str, Any]]) -> None:
+        """Record one automatic continue in status and events.jsonl (the offset authenticates the line)."""
+
+        self.auto_continues += 1
+        listed = ", ".join(f"{item['job_id']} ({item['state']})" for item in helpers)
+        message = (f"auto-continuing in place ({self.auto_continues} of "
+                   f"{self.runtime_config.auto_continue_max_turns}): helper job(s) still running: {listed}")
+        record: dict[str, Any] = {"turn": self.auto_continues, "helpers": helpers, "message": message}
+        with open_private(self.folder / "events.jsonl") as events:
+            record["event_offset"] = events.tell()
+            self.auto_continue_events.append(record)
+            # Publish the offset in status before the event, as capacity retries do.
+            self.status(auto_continue_turns=self.auto_continues, auto_continue_helpers=helpers)
+            events.write((json.dumps({"type": "csa.auto_continue", **record}) + "\n").encode())
 
     # Main loop -------------------------------------------------------------
 
@@ -328,6 +408,32 @@ class Runner:
                                               f"{self.spec.model}: {failure}. The original resume point was kept.", last)
                 if last.outcome == SUCCESS:
                     self.switching_resume_model = False
+            if last.outcome == SUCCESS and last.session_id:
+                # Before close_or_continue: that closes the inbox when nothing is pending, and
+                # an auto-continue turn is the same job resuming its own session in place.
+                helpers = self._auto_continue_helpers()
+                if helpers:
+                    listed = ", ".join(f"{item['job_id']} ({item['state']})" for item in helpers)
+                    self._log_auto_continue(helpers)
+                    session, owner = last.session_id, lease.account.name
+                    prompt = (
+                        "Your helper job(s) are still running, so your turn is being continued in place: "
+                        f"{listed}. Wait for them with subagent_wait, then carry on with your task until "
+                        "it is done. Do not end your turn while they are still running; finish only when "
+                        "your task is done or every helper has finished."
+                    )
+                    # Follow-ups that arrived meanwhile ride along on this turn; they are not
+                    # follow-up turns, so the follow-up cap does not count them (the
+                    # auto-continue cap bounds this loop).
+                    arrived = messages.take_for_worker(self.job_id)
+                    self._pending_follow_up_ids = {item["id"] for item in arrived if item.get("id")}
+                    if arrived:
+                        follow_up = "\n\n".join(item["text"] for item in arrived)
+                        prompt += "\n\nFollow-up from the main session:\n\n" + follow_up
+                        task += "\n\nFollow-up from the main session:\n\n" + follow_up
+                        if self._fallback_rich and follow_up not in fallback:
+                            fallback += f"\n\nFollow-up from the main session:\n\n{follow_up}"
+                    continue
             if last.outcome == SUCCESS:
                 pending = messages.close_or_continue(
                     self.job_id, last.session_id, lease.account.name,

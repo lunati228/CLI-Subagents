@@ -217,6 +217,8 @@ class RuntimeConfig:
     opus_resume_cache_minutes: int = 5  # [antigravity]: claude-opus-* prompt cache
     capacity_retries: int = 3
     capacity_retry_seconds: int = 30  # initial delay; doubles for each retry
+    auto_continue_with_helpers: bool = True  # resume the same job in place when its turn ends but its helpers still run
+    auto_continue_max_turns: int = 20  # most automatic continues for one job (0 = never; bounds the loop)
     windows_sandbox: str = "unelevated"  # [codex] only
     reasoning_summary: str = "detailed"  # [codex] only; off leaves the CLI default alone
     share_parent_mcp: bool = True  # [codex] and [antigravity]: give workers started from Claude Code its MCP servers
@@ -585,6 +587,9 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
                                 ("capacity_retry_seconds", capacity_retry_seconds, 1)):
         if type(value) is not int or value < minimum:
             raise ValueError(f"[{name}] {key} must be an integer at least {minimum}")
+    auto_continue_max_turns = data.get("auto_continue_max_turns", 20)
+    if type(auto_continue_max_turns) is not int or auto_continue_max_turns < 0:
+        raise ValueError(f"[{name}] auto_continue_max_turns must be an integer at least 0")
     return RuntimeConfig(
         runtime=name,
         enabled=enabled,
@@ -602,6 +607,9 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
         opus_resume_cache_minutes=max(0, int(data.get("opus_resume_cache_minutes", 5))) if name == "antigravity" else 5,
         capacity_retries=capacity_retries,
         capacity_retry_seconds=capacity_retry_seconds,
+        auto_continue_with_helpers=_flag(data.get("auto_continue_with_helpers", True),
+                                         f"[{name}] auto_continue_with_helpers"),
+        auto_continue_max_turns=auto_continue_max_turns,
         windows_sandbox=windows_sandbox,
         reasoning_summary=reasoning_summary,
         share_parent_mcp=_flag(data.get("share_parent_mcp", True), f"[{name}] share_parent_mcp"),
@@ -818,6 +826,10 @@ def dump_config(config: Config) -> str:
             f"capacity_retries = {runtime.capacity_retries}",
             f"capacity_retry_seconds = {runtime.capacity_retry_seconds}",
         ]
+        if not runtime.auto_continue_with_helpers:
+            lines.append("auto_continue_with_helpers = false")
+        if runtime.auto_continue_max_turns != 20:
+            lines.append(f"auto_continue_max_turns = {runtime.auto_continue_max_turns}")
         if runtime.binary:
             lines.append(f"binary = {_toml_value(runtime.binary)}")
         if not runtime.enabled:

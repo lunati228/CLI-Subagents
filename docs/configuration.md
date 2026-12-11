@@ -94,6 +94,8 @@ cooldown_minutes = 60        # cooldown when the limit error has no Retry-After,
                              # in case the vendor resets usage early
 # binary = "C:/path/to/claude.exe"   # only if auto-detection fails
 # default_model = "sonnet"
+# auto_continue_with_helpers = true  # resume the same job in place when its turn ends but helpers it started still run (default: true)
+# auto_continue_max_turns = 20       # most automatic continues for one job; 0 turns the loop off (default: 20)
 
 [[claude.accounts]]
 name = "max-2"
@@ -139,6 +141,8 @@ home = "~/.cli-subagents/homes/antigravity/google-2"
 When every extra account is disabled or explicit-only, workers without an `account` run on the primary account. That is still useful from another host (for example Codex delegating to Claude Code), and with `include_primary = true` the primary account joins the pool.
 
 `max_jobs_per_account` defaults to 1 (see Limits for per-account caps) because several Claude Code processes writing the same state file at once have corrupted it in the past. Raise it if you know your version handles it.
+
+`auto_continue_with_helpers` (default `true`, every runtime) and `auto_continue_max_turns` (default 20) control what happens when a worker ends a turn successfully while helper jobs it started are still running (queued, starting or running in their stored state). Instead of ending the job, the runner resumes the same job and conversation in place with a fixed message naming the still-running helpers and telling the worker to wait for them with `subagent_wait` and carry on until its task is done. It repeats while any helper is active, at most `auto_continue_max_turns` times for one job (the counter is kept in the job's status, so a runner restart keeps counting); each continue is recorded as a `csa.auto_continue` event and shown by `csa peek`. Automatic continues are separate from follow-up turns: the follow-up cap does not block them, and a worker with an open question to its parent is never auto-continued (the turn ends, and the answer continues it as usual). With no helper active the job ends exactly as before. A job that times out is never auto-continued past its timeout: its result instead carries a note naming the helpers still running, which keep running after the job ends. Set `auto_continue_with_helpers = false` (or `auto_continue_max_turns = 0`) to turn this off.
 
 ## Explicit-only accounts
 

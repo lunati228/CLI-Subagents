@@ -633,6 +633,34 @@ def _never_ran(status: dict[str, Any]) -> bool:
     return True
 
 
+def active_children(job_id: str, *, recover: bool = True) -> list[dict[str, Any]]:
+    """Jobs started by this job that are still active: [{"job_id": ..., "state": ...}], newest last.
+
+    A child is active while its stored state is queued/starting/running; "waiting" is only a
+    derived view (an active job with an open question), so a waiting child still counts here.
+    With `recover` the scan goes through read_status (a dead runner's child reads lost, not
+    active); read-only callers (peek) pass recover=False and see the stored states untouched.
+    """
+
+    folder = jobs_dir()
+    if not folder.is_dir():
+        return []
+    children = []
+    for path in sorted(folder.iterdir()):
+        if not path.is_dir() or path.name == job_id:
+            continue
+        try:
+            spec = read_json(path / "spec.json", {}) or {}
+            if not isinstance(spec, dict) or spec.get("parent_job") != job_id:
+                continue
+            status = read_status(path.name) if recover else (load_status(path, repair=False) or {})
+        except (ValueError, OSError):
+            continue
+        if isinstance(status, dict) and status.get("state") in ACTIVE_STATES:
+            children.append({"job_id": path.name, "state": status.get("state")})
+    return children
+
+
 def read_spec(job_id: str) -> JobSpec:
     data = read_json(job_dir(job_id) / "spec.json")
     if not isinstance(data, dict):

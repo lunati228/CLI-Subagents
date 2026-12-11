@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.80
+
+- A worker that ends its turn while helper jobs it started are still running no longer ends its own job with them. The runner resumes the same job and conversation in place (at most `auto_continue_max_turns` times, default 20; counter kept in the job status) with a fixed message naming the still-running helpers and telling the worker to wait with `subagent_wait` and carry on until its task is done. Each continue is a `csa.auto_continue` event and shows in `csa peek`. Automatic continues are separate from follow-up turns, never happen with an open question to the parent, and never continue past a job's timeout: a timed-out job's result instead notes the helpers still running, which keep running after it ends. Per runtime: `auto_continue_with_helpers = false` turns it off. See `docs/configuration.md`. Proof: `docs/research/2026-12-11-auto-continue/README.md`. Measured with a scripted fake orchestrator that ends its turn after starting a slow fake helper: with this off the job ended after 1 turn while the helper still ran; with it on the job was auto-continued 2 times and ended only after the helper finished (same script, `measure_auto_continue.py` there).
+
 ## 0.2.79
 
 - The status pane's Agents list no longer loses jobs that are still running. `csa jobs --json --all` used to stop after the 20 newest jobs, finished ones included, so a long-running job dropped out once 20 newer jobs had started. The limit now counts finished jobs only: every queued, running or waiting job is always listed, and older finished jobs cost one small status read each. With 21 active jobs the warm read went from 0.71 s (20 rows, the running job missing) to 0.82-0.93 s (46 rows, all active jobs). `--limit N` without `--all` also lists every active job now. Proof: `docs/research/2026-12-11-jobs-list-active/README.md`.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.78
+
+- Starting many jobs at once no longer fails part of them with `TimeoutError: timed out waiting for lock admission.lock`. A start now waits for the admission lock as long as other starts keep taking and releasing it, and gives up only when one holder keeps it for 30 s; the error then names that holder's pid. Counting and starting stay under the same lock, so job and pool caps are unchanged. With 16 parallel starts that each hold the lock for 3 s, 10 succeeded and 6 timed out before; all 16 succeed now. Proof: `docs/research/2026-12-10-admission-lock-queue/README.md`.
+
 ## 0.2.77
 
 - Accounts can now say what they are, so csa no longer gives particular account names special treatment. `kind` is `subscription`, `api` or `openrouter`; when it is unset, csa reads it from the account's `settings.json` (an OpenRouter base URL means `openrouter`, any other base URL, API key, auth token or `apiKeyHelper` means `api`). `kind` decides caller matching, the `/usage` check, job cost kinds and OpenRouter prices. `label` sets the name the status pane shows, and `section` files an OpenRouter key's spend under its own pane heading. See `docs/configuration.md`, "Account kind, label and pane section". Proof: `docs/research/2026-12-10-account-kinds/README.md`.

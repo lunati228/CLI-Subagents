@@ -1,4 +1,4 @@
-# claude plugin test . (CLAUDE_CONFIG_DIR = fresh temp folder), 2026-12-08T17:36:09Z, code at 95038bb
+# claude plugin test . (CLAUDE_CONFIG_DIR = fresh temp folder), 2026-12-08T17:36:09Z, code at 40e8516
 
 tests\csa-band.test.ts:
 (pass) a workflow run shows each active agent in the pane and counts spawns and answers [153.79ms]

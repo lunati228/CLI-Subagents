@@ -1,10 +1,10 @@
 # Issue-2 core/cli findings: verification and fixes
 
 Date: 2026-12-09/10. Machine: owner's Windows 11 PC. Base: csa 0.2.72
-(6ca3606 + a9af6aa). Branch: `issue2-core-cli`. Input: `findings.md`
+(b39a502 + 97bca19). Branch: `issue2-core-cli`. Input: `findings.md`
 (54 medium/low findings from the 2026-11-28 static review of 0.2.49)
 plus owner extras X-1..X-5. Verdicts with evidence: `verdicts.md`
-(committed first, 33bdee5, before any fix).
+(committed first, a163a22, before any fix).
 
 ## Counts
 
@@ -13,7 +13,7 @@ at the cited lines:
 
 - real: 54
 - already fixed: 3 (CLI-29, CLI-30, CLI-32)
-- not real: 2 (CORE-24, CORE-30 — relay agents retired in 6a495eb made both moot)
+- not real: 2 (CORE-24, CORE-30 — relay agents retired in a95d4fa made both moot)
 - unclear: 0
 
 Grades among the 49 real findings: 38 medium + 11 low originally;
@@ -28,26 +28,26 @@ after (counts below). Small commits, ids in subjects:
 
 | commit | ids |
 |---|---|
-| 9197074 | CORE-9, 11, 12, 13, 15 (resume-point correctness, phantom sessions, cancel-before-launch incl. prep window, watch neutral advice) |
-| 3ec063c | CORE-10, 16, 17, 19, 28, 34 (recovery prompts, EOF/drain supervision, cooldown before lease release, bounded reads, known-zero cost) |
-| dc54f13 | CORE-20, 21, 22, 23, 25, 26, 31 (JSONL physical lines, preserved live messages, legacy relay follow/failed-start ids, claim-after-flush, sync wait from runner deadline, quiet final-answer suppression) |
-| 3307baa | CORE-14, 27, 32, 33 (queued-launch grace, streamed follow replay, created_at ordering, positive max_turns) |
-| 36a8a68 | CLI-14, 16, 41 (staged directory refresh, manifest entry kept until removal lands, damaged-manifest tolerance) |
-| 8574bd2 | CLI-17, 22, 23, 24 (cross-runtime account-home refusal incl. primaries and junction aliases, relative home resolved once, reviewer case preserved, agy canonicalized before effort check) |
-| 87596b1 | CLI-11, 12, 25, 26, 27, 28, 33, 38, 39 (launch batch-arg guard, marketplace source verify, no settings on Codex-only machines, deferred-package agy skip, full quoted update command, per-probe doctor isolation, unknown plugin state fails, host primary-login hints, --home launch passthrough) |
-| fd10edf | CLI-20, 40, X-3 (MCP cancellation honoured incl. no claim, invalid-UTF-8 frame survives, shadowed `progress` renamed) + riders: opencode in doctor hint tuple, suppress "no host" line beside unknown-check failures |
-| 43acccd | CLI-31, 36, 37 (trusted Antigravity workspace MCP sharing via trustedWorkspaces gate, headersHelper servers skipped with warning, Windows env case-insensitive lookup) |
-| bc25e87 | CLI-42, X-1, X-2 (foreground truncation announced with full path before claiming, streaming activity pass in jobs --json, verbatim outcome+message in JSON rows) |
-| 07aa46c | CLI-13, 34, CORE-29, X-5 (rule replacement preserves file mode, POSIX relay inbox owner-only tighten-or-reject, setuptools>=77.0.3 + CI wheel build, examples updated to current flows) |
-| be7f9e9 | ship-gate fixes: CLI-14 initial-copy staging + manifest saved after each placement, X-2 live-feed verbatim outcome, CLI-20 cancellation threaded into ask_parent, cancelled-id eviction, stale staging sweep |
+| f268779 | CORE-9, 11, 12, 13, 15 (resume-point correctness, phantom sessions, cancel-before-launch incl. prep window, watch neutral advice) |
+| a6c621b | CORE-10, 16, 17, 19, 28, 34 (recovery prompts, EOF/drain supervision, cooldown before lease release, bounded reads, known-zero cost) |
+| 7ebfabf | CORE-20, 21, 22, 23, 25, 26, 31 (JSONL physical lines, preserved live messages, legacy relay follow/failed-start ids, claim-after-flush, sync wait from runner deadline, quiet final-answer suppression) |
+| 7dd8c74 | CORE-14, 27, 32, 33 (queued-launch grace, streamed follow replay, created_at ordering, positive max_turns) |
+| 141b6ca | CLI-14, 16, 41 (staged directory refresh, manifest entry kept until removal lands, damaged-manifest tolerance) |
+| 650acef | CLI-17, 22, 23, 24 (cross-runtime account-home refusal incl. primaries and junction aliases, relative home resolved once, reviewer case preserved, agy canonicalized before effort check) |
+| 6727bb8 | CLI-11, 12, 25, 26, 27, 28, 33, 38, 39 (launch batch-arg guard, marketplace source verify, no settings on Codex-only machines, deferred-package agy skip, full quoted update command, per-probe doctor isolation, unknown plugin state fails, host primary-login hints, --home launch passthrough) |
+| b277e2a | CLI-20, 40, X-3 (MCP cancellation honoured incl. no claim, invalid-UTF-8 frame survives, shadowed `progress` renamed) + riders: opencode in doctor hint tuple, suppress "no host" line beside unknown-check failures |
+| 7a295f5 | CLI-31, 36, 37 (trusted Antigravity workspace MCP sharing via trustedWorkspaces gate, headersHelper servers skipped with warning, Windows env case-insensitive lookup) |
+| d0efac8 | CLI-42, X-1, X-2 (foreground truncation announced with full path before claiming, streaming activity pass in jobs --json, verbatim outcome+message in JSON rows) |
+| 2c0116f | CLI-13, 34, CORE-29, X-5 (rule replacement preserves file mode, POSIX relay inbox owner-only tighten-or-reject, setuptools>=77.0.3 + CI wheel build, examples updated to current flows) |
+| 9ff3ef4 | ship-gate fixes: CLI-14 initial-copy staging + manifest saved after each placement, X-2 live-feed verbatim outcome, CLI-20 cancellation threaded into ask_parent, cancelled-id eviction, stale staging sweep |
 
 Ship gate: two fresh phase reviewers per round. Round 1: PASS + FAIL
 (sync crash windows, live outcome, ask_parent cancellation) → fixed
-in be7f9e9. Round 2: PASS + FAIL (signature computed after rename)
-→ fixed in 090f003. Round 3: FAIL + FAIL (adoption misses
-link-containing trees; cancel eviction race) → fixed in c16f88e
+in 9ff3ef4. Round 2: PASS + FAIL (signature computed after rename)
+→ fixed in 5a13009. Round 3: FAIL + FAIL (adoption misses
+link-containing trees; cancel eviction race) → fixed in 9d12692
 (dereferenced-signature adoption, spawn-sequence cancel capture)
-and 661fc5f (evict only when no captures remain); focused re-review
+and f860a05 (evict only when no captures remain); focused re-review
 PASS (sync verified, cancel defect closed). The gate needed four
 rounds; each FAIL was one narrow defect class, fixed at its cause.
 Residual by design: if the source changes between a crash and the
@@ -114,8 +114,8 @@ Machine: owner's Windows 11 PC, 2026-12-09/10. No push, so no CI run.
 
 ## Independent review round 1 fixes (2026-12-10)
 
-On top of 3aa12fa: M1 cdc5ff5, L1+L2 494b911, L4+L5+L6 029eef7,
-L3+L7+L8 bb7be5a (see verdicts.md round-1 section). M1 changed the
+On top of 5dd705d: M1 7479e2d, L1+L2 abed234, L4+L5+L6 24bea73,
+L3+L7+L8 ce107d2 (see verdicts.md round-1 section). M1 changed the
 CLI-17 contract: shared account homes now WARN at load (stderr +
 Config.warnings) instead of refusing to load; registration still
 refuses. L3 residual: a fabricated .git/config origin can match the

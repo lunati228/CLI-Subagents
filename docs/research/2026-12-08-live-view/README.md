@@ -50,7 +50,7 @@ waits for the owner's OK. The after-figure to record: thinking blocks with text 
 
 ## Cost of a poll: full peek against `--since`
 
-Command: `python docs/research/2026-12-08-live-view/measure.py --events N --runs 10`, run at commit `bd39c37`
+Command: `python docs/research/2026-12-08-live-view/measure.py --events N --runs 10`, run at commit `d830cb5`
 on a Windows 11 PC, Python 3.12.10, 2026-12-08. The script builds a throwaway job home in a temp
 folder with one running Claude job whose synthetic `events.jsonl` holds N events (thinking, tool calls, results,
 messages), takes a cursor at the end, appends 3 events, then times each read 10 times as separate processes (as

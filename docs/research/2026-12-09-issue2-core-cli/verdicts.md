@@ -1,4 +1,4 @@
-# Verdicts: issue-2 core/cli findings vs current code (0.2.72+, HEAD a9af6aa)
+# Verdicts: issue-2 core/cli findings vs current code (0.2.72+, HEAD 97bca19)
 
 Verified 2026-12-09 on a Windows 11 PC, one Investigator batch per
 ~10 findings (Ember free), spot-checked by the orchestrator at the cited lines.
@@ -21,7 +21,7 @@ Counts: **54 real, 3 already fixed, 2 not real, 0 unclear** (59 items:
 | CORE-19 | medium | real | medium | `runner.py:267-268` lease released in finally; cooldown published later `:333-337`. Race window remains (acquire rechecks, `accounts.py:485`). | S |
 | CORE-20 | medium | real | medium | `messages.py:52`, `follow.py:894` use splitlines() on JSONL; repro: U+2028 record reads back []. Spot-checked both lines. | S |
 | CORE-21 | medium | real | medium | `messages.py:82,85` strips + truncates to 20,000 in `_record`; repro 20,001→20,000, indent lost. Live path truncates, stopped path passes full (`tools.py:535` vs `:540`). | S |
-| CORE-22 | medium | real | low (down) | Relay agents deleted (6a495eb); main --watch flow adopts new job (`cli.py:626-635`). Legacy window flow still emits answer without --follow then follows old job (`follow.py:1452-1454,1474`). | S |
+| CORE-22 | medium | real | low (down) | Relay agents deleted (a95d4fa); main --watch flow adopts new job (`cli.py:626-635`). Legacy window flow still emits answer without --follow then follows old job (`follow.py:1452-1454,1474`). | S |
 | CORE-23 | medium | real | low (down) | `follow.py:1521` failed_start always mints fresh id; reached for existing-job messages via legacy relay-file (`cli.py:570-572`). Relay-file path only now. | S |
 | CORE-24 | medium | not real | - | agents/*.md gone; current skill uses --prompt-file/--text-file, no replay instruction remains. unlink persists only in legacy relay-file compat (`docs/claude-code.md:99`). | - |
 | CORE-25 | medium | real | medium | `follow.py:1407` claims delivery before emitting result frames `:1414-1425`; `:1460` marks question followed before emitting `:1469-1479`. Broken pipe loses frame permanently. | M |
@@ -29,7 +29,7 @@ Counts: **54 real, 3 already fixed, 2 not real, 0 unclear** (59 items:
 | CORE-27 | medium | real | low (down) | `follow.py:1210` catch_up calls read_lines(events,0); `:937-949` reads whole file. Runs before deadline set (`:1486-1493`). Needs huge log. | M |
 | CORE-28 | medium | real | medium | `runner.py:685` reads whole stderr then [-4000:]; `jobs.py:784-788` read_text whole result then slices to max_chars. | S |
 | CORE-29 | medium | real | medium | `relay_input.py:41` rejects only uid mismatch or &0o022 (writable); 0755 passes. `fsutil.py:53` existing dirs left as-is. POSIX. | S |
-| CORE-30 | medium | not real | - | agents/*.md deleted in 6a495eb; current flow is MCP wait/watch (cli.py:921-923 single call). --window is legacy compat only. | - |
+| CORE-30 | medium | not real | - | agents/*.md deleted in a95d4fa; current flow is MCP wait/watch (cli.py:921-923 single call). --window is legacy compat only. | - |
 | CORE-31 | low | real | low | Quiet add_news shortens (cap 600, follow.py:177,1137) but finish:1400 compares news[-1] to full display_text; outbox notes at :1393-94 also displace. Repro False for 1000-char answer. | M |
 | CORE-32 | low | real | low | `jobs.py:92-93` id = 1s timestamp + random hex; list_jobs:835 sorts names reversed; float created_at (`:313`) unused for sort. Same-second repro reverses order. | S |
 | CORE-33 | low | real | low | `cli.py:65` --max-turns type=int accepts 0; `jobs.py:300` (spot-checked) maps 0→None; claude.py:557 omits flag when falsy. MCP minimum 1 not shared. | S |
@@ -69,21 +69,21 @@ Counts: **54 real, 3 already fixed, 2 not real, 0 unclear** (59 items:
 
 ## Independent review round 1 (2026-12-10, Ember max, scratchpad review-round1-core.md)
 
-Verdicts on the fixed branch state at 3aa12fa: no highs; M1 medium
+Verdicts on the fixed branch state at 5dd705d: no highs; M1 medium
 (load-time shared-home refusal bricks every command incl. repair
-path); L1-L8 low. Fixes landed on top of 3aa12fa (history not
-rewritten; parallel pane-job-controls loop branched from 3aa12fa):
+path); L1-L8 low. Fixes landed on top of 5dd705d (history not
+rewritten; parallel pane-job-controls loop branched from 5dd705d):
 
 | id | fix commit | what |
 |---|---|---|
-| M1 | cdc5ff5 | load-time shared-home check warns loudly (stderr + Config.warnings, compare=False) instead of raising; registration refusal unchanged; colliding configs stay repairable via csa accounts; save→load no longer bricks (dump erosion residual: warns) |
-| L1 | 494b911 | continuation fallback reads previous result via bounded _read_tail(4032) |
-| L2 | 494b911 | start=False stubs stamped stub:True, exempt from 120s grace recovery |
-| L4 | 029eef7 | peek streaming prunes steps only, keeps in-flight calls (parallel results preserved) |
-| L5 | 029eef7 | sync sweeps stale staging siblings on adoption/unchanged paths too |
-| L6 | 029eef7 | method-less frames capture/release no pending-cancel entry |
-| L3 | bb7be5a | directory/git marketplace sources accepted only for this repo (guarded checkout root or own-.git origin match); fail-closed otherwise. Residual by design: origin URL is a config string (fabricated .git/config can match) |
-| L7 | bb7be5a | exact would-run LINE assertion restored next to substring checks (was loosened-but-equivalent; exact passes) |
-| L8 | bb7be5a | link-fixture creation failures skip instead of error (test_sync/test_core helpers) |
+| M1 | 7479e2d | load-time shared-home check warns loudly (stderr + Config.warnings, compare=False) instead of raising; registration refusal unchanged; colliding configs stay repairable via csa accounts; save→load no longer bricks (dump erosion residual: warns) |
+| L1 | abed234 | continuation fallback reads previous result via bounded _read_tail(4032) |
+| L2 | abed234 | start=False stubs stamped stub:True, exempt from 120s grace recovery |
+| L4 | 24bea73 | peek streaming prunes steps only, keeps in-flight calls (parallel results preserved) |
+| L5 | 24bea73 | sync sweeps stale staging siblings on adoption/unchanged paths too |
+| L6 | 24bea73 | method-less frames capture/release no pending-cancel entry |
+| L3 | ce107d2 | directory/git marketplace sources accepted only for this repo (guarded checkout root or own-.git origin match); fail-closed otherwise. Residual by design: origin URL is a config string (fabricated .git/config can match) |
+| L7 | ce107d2 | exact would-run LINE assertion restored next to substring checks (was loosened-but-equivalent; exact passes) |
+| L8 | ce107d2 | link-fixture creation failures skip instead of error (test_sync/test_core helpers) |
 
 Each fix red-first with Reviewer pass (M1 reviewer PASS + compare=False nit fixed; L3 first attempt FAILed for installed-layout fail-open, narrowed and re-PASSed).

@@ -1,6 +1,6 @@
 # Nested helpers in linked worktrees (0.2.56)
 
-Branch `nested-worktree-roots`, cut from `main` at `040d3d3` (0.2.55). Windows 11, Python 3.12.10, 2026-12-01.
+Branch `nested-worktree-roots`, cut from `main` at `66ec46c` (0.2.55). Windows 11, Python 3.12.10, 2026-12-01.
 
 ## Symptom
 
@@ -12,7 +12,7 @@ stop 11 loops.
 
 ## Cause
 
-The CORE-2 fix in 0.2.54 (`6287ca9`, `src/cli_subagents/jobs.py`) only accepts a helper `cwd` or `add_dirs`
+The CORE-2 fix in 0.2.54 (`962f862`, `src/cli_subagents/jobs.py`) only accepts a helper `cwd` or `add_dirs`
 entry that is equal to or inside the parent job's `cwd` or `add_dirs`. A linked worktree lives outside the
 checkout it was made from, so the check refused it, even though it shares that checkout's repository.
 
@@ -51,7 +51,7 @@ sibling folders, other repositories and their worktrees, the workspace root.
 | `test_linked_git_metadata_is_refused` | a `.git` directory that is a link |
 | `test_real_git_worktree_add_layout_is_accepted` | layout made by real `git worktree add` in a temp repo, both directions |
 
-Before the fix (new tests run against `jobs.py` from `040d3d3`):
+Before the fix (new tests run against `jobs.py` from `66ec46c`):
 
 ```
 PYTHONPATH=src python -m unittest discover -s tests -t tests -p test_nested_worktrees.py
@@ -69,7 +69,7 @@ OK
 The CORE-2 test `tests/test_runner_robustness.py::CoreHardeningTests::test_nested_helper_must_stay_within_parent_authorized_roots`
 still passes.
 
-Full suite at `ab1cc25` (`PYTHONPATH=src python -m unittest discover -s tests -t tests`):
+Full suite at `cfb3127` (`PYTHONPATH=src python -m unittest discover -s tests -t tests`):
 
 ```
 Ran 1241 tests in 1487.951s

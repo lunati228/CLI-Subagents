@@ -1,6 +1,6 @@
 # Failing tests before each fix (claude plugin test ., 2026-12-08, a Windows 11 PC)
 
-## 'a session read that times out keeps the finished jobs and the session filter', code at d70c5cf
+## 'a session read that times out keeps the finished jobs and the session filter', code at 43ec166
 tests\csa-band.test.ts:
 (fail) a session read that times out keeps the finished jobs and the session filter [225.69ms]
   AssertionError: expect(received).toContain()
@@ -11,7 +11,7 @@ tests\csa-band.test.ts:
   the engine reported:
     test's process.run hook was skipped: test: csa jobs ran past its timeout
 
-## 'attaching waits on no csa process ...', code at 598d47e (before 0479a38)
+## 'attaching waits on no csa process ...', code at 8ca565f (before 1f8b036)
 (fail) attaching waits on no csa process, and the band draws its rows before any csa figure [2018.60ms]
   AssertionError: expect(received).toBe()
   
@@ -20,7 +20,7 @@ tests\csa-band.test.ts:
 
 tests\csa-panel-data.test.ts:
 
-## Spawn measurement test, hooks and types from d70c5cf
+## Spawn measurement test, hooks and types from 43ec166
 (fail) csa process spawns per 10 minutes idle and with the Agents pane open, and per press [1465.83ms]
   AssertionError: expect(received).toEqual()
   

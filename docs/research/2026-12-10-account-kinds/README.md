@@ -6,13 +6,13 @@ Before this change, csa treated four account names specially: two were skipped w
 
 Red first: `tests/test_account_kinds.py` (8 tests) could not import on the old code (`account_kind` didn't exist), and the three new or changed pane tests failed on the old `hooks/csa-status/data.ts` (`73 pass / 3 fail`). With the change: `test_account_kinds` 8/8, `claude plugin test .` 76/76. Tests that pinned the old names (`test_json_feeds`, `test_same_account`, `test_opencode_reviewer`, `test_agy_gate`, `test_reviewer_effort`) now configure `kind`, `section` or a `[review]` chain instead.
 
-`test_agy_gate.GateJobTests.test_edit_job_cannot_modify_active_host_gate_package` fails on this machine with and without the change (checked against the code at `2a1958b`); it isn't related.
+`test_agy_gate.GateJobTests.test_edit_job_cannot_modify_active_host_gate_package` fails on this machine with and without the change (checked against the code at `ad8aadd`); it isn't related.
 
 ## Same behaviour on an existing setup
 
 Measured on the test PC (Windows 11, Python 3.12.10) on 2026-12-10 against a real config with 10 accounts: the primary and one extra Claude subscription, one API-key account, two OpenRouter accounts, a second Codex account, two Antigravity accounts and OpenCode. The config gained `kind`, `label` and `section` lines for those accounts; no other setting changed.
 
-| Check | Old code (`2a1958b`) | New code |
+| Check | Old code (`ad8aadd`) | New code |
 |---|---|---|
 | `usage_view.snapshot(refresh=False)`: account rows | 10 | 10, same labels and states except the second Codex account |
 | Second Codex account's label | `codex-2` (the pane appended `· Luna`) | `codex-2 · Luna` from config (the pane shows it as is) |

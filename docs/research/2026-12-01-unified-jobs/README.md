@@ -1,6 +1,6 @@
 # One way to run jobs: heartbeat, peek, direct messages, viewer relays (0.2.58)
 
-Branch `unified-jobs`, built on main at `2698d48` (0.2.57). Measured and checked on 2026-12-01 on a Windows 11
+Branch `unified-jobs`, built on main at `4e5f7a6` (0.2.57). Measured and checked on 2026-12-01 on a Windows 11
 desktop with Python 3.12.10.
 
 ## Problem
@@ -136,23 +136,23 @@ Only Python 3.12 on Windows ran here; CI's 3.11 and 3.13 on Linux and macOS did 
 
 ## Review
 
-An independent read of `git diff 2698d48..HEAD -- src/` by paid DeepSeek (job `20261201-173237-efbfc9`, read-only,
+An independent read of `git diff 4e5f7a6..HEAD -- src/` by paid DeepSeek (job `20261201-173237-efbfc9`, read-only,
 watched with this branch's `csa watch`: its heartbeat lines read "DeepSeek: 42 steps, searching max_wait") found:
 
 - high: `csa watch` marked every unseen outbox entry delivered but printed only the first open question, so a
   second question (a worker that gave up waiting may ask again) reached no one. Fixed: it prints the newest
   question in full and earlier ones briefly, marks exactly what it printed, and lists unanswered questions in the
-  end summary (`e4c60d5`, with a test).
-- low: `csa start --prompt-file` failed because start's prompt argument was still required. Fixed (`3b8a0eb`).
+  end summary (`d106d12`, with a test).
+- low: `csa start --prompt-file` failed because start's prompt argument was still required. Fixed (`54196b8`).
 - medium: a pre-ledger job whose status.json is torn before any snapshot imported its cost would go uncounted.
   Not changed: every attempt since the ledger exists is reserved in it before it runs and settled when it ends, and
-  older history was imported by earlier snapshots; the comment now names the case (`44f16a1`).
+  older history was imported by earlier snapshots; the comment now names the case (`54e27c8`).
 - low: `_runner_pid_alive` compares the runner's start time with `runner.pid`'s modification time, so a clock
   step or coarse timestamps could misjudge a runner, and a rebuilt record has no worker PID for the resume check.
   Not changed: it only matters for a record that is already torn; noted under "Not verified".
 
 A last check of my own found that the viewer descriptions held ": " inside an unquoted YAML value, which a strict
-frontmatter parser can reject; fixed with a test (`406d16b`).
+frontmatter parser can reject; fixed with a test (`dff4cae`).
 
 ## Load test
 

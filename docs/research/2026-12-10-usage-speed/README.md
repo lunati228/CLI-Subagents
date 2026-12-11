@@ -1,7 +1,7 @@
 # Why a usage refresh takes 20-30 s, and what was cut (2026-12-10)
 
-Code commit `d2a1c2e` ("Read every seat's usage in parallel behind one version probe") on branch
-`pro-usage-row`, after `a844a49`. Measured 2026-12-10 on this machine against the real config.
+Code commit `5081397` ("Read every seat's usage in parallel behind one version probe") on branch
+`pro-usage-row`, after `aa9ecb2`. Measured 2026-12-10 on this machine against the real config.
 No model jobs; the only Claude calls are csa's own `claude -p /usage` with the Haiku-low flags.
 
 ## Commands (5 runs each, median and worst recorded)
@@ -67,7 +67,7 @@ owner's instruction it is described here and stopped for their decision, not bui
 storage, refresh/expiry, and the undocumented-endpoint risk are the call to make. Nothing was
 copied from those projects.
 
-## Fix in `d2a1c2e`
+## Fix in `5081397`
 
 - Subscription seats read in parallel (still one `/usage` at a time per home, behind the same
   per-home lock, cache and back-offs). A refresh now waits for the slowest seat, not their sum:
@@ -192,7 +192,7 @@ primary home takes 0.29-0.42 s and `--version` 0.08-0.09 s (personal: 0.27-0.34 
 conditions. Earlier today the same primary runs measured 0.55 s warm; the duration varies
 server-side / by seat, and no client-side spacing changes it.
 
-Fix in `422f6c5` ("Overlap spend reads and the job count with a usage refresh"): spend ledger
+Fix in `6557145` ("Overlap spend reads and the job count with a usage refresh"): spend ledger
 reads for every configured account and the active-job count now submit to the same pool as the
 seat and key reads, so the refresh tail after the slowest seat is about zero. A forced refresh
 now takes about as long as its slowest single read (the primary seat's `/usage` subprocess),

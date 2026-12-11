@@ -15,7 +15,7 @@ The existing job records and session feed provided the pattern for this fix.
 
 ## Verification
 
-December 8, 2026 on the test PC, Windows NT 10.0.26300, Python 3.12.10. Base commit `627d740`, fix commit `a139958d6424359d5479fe7b9859a85a1812a68a`. The inputs were temporary job records and the repository's fake CLIs. No live jobs were started.
+December 8, 2026 on the test PC, Windows NT 10.0.26300, Python 3.12.10. Base commit `68bf5b0`, fix commit `ee2500e149e22fbeeb6da9e25dff35d18a54d052`. The inputs were temporary job records and the repository's fake CLIs. No live jobs were started.
 
 The regression fixture is [test_job_visibility.py](../../../tests/test_job_visibility.py), SHA-256 `fa3ba7e9423f0bbe1900bec599fc44208fb8c164890e163a8177620ebf92f3f3`. To verify the failure, I archived the base commit's `src` into a temporary directory, pointed `PYTHONPATH` to that directory's `src`, and ran the same fixture from this checkout. The baseline erroneously returned the two newest jobs, including a sibling and its helper.
 

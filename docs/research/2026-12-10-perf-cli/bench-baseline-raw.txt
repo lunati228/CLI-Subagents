@@ -1,5 +1,5 @@
 csa baseline benchmark — fake runtimes only, isolated temp CSA home, no network
-commit: b5cd0f95d10ad678d8e36e5e7504220955534c97
+commit: 438520193b2077c521c27e9af532cb1c912a27de
 date: 2026-12-10 17:54:57 +0100 (local)
 machine: Windows-11-10.0.26300-SP0 | Intel64 Family 6 Model 151 Stepping 2, GenuineIntel | cpu_count=20 | total_ram=34.2 GB
 python: 3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)] (C:\\Users\\me\AppData\Local\Programs\Python\Python312\python.exe)

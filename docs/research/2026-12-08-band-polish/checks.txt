@@ -1,4 +1,4 @@
-2026-12-08 · the test PC · 4f93d23 · Claude Code 2.1.332
+2026-12-08 · the test PC · 43af5c3 · Claude Code 2.1.332
 
 > claude.cmd plugin test .
 

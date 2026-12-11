@@ -2,7 +2,7 @@
 
 > Redacted on 2026-12-10: screenshots that showed the maintainer's own spend or account names were removed, so some file names below no longer have a file. See [REDACTIONS.md](../REDACTIONS.md).
 
-Measured on 2026-12-08 on the test PC, Windows build 26300. Base `627d740` (0.2.66), code change `00ddc32` on `band-v5`. Claude Code 2.1.332, Node 24.19.0, TypeScript 5.9.3, playwright-cli 0.1.22.
+Measured on 2026-12-08 on the test PC, Windows build 26300. Base `68bf5b0` (0.2.66), code change `8455825` on `band-v5`. Claude Code 2.1.332, Node 24.19.0, TypeScript 5.9.3, playwright-cli 0.1.22.
 
 The owner liked the band's content in 0.2.66 but found it "a bit chaotic". This pass changes only how it looks: sizes, weights, text colours, spacing, alignment and track sizes. The three rows, every item, their order and their data stay as they were. Only `hooks/csa-status/views.tsx` changed.
 

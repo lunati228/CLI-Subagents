@@ -7,7 +7,7 @@ was checked, what was wrong, what changed in 0.2.49, and the measurements behind
 ## Setup
 
 - Machine: a Windows 11 PC, Python 3.12. Date: 2026-11-28 (UTC).
-- Code: before = `973fa5a` (0.2.48), after = `3ca1ff4` (0.2.49, branch `gate-url-false-positive`).
+- Code: before = `f097ee6` (0.2.48), after = `6bd7ea0` (0.2.49, branch `gate-url-false-positive`).
 - Input: every job record csa still kept (`job_retention_days = 7`): 14 jobs with a gate log
   (8 Antigravity, 6 OpenCode), 911 tool calls, 910 logged decisions. The job records hold the owner's
   commands and paths, so they stay in `~/.cli-subagents/jobs/`; the raw outputs below stay in

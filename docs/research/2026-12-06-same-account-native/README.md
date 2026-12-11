@@ -19,7 +19,7 @@ Separate Codex or Antigravity homes signed into the same vendor account cannot b
 
 ## Before and after
 
-Measured on Windows with Python 3.12.10 on 2026-12-06. Baseline `3a4d8dc`, implementation `9ae6475`. The inputs are the fake-home fixtures in `tests/test_same_account.py` in the implementation commit. The admission fixture records whether the background runner would spawn. The failover fixture runs the real account selector and substitutes fake worker outcomes.
+Measured on Windows with Python 3.12.10 on 2026-12-06. Baseline `bdb8028`, implementation `1c397ba`. The inputs are the fake-home fixtures in `tests/test_same_account.py` in the implementation commit. The admission fixture records whether the background runner would spawn. The failover fixture runs the real account selector and substitutes fake worker outcomes.
 
 ```powershell
 $env:PYTHONPATH='src'

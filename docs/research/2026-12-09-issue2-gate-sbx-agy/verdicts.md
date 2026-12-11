@@ -1,4 +1,4 @@
-# Verdicts: issue-2 GATE / SBX / AGY findings (against 0.2.72, a9af6aa, 2026-12-09)
+# Verdicts: issue-2 GATE / SBX / AGY findings (against 0.2.72, 97bca19, 2026-12-09)
 
 Verified by five Investigator batches (Ember free, max) in scratch worktrees; spot-checked by the orchestrator (GATE-22 `reviewer.py:175`, X-1 `_write_gitconfig`, SBX-14 `launcher.py:387-389`, SBX-16 `command.py:49-51`, GATE-25 `context.py:104`, AGY-35 test) — all held.
 
@@ -73,25 +73,25 @@ Counts: **48 real** (31 medium, 17 low after re-grade; no highs), **1 already fi
 
 # Round 1 review (2026-12-10, two independent reviewers)
 
-Regression found by the manager by probe and confirmed: GATE-30's positioned matching flagged none of `timeout 5 shutdown`, `if ($true) { shutdown }`, `powershell -Command shutdown`, `Start-Process shutdown` — all flagged on main. Fixed first (7dd10c9), then the rest. All round-1 findings below are closed except B6 (note-only by the reviewer) and B8 (documented remnant, by choice).
+Regression found by the manager by probe and confirmed: GATE-30's positioned matching flagged none of `timeout 5 shutdown`, `if ($true) { shutdown }`, `powershell -Command shutdown`, `Start-Process shutdown` — all flagged on main. Fixed first (259e6ac), then the rest. All round-1 findings below are closed except B6 (note-only by the reviewer) and B8 (documented remnant, by choice).
 
 | Round-1 finding | Sev | Fix commit | State |
 |---|---|---|---|
-| GATE-30 positioned-matching false negatives (keywords/wrappers/launchers/interpreter args) | medium | 7dd10c9 | fixed — token scanner restarts at keywords/separators, wrapper tables, Start-Process, interpreter recursion incl. EncodedCommand and pwsh positional; test per manager probe line; `rg shutdown` win kept |
-| GATE-21 redaction misses env-var forms (`$env:GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `curl -u`, `mysql -pSecret`) | medium | c2d194d | fixed — whole-identifier match via `_sensitive_param` |
-| GATE-20 hardlink bypass of instruction/settings name protection | medium | c2d194d | fixed — `(st_dev, st_ino)` vs hosts `INSTRUCTION_RELPATHS` + protected names + `.git/hooks`, case-insensitive candidate resolution |
-| SBX-16 wrapper: `return` exits 1 | low | 0b3f955 | fixed — preset defaults + try/finally recapture |
-| GATE-29 exemption covers `git add FOO~1` | low | 7dd10c9 | fixed — exempt only log/diff/show/blame/rev-parse |
-| GATE-24 POSIX kill misses reviewer descendants | low | 0b3f955 | fixed — `/proc` descendant enumeration, bottom-up TERM→KILL, bounded |
-| X-1 bare `git` host-side | low | 0b3f955 | fixed — resolved once via `fsutil.find_program`, absolute path |
-| B1 AGY-25 residual (settings before capability/model check) | low | 89e7467 | fixed |
-| B2 AGY-23 scan escape via alias/nested fields | low | 89e7467 | fixed — recursive target-field scan |
-| B3 AGY-30 set misses `'`/`()` in adapter | low | 89e7467 | fixed in adapter (stricter than src GATE-31 set, which allows `'` under cmd; divergence is by shell context) |
-| B4 AGY-24 jetski single-line condition | low | 89e7467 | fixed |
-| B5 AGY-21 flags trusted from exit-124 output | low | 89e7467 | fixed — exit 0 only |
+| GATE-30 positioned-matching false negatives (keywords/wrappers/launchers/interpreter args) | medium | 259e6ac | fixed — token scanner restarts at keywords/separators, wrapper tables, Start-Process, interpreter recursion incl. EncodedCommand and pwsh positional; test per manager probe line; `rg shutdown` win kept |
+| GATE-21 redaction misses env-var forms (`$env:GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `curl -u`, `mysql -pSecret`) | medium | 5a51bc0 | fixed — whole-identifier match via `_sensitive_param` |
+| GATE-20 hardlink bypass of instruction/settings name protection | medium | 5a51bc0 | fixed — `(st_dev, st_ino)` vs hosts `INSTRUCTION_RELPATHS` + protected names + `.git/hooks`, case-insensitive candidate resolution |
+| SBX-16 wrapper: `return` exits 1 | low | 3e7b630 | fixed — preset defaults + try/finally recapture |
+| GATE-29 exemption covers `git add FOO~1` | low | 259e6ac | fixed — exempt only log/diff/show/blame/rev-parse |
+| GATE-24 POSIX kill misses reviewer descendants | low | 3e7b630 | fixed — `/proc` descendant enumeration, bottom-up TERM→KILL, bounded |
+| X-1 bare `git` host-side | low | 3e7b630 | fixed — resolved once via `fsutil.find_program`, absolute path |
+| B1 AGY-25 residual (settings before capability/model check) | low | a10a284 | fixed |
+| B2 AGY-23 scan escape via alias/nested fields | low | a10a284 | fixed — recursive target-field scan |
+| B3 AGY-30 set misses `'`/`()` in adapter | low | a10a284 | fixed in adapter (stricter than src GATE-31 set, which allows `'` under cmd; divergence is by shell context) |
+| B4 AGY-24 jetski single-line condition | low | a10a284 | fixed |
+| B5 AGY-21 flags trusted from exit-124 output | low | a10a284 | fixed — exit 0 only |
 | B6 AGY-20 orphan if terminate+kill both fail | low | — | note only (reviewer: acceptable residual; 124 returned, bounded wait holds) |
-| B7 AGY-14 legacy `runtime-secret.txt` left on upgrade | low | 89e7467 | fixed — deleted on bootstrap `--write` |
-| B8 AGY-16 `st_ino==0` identity skip | low | 89e7467 | documented remnant (`_identity_differs` comment + pinning tests); rejecting would break ino==0 filesystems, digest/HMAC still gate content |
+| B7 AGY-14 legacy `runtime-secret.txt` left on upgrade | low | a10a284 | fixed — deleted on bootstrap `--write` |
+| B8 AGY-16 `st_ino==0` identity skip | low | a10a284 | documented remnant (`_identity_differs` comment + pinning tests); rejecting would break ino==0 filesystems, digest/HMAC still gate content |
 
 Round-1 ship gate: re-review after these fixes is recorded in README.md.
 
@@ -103,35 +103,35 @@ Round-1 closures held except GATE-30/GATE-20 partials below. Fixed per manager i
 
 | Round-2 finding | Sev | Fix commit | State |
 |---|---|---|---|
-| M-1 execution-wrapper tier loss (find -exec, fd -x, rg --pre, parallel, watch, ionice/chrt/taskset/runuser/unbuffer/systemd-run/busybox/docker/podman/at/saps/timeout /t…) | medium | c745cd9 | fixed — tier = max(positioned, main anywhere-match floor, interpreter recursion); lowering only for sure search/read argument cases |
-| M-2 deny→review downgrades (bash -lc combined, wsl, docker/kubectl exec, ssh, pwsh -Command:/cmd /c:, Start-Process -Command,comma) | medium | c745cd9 | fixed by same floor (deny patterns untouched) |
-| M-3 GATE-20 candidates miss `.git/config`, `.claude/settings.local.json`, home files | medium | 25eae83 | fixed — per-gitdir config, both settings files, home gitconfig/codex/claude candidates, existence-bounded |
-| L-1 anchored-pattern losses (`.\dotnet.exe nuget push`, `.\yarn.exe npm publish`) | low | c745cd9 | fixed via floor |
-| L-2 GATE-21 residual leaks (spaced sshpass/docker -p, setx incl quoted, JSON apiKey/password, ?apikey=) | low | 25eae83 | fixed; spaced `mysql -p` deliberately untouched (prompt form — next word is dbname, test locks it) |
-| L-3 B2 scan residuals (unknown tools, prompt-nested commands, contentPath) | low | 52f9663 | fixed — recursive unknown-tool scan denies command-shaped/bare secret targets; prose routes to reviewer (documented residual: mid-sentence buried commands) |
-| L-4 GATE-24 darwin descendant kill | low | 52f9663 | fixed — bounded `pgrep -P` enumeration via absolute `/usr/bin/pgrep`; reparented descendants documented residual |
+| M-1 execution-wrapper tier loss (find -exec, fd -x, rg --pre, parallel, watch, ionice/chrt/taskset/runuser/unbuffer/systemd-run/busybox/docker/podman/at/saps/timeout /t…) | medium | 38d8bad | fixed — tier = max(positioned, main anywhere-match floor, interpreter recursion); lowering only for sure search/read argument cases |
+| M-2 deny→review downgrades (bash -lc combined, wsl, docker/kubectl exec, ssh, pwsh -Command:/cmd /c:, Start-Process -Command,comma) | medium | 38d8bad | fixed by same floor (deny patterns untouched) |
+| M-3 GATE-20 candidates miss `.git/config`, `.claude/settings.local.json`, home files | medium | d8ed566 | fixed — per-gitdir config, both settings files, home gitconfig/codex/claude candidates, existence-bounded |
+| L-1 anchored-pattern losses (`.\dotnet.exe nuget push`, `.\yarn.exe npm publish`) | low | 38d8bad | fixed via floor |
+| L-2 GATE-21 residual leaks (spaced sshpass/docker -p, setx incl quoted, JSON apiKey/password, ?apikey=) | low | d8ed566 | fixed; spaced `mysql -p` deliberately untouched (prompt form — next word is dbname, test locks it) |
+| L-3 B2 scan residuals (unknown tools, prompt-nested commands, contentPath) | low | 85851ca | fixed — recursive unknown-tool scan denies command-shaped/bare secret targets; prose routes to reviewer (documented residual: mid-sentence buried commands) |
+| L-4 GATE-24 darwin descendant kill | low | 85851ca | fixed — bounded `pgrep -P` enumeration via absolute `/usr/bin/pgrep`; reparented descendants documented residual |
 
-Round-2 ship re-review at 52f9663: PASS/PASS.
+Round-2 ship re-review at 85851ca: PASS/PASS.
 
 ---
 
 # Round 3 review (2026-12-10, independent Ember reviewer vs main)
 
-Round-2 closures held except the two mediums below. Fixed on branch `gate-fix3` (base b5cd0f9, integrate). Each fix landed with regression tests written red first (builder-reported, reviewer shadow-checked) and a fresh reviewer per unit; the commands unit took one fix round (short-option bundles), the paths/rules unit took three (walk-limit flood, reviewer cap exact-fill, mysql-family/`cmdLine` completeness). Combined check caught one landing defect (mid-file `unittest.main()` guard hiding `Round3PathsRulesTests` in script mode), fixed in 2876c65.
+Round-2 closures held except the two mediums below. Fixed on branch `gate-fix3` (base 4385201, integrate). Each fix landed with regression tests written red first (builder-reported, reviewer shadow-checked) and a fresh reviewer per unit; the commands unit took one fix round (short-option bundles), the paths/rules unit took three (walk-limit flood, reviewer cap exact-fill, mysql-family/`cmdLine` completeness). Combined check caught one landing defect (mid-file `unittest.main()` guard hiding `Round3PathsRulesTests` in script mode), fixed in 355b676.
 
 | Round-3 finding | Sev | Fix commit | State |
 |---|---|---|---|
-| M-A abbreviated git long options auto-approved (`git grep --open-files-in-pag=shutdown`, `--op=`, `--open-f=`; full spelling was blocked) | medium | af0fc1f | fixed — sure lowering only when every long option is a known-safe option spelled in full; any prefix-of-dangerous or unknown option keeps main's floor. Probe test: branch tier never below main's over the repro list |
-| M-A follow-up: short-option bundles evade `-O` (`git grep -iOshutdown`, `-iO shutdown`; real git ran `echo` as pager) | medium | af0fc1f | fixed — any short bundle containing `O` before `--` keeps the floor; `git -P` global keeps tier 0 (case fix) |
-| M-B hardlink candidates miss `.git/config.worktree` (+gitdir), `~/.claude.json`, `~/.config/git/config`, `~/.gemini/settings.json` | medium | cd1e918 | fixed — candidates derived from the gate's protected-path definitions (`HOME_SECRETS`, `secret_reason` git names, `AGENT_DIRS`, `REVIEW_WRITE_DIRS`); hand list deleted. Walk truncation fails toward review, so flooding a protected dir cannot approve past unseen files |
-| git log sure clause ignores `--ext-diff`/`--textconv` (incl. abbreviations) | low | af0fc1f | fixed by the same spelled-in-full rule |
-| path-qualified sure programs (`./rg`, `./cat`, `C:/tools/rg`) approved by basename | low | af0fc1f | fixed — any path separator in the program token drops the sure lowering |
-| rg exec-option abbreviations (`--hostname-b=`, `--pre=`) | low | af0fc1f | fixed by the same rule (rg reuses the exec prefix family) |
-| workspace protected dirs (`.vscode`, `.husky`, `.devcontainer`, `.opencode`) not hardlink candidates | low | cd1e918 | fixed — any file under those dirs is a candidate (bounded walk, truncation → review) |
-| L-2 log leaks: `podman login -p` (flags before login, attached `-p123456`), `setx /s`/`/u`/`/d ,` forms, all-digit `mysql -p123456` incl. wrappers/backticks/`$(...)` | low | cd1e918 | fixed — mysql family is a prefix match (`mysql*`/`mariadb*` program tokens), not a name list; `ssh -p2222` stays unmasked |
-| L-3 nested command dict (`{"command":{"nested":"mimikatz"}}`) and depth cutoff went to reviewer | low | cd1e918 | fixed — command-key danger propagates at any depth (incl. `cmdLine`); known-dangerous content seen before the cutoff denies. Prose residual unchanged (`please cat ~/.ssh/id_rsa` → reviewer) |
-| L-4 pid enumeration past 1024 cap truncated silently; `_kill` could report success | low | cd1e918 | fixed — truncated iff a node's children were left unenumerated (pid-cap skip, leftover frontier probed by `_kill`); exact-fit trees still succeed; locked depth-cap test behavior kept |
+| M-A abbreviated git long options auto-approved (`git grep --open-files-in-pag=shutdown`, `--op=`, `--open-f=`; full spelling was blocked) | medium | 061f73d | fixed — sure lowering only when every long option is a known-safe option spelled in full; any prefix-of-dangerous or unknown option keeps main's floor. Probe test: branch tier never below main's over the repro list |
+| M-A follow-up: short-option bundles evade `-O` (`git grep -iOshutdown`, `-iO shutdown`; real git ran `echo` as pager) | medium | 061f73d | fixed — any short bundle containing `O` before `--` keeps the floor; `git -P` global keeps tier 0 (case fix) |
+| M-B hardlink candidates miss `.git/config.worktree` (+gitdir), `~/.claude.json`, `~/.config/git/config`, `~/.gemini/settings.json` | medium | 692b8f3 | fixed — candidates derived from the gate's protected-path definitions (`HOME_SECRETS`, `secret_reason` git names, `AGENT_DIRS`, `REVIEW_WRITE_DIRS`); hand list deleted. Walk truncation fails toward review, so flooding a protected dir cannot approve past unseen files |
+| git log sure clause ignores `--ext-diff`/`--textconv` (incl. abbreviations) | low | 061f73d | fixed by the same spelled-in-full rule |
+| path-qualified sure programs (`./rg`, `./cat`, `C:/tools/rg`) approved by basename | low | 061f73d | fixed — any path separator in the program token drops the sure lowering |
+| rg exec-option abbreviations (`--hostname-b=`, `--pre=`) | low | 061f73d | fixed by the same rule (rg reuses the exec prefix family) |
+| workspace protected dirs (`.vscode`, `.husky`, `.devcontainer`, `.opencode`) not hardlink candidates | low | 692b8f3 | fixed — any file under those dirs is a candidate (bounded walk, truncation → review) |
+| L-2 log leaks: `podman login -p` (flags before login, attached `-p123456`), `setx /s`/`/u`/`/d ,` forms, all-digit `mysql -p123456` incl. wrappers/backticks/`$(...)` | low | 692b8f3 | fixed — mysql family is a prefix match (`mysql*`/`mariadb*` program tokens), not a name list; `ssh -p2222` stays unmasked |
+| L-3 nested command dict (`{"command":{"nested":"mimikatz"}}`) and depth cutoff went to reviewer | low | 692b8f3 | fixed — command-key danger propagates at any depth (incl. `cmdLine`); known-dangerous content seen before the cutoff denies. Prose residual unchanged (`please cat ~/.ssh/id_rsa` → reviewer) |
+| L-4 pid enumeration past 1024 cap truncated silently; `_kill` could report success | low | 692b8f3 | fixed — truncated iff a node's children were left unenumerated (pid-cap skip, leftover frontier probed by `_kill`); exact-fit trees still succeed; locked depth-cap test behavior kept |
 
-Pre-existing, noted by reviewers, not round-3 regressions (same tier on main/b5cd0f9): quoted exec options (`git grep "--open-files-in-pag=shutdown" ...` tier 0); `docker login -p123456` attached-digit leak (digit exemption, non-mysql programs); hardlinks to home `~/.config/gh/hosts.yml` and ws `.github/workflows/ci.yml` approve.
+Pre-existing, noted by reviewers, not round-3 regressions (same tier on main/4385201): quoted exec options (`git grep "--open-files-in-pag=shutdown" ...` tier 0); `docker login -p123456` attached-digit leak (digit exemption, non-mysql programs); hardlinks to home `~/.config/gh/hosts.yml` and ws `.github/workflows/ci.yml` approve.
 
-Round-3 ship gate at 1128bd1: PASS/PASS (two fresh Ember phase reviewers re-ran the original probes; nits only, see README round-3 section).
+Round-3 ship gate at bbf5690: PASS/PASS (two fresh Ember phase reviewers re-ran the original probes; nits only, see README round-3 section).

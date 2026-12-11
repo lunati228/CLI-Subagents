@@ -1,6 +1,6 @@
 # Antigravity workers that start helpers (0.2.59)
 
-Branch `agy-helpers`, cut from `main` at `a845b81` (0.2.58). Machine: a Windows 11 PC
+Branch `agy-helpers`, cut from `main` at `ad92658` (0.2.58). Machine: a Windows 11 PC
 (Python 3.12, agy 1.5.21, OpenCode v2.4.2), 2026-12-01.
 
 An earlier attempt sits on the local branch `agy-helpers-wip` (cut from 0.2.50). It wrote a
@@ -96,7 +96,7 @@ for the Antigravity parents; no model calls). Six Antigravity parents start toge
 `max_jobs = 1`. The fake agy runs the gate hooks and really starts each approved MCP server from the
 job's own home, with its environment minus `CLI_SUBAGENTS_*`.
 
-Final run: commit `56bdcd1`, 2026-12-01T20:25:07Z, exit 0, raw report in
+Final run: commit `29da5d9`, 2026-12-01T20:25:07Z, exit 0, raw report in
 [`raw/load_test.txt`](raw/load_test.txt) (scratch paths shown as `<scratch>`). SHA-256:
 `scripts/load_test.py` `d5ffc657...8dac3918`, `tests/fake_agy.py` `e06ad796...7e2006b`,
 `load_worker.py` `3d699f5c...e6f7`.

@@ -1,6 +1,6 @@
 # Claude Code context for sessions opened in Codex and Antigravity (0.2.60)
 
-Branch `shared-context`, cut from `main` at `a845b81` (0.2.58), with `main` at `3136e27` (0.2.59)
+Branch `shared-context`, cut from `main` at `ad92658` (0.2.58), with `main` at `6aacfee` (0.2.59)
 merged in before the runtime files changed. Machine: a Windows 11 PC (Python 3.12,
 Codex CLI 0.172.0, agy 1.5.21), 2026-12-01.
 

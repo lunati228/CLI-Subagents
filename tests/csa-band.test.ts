@@ -1329,7 +1329,7 @@ test('csa process spawns per 10 minutes idle and with the Agents pane open, and 
   const first = await press()
   const second = await press()
   hidePane()
-  // Before this branch (d70c5cf): idle 12, session 62, all 121, expand 0, first 1, second 1.
+  // Before this branch (43ec166): idle 12, session 62, all 121, expand 0, first 1, second 1.
   expect({ idle, session, all, expand, first, second }).toEqual({ idle: 12, session: 62, all: 71, expand: 2, first: 0, second: 0 })
 })
 

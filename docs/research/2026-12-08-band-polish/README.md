@@ -2,7 +2,7 @@
 
 > Redacted on 2026-12-10: screenshots that showed the maintainer's own spend or account names were removed, so some file names below no longer have a file. See [REDACTIONS.md](../REDACTIONS.md).
 
-Measured on 2026-12-08 on the test PC, Windows build 26300. Base `ab4d1c0` (0.2.65), implementation `4f93d23` on `band-v4`. Claude Code 2.1.332, Node 24.19.0, TypeScript 5.9.3 and playwright-cli 0.1.22.
+Measured on 2026-12-08 on the test PC, Windows build 26300. Base `e4de56a` (0.2.65), implementation `43af5c3` on `band-v4`. Claude Code 2.1.332, Node 24.19.0, TypeScript 5.9.3 and playwright-cli 0.1.22.
 
 ## What changed and which UI engineering rules drove it
 

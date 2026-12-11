@@ -61,7 +61,7 @@ relay carried four Codex Sol jobs, about 60 minutes of worker time, in 72 reques
 
 ### How it was measured
 
-Machine: a Windows 11 PC (10.0.26300), 2026-11-03, repository at c78055b. The inputs hold work
+Machine: a Windows 11 PC (10.0.26300), 2026-11-03, repository at ba15ce0. The inputs hold work
 conversations and stay on that PC; their SHA-256:
 
 - relay transcript `agent-a95942083a6986ade.jsonl`: `3e373af7bacaa2aaf1f83e9c034627ea5ac9ed67ec755cf21c7038fe6f9fbf4e`
@@ -191,7 +191,7 @@ and keep the plain copy rule for now.
   cache-write, 14,608 output tokens). Cause, from the transcript timestamps: the relay wrote a block at
   16:14:45.423 UTC, its next `csa follow` started at 45.832 and re-asked at 46.297, before the relay's turn
   reached the file. (The earlier probe had checked the main session's own transcript, which behaved differently.)
-- 0.2.37 (c74a7e4, other session) treated "no turn after the result yet" as unknown. That stops the false
+- 0.2.37 (8c05d9f, other session) treated "no turn after the result yet" as unknown. That stops the false
   re-asks but also the real ones, because the newest turn is never on disk at that moment. DeepSeek relay on
   0.2.37, transcript `agent-a6c96662db4c62402.jsonl`
   (`2a9f11cac559c0b6d1909a7dfb5830c4ec68af010e6ef6953d286bcdb3668637`): 13 blocks delivered, 8 copied exactly,
@@ -203,7 +203,7 @@ and keep the plain copy rule for now.
 
 Gemini 3.8 Flash worker through the Antigravity relay (Haiku 5.5, effort low), 8 m 30 s, job
 20261104-185546-de930e, relay transcript `agent-ae6eaecd4655bb770.jsonl`
-(`cb4486318daead8aaf058961e87b352e7ba73c3ddfaeccacf2d602a335cd10be`), csa 0.2.39 at 2da9996:
+(`cb4486318daead8aaf058961e87b352e7ba73c3ddfaeccacf2d602a335cd10be`), csa 0.2.39 at 323893f:
 
 - csa delivered 8 blocks (identity, 5 worker messages, 2 review-gate denials) and re-asked 5. Every re-ask
   was for a block the relay had skipped; none for a written one.

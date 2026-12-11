@@ -1,6 +1,6 @@
 # Open issue-2 findings for ACCT, RT (46)
 
-From the seven-reviewer Codex review of CLI Subagents 0.2.49 (commit 2bcca17, 2026-11-28), static review, tests not run. Critical and high findings were fixed in 0.2.52 and 0.2.54; these medium and low ones were never checked. The code has changed a lot since 0.2.49 (now 0.2.72).
+From the seven-reviewer Codex review of CLI Subagents 0.2.49 (commit 9f3b3b6, 2026-11-28), static review, tests not run. Critical and high findings were fixed in 0.2.52 and 0.2.54; these medium and low ones were never checked. The code has changed a lot since 0.2.49 (now 0.2.72).
 
 ### [ ] ACCT-6: A model-encoded effort can exceed the account’s effort cap
 - Area: Accounts, limits, spend

@@ -1,6 +1,6 @@
 # Continue a job with other access, folder or extra folders (2026-12-08)
 
-Branch `continue-access`, from main 1c9af74 (csa 0.2.70). Code: commits 343e0ad (Codex resume folder) and e15625c (the switch); tests ran on e15625c. Machine: a Windows 11 PC, Python 3.12.10.
+Branch `continue-access`, from main f101a0a (csa 0.2.70). Code: commits 29309bc (Codex resume folder) and 1e12344 (the switch); tests ran on 1e12344. Machine: a Windows 11 PC, Python 3.12.10.
 Date: 2026-12-08. No real job ran and no model was called; the CLI checks below ran without a login.
 
 ## Incident
@@ -12,11 +12,11 @@ manager cancelled all four and started fresh jobs, losing their context and the 
 
 ## Cause
 
-1. `continue_job` in `src/cli_subagents/tools.py` (lines 486-512 at 1c9af74) built the continuation from the old
+1. `continue_job` in `src/cli_subagents/tools.py` (lines 486-512 at f101a0a) built the continuation from the old
    job's spec: `access=spec.access`, `cwd=spec.cwd`, `add_dirs=spec.add_dirs` (lines 505-509). Neither
    `csa message` nor `subagent_message` had a way to change them. `csa run --resume-job` takes `--access`,
    `--cwd` and `--add-dir`, but only for a stopped job, and the relay option `resume=JOB` refuses them.
-2. Codex only: `CodexRuntime.launch` (`src/cli_subagents/runtimes/codex.py` line 873 at 1c9af74) passed no `-C`
+2. Codex only: `CodexRuntime.launch` (`src/cli_subagents/runtimes/codex.py` line 873 at f101a0a) passed no `-C`
    on `codex exec resume`. Codex then keeps the thread's saved folder, whatever the process cwd is (see below),
    so even a continuation with a new `cwd` in its spec would have worked in the old folder.
 

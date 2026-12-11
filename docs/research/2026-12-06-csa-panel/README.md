@@ -8,7 +8,7 @@
 
 ## Checks
 
-2026-12-06, Windows build 26300, Claude Code 2.1.332, Node 24.19.0, Python 3.12.10. Vendor commit `60ff453`, pane implementation `babc2a2`. JSON fixture `tests/csa-panel-fixtures.ts` SHA-256 `200ac70d45a9c77247942e0d8bbd7d49f2bcbf23316d3ffbc64ef6a4292bce2f`.
+2026-12-06, Windows build 26300, Claude Code 2.1.332, Node 24.19.0, Python 3.12.10. Vendor commit `aa65a8b`, pane implementation `7f6d989`. JSON fixture `tests/csa-panel-fixtures.ts` SHA-256 `200ac70d45a9c77247942e0d8bbd7d49f2bcbf23316d3ffbc64ef6a4292bce2f`.
 
 | Command | Output excerpt |
 |---|---|
@@ -58,7 +58,7 @@ The Desktop Tasks pane opens the built-in subagent side pane. The installed decl
 
 ### Band items before and after
 
-| Before (`1ff6021`) | After (`9a5f822`) |
+| Before (`6d423a3`) | After (`4dba441`) |
 |---|---|
 | Folder, Git branch, worktree and changes | Removed, along with two Git processes per native snapshot |
 | Session age, prompt count and estimated cost | Session section in Usage |

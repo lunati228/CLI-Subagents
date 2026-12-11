@@ -1,5 +1,5 @@
-Claude Code 2.1.332, Windows 26300, implementation f114fc9
-Base mod test summary (4d3bab1): 31 pass, 0 fail, 31 tests across 2 files.
+Claude Code 2.1.332, Windows 26300, implementation f7d084d
+Base mod test summary (83eca38): 31 pass, 0 fail, 31 tests across 2 files.
 
 > claude.cmd plugin test .
 

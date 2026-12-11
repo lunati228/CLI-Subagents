@@ -1,6 +1,6 @@
 # csa read commands: start-up time
 
-Date 2026-12-08. Machine: a Windows 11 PC, Python 3.12.10. Base commit d70c5cf (branch `csa-startup`).
+Date 2026-12-08. Machine: a Windows 11 PC, Python 3.12.10. Base commit 43ec166 (branch `csa-startup`).
 
 ## Cause
 
@@ -28,7 +28,7 @@ imported `setup`, `tools`, `accounts`, `jobs`, `usage_view` and `sync` at the to
 `scripts/bench_startup.py --src before=<tree> --src after=<tree> --importtime` builds a temp `CLI_SUBAGENTS_HOME`
 (30 fake jobs made with `jobs.create_job(start=False)`: 25 finished with 300-line `events.jsonl`, 5 active with
 3000-line ones and this process as their runner; half carry the session id used by `--session`), then runs each
-command 10 times, alternating the trees so background load hits both. `before` is `git archive d70c5cf src`. It never
+command 10 times, alternating the trees so background load hits both. `before` is `git archive 43ec166 src`. It never
 reads `~/.cli-subagents`. Raw output: `raw-ab-run2.txt` (quiet PC) and `raw-ab-run1.txt` (about 56 Python processes
 running from other agents, medians 2-5x higher, kept for honesty).
 

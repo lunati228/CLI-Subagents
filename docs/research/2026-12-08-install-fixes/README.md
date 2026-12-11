@@ -1,6 +1,6 @@
 # CLI Subagents install fixes
 
-Measured on 2026-12-08 on `the test PC`, Windows 11 build 26300, Python 3.12.10, Git for Windows 2.56.0.windows.2 and Antigravity CLI 1.5.26. The baseline is `627d740`. The fixes are `0528294` (instruction files) and `4b15b8d` (Antigravity). All config writes and host fixtures used temporary homes. The Antigravity CLI probes ran plugin and MCP management commands without a model session.
+Measured on 2026-12-08 on `the test PC`, Windows 11 build 26300, Python 3.12.10, Git for Windows 2.56.0.windows.2 and Antigravity CLI 1.5.26. The baseline is `68bf5b0`. The fixes are `17640a3` (instruction files) and `b90ff67` (Antigravity). All config writes and host fixtures used temporary homes. The Antigravity CLI probes ran plugin and MCP management commands without a model session.
 
 ## Hard-linked instructions
 
@@ -8,7 +8,7 @@ Measured on 2026-12-08 on `the test PC`, Windows 11 build 26300, Python 3.12.10,
 
 The writer now serializes csa updates to the primary path. A file with multiple hard links gets a fresh backup flushed to disk before an in-place write. The writer flushes the update and attempts to restore the previous bytes if the write raises an I/O error. Readers can observe the write in progress. Files with a single link keep the atomic rename. Claude settings and the Antigravity skills manifest are outside the hard-linked sync plans. Codex's installed viewer files live in its primary `agents/` folder, also outside the sync plan.
 
-The regression test uses real NTFS hard links and checks the file identity and contents across setup, context install, update, and removal. With that test added to `627d740`, the shared-context module returned:
+The regression test uses real NTFS hard links and checks the file identity and contents across setup, context install, update, and removal. With that test added to `68bf5b0`, the shared-context module returned:
 
 ```text
 FAIL: test_setup_context_install_and_update_keep_linked_account_instructions_current (host='codex')
@@ -21,9 +21,9 @@ FAILED (failures=2)
 
 ## Antigravity clone and detection
 
-The old route ran `agy plugin install https://github.com/lunati228/CLI-Subagents`. On this machine inside the Windows sandbox, Git completed the clone and Antigravity then ran `git submodule update --init --recursive`. That command returned 66 with empty output, even though `git ls-files --stage` on `627d740` shows no gitlinks and there is no `.gitmodules`. Running Git's submodule command directly reproduced exit 66, and Git for Windows' `sh.exe --version` exited with Windows status `0xc0000142` in the same sandbox. A throwaway repository outside the sandbox returned 0 for both the submodule and shell commands. The local reproduction identifies the Git shell dependency. The December 6 desktop report did not include enough output to tell whether its shell failed in the same way.
+The old route ran `agy plugin install https://github.com/lunati228/CLI-Subagents`. On this machine inside the Windows sandbox, Git completed the clone and Antigravity then ran `git submodule update --init --recursive`. That command returned 66 with empty output, even though `git ls-files --stage` on `68bf5b0` shows no gitlinks and there is no `.gitmodules`. Running Git's submodule command directly reproduced exit 66, and Git for Windows' `sh.exe --version` exited with Windows status `0xc0000142` in the same sandbox. A throwaway repository outside the sandbox returned 0 for both the submodule and shell commands. The local reproduction identifies the Git shell dependency. The December 6 desktop report did not include enough output to tell whether its shell failed in the same way.
 
-The old update path also required `agy plugin list` to report the main plugin installed before doing any work. A desktop-only installation or a failed clone could never reach the repair. With the new desktop regression running against `627d740`:
+The old update path also required `agy plugin list` to report the main plugin installed before doing any work. A desktop-only installation or a failed clone could never reach the repair. With the new desktop regression running against `68bf5b0`:
 
 ```text
 FAIL: test_auto_update_detects_desktop_without_agy_and_repairs_its_registration
@@ -50,7 +50,7 @@ git -C $clonePath submodule update --init --recursive
 & 'C:/Program Files/Git/usr/bin/sh.exe' --version
 ```
 
-Input was the public repository at `627d74079fd82925b627c0cbf89012db538c9422` (`git ls-remote <url> HEAD` returned that commit). The selected command and trace output was:
+Input was the public repository at `68bf5b04db7962af7b21de495a3f4694bbfc7a85` (`git ls-remote <url> HEAD` returned that commit). The selected command and trace output was:
 
 ```text
 agy.EXE --version exit 0
@@ -78,7 +78,7 @@ foreach ($pattern in 'test_shared_context.py','test_rules.py','test_setup.py','t
     python -m unittest discover -s tests -t tests -p $pattern
 }
 python -m unittest discover -s tests -t tests -p 'test_antigravity.py' -k SharedSetupTests
-git diff 627d740..HEAD --check
+git diff 68bf5b0..HEAD --check
 ```
 
 For the wheel smoke check, put a scratch copy of the tested commit in `$reproRoot\source`, install it in a temporary venv, and point the user-profile variables and `CLI_SUBAGENTS_HOME` at temporary directories. Leave the venv off the shell's PATH when invoking its `csa.exe` by absolute path so the test catches a fallback to an unrelated installed launcher.
@@ -135,7 +135,7 @@ OK
 
 ### Wheel smoke output
 
-The wheel built from `4b15b8d` had SHA-256 `594d47aea45eaac8eacede270b44908b3b625580b4dca2299bc87a9b118207ce`.
+The wheel built from `b90ff67` had SHA-256 `594d47aea45eaac8eacede270b44908b3b625580b4dca2299bc87a9b118207ce`.
 
 ```text
 Successfully built cli-subagents
@@ -155,7 +155,7 @@ cli-subagents  stdio  enabled  <temp>\venv\Scripts\csa.exe mcp --host antigravit
 
 ## Codex hook parsing
 
-Measured on the same machine on 2026-12-08 with Codex CLI 0.172.0 and Claude Code 2.1.332. Baseline `9aaf023`, fix `d779a1b`.
+Measured on the same machine on 2026-12-08 with Codex CLI 0.172.0 and Claude Code 2.1.332. Baseline `bb14943`, fix `d8ad0fa`.
 
 Claude Code discovers `hooks/hooks.json` by default, reads its `modules` paths relative to that file, and merges any additional settings-hook files named in `.claude-plugin/plugin.json`. Codex prefers a recognized portable manifest or `.codex-plugin/plugin.json` and falls back to our `.claude-plugin/plugin.json`. Its default is also `hooks/hooks.json`, but an explicit path replaces default discovery. Codex deserializes the selected file as a strict `HooksFile`, which rejected Claude's `modules` field. [Claude manifest reference](https://code.claude.com/docs/en/plugins/manifest-reference#hooks), [Claude mod entry point](https://code.claude.com/docs/en/plugins/mods/create), [Codex manifest discovery](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/utils/plugins/src/plugin_namespace.rs#L43-L80), [Codex hook loader](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core-plugins/src/loader.rs#L1181-L1269).
 

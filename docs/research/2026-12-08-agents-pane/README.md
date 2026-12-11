@@ -2,7 +2,7 @@
 
 > Redacted on 2026-12-10: screenshots that showed the maintainer's own spend or account names were removed, so some file names below no longer have a file. See [REDACTIONS.md](../REDACTIONS.md).
 
-Measured on 2026-12-08 on the test PC, Windows build 26300. Base `627d740` (0.2.66); the implementation commit is the one that adds this note on branch `agents-pane`. Claude Code 2.1.332, Node 24.19.0, TypeScript 5.9.3, playwright-cli 0.1.22.
+Measured on 2026-12-08 on the test PC, Windows build 26300. Base `68bf5b0` (0.2.66); the implementation commit is the one that adds this note on branch `agents-pane`. Claude Code 2.1.332, Node 24.19.0, TypeScript 5.9.3, playwright-cli 0.1.22.
 
 Scope: the Agents pane and the job detail it opens (`hooks/csa-status/views.tsx`, their press handlers and the All feed in `register.tsx`, two state types in `types/index.d.ts`, the mod tests). The band, Usage, Spend, `data.ts` and Python are unchanged.
 
@@ -79,7 +79,7 @@ node "$proof/preview/render.mjs"
 # Screenshots: serve work/agents-pane/html on 127.0.0.1:18766, then
 playwright-cli.cmd -s=csa-agents-pane open http://127.0.0.1:18766/agents-540.html --config=docs/research/2026-12-07-band-v3/preview/playwright.json
 playwright-cli.cmd -s=csa-agents-pane --raw run-code --filename="$proof/preview/capture.js"   # from work/agents-pane
-# Timings: 0.2.66 compiled from `git show 627d740:hooks/csa-status/*` into work/agents-pane/before-js
+# Timings: 0.2.66 compiled from `git show 68bf5b0:hooks/csa-status/*` into work/agents-pane/before-js
 foreach ($js in 'before-js','js') { foreach ($ms in 280, 800) { foreach ($s in 'all-first','all-during-session-poll','row-press') {
   node "$proof/preview/measure-switch.mjs" "$scratch/$js" $ms $s } } }
 ```

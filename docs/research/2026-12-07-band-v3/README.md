@@ -2,7 +2,7 @@
 
 > Redacted on 2026-12-10: screenshots that showed the maintainer's own spend or account names were removed, so some file names below no longer have a file. See [REDACTIONS.md](../REDACTIONS.md).
 
-Measured on 2026-12-07 (local time) on the test PC, Windows build 26300. Base `4d3bab1` (0.2.63). Band and Spend `4325b59` and `8401081`, Agents `f114fc9`, on `band-v3`. Claude Code 2.1.332, Node 24.19.0, TypeScript 5.9.3, Python 3.12.10 and playwright-cli 0.1.22.
+Measured on 2026-12-07 (local time) on the test PC, Windows build 26300. Base `83eca38` (0.2.63). Band and Spend `84c12fd` and `af520f0`, Agents `f7d084d`, on `band-v3`. Claude Code 2.1.332, Node 24.19.0, TypeScript 5.9.3, Python 3.12.10 and playwright-cli 0.1.22.
 
 ## What carried over
 

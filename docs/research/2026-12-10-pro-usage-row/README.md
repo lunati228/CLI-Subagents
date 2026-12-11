@@ -1,7 +1,7 @@
 # Every subscription seat's real usage (2026-12-10)
 
-Commit `a844a49` ("Read /usage for every subscription seat, not only the CLI seat") on branch
-`pro-usage-row`, from `ceb3b6d` (0.2.75). Measured 2026-12-10 on this machine against the real
+Commit `aa9ecb2` ("Read /usage for every subscription seat, not only the CLI seat") on branch
+`pro-usage-row`, from `6b8199b` (0.2.75). Measured 2026-12-10 on this machine against the real
 config at `~/.cli-subagents` (accounts: primary, api-key, deepseek, ember, personal).
 `claude -p /usage` is local and free; no model jobs were started. Outputs checked: account rows
 carry only plan/state/window figures, no secrets.

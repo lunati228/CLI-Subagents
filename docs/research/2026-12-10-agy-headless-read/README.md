@@ -1,6 +1,6 @@
 # agy headless jobs fail reading a worktree's `.git` file — cause, fix, proof
 
-Date: 2026-12-10 · Machine: owner's Windows 11 PC · Fix commit: `b1b8332` ("Allow agy jobs to read their workspace .git folder") on branch `agy-headless-read` (base `a9af6aa`, csa 0.2.72). This note is committed on top of the fix commit it names.
+Date: 2026-12-10 · Machine: owner's Windows 11 PC · Fix commit: `5532550` ("Allow agy jobs to read their workspace .git folder") on branch `agy-headless-read` (base `97bca19`, csa 0.2.72). This note is committed on top of the fix commit it names.
 
 ## Failing input
 
@@ -18,7 +18,7 @@ csa itself was correct and generated no allow rule: `_write_settings` (`src/cli_
 
 Item 5 answer (not built): agy has no flag to soft-deny one native permission denial and continue. Soft deny exists only through the hook (`deny` verdict returns its reason and the run continues). `--dangerously-skip-permissions` is all-or-nothing and stays full-access-only (`antigravity.py`).
 
-## Fix (`b1b8332`)
+## Fix (`5532550`)
 
 - `src/cli_subagents/agy_review/install.py:61` `_read_allow_rules`: per job folder, `read_file(<folder>)` + exact `read_file(<folder>/.git)`. Roots keep their slash (`read_file(C:/)`, `read_file(C:/.git)`; `:77-86`).
 - `install.py:93` `gated_settings(user_settings, read_folders=())`: preserves user `permissions.allow`/`deny`, dedupes, adds reads only. Malformed user `permissions` (non-dict, or dict with non-list `allow`) is preserved verbatim and gets no new rules (`:100-113`).
@@ -45,7 +45,7 @@ Before (unpatched code, new tests only):
 - Investigator baseline: `test_agy_gate.py` pre-change → `Ran 21 tests OK`.
 - Fix-round RED (root + malformed defects): `Ran 5 tests FAILED (failures=6)` — `read_file(C:)`, `read_file(//.git)`, malformed permissions replaced.
 
-After (fix commit `b1b8332`):
+After (fix commit `5532550`):
 
 - Builder: `test_agy_gate.py` → `Ran 22 tests in 19.864s OK`; `test_agy_review.py` → `Ran 129 tests in 11.937s OK`; spot-check one `test_antigravity.py` account-sync test → `Ran 1 test OK`.
 - Reviewer 1 (fresh scratch, stash-RED reproduced): gate `Ran 22 OK`, review `Ran 126 OK` (before fix round).

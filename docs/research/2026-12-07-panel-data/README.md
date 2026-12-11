@@ -79,14 +79,14 @@ The [price table](../../../src/cli_subagents/job_cost.py) records USD per millio
 
 ## Measurements
 
-Run from the repository root on Windows. The [probe](probe.py) uses a temporary CSA home. `--live` also runs read-only quota probes with the local Antigravity configuration and a separate temporary cache. The delayed quota fixture's SHA-256 is `25ef7b264bed3256af63f9541e90764d55c9c5399cc9a66d97e926c65e9e12f2`. The script generates 120 job records. Its SHA-256 is `84bdd396b0244b865a4999ab2580707f361c5ba1634f953a4a9824148337296f`. Baseline `838a3bd5f94220cd5d3d1eff3139d69c55233368` supplies the old Python modules from git.
+Run from the repository root on Windows. The [probe](probe.py) uses a temporary CSA home. `--live` also runs read-only quota probes with the local Antigravity configuration and a separate temporary cache. The delayed quota fixture's SHA-256 is `25ef7b264bed3256af63f9541e90764d55c9c5399cc9a66d97e926c65e9e12f2`. The script generates 120 job records. Its SHA-256 is `84bdd396b0244b865a4999ab2580707f361c5ba1634f953a4a9824148337296f`. Baseline `0014d128ea41f3be0072d7de97f64044911f694b` supplies the old Python modules from git.
 
 ```powershell
 $env:PYTHONPATH = 'src'
 python docs/research/2026-12-07-panel-data/probe.py --live
 ```
 
-Times include Python startup and stdout capture. The branch implementation is `1a0a4ba`. The live rows below were measured with normal Windows keyring access. The old jobs feed returned 20 recent jobs. The new session query returned the matching job and its helper.
+Times include Python startup and stdout capture. The branch implementation is `7787705`. The live rows below were measured with normal Windows keyring access. The old jobs feed returned 20 recent jobs. The new session query returned the matching job and its helper.
 
 | Command | Baseline | Branch |
 |---|---:|---:|

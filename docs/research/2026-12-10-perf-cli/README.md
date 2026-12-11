@@ -6,7 +6,7 @@ or benchmark spends the owner's Claude/Codex/Google quota — fakes, local timin
 and at most a few live jobs on the free Ember account (`--account ember --model
 meta/muse-ember-1.1:free`).
 
-Branch `perf-cli`, base commit `b5cd0f95d10a` (2026-12-10). Machine: owner's
+Branch `perf-cli`, base commit `438520193b20` (2026-12-10). Machine: owner's
 Windows 11 PC (Win11 10.0.26300, 20 logical CPUs, 34.2 GB RAM), Python 3.12.10.
 Other loops own: relay code (cli.py relay options, relay modules), usage refresh
 (`claude_usage.py`, `usage_view.py`), desktop pane (`hooks/`) — untouched here.
@@ -21,7 +21,7 @@ Fake runtimes only (`tests/fake_claude.py`), isolated temp CSA home, no network,
 no real model calls. CPU/RSS via Win32 `GetProcessTimes`/`GetProcessMemoryInfo`
 (psutil not installed). Raw baseline output: `bench-baseline-raw.txt`.
 
-## Baseline (2026-12-10, commit b5cd0f9, n=5, median/worst)
+## Baseline (2026-12-10, commit 4385201, n=5, median/worst)
 
 | Action (how timed) | Median | Worst |
 |---|---|---|
@@ -108,14 +108,14 @@ with the machine as quiet as possible, same script.
 
 | Unit | Commit | Change | Controlled before→after |
 |---|---|---|---|
-| Baseline | `1fbfd9f` | bench script + this note | — |
-| U1 | `4bf8356` (+ test fixes `29490ba`, `3aeb0d8`) | `--version`/`--help` no longer import context/rules/config/runtimes; heavy imports deferred to dispatch (argparse abbreviation behaviour preserved in `_prescan`) | `--version` warm wall (reviewer A/B): 0.230s→0.133s median; importtime cli cumulative ~117–129ms→45.6–98.6ms over 3 runs, context/config absent |
-| U5a | `60e08c5` | gate hook no-model path no longer imports the model reviewer/install helpers (lazy PEP 562 package) | interleaved A/B n=7: cold hook median 0.210s→0.157s, worst 0.294s→0.214s |
-| U2 | `072b12e` | `list_jobs` reads each status once (specs only for listed jobs); peek snapshot reuses loaded status; cost-less runtimes skip log streaming | in-process, 22 jobs, n=5 median: limit20 27.9ms→11.0ms (status reads 83→22, spec 39→20); limit5 35.7ms→4.7ms (status reads 53→22); snapshot status opens 2→1 |
-| U4 | `78d65fe` | adaptive backoff: follow 0.5→2s cap, watch 2→5s cap, `jobs.wait_for` 1→2s cap; reset on change; never overshoot deadlines | fake-clock idle 20s: sleeps follow 40→12, watch 10→5, wait_for 20→11; flip@20s seen at 21.5/21.0/21.0s |
-| U3 | `dac533a` (+ test fix `549d69e`) | MCP: lazy tools imports, cleanup on background thread, fixed pool of 8 workers (ping/initialize inline) | spawn→initialize n=5 (`python -m cli_subagents mcp`): 0.388s→0.266s median, worst 0.395s→0.312s; importtime tools 185.5ms→~19ms, mcp_server entry 259.5ms→~115ms |
-| U6 | `2575f28` | live-feed cursor v2 carries cost snapshot; polls advance cost from new events only (v1 cursors recount once, then upgrade) | seeded 20,021-event (3,333,397-byte) log n=5: median 22.64ms→5.39ms, worst 30.76ms→10.96ms; bytes/poll 3,333,965→348; costs identical |
-| U7 | `001b8b1` | backoff for `tools.wait_any` + `messages.wait_for_reply` (1→2s cap); per-process probe cache TTL 60s in `runtimes/base.py` (per-key single-flight; failures uncached; agy usage probe keeps 2s timeout) | counting fake: 3 rounds spawns 6→2, wall 0.517s→0.171s median; wakeups 1.0/s→0.5/s steady (fake-clock traces: idle sleeps in 7s 7→4) |
+| Baseline | `0c00ea4` | bench script + this note | — |
+| U1 | `1347be4` (+ test fixes `4adfd43`, `df09615`) | `--version`/`--help` no longer import context/rules/config/runtimes; heavy imports deferred to dispatch (argparse abbreviation behaviour preserved in `_prescan`) | `--version` warm wall (reviewer A/B): 0.230s→0.133s median; importtime cli cumulative ~117–129ms→45.6–98.6ms over 3 runs, context/config absent |
+| U5a | `b42ace2` | gate hook no-model path no longer imports the model reviewer/install helpers (lazy PEP 562 package) | interleaved A/B n=7: cold hook median 0.210s→0.157s, worst 0.294s→0.214s |
+| U2 | `e4a57b9` | `list_jobs` reads each status once (specs only for listed jobs); peek snapshot reuses loaded status; cost-less runtimes skip log streaming | in-process, 22 jobs, n=5 median: limit20 27.9ms→11.0ms (status reads 83→22, spec 39→20); limit5 35.7ms→4.7ms (status reads 53→22); snapshot status opens 2→1 |
+| U4 | `4d35bc8` | adaptive backoff: follow 0.5→2s cap, watch 2→5s cap, `jobs.wait_for` 1→2s cap; reset on change; never overshoot deadlines | fake-clock idle 20s: sleeps follow 40→12, watch 10→5, wait_for 20→11; flip@20s seen at 21.5/21.0/21.0s |
+| U3 | `5125f13` (+ test fix `14eef9a`) | MCP: lazy tools imports, cleanup on background thread, fixed pool of 8 workers (ping/initialize inline) | spawn→initialize n=5 (`python -m cli_subagents mcp`): 0.388s→0.266s median, worst 0.395s→0.312s; importtime tools 185.5ms→~19ms, mcp_server entry 259.5ms→~115ms |
+| U6 | `38f88f6` | live-feed cursor v2 carries cost snapshot; polls advance cost from new events only (v1 cursors recount once, then upgrade) | seeded 20,021-event (3,333,397-byte) log n=5: median 22.64ms→5.39ms, worst 30.76ms→10.96ms; bytes/poll 3,333,965→348; costs identical |
+| U7 | `5054bc8` | backoff for `tools.wait_any` + `messages.wait_for_reply` (1→2s cap); per-process probe cache TTL 60s in `runtimes/base.py` (per-key single-flight; failures uncached; agy usage probe keeps 2s timeout) | counting fake: 3 rounds spawns 6→2, wall 0.517s→0.171s median; wakeups 1.0/s→0.5/s steady (fake-clock traces: idle sleeps in 7s 7→4) |
 
 Combined targeted tests after all units (one module at a time, owner rule — no
 full suite): test_startup_imports, test_exit_codes, test_core (51), test_agy_review
@@ -128,7 +128,7 @@ with this branch's changes stashed: `test_json_feeds.test_usage_feed_shape_and_c
 expects no `pool_cooldowns` key (`usage_view.py` output changed in another loop's
 area; untouched here).
 
-## After (same bench script, HEAD `3aeb0d8`+, 2026-12-10 evening)
+## After (same bench script, HEAD `df09615`+, 2026-12-10 evening)
 
 Raw: `bench-after-raw.txt` (run 1) and `bench-after-raw2.txt` (run 2). Caveat:
 three other loops' workers shared the machine during both runs; wall medians

@@ -2,9 +2,9 @@
 
 ## Before
 
-GitHub Actions tested release 0.2.67 at `fae7a0b87415c16168bed57ef6043a22ed9270ae` on 2026-12-08. [Run 48092412583](https://github.com/lunati228/CLI-Subagents/actions/runs/48092412583)
+GitHub Actions tested release 0.2.67 at `1188e0f71abd675611578b934d66f9366043966e` on 2026-12-08. [Run 48092412583](https://github.com/lunati228/CLI-Subagents/actions/runs/48092412583)
 
-The first failing push was `08aa3e22cfa8fed813a0e21e9dd6144cfe2e3d06`, following the last passing push at `1861ae0c3e517ca422a2a91349e3bd8fdbe555a8`. The repair branch starts from release 0.2.68 at `d0b91ac3d1f4839aeb4075fb5079f6435f5b436a`. [First failing run](https://github.com/lunati228/CLI-Subagents/actions/runs/46196686479), [last passing run](https://github.com/lunati228/CLI-Subagents/actions/runs/46184478371)
+The first failing push was `d38e345d60bafc4584c256150fb945d6f6db5339`, following the last passing push at `171f0b8824c65307a73706524e9026e85ac0527a`. The repair branch starts from release 0.2.68 at `eeea9f8879e51f38eebc6f7b019e1b79e9ef37d8`. [First failing run](https://github.com/lunati228/CLI-Subagents/actions/runs/46196686479), [last passing run](https://github.com/lunati228/CLI-Subagents/actions/runs/46184478371)
 
 The failed-job log came from `gh run view 48092412583 --log-failed`. The supplied capture has SHA-256 `16e012c04b4e0540c8307db9978c857beec0fd102ed34b1654b2fb8c3ce56233`. The matrix ran `python -m unittest discover -s tests -t tests -v`. These are its `Ran` and `FAILED` lines with the step and timestamp fields removed. `unittest` counts failed subtests separately in `errors` and `failures`.
 
@@ -40,7 +40,7 @@ The added Windows-only skips are `PathsTests.test_windows_reparse_point_to_netwo
 
 ## Local Windows verification
 
-A Windows 11 PC, Python 3.12.10, 2026-12-08. Revision `5af99a0308a21e9cfbace0f711b2ee27491f09bc`.
+A Windows 11 PC, Python 3.12.10, 2026-12-08. Revision `799c7750dd6eca47ca5a36fba60c782bbeaf231a`.
 
 The restricted tool shell blocked Windows link creation in the fake-worker fixtures. `AntigravityJobTests.test_job_runs_on_the_signed_in_account` reproduced the failure there and passed in the same worktree with normal filesystem permissions. The verification runs below used normal filesystem permissions.
 
@@ -72,7 +72,7 @@ The adapter suite skipped `ReviewGateTests.test_denies_resolved_symlink_alias_to
 
 ## CI after push
 
-GitHub Actions run 48105601677 on `946060b` (merge of `ci-green`), 2026-12-08. Raw lines from `gh run view 48105601677 --log`:
+GitHub Actions run 48105601677 on `19ff19f` (merge of `ci-green`), 2026-12-08. Raw lines from `gh run view 48105601677 --log`:
 
 ```
 antigravity: Ran 58 tests in 0.638s / OK

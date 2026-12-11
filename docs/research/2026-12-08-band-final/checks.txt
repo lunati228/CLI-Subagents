@@ -1,4 +1,4 @@
-# Checks for band-v5, run 2026-12-08 on the test PC at code commit 00ddc32, CLAUDE_CONFIG_DIR set to an empty scratch folder
+# Checks for band-v5, run 2026-12-08 on the test PC at code commit 8455825, CLAUDE_CONFIG_DIR set to an empty scratch folder
 
 ## claude plugin test .
 

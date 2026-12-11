@@ -1,4 +1,4 @@
-# Verdicts — issue2-acct-rt (verified 2026-12-09, csa 0.2.72 / a9af6aa)
+# Verdicts — issue2-acct-rt (verified 2026-12-09, csa 0.2.72 / 97bca19)
 
 Every finding in `findings.md` (46) plus X-1/X-2 checked against current code by
 Ember Investigators (5 batches), spot-checked by the orchestrator (RT-22, X-1,
@@ -66,18 +66,18 @@ Fix sizes: S = small/localised, M = touches admission/failover or several call s
 
 A fresh Ember reviewer re-read the whole branch and found one medium and six
 lows in the fixes above (no highs; tests not weakened). All fixed on top of
-`3ff6e5d`, each Builder → fresh Reviewer, red-first tests:
+`f2fe519`, each Builder → fresh Reviewer, red-first tests:
 
 | id | verdict on the phase-1 fix | new grade | fix commit |
 |---|---|---|---|
-| M1 | real regression: suffix-cap / rewritten-model refusals returned `ERROR`, so failover died instead of trying the next account | medium | `adad85a` (returns `NO_ACCOUNT` before start; test updated + full-run failover test) |
-| L1 | `resets in 5 hours and 12 minutes` parsed as +5h only | low | `87e1433` |
-| L2 | `will reset at 5:34 PM tomorrow` parsed as today | low | `87e1433` (tomorrow +1d; yesterday → None) |
-| L3 | Codex terminal limit + stderr 401 classified `auth` | low | `35daef5` (terminal failure text before stderr auth) |
-| L4 | Claude sidecar merge: dest link failed even with no source sidecar, after transcript copy; dest links written through | low | `7da0de3` (pre-flight before any copy) |
-| L5 | Legacy records without `observed_at` lost `left%`/`updated_at` in `csa usage` | low | `87e1433` (one-time `observed_at := updated` backfill on load, persisted once) |
-| L6 | `newest_rollouts` statted every rollout file on every admission | low | `35daef5` (bounded newest-first scan, stops after ≥7 day folders past the bound; documented residual for sessions writing into folders >7 folder-days old) |
-| L7 | Identity line could compare against a preflight-blocked attempt's effective values | low | `adad85a` (record after preflight; follow skips before-start attempts) |
+| M1 | real regression: suffix-cap / rewritten-model refusals returned `ERROR`, so failover died instead of trying the next account | medium | `4e58c60` (returns `NO_ACCOUNT` before start; test updated + full-run failover test) |
+| L1 | `resets in 5 hours and 12 minutes` parsed as +5h only | low | `dfab923` |
+| L2 | `will reset at 5:34 PM tomorrow` parsed as today | low | `dfab923` (tomorrow +1d; yesterday → None) |
+| L3 | Codex terminal limit + stderr 401 classified `auth` | low | `7dc05d4` (terminal failure text before stderr auth) |
+| L4 | Claude sidecar merge: dest link failed even with no source sidecar, after transcript copy; dest links written through | low | `2516c71` (pre-flight before any copy) |
+| L5 | Legacy records without `observed_at` lost `left%`/`updated_at` in `csa usage` | low | `dfab923` (one-time `observed_at := updated` backfill on load, persisted once) |
+| L6 | `newest_rollouts` statted every rollout file on every admission | low | `7dc05d4` (bounded newest-first scan, stops after ≥7 day folders past the bound; documented residual for sessions writing into folders >7 folder-days old) |
+| L7 | Identity line could compare against a preflight-blocked attempt's effective values | low | `4e58c60` (record after preflight; follow skips before-start attempts) |
 
 Probe scratch files from that review (`probe_review.py`,
 `tests/test_probe_review.py`) are gone from the worktree (verified absent,

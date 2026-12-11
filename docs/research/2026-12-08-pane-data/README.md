@@ -1,6 +1,6 @@
 # Agents pane continuation data
 
-Verified on 2026-12-08 on the test PC, Windows NT 10.0.26300, with Python 3.12.10 and Claude Code 2.1.332. Base commit `fae7a0b` (0.2.67), fix commit `ef765eb71cf8513ae7c512f20ea64a9d223c7070`.
+Verified on 2026-12-08 on the test PC, Windows NT 10.0.26300, with Python 3.12.10 and Claude Code 2.1.332. Base commit `1188e0f` (0.2.67), fix commit `ebc00202d9417781e4bc84513753a4697ccb3e28`.
 
 ## Root cause and sources
 

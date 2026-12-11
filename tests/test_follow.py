@@ -48,7 +48,7 @@ def describe(describer, *events):
 
 
 class ModelNameTests(unittest.TestCase):
-    # Ported from tests/test_relay_neutral.py at 4cc7013 (deleted with the relay
+    # Ported from tests/test_relay_neutral.py at 27e0960 (deleted with the relay
     # window); model_name/test_summary are live in live/peek/watch.
     def test_friendly_names(self):
         for model, name in (("deepseek/deepseek-v4.1-flash-1017", "DeepSeek"), ("opencode/deepseek-v4.1-flash-free", "DeepSeek"),

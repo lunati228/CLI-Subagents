@@ -2,7 +2,7 @@
 
 > Redacted on 2026-12-10: screenshots that showed the maintainer's own spend or account names were removed, so some file names below no longer have a file. See [REDACTIONS.md](../REDACTIONS.md).
 
-Measured on 2026-12-07 on the test PC, Windows 11 build 26300. Base `812bea2` (0.2.64). CLI `2b3d00a` and Desktop mod `6207961`, both on `usage-order`. Claude Code 2.1.332, Python 3.12.10, Node 24.19.0, TypeScript 5.9.3 and Playwright CLI 0.1.22.
+Measured on 2026-12-07 on the test PC, Windows 11 build 26300. Base `07aaf2b` (0.2.64). CLI `22d8a2e` and Desktop mod `71d4843`, both on `usage-order`. Claude Code 2.1.332, Python 3.12.10, Node 24.19.0, TypeScript 5.9.3 and Playwright CLI 0.1.22.
 
 ## CLI seat
 

@@ -1,9 +1,9 @@
 # Pane job controls: Pause, Resume and Cancel (2026-12-10)
 
 Built by the loop-building orchestrator (Ember workers, effort max) on branch
-`pane-job-controls`, based on `issue2-core-cli` at `3aa12fa`.
+`pane-job-controls`, based on `issue2-core-cli` at `5dd705d`.
 Machine: owner's Windows 11 PC. Date: 2026-12-10.
-Commits: `1d996a0` (csa side), `ef67c1e` (pane side), `4f124cc` (session-id
+Commits: `408dc34` (csa side), `e519613` (pane side), `a7048f0` (session-id
 inheritance fix). Version bumped to 0.2.73 (`pyproject.toml`,
 `src/cli_subagents/__init__.py`, `.claude-plugin/plugin.json`).
 
@@ -90,7 +90,7 @@ run by the orchestrator on the landed tree:
   and the session-inheritance test each failed before their fix)
 - `test_startup_imports` 2 OK; `test_limits` 23 OK; `test_json_feeds` 20 OK
 - `test_live_feed` 26 OK; `test_watch_peek` 25 OK; `test_resume_alive` 2 OK
-- `test_continue_access` 23 OK (baseline at 3aa12fa in the worker sandbox:
+- `test_continue_access` 23 OK (baseline at 5dd705d in the worker sandbox:
   22 OK + 1 env ERROR from a silent `taskkill` failure; passes here)
 
 Mod, from the worktree root:
@@ -103,7 +103,7 @@ Mod, from the worktree root:
   `powershell -ExecutionPolicy Bypass -File typecheck.ps1` → `tsc exit 0`
 
 Not run: the full Python suite (owner rule: one module at a time, RAM).
-Known baseline failures in the worker sandbox at 3aa12fa, unrelated env
+Known baseline failures in the worker sandbox at 5dd705d, unrelated env
 issues: `test_lifecycle` 1 FAIL (shell-hook spawn), `test_always_resume`
 1 FAIL (killed-runner timing), `test_follow.test_antigravity_run` 1 FAIL
 (Antigravity CLI linking). Gate reviewers ran extra modules
@@ -114,7 +114,7 @@ issues: `test_lifecycle` 1 FAIL (shell-hook spawn), `test_always_resume`
 - Investigators: pane feasibility YES via `$.process.run` (same path as
   `csa peek`); csa map with baseline counts above.
 - Builders: csa unit and pane unit in parallel worktrees, landed as
-  `1d996a0` and `ef67c1e`.
+  `408dc34` and `e519613`.
 - Task reviews: csa PASS with 3 minor defects (lost-pause recorded paused,
   resume did not claim pending delivery, stale `paused_at` after
   cancel-after-pause) — fixed in the same commit series, tests red-first.
@@ -125,7 +125,7 @@ issues: `test_lifecycle` 1 FAIL (shell-hook spawn), `test_always_resume`
   row because `pane_state` emits limit endings as state=failed.
 - Ship gate round 1: both reviewers PASS. One medium unproven risk
   (pane-spawned `csa resume` may lack `CLAUDE_CODE_SESSION_ID`, so the
-  continuation would not read as this session's own) — fixed in `4f124cc`
+  continuation would not read as this session's own) — fixed in `a7048f0`
   (continuations inherit the previous job's session id).
 - Ship gate round 2 (repeat after the fix): both fresh phase reviewers
   PASS, no defects in the change. Gate 1 (Ember free, OpenCode) ran
@@ -134,7 +134,7 @@ issues: `test_lifecycle` 1 FAIL (shell-hook spawn), `test_always_resume`
   `test_startup_imports` 27, `test_json_feeds` 20, `test_watch_peek`+
   `test_continue_access` 48 — all OK. Both noted the pane/mod numbers
   (66 pass, tsc 0) are the orchestrator's, gate-denied in their sandboxes,
-  and that pre-4f124cc continuations with no session id stay
+  and that pre-a7048f0 continuations with no session id stay
   `chain_context` (historical records, not fixable retroactively).
 
 ## Known minors left as-is

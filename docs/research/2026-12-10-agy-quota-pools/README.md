@@ -1,6 +1,6 @@
 # Antigravity quota pools fix (2026-12-10)
 
-Fix commit `5071890` on `agy-quota-pools` (base `3ff6e5d`). Machine: owner's
+Fix commit `701033b` on `agy-quota-pools` (base `f2fe519`). Machine: owner's
 Windows 11 PC. Date: 2026-12-10.
 
 ## Causes

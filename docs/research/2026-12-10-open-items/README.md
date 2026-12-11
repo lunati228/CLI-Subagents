@@ -1,6 +1,6 @@
 # Open items loop (2026-12-10): CORE-8, CORE-18, stale plan label, AGY-14 residual
 
-Date: 2026-12-10. Machine: owner's Windows 11 PC. Base: b5cd0f9
+Date: 2026-12-10. Machine: owner's Windows 11 PC. Base: 4385201
 (`integrate` tip at loop start: 0.2.75 + issue-2 merges). Branch:
 `open-items`. Not pushed; no CI run (another loop owned merge-failure
 fixes on `integrate` meanwhile; relay code untouched here).
@@ -134,7 +134,7 @@ final report / commits below.
 On `open-items`, one per unit plus evidence (no push):
 CORE-8 accounts+tests; CORE-18 fsutil+tests; plan label plans+docs+
 tests; AGY-14 adapter tests; CHANGELOG lines ride with each unit.
-Hashes: `git log --oneline b5cd0f9..HEAD` on this branch.
+Hashes: `git log --oneline 4385201..HEAD` on this branch.
 
 Ship gate: PASS/PASS (two fresh phase reviewers, Ember free). Accepted
 lows, none blocking: a descendant born after kill_tree's snapshot and

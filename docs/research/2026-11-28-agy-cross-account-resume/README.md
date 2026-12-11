@@ -68,7 +68,7 @@ and the exact cause of its missing record are unverified.
 | Parse the relative reset, preserve the quota signal, and persist scoped cooldowns on both accounts | `test_terminal_opus_quota_beats_capacity_noise_and_parses_relative_reset`, `test_partial_model_output_about_quota_is_not_a_quota_signal`, `test_third_party_quota_cools_the_opus_pool_on_both_accounts` |
 
 Test environment on 2026-11-28 was Windows build 26300, Python 3.12.10 and
-`PYTHONPATH=src;tests`. The branch starts from `1861ae0` (0.2.50). The tests
+`PYTHONPATH=src;tests`. The branch starts from `171f0b8` (0.2.50). The tests
 use tracked fixtures and temporary job data. PowerShell's `Get-FileHash`
 produced the SHA-256 hashes below.
 
@@ -218,7 +218,7 @@ previous output and ask the worker to check the files before redoing work.
 
 ### Merged 0.2.53 verification
 
-The merge took `main` at `08aa3e2`. The import conflicts in
+The merge took `main` at `d38e345`. The import conflicts in
 `runtimes/antigravity.py` were resolved by keeping the imports for both the
 conversation transfer and the gate's attempt context. The merged transfer
 fixture SHA-256 is
@@ -245,7 +245,7 @@ Ran 58 tests in 1.388s
 OK (skipped=1)
 ```
 
-On `main` after the merge (5c4524f, 2026-11-28, Windows 11, Python 3.12, `PYTHONPATH=src`), the CI command `python -m unittest discover -s tests -t tests` ended with:
+On `main` after the merge (4052630, 2026-11-28, Windows 11, Python 3.12, `PYTHONPATH=src`), the CI command `python -m unittest discover -s tests -t tests` ended with:
 
 ```text
 Ran 1181 tests in 676.785s

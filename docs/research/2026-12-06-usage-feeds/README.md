@@ -8,7 +8,7 @@
 
 ## Windows check, 2026-12-06
 
-Tested `9d6fa10` and `7cdf836` against baseline `3a4d8dc` on this Windows PC (build 26300, Python 3.12.10, agy 1.5.25).
+Tested `26fb5f7` and `17b876e` against baseline `bdb8028` on this Windows PC (build 26300, Python 3.12.10, agy 1.5.25).
 
 Ran `agy usage --json` with `AntigravityRuntime.account_env` for each of the two configured accounts. Outside the sandbox both exited 0 with `command.name = "usage"` and `num_turns = 0`. Inside the sandbox the primary returned a sign-in error because the OS keyring was inaccessible. The secondary account's sanitized response is [agy-usage.json](../../../tests/fixtures/agy-usage.json). The array is at `command.data.groups[].buckets[]`, with `window`, `remaining_fraction` (0–1) and ISO UTC `reset_time`. A reset of `1970-01-01T00:00:00Z` is reported as null. The fixture's Git blob is 84c2ec649c169a8eb3dbe0117c7120d8ab7c0784.
 
@@ -41,7 +41,7 @@ With observations: Neon ['b', 'a'], Opus ['a', 'b']
 Cooldown seconds: 86400; still cooling after 3610 seconds: True
 ```
 
-The ranking assertions also ran before the implementation, when both groups ranked `a, b` after seeding the quota records. Running the new cooldown test against the baseline `runner.py` loaded from `git show 3a4d8dc:src/cli_subagents/runner.py` produced `Cooldown seconds: 3600; still cooling after 3610 seconds: False` and failed the reset assertion.
+The ranking assertions also ran before the implementation, when both groups ranked `a, b` after seeding the quota records. Running the new cooldown test against the baseline `runner.py` loaded from `git show bdb8028:src/cli_subagents/runner.py` produced `Cooldown seconds: 3600; still cooling after 3610 seconds: False` and failed the reset assertion.
 
 ## Targeted regression tests
 

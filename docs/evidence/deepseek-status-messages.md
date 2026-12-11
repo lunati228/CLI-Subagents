@@ -14,8 +14,8 @@ One of those jobs, `20261123-003015-db21d3` (events.jsonl sha256 `50ce3826fbea65
 |---|---|
 | Machine | Windows 11 Education 10.0.26300, Intel64 Family 6 Model 151, Python 3.12.10 |
 | Date | 2026-11-24, about 13:40 to 14:10 UTC (job ids use local time, UTC+1) |
-| Before | installed csa 0.2.44 (`main` at `f2b45b2`) |
-| After | branch `deepseek-status-messages` on `f2b45b2`, run from its `src` with `PYTHONPATH` (csa's runner keeps the caller's package root) |
+| Before | installed csa 0.2.44 (`main` at `dd5211c`) |
+| After | branch `deepseek-status-messages` on `dd5211c`, run from its `src` with `PYTHONPATH` (csa's runner keeps the caller's package root) |
 | Paid DeepSeek | `csa start --runtime claude --account deepseek --model deepseek/deepseek-v4.1-flash-1017 --effort max --access read`, read with the job's `events.jsonl`. No relay: no Anthropic model saw the worker's text. |
 | Free DeepSeek | `opencode run --format json --thinking --archived --agent plan -m "opencode/deepseek-v4.1-flash-free#max"` (OpenCode 2.3.1) with csa's worker note in front of the task, no csa: [ds_probe.sh](deepseek-status-messages/ds_probe.sh) |
 | Task | the same read-only question in every run: how an account's cooldown works (text in `ds_probe.sh`). The long run used a 34-tool-call audit of `follow.py` relay mode. |

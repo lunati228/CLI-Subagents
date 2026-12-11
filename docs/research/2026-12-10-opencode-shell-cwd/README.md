@@ -1,6 +1,6 @@
 # OpenCode jobs could not run any shell command
 
-Date: 2026-12-10. Machine: a Windows 11 PC. OpenCode v2.4.2, csa 0.2.72 (a9af6aa).
+Date: 2026-12-10. Machine: a Windows 11 PC. OpenCode v2.4.2, csa 0.2.72 (97bca19).
 
 ## Symptom
 
@@ -31,5 +31,5 @@ in the request's folder anyway. A refusal also answers with a (failing) shell co
 - Modules after the fix, one at a time: `test_opencode_reviewer`, `test_command_sandbox` (57), `test_opencode`,
   `test_opencode_integration`, `test_sandbox`: all OK.
 - Live, csa run from this branch's source: OpenCode `opencode/muse-ember-1.1-free`, effort max, edit access, job
-  `20261210-020535-855492`. `echo hi` → `hi`; `git log --oneline -1` → `a9af6aa …`; `python --version` →
+  `20261210-020535-855492`. `echo hi` → `hi`; `git log --oneline -1` → `97bca19 …`; `python --version` →
   `Python 3.12.10`. Before the fix the same kind of job got every command refused.

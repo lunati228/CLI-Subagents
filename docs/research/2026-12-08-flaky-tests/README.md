@@ -1,15 +1,15 @@
 # Windows test flake reproductions
 
 Measured on 2026-12-08 on `the test PC`, Windows 11 build 26300,
-Python 3.12.10, 20 logical CPUs. Baseline `627d740` (0.2.66).
-Fixes tested through `a9b7cd2` on `flaky-tests`:
+Python 3.12.10, 20 logical CPUs. Baseline `68bf5b0` (0.2.66).
+Fixes tested through `eeac590` on `flaky-tests`:
 
 | Commit | Change |
 |---|---|
-| `4d391f4` | Synchronize the streaming assertions with the runner |
-| `668da3b` | Shorten long fixture paths and reap detached test runners |
-| `ec2c021` | Consolidate rename coverage and retry transient quarantine locks |
-| `a9b7cd2` | Contain relay shell processes and allow measured cold-start time |
+| `db3488e` | Synchronize the streaming assertions with the runner |
+| `72ed804` | Shorten long fixture paths and reap detached test runners |
+| `1edfc2b` | Consolidate rename coverage and retry transient quarantine locks |
+| `eeac590` | Contain relay shell processes and allow measured cold-start time |
 
 ## What failed
 
@@ -154,15 +154,15 @@ targeted run passed all 57 tests.
 ## OpenCode identity cleanup follow-up
 
 Measured on the same Windows machine and Python version on 2026-12-08.
-Before `ec89016`, the identity test closed its setup connection, but
+Before `0edcc5e`, the identity test closed its setup connection, but
 `opencode_settings()` left the read-only SQLite connection open. SQLite's
 connection context manager handles transactions. Closing the connection takes
 an explicit `close()` or `contextlib.closing()`. The old `TempHome` used
 `ignore_cleanup_errors=True`, so the open handle went unnoticed until
-`668da3b` enabled strict cleanup. The lookup now closes the connection as
+`72ed804` enabled strict cleanup. The lookup now closes the connection as
 soon as it reads the rows. [Python sqlite3 connection context managers](https://docs.python.org/3.12/library/sqlite3.html#how-to-use-the-connection-context-manager)
 
-At `f84f317`, the complete identity file failed once and the individual
+At `fb5fdc4`, the complete identity file failed once and the individual
 OpenCode case failed in three out of three fresh Python processes. Each
 failure came from `tempfile` calling `shutil.rmtree` during cleanup.
 
@@ -189,7 +189,7 @@ OK
 Identity failures: 0 of 10 runs
 ```
 
-The eight targeted files above also passed on `ec89016` in the native Windows
+The eight targeted files above also passed on `0edcc5e` in the native Windows
 session with `-Wd`. Across those files, 226 tests passed and one was skipped.
 
 | File | Tests run | Time |

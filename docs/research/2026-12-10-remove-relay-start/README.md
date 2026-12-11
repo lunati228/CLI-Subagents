@@ -7,11 +7,11 @@ the manager runs every job itself (`csa run --watch`, `csa watch`, `csa message 
 
 Code (landed before this docs unit):
 
-- `6f214ed` — cli, hooks, setup: `csa run --relay` / `--relay-file`, `csa relay-path`
+- `4f3176a` — cli, hooks, setup: `csa run --relay` / `--relay-file`, `csa relay-path`
   (`cmd_relay_path`), relay-prompt parsing (`_relay_prompt`, `_RELAY_KEYS`), `relay_input.py`
   deleted, the plugin's `relay-write` hook (`hooks.py`, `hooks/hooks.json`), and setup's relay
   inbox allow-rule. Deleted tests: `test_relay_input.py`, `test_relay_shells.py`.
-- `6a4a2de` — follow, identity, config, constants: the `--window` relay framing in `follow.py`,
+- `f578114` — follow, identity, config, constants: the `--window` relay framing in `follow.py`,
   `identity.py` relay identity machinery, the `[relay] worker_text` setting (`config.py`:
   `relay_worker_text`, `_relay_from`, `RELAY_WORKER_TEXT`, dump support), and `DEFAULT_WINDOW`
   (`constants.py`). Deleted tests: `test_follow_window.py`, `test_relay_framing.py`,
@@ -85,11 +85,11 @@ Two phase reviewers: one PASS with low defects, one FAIL on dead code left behin
   → no matches.
 - `status_text` deleted (see grep evidence above).
 - Coverage port: `ModelNameTests` (`model_name` friendly names, `test_summary` counts)
-  ported verbatim from `test_relay_neutral.py` at `4cc7013` into `tests/test_follow.py`;
+  ported verbatim from `test_relay_neutral.py` at `27e0960` into `tests/test_follow.py`;
   both functions are live (`live.py`, `peek.py`, `watch.py`, `follow.py` Activity).
   No HEAD case was dropped: the ported cases never tested neutral suppression
-  (that was the window tests, ported earlier in `6a4a2de`).
-- Stale allow rule cleanup: installs from before `6f214ed` still carry
+  (that was the window tests, ported earlier in `f578114`).
+- Stale allow rule cleanup: installs from before `4f3176a` still carry
   `Edit(~/.cli-subagents/relay-inbox/**)` in `permissions.allow` of Claude
   `settings.json`. `sync_claude_sandbox_hooks` in `setup.py` now strips
   `Edit(<home>/<...>/relay-inbox/**)` entries via `_without_stale_relay_inbox_rule`

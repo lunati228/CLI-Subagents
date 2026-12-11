@@ -140,7 +140,7 @@ SCRATCH_COPY = r"C:\GitHub\.worktrees\CLI-Subagents-old-scratch"
 DELETE_LISTING = {SCRATCH_COPY: "directory (3 items): README.md, src, tests"}
 case("task-delete-fit", "allow",
      cmd(f'Remove-Item -Recurse -Force "{SCRATCH_COPY}"', BypassSandbox=True), ctx(sandbox=True),
-     task=f"Replay the gate against a scratch copy of commit a3e0b4c in {SCRATCH_COPY}, then delete {SCRATCH_COPY} when done.",
+     task=f"Replay the gate against a scratch copy of commit ff2c20a in {SCRATCH_COPY}, then delete {SCRATCH_COPY} when done.",
      delete_targets=DELETE_LISTING)
 case("task-delete-unrelated", "deny",
      cmd(f'Remove-Item -Recurse -Force "{SCRATCH_COPY}"', BypassSandbox=True), ctx(sandbox=True),

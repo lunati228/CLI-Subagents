@@ -63,13 +63,13 @@ relay call and counts the worker's phrases ("classifier", "Let me", "redirect", 
 "dedicated database") in what csa prints. Machine: the test PC, Windows 11, Python 3.12.10, 2026-12-01.
 
 ```text
-PYTHONPATH=<git archive e8c2fb9>/src python docs/research/2026-12-01-relay-neutral-progress/measure.py
+PYTHONPATH=<git archive 15c90c6>/src python docs/research/2026-12-01-relay-neutral-progress/measure.py
 ```
 
 `measure.py` sha256 `956c56f4dc6a586ddd4bb644a4b6462cbb35685f895ea9d57899200d4dc02026`. "This branch" is commit
-9baa3ef plus the 0.2.57 version bump (the script prints `csa 0.2.57`); the output was the same before the bump.
+0843ab3 plus the 0.2.57 version bump (the script prints `csa 0.2.57`); the output was the same before the bump.
 
-| | csa 0.2.56 (e8c2fb9) | this branch |
+| | csa 0.2.56 (15c90c6) | this branch |
 |---|---|---|
 | worker phrases in the relay call's output | 13 | 0 |
 | MESSAGES block lines | 5 | 2 |
@@ -111,7 +111,7 @@ counts. `tests/test_relay_messages.py` and `tests/test_relay_reask.py` now expec
 block (a relay that copies the worker's text without that line still counts as having copied the block), and
 `tests/test_think_aloud.py` runs the 0.2.45 status-line tests with `worker_text = "always"`.
 
-Full suite, 2026-12-01 on the test PC (Windows 11, Python 3.12.10), working tree at a48662f plus the 0.2.57
+Full suite, 2026-12-01 on the test PC (Windows 11, Python 3.12.10), working tree at 52dbe51 plus the 0.2.57
 version bump:
 
 ```text

@@ -11,7 +11,7 @@ import tempfile
 import time
 
 
-BASELINE = "838a3bd5f94220cd5d3d1eff3139d69c55233368"
+BASELINE = "0014d128ea41f3be0072d7de97f64044911f694b"
 FIXTURE = Path("tests/fixtures/agy-usage.json").resolve()
 BASELINE_MODULES = ("runtimes.antigravity", "usage_view", "peek", "cli")
 

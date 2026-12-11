@@ -1,7 +1,7 @@
 # Perf pane — proof note (2026-12-10)
 
 Machine: owner's Windows 11 PC, 32 GB, hostname `the test PC` (from `hostname` this run).
-Branch `perf-pane`, commits `b5cd0f9..c6447ca`; this proof commit follows `c6447ca`.
+Branch `perf-pane`, commits `4385201..f786c81`; this proof commit follows `f786c81`.
 Baseline below is the Investigator's 2026-12-10 run, quoted as baseline with its commands.
 Reruns below are this builder's, 2026-12-10, same methods, raw output in `raw/`.
 
@@ -57,7 +57,7 @@ Agents session pane 6/min; Agents All 7/min (own 1 + all 6); live detail 24/min;
 Usage-pane git 4/min; press → full data ≈1 spawn ≈350 ms;
 press → first draw host-bound, unmeasured.
 
-## Fixes (`b5cd0f9..c6447ca`)
+## Fixes (`4385201..f786c81`)
 
 Derived CPU = spawns saved × 350 ms (baseline `--all` wall), labelled **derived** —
 not measured wall time on the press path. Fake-host counts are from `tests/csa-band.test.ts`
@@ -65,10 +65,10 @@ not measured wall time on the press path. Fake-host counts are from `tests/csa-b
 
 | commit | behaviour | fake-host counts before → after | derived CPU (350 ms/spawn) |
 |---|---|---|---|
-| `502f133` bug fix (tests 66→69) | Band press: `$.ui.view({})` back-to-main in the same press, then `$.ui.open({focus:true})`; a denied/failed return still opens the pane below | `view` calls per press 0 → 1; pane opens on deny and on throw (both tested) | +1 host `view` call, 0 python spawns added → 0 ms derived |
-| `9c0c6df` draw first (69→71) | Press draw no longer waits for the data tick (`$.clock.after`); identical jobs polls skip the redraw via `keptJobs` atom identity | press-blocking spawns 1 → 0; identical-poll redraws 2 → 0 (changed poll still redraws) | press waits ~350 ms less for full data (1 spawn deferred past draw) — derived; steady-state redraw spawns unchanged |
-| `d9b017b` backoffs (71→73) | Live feed backs off while nothing new arrives (resets on new items; gap doubles to a 10 s cap, `register.tsx:316,369`); repeated *jobs-list* failures back off separately (doubling to a 300 s cap, `:185-186,197,200`) and stop redrawing (`keptJobs` `:217-224`) | live detail (idle *and* failing) 24 → 6/min steady; jobs-list failures (pane open) 6/min → 0.2/min steady, 1 redraw per failure stretch. Live failures still redraw per retry: each failed live read writes a fresh `{...live, failed:true}` (`:373`) | live: 18 spawns/min saved ≈ 6,300 ms CPU/min derived (at 350 ms/spawn; `peek --since` cost itself unmeasured). Jobs failures: 5.8/min saved at the 300 s cap ≈ 2,030 ms/min derived, less during the ramp-up |
-| `c6447ca` git cache (73→74) | `git rev-parse` cached per cwd; `git status` still repeats | Usage-pane git 4 → 2/min | 2 git spawns/min saved. At measured rev-parse 38 ms ≈ 76 ms/min derived; at the 350 ms python-spawn rate it would be 700 ms/min derived (overstates git, shown only for the brief's rate) |
+| `e60e649` bug fix (tests 66→69) | Band press: `$.ui.view({})` back-to-main in the same press, then `$.ui.open({focus:true})`; a denied/failed return still opens the pane below | `view` calls per press 0 → 1; pane opens on deny and on throw (both tested) | +1 host `view` call, 0 python spawns added → 0 ms derived |
+| `816bbbc` draw first (69→71) | Press draw no longer waits for the data tick (`$.clock.after`); identical jobs polls skip the redraw via `keptJobs` atom identity | press-blocking spawns 1 → 0; identical-poll redraws 2 → 0 (changed poll still redraws) | press waits ~350 ms less for full data (1 spawn deferred past draw) — derived; steady-state redraw spawns unchanged |
+| `0a34fdc` backoffs (71→73) | Live feed backs off while nothing new arrives (resets on new items; gap doubles to a 10 s cap, `register.tsx:316,369`); repeated *jobs-list* failures back off separately (doubling to a 300 s cap, `:185-186,197,200`) and stop redrawing (`keptJobs` `:217-224`) | live detail (idle *and* failing) 24 → 6/min steady; jobs-list failures (pane open) 6/min → 0.2/min steady, 1 redraw per failure stretch. Live failures still redraw per retry: each failed live read writes a fresh `{...live, failed:true}` (`:373`) | live: 18 spawns/min saved ≈ 6,300 ms CPU/min derived (at 350 ms/spawn; `peek --since` cost itself unmeasured). Jobs failures: 5.8/min saved at the 300 s cap ≈ 2,030 ms/min derived, less during the ramp-up |
+| `f786c81` git cache (73→74) | `git rev-parse` cached per cwd; `git status` still repeats | Usage-pane git 4 → 2/min | 2 git spawns/min saved. At measured rev-parse 38 ms ≈ 76 ms/min derived; at the 350 ms python-spawn rate it would be 700 ms/min derived (overstates git, shown only for the brief's rate) |
 
 ## Reruns (this builder, 2026-12-10)
 
@@ -128,7 +128,7 @@ Investigator evidence from the host types (`claude-code.d.ts`; prior note
 - `ui.focus` (:3301) needs keys held by us.
 - `ui.view({})` (:3344) back-to-main is the only lever that clears Background tasks.
 
-Fix (`502f133`, `hooks/csa-status/register.tsx` `openPanel` :643): in the same press,
+Fix (`e60e649`, `hooks/csa-status/register.tsx` `openPanel` :643): in the same press,
 `await $.ui.view({}).catch(() => undefined)` at :648, immediately before
 `$.ui.open` at :651, with `focus: true`. Deny/throw on `view` still opens.
 Tests cover grant, deny and throw (see plugin-test raw file).
@@ -160,19 +160,19 @@ Concrete follow-up, if wanted:
 Ran (this builder, raw in `raw/`):
 
 - `claude plugin test .` — **74 pass, 0 fail** (`raw/plugin-test.txt`), matching the
-  expected count. Per-unit counts along the branch: 66→69 (`502f133`), 69→71 (`9c0c6df`),
-  71→73 (`d9b017b`), 73→74 (`c6447ca`).
+  expected count. Per-unit counts along the branch: 66→69 (`e60e649`), 69→71 (`816bbbc`),
+  71→73 (`0a34fdc`), 73→74 (`f786c81`).
 - Bench rerun ×1 (`raw/bench.txt`) and timing rerun ×1 (`raw/timing.mjs` + `raw/timing.txt`).
   RAM limit honoured: one run each, no live quota jobs (bench uses a seeded fake home).
 
 Not ran:
 
 - Full python suite — no python files changed in this branch (one-module-at-a-time rule).
-  Evidence: at `c6447ca`, `git diff b5cd0f9..c6447ca --stat` = 3 files
+  Evidence: at `f786c81`, `git diff 4385201..f786c81 --stat` = 3 files
   (`CHANGELOG.md`, `hooks/csa-status/register.tsx`, `tests/csa-band.test.ts`;
   346 insertions, 20 deletions), no `src/` files. Later proof commits touch
   `docs/research/2026-12-10-perf-pane/` plus one comment-only `register.tsx` change
-  (`2caacab`) — `git diff c6447ca..HEAD --stat` at time of writing listed exactly:
+  (`a893096`) — `git diff f786c81..HEAD --stat` at time of writing listed exactly:
   those docs files (`README.md`, `raw/bench.txt`, `raw/plugin-test.txt`,
   `raw/timing.mjs`, `raw/timing.txt`) and `hooks/csa-status/register.tsx`. Still no
   `src/` files.

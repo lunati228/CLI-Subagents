@@ -2,7 +2,7 @@
 
 2026-11-29 · Windows (build 26300), Python 3.12.10. All tests used fake CLIs and temporary homes.
 
-In 0.2.54, a second Antigravity job on `primary` could fail before launch with `TimeoutError: timed out waiting for lock antigravity-home-<hash>.lock`. Commit `71bde95` held the physical account home's setup lock until the runner finished the worker attempt. It closed RT-4 by preventing an override or `accounts sync` from replacing the account-wide MCP file while a worker could still load it. This also serialized jobs that had separate account slots.
+In 0.2.54, a second Antigravity job on `primary` could fail before launch with `TimeoutError: timed out waiting for lock antigravity-home-<hash>.lock`. Commit `c28b507` held the physical account home's setup lock until the runner finished the worker attempt. It closed RT-4 by preventing an override or `accounts sync` from replacing the account-wide MCP file while a worker could still load it. This also serialized jobs that had separate account slots.
 
 Each managed attempt now has a temporary home with its own MCP config and hooks. The lock covers persistent account setup and is released before launch. Directory links keep the login and conversation state in the account's existing folder. A setup lock timeout records `no_account` before launch. With failover enabled, the runner excludes that account and can transfer a resumed conversation to the next available account.
 
@@ -21,7 +21,7 @@ The regression inputs are in this commit. Git blob IDs from `git hash-object` ar
 
 ## Test output
 
-The three regression tests were first run against the implementation at `64463f8`, with a zero-second wait on the held lock. The second worker in each overlap case and the resume failed before launch on the held account lock.
+The three regression tests were first run against the implementation at `97bd6f8`, with a zero-second wait on the held lock. The second worker in each overlap case and the resume failed before launch on the held account lock.
 
 ```powershell
 $env:PYTHONPATH = 'src;tests'
@@ -78,10 +78,10 @@ All 39 jobs in `~/.cli-subagents/jobs` since 0.2.54 was installed (2026-11-29 14
 
 | Finding | Evidence | Change |
 | --- | --- | --- |
-| Codex reviewers failed with "Code Mode is unavailable because code-mode host is disabled" | every `codex/gpt-6-luna@codex-2` call since 20261129-150142-0a96af, and `@primary` in 20261129-154239-93f171 and 20261129-165357-75ab67; with Haiku failing too, the gate denied `git status --short`, `Write-Output "hello"` and a `git commit` | `57e732c`: one more run with only `features.code_mode_host` allowed; any item other than a message, reasoning or an error still fails it |
-| The Haiku reviewer exited 1 in every call since 2026-11-29 15:01 (`input_tokens` 0, cost 0). The log cut its JSON at 200 characters, before the reason | 20261129-150142-0a96af to 20261130-000947-fa6b8a | `c9e9e29`: the log now shows the result message. The cause itself is outside csa, most likely a usage limit on the login it uses |
-| `update_steps` (agy's own task list) went to a reviewer 66 times, all approved, and was denied once when no reviewer answered | 20261129-165357-75ab67 | `f30c34b`: a safe tool |
-| `git commit` in agy workers failed with "Author identity unknown", since HOME is the worker's folder | 20261128-030315-b5ff30, 20261128-031849-13ca70, 20261129-143510-d3fcec, 20261129-154239-93f171, 20261129-225217-54a739, 20261129-231905-4bc85a, 20261130-000947-fa6b8a, 20261130-124019-23bedd | `3e8347e`: the temporary home gets a `.gitconfig` that includes the user's git config files |
+| Codex reviewers failed with "Code Mode is unavailable because code-mode host is disabled" | every `codex/gpt-6-luna@codex-2` call since 20261129-150142-0a96af, and `@primary` in 20261129-154239-93f171 and 20261129-165357-75ab67; with Haiku failing too, the gate denied `git status --short`, `Write-Output "hello"` and a `git commit` | `16d39f7`: one more run with only `features.code_mode_host` allowed; any item other than a message, reasoning or an error still fails it |
+| The Haiku reviewer exited 1 in every call since 2026-11-29 15:01 (`input_tokens` 0, cost 0). The log cut its JSON at 200 characters, before the reason | 20261129-150142-0a96af to 20261130-000947-fa6b8a | `d570425`: the log now shows the result message. The cause itself is outside csa, most likely a usage limit on the login it uses |
+| `update_steps` (agy's own task list) went to a reviewer 66 times, all approved, and was denied once when no reviewer answered | 20261129-165357-75ab67 | `1694b03`: a safe tool |
+| `git commit` in agy workers failed with "Author identity unknown", since HOME is the worker's folder | 20261128-030315-b5ff30, 20261128-031849-13ca70, 20261129-143510-d3fcec, 20261129-154239-93f171, 20261129-225217-54a739, 20261129-231905-4bc85a, 20261130-000947-fa6b8a, 20261130-124019-23bedd | `ae4662f`: the temporary home gets a `.gitconfig` that includes the user's git config files |
 
 The Code Mode retry is checked with recorded Codex output only. A live reviewer call was not made.
 
@@ -89,9 +89,9 @@ Denials judged correct, unchanged: `schedule` creating a scheduled task (2026112
 
 Not caused by csa, by the records: three Claude jobs at 16:26 lost before any attempt, started from an agy session and restarted successfully a minute later; Codex 20261130-122301-db0942 ended with Windows status 0x40010004 (process terminated from outside) and 20261130-122325-8d52e4 lost at the same time; 20261130-124019-23bedd hit its 1800 s timeout while waiting on its own `dotnet test`.
 
-Regression tests added: `test_agy_review.CodexCodeModeTests`, `test_agy_review.ClaudeReviewerErrorTests`, `test_agy_review.RulesTests.test_agy_task_list_updates_need_no_reviewer`, `test_antigravity.AntigravityJobTests.test_git_in_a_worker_home_uses_your_git_identity`. Each failed against `c585bf8`. Blobs: `tests/test_agy_review.py` `48b5ba43d62d5943ac3df680cc0b85709f09fd1f`, `tests/test_antigravity.py` `69187570851ba1d0f4468b86c5b1f5bbf3734c9a`.
+Regression tests added: `test_agy_review.CodexCodeModeTests`, `test_agy_review.ClaudeReviewerErrorTests`, `test_agy_review.RulesTests.test_agy_task_list_updates_need_no_reviewer`, `test_antigravity.AntigravityJobTests.test_git_in_a_worker_home_uses_your_git_identity`. Each failed against `389b94e`. Blobs: `tests/test_agy_review.py` `48b5ba43d62d5943ac3df680cc0b85709f09fd1f`, `tests/test_antigravity.py` `69187570851ba1d0f4468b86c5b1f5bbf3734c9a`.
 
-Full suite at `3e8347e`, 2026-12-01, same machine:
+Full suite at `ae4662f`, 2026-12-01, same machine:
 
 ```powershell
 $env:PYTHONPATH = 'src'

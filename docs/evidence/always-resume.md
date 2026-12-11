@@ -10,8 +10,8 @@ Background: on 2026-11-21 four Codex Sol jobs, started with the user's override,
 |---|---|
 | Machine | Windows 11 Education 10.0.26300, Intel64 Family 6 Model 151, Python 3.12.10 (64-bit) |
 | Date | 2026-11-21 (before run about 21:55 UTC, after runs from 22:08 UTC) |
-| Before | `main` at `f1c31cf1bb0971953e61360b870cdf76b0d7948b` (0.2.43), exported with `git archive f1c31cf` into a scratch folder, plus the new test file |
-| After | branch commit `f53d9143aa4097195dc0757aaea51bf4bf98e784` (code, docs and tests; the release commit only raises the version) |
+| Before | `main` at `20ef4eb6bc66a3dc2a80136d740b70227a46e705` (0.2.43), exported with `git archive 20ef4eb` into a scratch folder, plus the new test file |
+| After | branch commit `0b951601a7e9dc30944ee0d23cee0eb9dfd9c0b6` (code, docs and tests; the release commit only raises the version) |
 | Test input | `tests/test_always_resume.py`, sha256 `f615b028129ce6cae6bfe4558328a9c31a680307bdb0ee6fbad459b7badf1e99` (identical in both runs) |
 | CLIs | fake ones only (`tests/fake_codex.py`, `fake_opencode.py`; Antigravity through its parser). Temporary `CLI_SUBAGENTS_HOME`, `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. No real CLI ran and no quota was spent. |
 
@@ -68,7 +68,7 @@ The failure reasons, with counts (from the same run):
 1 AssertionError: SKILL.md does not document resume=
 ```
 
-### After: raw summary (branch `f53d914`)
+### After: raw summary (branch `0b95160`)
 
 ```text
 test_cli_message_override_flag_and_relay_override_line ... ok

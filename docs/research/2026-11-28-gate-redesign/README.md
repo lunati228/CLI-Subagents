@@ -5,7 +5,7 @@ Moves ambiguous surface-pattern hard denials (share-like text in shell commands,
 ## Setup
 
 - Machine: a Windows 11 PC, Python 3.12. Date: 2026-11-28 (UTC).
-- Code: before = `a3e0b4c` (0.2.50), after = branch `gate-redesign` (0.2.51).
+- Code: before = `ff2c20a` (0.2.50), after = branch `gate-redesign` (0.2.51).
 - Input (replay): all 22 retained jobs with a gate context (1,893 Antigravity tool calls, 135 OpenCode tool calls; 2,028 calls total). Raw outputs hold the owner's paths and stay out of the repo (kept in the session scratch folder) with these sha256 hashes:
   - `replay_old.jsonl` `5134777fd9672d16f58771b0e62906c78f2604466a66ef86f20bda2e62aed7ce`
   - `replay_new.jsonl` `5134777fd9672d16f58771b0e62906c78f2604466a66ef86f20bda2e62aed7ce`
@@ -19,7 +19,7 @@ Moves ambiguous surface-pattern hard denials (share-like text in shell commands,
 
 | Version | approve | review | deny |
 |---|---|---|---|
-| 0.2.50 (`a3e0b4c`) | 1,761 | 266 | 1 |
+| 0.2.50 (`ff2c20a`) | 1,761 | 266 | 1 |
 | 0.2.51 (`gate-redesign`) | 1,761 | 266 | 1 |
 
 Changed verdicts: **0**. 0.2.50 had already patched the specific patterns from those 22 jobs; the single remaining hard denial is a truncated path pointing inside `~/.cli-subagents` (csa's own state, which stays hard-denied). No call regressed from `approve` to `review`/`deny` or from `review` to `deny`.
@@ -61,14 +61,14 @@ Windows 11 test PC, Python 3.12.10, 2026-11-28 UTC. The replay used one snapshot
 
 | Source | Approve | Review | Deny | Errors |
 |---|---:|---:|---:|---:|
-| Redesign, `e2a940b` | 2,678 | 301 | 4 | 0 |
-| Issue #2 fixes, `48b8e7d` | 2,678 | 301 | 4 | 0 |
+| Redesign, `a7d5749` | 2,678 | 301 | 4 | 0 |
+| Issue #2 fixes, `9a3b969` | 2,678 | 301 | 4 | 0 |
 
 All 2,983 calls matched by job, runtime, step and tool. Zero verdicts changed. One Antigravity command retained its approval with a different reason, from the read-only rule to the sandbox rule. The matched snapshot grew since the original 22-job run above.
 
 ```text
-python -I docs/research/2026-11-28-gate-false-positives/gate_replay.py <src at e2a940b> replay-redesign.jsonl <snapshot>
-python -I docs/research/2026-11-28-gate-false-positives/gate_replay.py <src at 48b8e7d> replay-issue2.jsonl <snapshot>
+python -I docs/research/2026-11-28-gate-false-positives/gate_replay.py <src at a7d5749> replay-redesign.jsonl <snapshot>
+python -I docs/research/2026-11-28-gate-false-positives/gate_replay.py <src at 9a3b969> replay-issue2.jsonl <snapshot>
 python -I docs/research/2026-11-28-gate-redesign/reviewer_eval.py src eval-haiku-medium.jsonl haiku
 ```
 

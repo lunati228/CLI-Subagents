@@ -88,7 +88,7 @@ The pages come from the mod's own hooks: `preview/render.mjs` runs `register()` 
 
 ## Checks
 
-2026-12-06, Windows build 26300, Claude Code 2.1.332, Node 24.19.0, TypeScript 5.9.3, playwright-cli 0.1.22. Base commit `838a3bd` (main, 0.2.62).
+2026-12-06, Windows build 26300, Claude Code 2.1.332, Node 24.19.0, TypeScript 5.9.3, playwright-cli 0.1.22. Base commit `0014d12` (main, 0.2.62).
 
 | Command | Result |
 |---|---|

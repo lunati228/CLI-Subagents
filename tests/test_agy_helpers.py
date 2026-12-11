@@ -263,7 +263,7 @@ class AgyHelperTests(AgyHome):
         status = self.run_job(access="read", prompt="delegate")
         self.assertEqual(status["outcome"], "success", status)
         results = [value for _name, value in self.mcp_results(status)]
-        self.assertIn(results[0]["state"], ("queued", "running"), results[0])
+        self.assertIn(results[0]["state"], ("queued", "starting", "running"), results[0])
         self.assertIn("error", results[1], results[1])
         self.assertIn("1 of 1", results[1]["error"])
         self.assertEqual(results[2]["state"], "done", results[2])

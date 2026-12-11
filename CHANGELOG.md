@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.79
+
+- The status pane's Agents list no longer loses jobs that are still running. `csa jobs --json --all` used to stop after the 20 newest jobs, finished ones included, so a long-running job dropped out once 20 newer jobs had started. The limit now counts finished jobs only: every queued, running or waiting job is always listed, and older finished jobs cost one small status read each. With 21 active jobs the warm read went from 0.71 s (20 rows, the running job missing) to 0.82-0.93 s (46 rows, all active jobs). `--limit N` without `--all` also lists every active job now. Proof: `docs/research/2026-12-11-jobs-list-active/README.md`.
+
 ## 0.2.78
 
 - Starting many jobs at once no longer fails part of them with `TimeoutError: timed out waiting for lock admission.lock`. A start now waits for the admission lock as long as other starts keep taking and releasing it, and gives up only when one holder keeps it for 30 s; the error then names that holder's pid. Counting and starting stay under the same lock, so job and pool caps are unchanged. With 16 parallel starts that each hold the lock for 3 s, 10 succeeded and 6 timed out before; all 16 succeed now. Proof: `docs/research/2026-12-10-admission-lock-queue/README.md`.

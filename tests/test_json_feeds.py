@@ -198,7 +198,11 @@ class JobsFeedTests(JobFiles):
         self.assertEqual(folder_state(jobs.job_dir(active)), before)
         self.assertEqual({row["state"] for row in json_command("jobs", "--all")["jobs"]},
                          {"waiting", "cancelled", "done", "failed"})
-        self.assertEqual(len(json_command("jobs", "--all", "--limit", "2")["jobs"]), 2)
+        # The limit caps finished rows only: the waiting job always appears.
+        limited = json_command("jobs", "--all", "--limit", "2")["jobs"]
+        self.assertEqual(len(limited), 3)
+        self.assertIn(active, {row["job_id"] for row in limited})
+        self.assertEqual(len([row for row in limited if row["state"] != "waiting"]), 2)
         messages.post_to_worker(active, "Use the default.", reply_to=question["id"])
         self.assertEqual(json_command("jobs")["jobs"][0]["state"], "running")
 
@@ -342,6 +346,38 @@ class JobsFeedTests(JobFiles):
         self.assertEqual({row["job_id"] for row in json_command("jobs", "--all", "--session", "host-a")["jobs"]}, ids)
         self.assertEqual(len(json_command("jobs", "--all", "--session", "host-a", "--limit", "3")["jobs"]), 3)
 
+    def test_active_job_beyond_the_finished_limit_still_appears(self):
+        # The limit caps finished rows only: an older still-running job must
+        # appear however many newer finished jobs fill the limit first.
+        ids = [f"job-{index:02}" for index in range(25)]
+        with patch.object(jobs, "new_job_id", side_effect=ids):
+            running = self.make_job()  # job-00, the oldest folder
+            for _ in range(24):
+                self.finish(self.make_job())
+        feed = peek.job_feed(20, include_finished=True, include_chain_history=True)
+        rows = feed["jobs"]
+        finished = [row for row in rows if row["state"] not in ("queued", "running", "waiting")]
+        self.assertIn(running, {row["job_id"] for row in rows})
+        self.assertEqual(rows[-1]["job_id"], running)
+        self.assertLessEqual(len(finished), 20)
+        self.assertEqual(len(finished), 20)
+        self.assertEqual(len(rows), 21)
+
+    def test_paused_job_counts_toward_the_limit_like_a_finished_one(self):
+        # Paused is not a live pane state (activeJob/LIVE_STATES exclude it),
+        # so a paused job beyond the finished limit is not pulled in.
+        ids = [f"job-{index:02}" for index in range(25)]
+        with patch.object(jobs, "new_job_id", side_effect=ids):
+            paused = self.make_job()  # job-00, the oldest folder
+            jobs.update_status(paused, state="paused", outcome="paused",
+                               paused_at=time.time(), finished_at=time.time())
+            for _ in range(24):
+                self.finish(self.make_job())
+        rows = peek.job_feed(20, include_finished=True, include_chain_history=True)["jobs"]
+        self.assertNotIn(paused, {row["job_id"] for row in rows})
+        self.assertEqual(len(rows), 20)
+        self.assertTrue(all(row["state"] != "paused" for row in rows))
+
     def test_continuations_keep_the_original_task_title_in_new_and_legacy_specs(self):
         task = "Make the csa status band use the full width, and move the cost breakdown into a side pane"
         origin = jobs.create_job(
@@ -403,8 +439,11 @@ class JobsFeedTests(JobFiles):
         rows = {row["job_id"]: row for row in json_command("jobs", "--all")["jobs"]}
         self.assertEqual(set(rows), set(ids))
         self.assertEqual(rows[origin]["continued_by"], latest)
+        # With an explicit limit there is no chain-history pass, but the
+        # limit now caps finished rows only, so the running latest run plus
+        # the 20 finished runs (the origin included) all appear.
         limited = {row["job_id"] for row in json_command("jobs", "--all", "--limit", "20")["jobs"]}
-        self.assertEqual(limited, set(ids) - {origin})
+        self.assertEqual(limited, set(ids))
 
     def test_antigravity_effort_comes_from_the_model_id(self):
         models = {

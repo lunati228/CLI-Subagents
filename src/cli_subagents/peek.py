@@ -181,6 +181,15 @@ def _liveness(job_id: str, status: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _effective_state(job_id: str, status: dict[str, Any]) -> Any:
+    """The state a feed row shows: an active raw state may collapse to `lost`."""
+
+    state = status.get("state")
+    if state in jobs.ACTIVE_STATES:
+        return _liveness(job_id, status)["state"]
+    return state
+
+
 def verdict(job_id: str, live: dict[str, Any], status: dict[str, Any], chain: dict[str, Any]) -> str:
     """One sentence on what the manager may do next, resume included."""
 
@@ -340,9 +349,7 @@ def job_feed(limit: int | None, *, include_finished: bool = False, session_id: s
                 if job_id not in selected:
                     return None
                 spec, status = selected[job_id]
-            state = status.get("state")
-            if state in jobs.ACTIVE_STATES:
-                state = _liveness(folder.name, status)["state"]
+            state = _effective_state(folder.name, status)
             if state not in jobs.ACTIVE_STATES and not include_finished:
                 return None
             if selected is None:
@@ -357,11 +364,32 @@ def job_feed(limit: int | None, *, include_finished: bool = False, session_id: s
         except (OSError, ValueError):
             return None
 
+    # The limit caps finished rows only: every active job always appears,
+    # however far back it sits. Past the cap, a job gets only a cheap
+    # status.json check (no spec or cost-event pass) unless it proves live.
+    finished = 0
     for folder in folders:
-        if limit is not None and len(rows) >= limit:
-            break
-        if (row := read_row(folder.name)) is not None:
+        job_id = folder.name
+        if limit is not None and finished >= limit:
+            try:
+                if selected is None:
+                    probe = jobs.load_status(jobs.job_dir(job_id), repair=False)
+                    if not probe:
+                        continue
+                elif job_id in selected:
+                    probe = selected[job_id][1]
+                else:
+                    continue
+            except (OSError, ValueError):
+                continue
+            if probe.get("state") not in jobs.ACTIVE_STATES:
+                continue
+            if _effective_state(job_id, probe) not in jobs.ACTIVE_STATES:
+                continue
+        if (row := read_row(job_id)) is not None:
             rows.append(row)
+            if row["state"] not in ("queued", "running", "waiting"):
+                finished += 1
 
     if include_chain_history:
         # Older runs contribute to a recent continuation's card even across the default cutoff.

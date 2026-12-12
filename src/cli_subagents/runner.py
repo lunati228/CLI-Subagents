@@ -336,11 +336,9 @@ class Runner:
         # carries (onto the origin account, an explicit-only one, or the caller's
         # own) leases first, then may fail over to a worker account on a limit;
         # targets come only from worker_accounts(), never an explicit-only one.
-        pinned_obj = self.runtime_config.find(self.spec.account) if self.spec.account else None
         resume_pinned = bool(session and self.spec.account)
-        explicit_pinned = bool(pinned_obj and pinned_obj.explicit_only)
         failover = self.runtime_config.failover == "on-limit" and (
-            not self.spec.account or resume_pinned or explicit_pinned)
+            not self.spec.account or resume_pinned)
         pin = self.spec.account
         # Fresh caller check, here as well as at creation: the caller's own account
         # is never a failover target. The first attempt's pinned target is exempt

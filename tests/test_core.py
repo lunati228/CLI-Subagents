@@ -502,6 +502,17 @@ class JobTests(TempHome):
         self.assertTrue(list((self.root / "homes" / "a2" / "projects").glob(f"*/{session}.jsonl")))
         self.assertTrue(list((self.root / "homes" / "a1" / "projects").glob(f"*/{session}.jsonl")))
 
+    def test_fresh_explicit_only_pin_does_not_fail_over_on_limit(self):
+        self.write_config(failover="on-limit")
+        text = (self.home / "config.toml").read_text(encoding="utf-8")
+        (self.home / "config.toml").write_text(
+            text.replace('name = "a1"', 'name = "a1"\nexplicit_only = true', 1), encoding="utf-8")
+        os.environ["FAKE_CLAUDE_LIMITED"] = "a1"
+        status = self.wait(jobs.create_job(runtime="claude", prompt="x", cwd=str(self.project),
+                                           account="a1")["job_id"])
+        self.assertEqual(status["outcome"], "usage_limit", status)
+        self.assertEqual([attempt["account"] for attempt in status["attempts"]], ["a1"])
+
     def test_explicit_only_resume_rotates_before_start_auth_to_worker(self):
         self.write_config(failover="on-limit")
         text = (self.home / "config.toml").read_text(encoding="utf-8")

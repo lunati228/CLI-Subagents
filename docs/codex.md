@@ -132,7 +132,7 @@ Pass `runtime: "codex"` to `subagent_start`, or `--runtime codex` to `csa run` a
 | `edit` | `--approve-for-me` (workspace-write sandbox, Codex's auto-review approves or denies escalations; the same settings as `-c` overrides when resuming) |
 | `full` | `--dangerously-bypass-approvals-and-sandbox` |
 
-`model` maps to `-m` and `effort` to `model_reasoning_effort` (`max` is sent as `xhigh`, Codex's highest level). `resume_job` continues a Codex thread with `codex exec resume` on the same account.
+`model` maps to `-m` and `effort` to `model_reasoning_effort` (`max` is sent as `xhigh`, Codex's highest level). `resume_job` continues a Codex thread with `codex exec resume` on the account that holds it. Codex has no way to move a thread between account folders, so a continuation that names another account (`csa message` / `csa resume --account`, or `account` on `subagent_message` / `subagent_resume`) stays on the owner account, and the continuation says so plainly.
 
 ## Limits
 

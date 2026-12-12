@@ -491,13 +491,18 @@ class ContinueAccessTests(TempHome):
         notice = ("Codex cannot move a conversation between accounts, so this continuation "
                   "stays on 'primary' instead of 'other'.")
         def quiet(*args, **kwargs):
-            return 0  # stand-in for the watch()/follow() presentations themselves
+            # Stand-in for the presentations; like the real follow(), it opens with its header line.
+            out = kwargs.get("out")
+            if out is not None:
+                out.write(f"[csa] CLI Subagents · job {args[0]} · token test\n")
+                out.flush()
+            return 0
         scenarios = (
             lambda job: ["message", job, "phase 2", "--account", "other", "--watch"],
             lambda job: ["message", job, "phase 2", "--account", "other", "--follow"],
             lambda job: ["resume", job, "carry on", "--account", "other", "--watch"],
         )
-        for argv_of in scenarios:
+        for index, argv_of in enumerate(scenarios):
             with self.subTest(argv=argv_of(None)):
                 job = self.stopped()
                 output = io.StringIO()
@@ -511,6 +516,15 @@ class ContinueAccessTests(TempHome):
                 self.open_records.append(jobs.latest_continuation(job))
                 self.assertIn(notice, output.getvalue())
                 self.assertIn("account primary", output.getvalue())
+                self.assertEqual(output.getvalue().count(notice), 1)
+                lines = output.getvalue().splitlines()
+                if index == 0:  # message --watch: the stopped first line keeps its old format
+                    self.assertEqual(lines[0], f"[csa] job {job} had stopped; continued its conversation "
+                                               f"as job {jobs.latest_continuation(job)}")
+                    self.assertIn(notice, lines[1])
+                elif index == 1:  # message --follow: follow's header stays first, the notice follows it
+                    self.assertTrue(lines[0].startswith("[csa] CLI Subagents"), lines[0])
+                    self.assertIn(notice, lines[1])
 
     def test_mcp_schema_offers_the_switch(self):
         definition = next(item for item in tools.definitions() if item["name"] == "subagent_message")

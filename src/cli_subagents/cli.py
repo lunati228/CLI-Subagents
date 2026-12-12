@@ -511,6 +511,33 @@ def _continuation_suffix(result: dict[str, Any]) -> str:
     return suffix
 
 
+def _continuation_line(result: dict[str, Any]) -> str:
+    """The continuation notice as its own line, for after a preserved first line."""
+
+    suffix = _continuation_suffix(result)
+    return f"[csa] {suffix.removeprefix(': ')}" if suffix else ""
+
+
+class _TailAfterFirstLine:
+    """A follow stream that puts one line right after follow's own header line."""
+
+    def __init__(self, tail: str) -> None:
+        self.tail = tail
+        self.done = False
+
+    def write(self, text: str) -> int:
+        written = sys.stdout.write(text)
+        if not self.done and "\n" in text:
+            self.done = True
+            if self.tail:
+                sys.stdout.write(self.tail + "\n")
+                sys.stdout.flush()
+        return written
+
+    def flush(self) -> None:
+        sys.stdout.flush()
+
+
 def _message(args: argparse.Namespace) -> int:
     from cli_subagents import tools
 
@@ -551,8 +578,9 @@ def _message(args: argparse.Namespace) -> int:
         if result.get("paused"):
             print(f"[csa] job {args.job_id}: {result['delivered']}: job {new_job['job_id']}")
         elif new_job:
-            print(f"[csa] job {args.job_id} had stopped; continued its conversation as job "
-                  f"{new_job['job_id']}{_continuation_suffix(result)}")
+            print(f"[csa] job {args.job_id} had stopped; continued its conversation as job {new_job['job_id']}")
+            if line := _continuation_line(result):
+                print(line)
         else:
             print(f"[csa] {result.get('delivered')} (message {result.get('message_id')}) · job {result['job_id']}")
         sys.stdout.flush()
@@ -563,12 +591,17 @@ def _message(args: argparse.Namespace) -> int:
 
         new_job = result.get("new_job")
         job_id = new_job["job_id"] if new_job else args.job_id
-        if new_job:
-            print(f"[csa] job {args.job_id} had stopped; continued its conversation as job "
-                  f"{new_job['job_id']}{_continuation_suffix(result)}")
-            sys.stdout.flush()
         # A continuation has its own event log; an old job's offset cannot apply.
         start = None if new_job else args.from_offset
+        if new_job and (line := _continuation_suffix(result).removeprefix(": ")):
+            # Follow's header stays the first line; the notice follows it, without a [csa]
+            # prefix: a follow frame carries exactly two [csa] lines, header and end marker.
+            stream = _TailAfterFirstLine(line)
+            code = follow(job_id, start, _follow_wait(args), out=stream)
+            if not stream.done:
+                print(line)
+                sys.stdout.flush()
+            return code
         return follow(job_id, start, _follow_wait(args))
     _print(result)
     return 0

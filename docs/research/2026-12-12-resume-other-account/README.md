@@ -1,6 +1,6 @@
 # Continue a stopped job on another account (2026-12-12)
 
-Base commit 09fabe0 (Release 0.2.81); after commit 3960d8f. Machine: Windows 11, this PC. Python 3.12.10.
+Base commit 09fabe0 (Release 0.2.81); after commit e166620 (U3 docs-only on top of the measured code in 3960d8f). Machine: Windows 11, this PC. Python 3.12.10.
 Date: 2026-12-12. Cost: $0, fakes only; no real job ran and no model was called.
 
 Command (from the repository root):
@@ -18,14 +18,14 @@ changes, plus the doc and help text that now says the same thing (U3). The scrip
 `--before`); for the after side it uses this repository's `src`. One run is enough; timings and job
 IDs differ per run, the account names, refusals and byte counts do not.
 
-## Before (09fabe0) and after (3960d8f)
+## Before (09fabe0) and after (e166620; U3 docs-only, measured code 3960d8f)
 
 Verbatim output of one run:
 
 ```
 Named-account continuation: before/after with fakes only (no model calls).
 Before commit: 09fabe0 (C:\GitHub\Personal\.worktrees\CLI-Subagents-resume-account-u3-before)
-After commit: 3960d8f (C:\GitHub\Personal\.worktrees\CLI-Subagents-resume-account)
+After commit: e166620 (C:\GitHub\Personal\.worktrees\CLI-Subagents-resume-account)
 Machine: Windows 11, this PC
 Date: 2026-12-12
 Cost: $0 (fake job records in temporary homes only)

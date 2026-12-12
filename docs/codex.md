@@ -15,6 +15,24 @@ With no extra Codex accounts configured, workers run on your normal Codex login 
 
 When Codex is the host, it runs jobs with the MCP tools (`subagent_start`, `subagent_wait`, `subagent_peek`, `subagent_message`). Earlier versions installed four viewer agents in `CODEX_HOME/agents`; `csa setup --host codex` and `csa update` remove them. See [host setup](hosts.md#codex).
 
+## Claude Code context in your own sessions
+
+Run `csa context --install --target codex` (or `csa setup --host codex`), then open `/hooks` in Codex to review and trust the CLI Subagents SessionStart command. Review it again if the command changes. `csa context --status --target codex` checks the files and counts links; it doesn't grant or check trust.
+
+The command runs `csa context hook` through the installed Python interpreter and hook shim. On startup, resume and after compaction it reads the session folder from stdin and sends the following to the model:
+
+1. Your Claude folder's `CLAUDE.md` and `rules/*.md`.
+2. `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md` and `.claude/rules/*.md`, from the outermost folder down to the working folder. The search stops at your home folder if you're inside it, otherwise at the drive root, up to 64 levels. The hook doesn't expand arbitrary `@path` imports or load Codex's own `AGENTS.md` again.
+3. Up to 200 lines from each `projects/<slug>/memory/MEMORY.md`, with its path. This includes the repository's main checkout for linked worktrees and the working folder and its parents, nearest first, without repeats. Each non-alphanumeric character in the absolute path becomes a hyphen. Open individual notes only when needed.
+
+Review these files before trusting the hook: they become model input even in projects where you haven't configured project hooks. The [four local samples](evidence/codex-context-hook.md) added roughly 5,300 to 8,350 tokens each. Codex can replace output above the configured 32,000-token threshold with a preview and a path to the full text. If the hook fails, the session continues and the [shared block](hosts.md#your-claude-code-context-in-codex-and-antigravity) tells the agent what to read.
+
+csa links each non-hidden Claude skill folder with a `SKILL.md` into `CODEX_HOME/skills` (Windows junctions, symlinks elsewhere). Existing names win. If a link is present but Codex doesn't list the skill, check the file's YAML frontmatter and save it as UTF-8 without a byte order mark.
+
+`csa context --remove --target codex` removes the block, the handler marked by its CLI Subagents status message in `hooks.json`, and only links that still point to the targets recorded in `CODEX_HOME/.csa-context-skills.json`. Add `--dry-run` to preview either installation or removal.
+
+Extra account homes don't sync `hooks.json`. The primary account uses it directly, so the hook also checks for `CLI_SUBAGENTS_JOB_ID` or `CLI_SUBAGENTS_DEPTH` and prints nothing inside csa workers. Their per-job note still applies.
+
 ## Extra accounts
 
 ```bash

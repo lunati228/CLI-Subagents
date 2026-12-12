@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Codex can now load Claude Code instructions and project and parent memory indexes at startup, on resume and after compaction. Setup links Claude skills for native discovery. Existing shared-context installations upgrade on update or job start. Review the new SessionStart hook with `/hooks` in Codex. The fallback instructions in Codex and Antigravity also cover context summaries. [Setup](docs/codex.md#claude-code-context-in-your-own-sessions) · [Measurements](docs/evidence/codex-context-hook.md)
+
 ## 0.2.81
 
 - Codex jobs on `gpt-6.3-astra` now get a cost estimate at OpenAI's standard rate ($8 in, $0.40 cached, $40 out per 1M tokens; pricing page checked 2026-12-12). Before, they showed no cost because the rate table didn't know the model. The README, docs and example skills use Astra 6.3 instead of Sol 6.2 in their examples. Proof: `test_job_cost_for_subscriptions_deepseek_and_missing_usage` in `tests/test_json_feeds.py` (an Astra 6.3 job priced at $0.00764 for its fixture tokens; without the rate its cost kind is `none`).

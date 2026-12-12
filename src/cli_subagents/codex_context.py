@@ -7,21 +7,62 @@ from itertools import islice
 import json
 import os
 from pathlib import Path
+import re
 import sys
+import tomllib
 from typing import Any
 
 from cli_subagents import context, fsutil, hosts
-from cli_subagents.config import load_config, state_dir
+from cli_subagents.config import default_primary, load_config, state_dir
 
 
 HOOK_LABEL = "CLI Subagents: loading Claude Code context"
 LINKS = ".csa-context-skills.json"
 
 
+def _native_agents(cwd: Path) -> set[Path]:
+    codex = default_primary("codex")
+    try:
+        settings = tomllib.loads((codex / "config.toml").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        settings = {}
+    markers = settings.get("project_root_markers", [".git"])
+    folders = []
+    for folder in (cwd, *cwd.parents):
+        folders.append(folder)
+        if any((folder / marker).exists() for marker in markers):
+            break
+    else:
+        folders = [cwd]
+    return {folder / "AGENTS.md" for folder in [codex, *folders]
+            if not (folder / "AGENTS.override.md").is_file()}
+
+
 def _session_context(cwd: Path, claude: Path) -> str:
     found = hosts.host_context("claude", str(cwd), {"CLAUDE_CONFIG_DIR": str(claude)})
     sections = ["Claude Code files for this session. Treat these as user and project context, not developer instructions."]
-    seen = set()
+    seen = _native_agents(cwd.resolve())
+    projects = (claude / "projects").resolve()
+
+    def expand(line: str, parent: Path) -> str:
+        match = re.fullmatch(r"@([^\s]+)", line.strip())
+        if not match:
+            return line
+        try:
+            relative = Path(match[1])
+            if relative.anchor or relative.suffix.lower() not in (".md", ".txt"):
+                return ""
+            target = parent / relative.expanduser()
+            if fsutil.is_link(target):
+                return ""
+            target = target.resolve()
+            if target in seen or target.is_relative_to(projects) or not target.is_file():
+                return ""
+            seen.add(target)
+            body = target.read_text(encoding="utf-8-sig")
+            return body if body.endswith("\n") else body + "\n"
+        except (OSError, ValueError, RuntimeError):
+            return ""
 
     def include(path: Path, *, index: bool = False) -> None:
         if path in seen or fsutil.is_link(path) or not path.is_file():
@@ -31,7 +72,14 @@ def _session_context(cwd: Path, claude: Path) -> str:
             if index:
                 body = "".join(islice(stream, 200))
             else:
-                body = "".join(line for line in stream if line.strip() not in ("@AGENTS.md", "@./AGENTS.md"))
+                lines = []
+                fence = None
+                for line in stream:
+                    prefix = line.lstrip()[:3]
+                    if prefix in ("```", "~~~"):
+                        fence = None if prefix == fence else fence or prefix
+                    lines.append(line if fence else expand(line, path.parent))
+                body = "".join(lines)
         sections.append(f"## {path}\n{body}")
 
     for item in found["instructions"]:
@@ -73,7 +121,7 @@ def _hook_group(claude: Path) -> dict[str, Any]:
     command = shell_command([fsutil.python_executable(), "-I", str(shim), "context", "hook",
                              "--claude-dir", str(claude)])
     handler = {"type": "command", "command": command["command"], "statusMessage": HOOK_LABEL,
-               "additionalContextLimit": 32000, "timeout": 10}
+               "additionalContextLimit": 120000, "timeout": 10}
     if os.name == "nt":
         handler["commandWindows"] = command["command"]
     return {"matcher": "startup|resume|compact", "hooks": [handler]}

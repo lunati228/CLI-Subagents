@@ -67,6 +67,44 @@ class CodexContextTests(TempHome):
             self.assertNotIn(absent, body)
         self.assertNotIn("@AGENTS.md", body)
 
+    def test_workspace_import_depends_on_codex_project_root(self):
+        self.write(self.workspace / "CLAUDE.md", "before\n@./AGENTS.md\nafter")
+        self.write(self.workspace / "AGENTS.md", "outer policy")
+        self.write(self.repo / "CLAUDE.md", "@../AGENTS.md\n@AGENTS.md")
+        self.write(self.repo / "AGENTS.md", "inner policy")
+        self.assertNotIn("outer policy", self.hook(json.dumps({"cwd": str(self.workspace)})))
+        payload = json.dumps({"cwd": str(self.repo)})
+        body = json.loads(self.hook(payload))["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("before\nouter policy\nafter", body)
+        self.assertEqual(body.count("outer policy"), 1)
+        self.assertNotIn("inner policy", body)
+        self.write(self.workspace / ".root", "")
+        self.write(self.codex / "config.toml", 'project_root_markers = [".root"]')
+        self.assertNotIn("outer policy", self.hook(payload))
+        self.write(self.codex / "config.toml", "project_root_markers = []")
+        self.assertIn("outer policy", self.hook(payload))
+        self.write(self.repo / "AGENTS.override.md", "override")
+        self.assertIn("inner policy", self.hook(payload))
+
+    def test_imports_are_relative_or_home_based_and_one_level_only(self):
+        self.write(self.repo / ".claude/CLAUDE.md", "@../rules.md\n@~/personal.md\n@CLAUDE.md\n@absent.md")
+        self.write(self.repo / "rules.md", "imported rules\n@nested.md")
+        self.write(self.repo / "nested.md", "second level")
+        self.write(self.user_home / "personal.md", "home rules")
+        body = self.hook(json.dumps({"cwd": str(self.repo)}))
+        self.assertIn("imported rules", body)
+        self.assertIn("home rules", body)
+        self.assertNotIn("second level", body)
+
+    def test_import_examples_and_memory_topics_are_not_expanded(self):
+        self.write(self.claude / "CLAUDE.md", "```md\n@example.md\n```\n@projects/repo/memory/topic.md")
+        self.write(self.claude / "example.md", "code sample only")
+        self.write(self.claude / "projects/repo/memory/topic.md", "private topic")
+        body = self.hook(json.dumps({"cwd": str(self.repo)}))
+        self.assertIn("@example.md", body)
+        self.assertNotIn("code sample only", body)
+        self.assertNotIn("private topic", body)
+
     def test_workers_and_bad_input_are_silent(self):
         for payload in ("not json", "[]", "{}", '{"cwd":42}'):
             self.assertEqual(self.hook(payload), "")
@@ -85,7 +123,7 @@ class CodexContextTests(TempHome):
         self.assertEqual(groups[1]["matcher"], "startup|resume|compact")
         handler = groups[1]["hooks"][0]
         self.assertIn("context", handler["command"])
-        self.assertGreater(handler["additionalContextLimit"], 12000)
+        self.assertEqual(handler["additionalContextLimit"], 120000)
         if os.name == "nt":
             self.assertIn("commandWindows", handler)
         self.assertTrue(any("SessionStart" in line and "current" in line for line in context.status(self.config)))
@@ -95,7 +133,7 @@ class CodexContextTests(TempHome):
         context.refresh(self.config)
         self.assertEqual(context.refresh(self.config), [])
         refreshed = fsutil.read_json(self.hooks)["hooks"]["SessionStart"]
-        self.assertGreater(refreshed[-1]["hooks"][0]["additionalContextLimit"], 12000)
+        self.assertEqual(refreshed[-1]["hooks"][0]["additionalContextLimit"], 120000)
         context.remove(self.config, ("codex",))
         original["hooks"]["SessionStart"].append({"matcher": "startup|resume|compact", "hooks": [foreign]})
         self.assertEqual(fsutil.read_json(self.hooks), original)

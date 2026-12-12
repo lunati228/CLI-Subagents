@@ -20,6 +20,7 @@ from typing import Any
 from cli_subagents import accounts, limits, messages, openrouter, plans, quota, sandbox, spend
 from cli_subagents.config import OPT_IN_FAILOVER, Account, RuntimeConfig, load_config
 from cli_subagents.fsutil import kill_tree, open_private, process_start_time, read_json, unlock, worker_process, write_text
+from cli_subagents.hosts import detect_host
 from cli_subagents.jobs import active_children, job_dir, mark_pending, read_spec, record_continuation, update_status
 from cli_subagents.runtimes import get_runtime
 from cli_subagents.runtimes.base import (
@@ -328,10 +329,27 @@ class Runner:
         task = self.spec.prompt
         excluded = set(self.spec.excluded_accounts)
         last: AttemptResult | None = None
-        failover = self.runtime_config.failover == "on-limit" and not self.spec.account
         # The conversation to continue and the account folder that holds it.
         session = self.spec.resume_session
         owner = self.spec.resume_account
+        # A pin from naming the account on a fresh start stands. A pin a resume
+        # carries (onto the origin account, an explicit-only one, or the caller's
+        # own) leases first, then may fail over to a worker account on a limit;
+        # targets come only from worker_accounts(), never an explicit-only one.
+        pinned_obj = self.runtime_config.find(self.spec.account) if self.spec.account else None
+        resume_pinned = bool(session and self.spec.account)
+        explicit_pinned = bool(pinned_obj and pinned_obj.explicit_only)
+        failover = self.runtime_config.failover == "on-limit" and (
+            not self.spec.account or resume_pinned or explicit_pinned)
+        pin = self.spec.account
+        # Fresh caller check, here as well as at creation: the caller's own account
+        # is never a failover target. The first attempt's pinned target is exempt
+        # (a continuation onto the caller's account leases it, U1); once that
+        # account fails it lands in excluded below and stays out of the targets.
+        excluded |= self._caller_excluded()
+        pinned_first = owner if (session and not hasattr(self.runtime, "transfer_session")) else pin
+        if pinned_first:
+            excluded.discard(pinned_first)
         fallback = self.spec.prompt
         if session:
             # An explicit continuation whose session cannot be moved starts fresh: give it
@@ -350,7 +368,7 @@ class Runner:
             # applies to a separate resume_job, and quota failover still works after a follow-up.
             agy_follow_up = self.spec.runtime == "antigravity" and last is not None and last.outcome == SUCCESS
             stay_with_owner = agy_follow_up or not hasattr(self.runtime, "transfer_session")
-            pinned = owner if session and stay_with_owner else self.spec.account
+            pinned = owner if session and stay_with_owner else pin
             cache_owner = (owner if session and not pinned and failover and last is None
                            and self.spec.runtime == "antigravity" and owner not in excluded else None)
             lease = self._wait_for_account(excluded, prefer=owner, pinned=pinned, cache_owner=cache_owner)
@@ -363,7 +381,7 @@ class Runner:
                 if self._pending_follow_up_ids:
                     return self.finish(NO_ACCOUNT, f"follow-up could not start: {self._no_account_message(excluded)}", last)
                 if last is not None:
-                    return self.finish(last.outcome, last.message, last)
+                    return self.finish(last.outcome, self._with_rotation_hint(last.message), last)
                 return self.finish(NO_ACCOUNT, self._no_account_message(excluded))
             try:
                 stopped = self._stop_outcome()
@@ -457,13 +475,15 @@ class Runner:
             if last.outcome in (AUTH, NO_ACCOUNT) and failover and last.before_start:
                 # Nothing ran on this account: try the next account with the same prompt and resume point.
                 excluded.add(lease.account.name)
+                pin = None
                 self.warnings.append(f"{lease.account.name}: {last.message}")
                 continue
             if last.outcome != USAGE_LIMIT:
                 return self.finish(last.outcome, last.message, last)
             if not failover or last.no_rotation:
-                return self.finish(USAGE_LIMIT, f"{lease.account.name}: {last.message}", last)
+                return self.finish(USAGE_LIMIT, self._with_rotation_hint(f"{lease.account.name}: {last.message}"), last)
             excluded.add(lease.account.name)
+            pin = None
             if last.session_id and hasattr(self.runtime, "transfer_session"):
                 # Continue the same conversation on the next account.
                 session, owner, prompt = last.session_id, lease.account.name, CONTINUE_NOTE
@@ -630,10 +650,33 @@ class Runner:
         ends = [end for end in ends if end]
         if ends:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(min(ends)))
-            return f"every {self.spec.runtime} account is at its usage limit; the earliest resets around {when}"
+            return self._with_rotation_hint(
+                f"every {self.spec.runtime} account is at its usage limit; the earliest resets around {when}")
         if time.time() >= self.deadline:
-            return "the job ran out of time before an account was free"
-        return f"no {self.spec.runtime} account was free within {self.queue_seconds // 60} minutes"
+            return self._with_rotation_hint("the job ran out of time before an account was free")
+        return self._with_rotation_hint(
+            f"no {self.spec.runtime} account was free within {self.queue_seconds // 60} minutes")
+
+    def _with_rotation_hint(self, message: str) -> str:
+        hint = f"Continue on another account: `csa message {self.job_id} --account <name>`."
+        return f"{message} {hint}" if message else hint
+
+    def _caller_excluded(self) -> set[str]:
+        """Worker accounts matching this session's own login, checked fresh in the runner.
+
+        Mirrors the creation guard's conditions (a top-level start by a session of
+        this runtime); a worker-started helper may still use its own account.
+        """
+
+        if self.spec.depth != 1:
+            return set()
+        parent = self.spec.parent if isinstance(self.spec.parent, dict) else {}
+        if parent.get("host") != self.spec.runtime and detect_host() != self.spec.runtime:
+            return set()
+        try:
+            return accounts.caller_accounts(self.runtime_config, self.runtime_config.worker_accounts())
+        except Exception:
+            return set()
 
     def _log_resume_decision(self, message: str) -> None:
         with open_private(self.folder / "events.jsonl") as events:
@@ -683,7 +726,7 @@ class Runner:
                         lease, wait, move_reason = self._resume_owner(cache_owner, selection)
                     if lease is None and wait is None:
                         lease, _earliest, all_busy = accounts.acquire(
-                            self.runtime_config, pinned=pinned or self.spec.account, exclude=excluded,
+                            self.runtime_config, pinned=pinned, exclude=excluded,
                             prefer=prefer, **selection,
                         )
                     if lease is not None:

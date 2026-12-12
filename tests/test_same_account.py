@@ -252,6 +252,46 @@ class SameAccountTests(TempHome):
         self.assertIn(f"account {own}", reply["delivered"])
         self.assertIn(f"Your account is now {own}", spec.prompt)
 
+    def test_runner_failover_never_leases_caller_even_with_empty_spec_exclusions(self):
+        own = self.configure("claude")
+        config = self.config.runtime("claude")
+        config.accounts.append(Account("third", self.root / "third"))
+        save_config(self.config)
+        # Rank: other first, then the caller account, then third. Creation records
+        # the caller in excluded_accounts; clear it so only the runner's own fresh
+        # caller check can keep the caller account out of the failover targets.
+        now = time.time()
+        accounts.update_usage("claude", "other", last_used=now - 300)
+        accounts.update_usage("claude", own, last_used=now - 200)
+        accounts.update_usage("claude", "third", last_used=now - 100)
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()):
+            job = jobs.create_job(runtime="claude", host="claude", cwd=str(self.project), prompt="fake task")
+        spec_path = jobs.job_dir(job["job_id"]) / "spec.json"
+        write_json(spec_path, {**jobs.read_spec(job["job_id"]).to_dict(), "excluded_accounts": []})
+        runner = Runner(job["job_id"])
+        with patch.object(runner, "_attempt_with_capacity_retries",
+                          side_effect=[AttemptResult(USAGE_LIMIT), AttemptResult(SUCCESS)]) as attempt:
+            runner.run()
+        self.assertEqual([call.args[0].account.name for call in attempt.call_args_list], ["other", "third"])
+
+    def test_runner_pinned_onto_caller_leases_it_first_then_fails_over(self):
+        own = self.configure("claude")
+        origin = jobs.create_job(runtime="claude", prompt="fake task", cwd=str(self.project),
+                                 account="other", start=False)["job_id"]
+        jobs.update_status(origin, state="done", outcome="success", session_id="sess-1",
+                           account="other", finished_at=time.time())
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()):
+            job = jobs.create_job(runtime="claude", host="claude", prompt="carry on",
+                                  cwd=str(self.project), account=own, resume_job=origin)
+        self.assertEqual(jobs.read_spec(job["job_id"]).excluded_accounts, [])
+        runner = Runner(job["job_id"])
+        with patch.object(runner, "_attempt_with_capacity_retries",
+                          side_effect=[AttemptResult(USAGE_LIMIT), AttemptResult(SUCCESS)]) as attempt:
+            runner.run()
+        # The pinned caller account is leased first (U1), fails, and is then
+        # excluded like any failed account: the failover target is the worker.
+        self.assertEqual([call.args[0].account.name for call in attempt.call_args_list], [own, "other"])
+
     def test_runner_does_not_fall_back_to_caller(self):
         self.configure("claude")
         # Put the alternate first even on the baseline, so a failed attempt

@@ -18,7 +18,7 @@ from cli_subagents import accounts, fsutil, jobs, mcp_server, runner, sync, tool
 from cli_subagents import messages as worker_messages
 from cli_subagents.config import Account, load_config
 from cli_subagents.fsutil import is_link, read_json, write_json
-from cli_subagents.runtimes.base import clean_environment
+from cli_subagents.runtimes.base import AUTH, AttemptResult, clean_environment
 from cli_subagents.runtimes.claude import ClaudeParser, ClaudeRuntime, _project_dir_name
 
 
@@ -476,6 +476,74 @@ class JobTests(TempHome):
         self.assertEqual(status["session_id"], session)
         self.assertTrue(list((self.root / "homes" / "a2" / "projects").glob(f"*/{session}.jsonl")))
         self.assertTrue(list((self.root / "homes" / "a1" / "projects").glob(f"*/{session}.jsonl")))
+
+    def test_explicit_only_resume_fails_over_on_limit(self):
+        self.write_config(failover="on-limit")
+        text = (self.home / "config.toml").read_text(encoding="utf-8")
+        (self.home / "config.toml").write_text(
+            text.replace('name = "a1"', 'name = "a1"\nexplicit_only = true', 1), encoding="utf-8")
+        first = self.wait(jobs.create_job(runtime="claude", prompt="do it", cwd=str(self.project),
+                                          account="a1")["job_id"])
+        self.assertEqual((first["outcome"], first["account"]), ("success", "a1"), first)
+        session = first["session_id"]
+        os.environ["FAKE_CLAUDE_LIMITED"] = "a1"
+        second_id = jobs.create_job(runtime="claude", prompt="more", cwd=str(self.project),
+                                    resume_job=first["job_id"])["job_id"]
+        spec = jobs.read_spec(second_id)
+        self.assertEqual((spec.account, spec.resume_session, spec.resume_account), ("a1", session, "a1"))
+        status = self.wait(second_id)
+        self.assertEqual(status["outcome"], "success", status)
+        self.assertEqual([attempt["account"] for attempt in status["attempts"]], ["a1", "a2"])
+        second = self.records()[-1]
+        self.assertEqual(second["argv"][second["argv"].index("--resume") + 1], session)
+        self.assertEqual(second["stdin"].strip(), "Continue where you stopped.")
+        self.assertEqual(status["session_id"], session)
+        # The transcript is copied to the target home, and kept on the origin.
+        self.assertTrue(list((self.root / "homes" / "a2" / "projects").glob(f"*/{session}.jsonl")))
+        self.assertTrue(list((self.root / "homes" / "a1" / "projects").glob(f"*/{session}.jsonl")))
+
+    def test_explicit_only_resume_rotates_before_start_auth_to_worker(self):
+        self.write_config(failover="on-limit")
+        text = (self.home / "config.toml").read_text(encoding="utf-8")
+        (self.home / "config.toml").write_text(
+            text.replace('name = "a1"', 'name = "a1"\nexplicit_only = true', 1), encoding="utf-8")
+        first = self.wait(jobs.create_job(runtime="claude", prompt="do it", cwd=str(self.project),
+                                          account="a1")["job_id"])
+        self.assertEqual((first["outcome"], first["account"]), ("success", "a1"), first)
+        session = first["session_id"]
+        second_id = jobs.create_job(runtime="claude", prompt="more", cwd=str(self.project),
+                                    resume_job=first["job_id"], start=False)["job_id"]
+        spec = jobs.read_spec(second_id)
+        self.assertEqual((spec.account, spec.resume_session, spec.resume_account), ("a1", session, "a1"))
+
+        def preflight(config, account):
+            if account.name == "a1":
+                return AttemptResult(AUTH, message="not signed in", before_start=True)
+            return None
+
+        job_runner = runner.Runner(second_id)
+        with patch.object(job_runner.runtime, "preflight", create=True, side_effect=preflight):
+            self.assertEqual(job_runner.run(), 0)
+        status = jobs.read_status(second_id)
+        self.assertEqual(status["outcome"], "success", status)
+        self.assertEqual([attempt["account"] for attempt in status["attempts"]], ["a1", "a2"])
+        self.assertEqual(status["attempts"][0]["outcome"], "auth")
+        self.assertTrue(status["attempts"][0]["before_start"])
+        second = self.records()[-1]
+        self.assertEqual(second["argv"][second["argv"].index("--resume") + 1], session)
+        # Nothing ran on a1, so the same prompt goes to a2 (no continue note yet).
+        self.assertEqual(second["stdin"].strip(), "more")
+        self.assertEqual(status["session_id"], session)
+        self.assertTrue(list((self.root / "homes" / "a2" / "projects").glob(f"*/{session}.jsonl")))
+        self.assertTrue(list((self.root / "homes" / "a1" / "projects").glob(f"*/{session}.jsonl")))
+
+    def test_one_account_limit_message_names_continuation_command(self):
+        self.write_config(accounts=("a1",), failover="on-limit")
+        os.environ["FAKE_CLAUDE_LIMITED"] = "a1"
+        job_id = jobs.create_job(runtime="claude", prompt="x", cwd=str(self.project))["job_id"]
+        status = self.wait(job_id)
+        self.assertEqual(status["outcome"], "usage_limit", status)
+        self.assertIn(f"csa message {job_id} --account <name>", status["message"])
 
     def test_without_failover_the_limit_is_reported(self):
         self.write_config(failover="off")

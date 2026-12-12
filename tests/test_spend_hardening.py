@@ -144,12 +144,12 @@ class SpendHardeningTests(SpendHome):
                                 resume_job=first["job_id"], access="read", start=False)
         self.assertEqual(jobs.read_spec(named["job_id"]).account, "paid")
 
-    def test_resuming_explicit_only_still_refuses_other_accounts_and_unnamed_starts(self):
+    def test_resuming_explicit_only_still_refuses_unknown_account_and_unnamed_starts(self):
         self.account.explicit_only = True
         save_config(self.config)
         first = jobs.create_job(runtime="claude", prompt="task", cwd=str(self.project), account="paid", access="read", start=False)
         self.assertEqual(Runner(first["job_id"]).run(), 0)
-        with self.assertRaisesRegex(ValueError, "explicit-only.*requires"):
+        with self.assertRaisesRegex(ValueError, "no claude account named 'other'"):
             jobs.create_job(runtime="claude", prompt="continue", cwd=str(self.project), account="other",
                             resume_job=first["job_id"], start=False)
         # A job that ran there without naming it (not possible today) gives no such consent.

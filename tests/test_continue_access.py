@@ -526,6 +526,35 @@ class ContinueAccessTests(TempHome):
                     self.assertTrue(lines[0].startswith("[csa] CLI Subagents"), lines[0])
                     self.assertIn(notice, lines[1])
 
+    def test_cli_resume_watch_first_line_is_stable_and_notice_follows_it(self):
+        def quiet(*args, **kwargs):
+            return 0  # stand-in for the watch() presentation itself
+
+        def announced(argv_of):
+            job = self.stopped()
+            output = io.StringIO()
+            with patch.object(jobs, "spawn_detached", return_value=os.getpid()), \
+                    patch.object(watch_module, "watch", quiet), \
+                    contextlib.redirect_stdout(output):
+                code = cli.main(argv_of(job))
+            self.assertEqual(code, 0)
+            self.open_records.append(jobs.latest_continuation(job))
+            return job, output.getvalue().splitlines()
+
+        # A plain resume keeps the first line byte-stable and adds nothing after it.
+        job, lines = announced(lambda job: ["resume", job, "carry on", "--watch"])
+        self.assertEqual(lines, [f"[csa] job {job} resumed as job {jobs.latest_continuation(job)}"])
+
+        # Naming another account on a runtime that cannot move the conversation:
+        # the same first line, the no-transfer notice on the line after it, once.
+        self.add_account("codex", "other")
+        notice = ("Codex cannot move a conversation between accounts, so this continuation "
+                  "stays on 'primary' instead of 'other'.")
+        job, lines = announced(lambda job: ["resume", job, "carry on", "--account", "other", "--watch"])
+        self.assertEqual(lines[0], f"[csa] job {job} resumed as job {jobs.latest_continuation(job)}")
+        self.assertIn(notice, lines[1])
+        self.assertEqual("\n".join(lines).count(notice), 1)
+
     def test_mcp_schema_offers_the_switch(self):
         definition = next(item for item in tools.definitions() if item["name"] == "subagent_message")
         properties = definition["inputSchema"]["properties"]

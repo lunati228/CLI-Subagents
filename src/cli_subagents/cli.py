@@ -661,7 +661,11 @@ def cmd_resume(args: argparse.Namespace) -> int:
         from cli_subagents.watch import watch
 
         new_job = result.get("new_job")
-        print(f"[csa] job {args.job_id} resumed as job {new_job['job_id']}{_continuation_suffix(result)}")
+        print(f"[csa] job {args.job_id} resumed as job {new_job['job_id']}")
+        # Only an account switch gets a second line; a plain resume announces nothing extra.
+        if result.get("note") or "account" in (result.get("changed") or {}):
+            if line := _continuation_line(result):
+                print(line)
         sys.stdout.flush()
         return watch(new_job["job_id"], every=args.every, max_wait=args.max_wait, result_chars=args.result_chars)
     _print(result)

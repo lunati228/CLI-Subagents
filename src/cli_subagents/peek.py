@@ -309,12 +309,62 @@ def _feed_spec(folder: Path) -> dict:
 
 
 def _session_jobs(folders: list[Path], session_id: str) -> tuple[dict[str, tuple[dict, dict]], set[str]]:
-    entries = {}
+    """The session's jobs plus the parent/continuation links the feed follows.
+
+    Which jobs those are comes from the session index (see jobs.session_index),
+    so once it exists only the matched folders' status+spec are opened. The
+    links are then re-derived from those freshly read records, exactly as the
+    old full scan did, so a matched job with no readable status drops out and
+    takes its followers with it. Folders the index marks "unknown" (torn or
+    unreadable when it was built) seed the candidate closure, so a restored
+    record rejoins the feed — with everything downstream of it — without
+    waiting for folder churn. A missing/torn/stale
+    index rebuilds from one full scan inside `session_index`; job folders are
+    never written here.
+    """
+
+    index = jobs.session_index(folders)
     children = defaultdict(list)
     continuations = defaultdict(list)
-    members = []
-    for folder in folders:
-        job_id = folder.name
+    for job_id, entry in index.items():
+        parent = entry.get("parent")
+        if isinstance(parent, str):
+            children[parent].append(job_id)
+        previous = entry.get("continues")
+        if isinstance(previous, str):
+            continuations[previous].append(job_id)
+            continuations[job_id].append(previous)
+
+    def reachable(pending: list[str], known: Any, *,
+                  follow_continuations: bool = False) -> set[str]:
+        seen = set()
+        while pending:
+            job_id = pending.pop()
+            if job_id in known and job_id not in seen:
+                seen.add(job_id)
+                pending.extend(children[job_id])
+                if follow_continuations:
+                    pending.extend(continuations[job_id])
+        return seen
+
+    members = [job_id for job_id, entry in index.items() if entry.get("session") == session_id]
+    # Seed both passes with the "unknown" jobs, not just the indexed members:
+    # a restored unknown rejoins on its fresh record, and everything downstream
+    # of it (helpers, continuations, transitively) must already be a candidate.
+    # Downstream jobs reached only through the unknown's own stale links are
+    # themselves unknown (a scan-time unreadable record is what froze those
+    # links), so they are seeded directly; jobs with valid index entries are
+    # reached through the link maps built from those entries.
+    unknowns = [job_id for job_id, entry in index.items() if entry.get("unknown") is True]
+    candidates = reachable([*members, *unknowns], index)
+    candidates = reachable(list(candidates), index, follow_continuations=True)
+
+    by_name = {folder.name: folder for folder in folders}
+    entries = {}
+    for job_id in candidates:
+        folder = by_name.get(job_id)
+        if folder is None:
+            continue
         try:
             jobs.job_dir(job_id)
             status = jobs.load_status(folder, repair=False)
@@ -324,6 +374,13 @@ def _session_jobs(folders: list[Path], session_id: str) -> tuple[dict[str, tuple
         except (OSError, ValueError):
             continue
         entries[job_id] = spec, status
+
+    # Re-derive the links from the records just read, restricted to jobs that
+    # have one: the same walk the full scan made, over the matched subset only.
+    children = defaultdict(list)
+    continuations = defaultdict(list)
+    members = []
+    for job_id, (spec, status) in entries.items():
         parent = spec.get("parent_job")
         if isinstance(parent, str):
             children[parent].append(job_id)
@@ -334,19 +391,8 @@ def _session_jobs(folders: list[Path], session_id: str) -> tuple[dict[str, tuple
         if spec.get("host_session_id") == session_id:
             members.append(job_id)
 
-    def reachable(pending: list[str], *, follow_continuations: bool = False) -> set[str]:
-        seen = set()
-        while pending:
-            job_id = pending.pop()
-            if job_id in entries and job_id not in seen:
-                seen.add(job_id)
-                pending.extend(children[job_id])
-                if follow_continuations:
-                    pending.extend(continuations[job_id])
-        return seen
-
-    own = reachable(members)
-    matched = reachable(list(own), follow_continuations=True)
+    own = reachable(members, entries)
+    matched = reachable(list(own), entries, follow_continuations=True)
     return {job_id: entries[job_id] for job_id in matched}, own
 
 

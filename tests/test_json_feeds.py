@@ -316,14 +316,22 @@ class JobsFeedTests(JobFiles):
         self.assertIsNone(rows[child["job_id"]]["session_id"])
 
     def test_session_keeps_transitive_helpers_of_finished_jobs(self):
+        config = self.home / "config.toml"
+        config.write_text("max_depth = 3\n" + config.read_text(encoding="utf-8"), encoding="utf-8")
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "host-a"}):
             parent = self.make_job()
-        helper, nested, unrelated = (self.make_job() for _ in range(3))
-        for job, parent_job in ((helper, parent), (nested, helper)):
+        # Helpers carry their parent_job from creation, as a worker's nested
+        # start writes it; only the legacy title-less prompt is rewritten below.
+        with patch.dict(os.environ, {"CLI_SUBAGENTS_DEPTH": "1", "CLI_SUBAGENTS_JOB_ID": parent}):
+            helper = self.make_job()
+        with patch.dict(os.environ, {"CLI_SUBAGENTS_DEPTH": "2", "CLI_SUBAGENTS_JOB_ID": helper}):
+            nested = self.make_job()
+        unrelated = self.make_job()
+        for job in (helper, nested):
             path = jobs.job_dir(job) / "spec.json"
             spec = json.loads(path.read_text(encoding="utf-8"))
             spec.pop("title")
-            write_json(path, {**spec, "parent_job": parent_job, "prompt": "\n[depth 2 of 2]\n\n  Build panel\nDetails"})
+            write_json(path, {**spec, "prompt": "\n[depth 2 of 2]\n\n  Build panel\nDetails"})
         self.finish(parent)
         self.finish(helper, outcome="usage_limit")
         self.finish(unrelated)

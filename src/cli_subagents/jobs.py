@@ -150,6 +150,165 @@ def job_title(spec: dict[str, Any], status: dict[str, Any]) -> str:
     return title if isinstance(title, str) else _prompt_title(spec.get("prompt"))
 
 
+# Session index: one small derived file (state/session-jobs.json) mapping each
+# job to the host session, parent job and continuation it was created with.
+# Those three fields are written once at creation (spec.json is write-once and
+# status's `continues` is set there), so the session feed can follow the same
+# parent/continuation links from this file instead of opening status+spec for
+# every job folder on every poll. It lives in the state folder, never among
+# the job folders, so folder scans and cleanup never see it as a job. A job
+# whose record was unreadable at scan time is marked "unknown" and re-read
+# fresh on every session poll (see _scan_session_index).
+SESSION_INDEX_NAME = "session-jobs.json"
+
+
+def _session_index_path() -> Path:
+    return state_dir() / SESSION_INDEX_NAME
+
+
+def _session_index_entry(session: Any, parent: Any, continues: Any) -> dict[str, str | None]:
+    # Empty strings normalize to None (a genuine link is a job/session id,
+    # never ""), so the writer never emits a value the reader rejects.
+    return {
+        field: value if isinstance(value, str) and value else None
+        for field, value in (("session", session), ("parent", parent), ("continues", continues))
+    }
+
+
+def _read_session_index() -> dict[str, dict[str, Any]] | None:
+    """The session index, or None when it is missing, torn, misshapen or unreadable.
+
+    An unreadable index (a permission error read_json does not swallow) is just
+    a cache miss: the caller falls back to a full scan, never a crash — the old
+    unindexed read had no such failure mode to add.
+    """
+
+    try:
+        data = read_json(_session_index_path(), None)
+    except (OSError, ValueError):
+        return None
+    # Reject anything malformed rather than coercing it: a parseable index with
+    # wrong-typed or missing link fields would otherwise read as a valid
+    # all-None index and return an empty feed until the folder set churns.
+    if not isinstance(data, dict) or set(data) != {"version", "jobs"} \
+            or type(data.get("version")) is not int or data.get("version") != 1 \
+            or not isinstance(data.get("jobs"), dict):
+        return None
+    index = {}
+    for job_id, entry in data["jobs"].items():
+        if not isinstance(job_id, str) or not job_id or not isinstance(entry, dict):
+            return None
+        fields = ("session", "parent", "continues")
+        if set(entry) - {*fields, "unknown"} or set(fields) - set(entry):
+            return None
+        if any(entry[field] is not None and (not isinstance(entry[field], str) or not entry[field])
+               for field in fields):
+            return None
+        if "unknown" in entry and entry["unknown"] is not True:
+            return None
+        indexed = _session_index_entry(entry.get("session"), entry.get("parent"), entry.get("continues"))
+        if entry.get("unknown") is True:
+            indexed["unknown"] = True
+        index[job_id] = indexed
+    return index
+
+
+def _write_session_index(index: dict[str, dict[str, Any]]) -> None:
+    write_json(_session_index_path(), {"version": 1, "jobs": index})
+
+
+def record_session_index(job_id: str, *, session: str | None, parent: str | None,
+                         continues: str | None) -> None:
+    """Index a new job once its spec and status are durable.
+
+    A failed write never fails the job start: the next session read sees a
+    folder set the index does not cover and rebuilds it in one scan.
+    """
+
+    try:
+        with file_lock(_session_index_path().with_suffix(".lock")):
+            index = _read_session_index() or {}
+            index[job_id] = _session_index_entry(session, parent, continues)
+            _write_session_index(index)
+    except (OSError, ValueError):
+        pass
+
+
+def _scan_session_index(folders: list[Path]) -> dict[str, dict[str, Any]]:
+    """One full status+spec scan building the index the old session read did per folder.
+
+    A folder whose record could not be read whole — no spec dict, no status
+    dict, a torn status (load_status's rebuilt stand-in, whose `continues`
+    is always absent), or a sparse-but-valid record missing one of the three
+    indexed fields (`continues` in status, `host_session_id`/`parent_job` in
+    spec; genuine records always carry all three, wrong-typed values included
+    in the same check) — is marked "unknown" instead of freezing its links as
+    None. The session read then always opens such folders fresh, so a restored
+    record is picked up with no folder churn; valid folders keep the fast path.
+    """
+
+    scanned = {}
+    for folder in folders:
+        try:
+            status = load_status(folder, repair=False)
+            spec = read_json(folder / "spec.json", None)
+        except (OSError, ValueError):
+            status, spec = None, None
+        unknown = not isinstance(spec, dict) or not isinstance(status, dict)
+        if isinstance(spec, dict):
+            unknown |= any(field not in spec
+                           or (spec[field] is not None and not isinstance(spec[field], str))
+                           for field in ("host_session_id", "parent_job"))
+        if isinstance(status, dict):
+            unknown |= (bool(status.get("damaged")) or "continues" not in status
+                        or (status["continues"] is not None and not isinstance(status["continues"], str)))
+        spec = spec if isinstance(spec, dict) else {}
+        entry = _session_index_entry(
+            spec.get("host_session_id"), spec.get("parent_job"),
+            status.get("continues") if isinstance(status, dict) else None)
+        if unknown:
+            entry["unknown"] = True
+        scanned[folder.name] = entry
+    return scanned
+
+
+def session_index(folders: list[Path]) -> dict[str, dict[str, Any]]:
+    """The index for `folders`, rebuilt in one scan when missing, torn or stale.
+
+    Stale means the folder set differs from the indexed jobs: a job created
+    before the index existed, a create that died between its folder and its
+    index append, or a folder cleaned up since. The rebuild holds the index
+    lock so a concurrent create cannot append into a half-scanned index. A
+    folder marked "unknown" (unreadable at scan time) stays a valid index
+    member by folder set; the reader re-reads it fresh on every poll.
+    """
+
+    wanted = []
+    for folder in folders:
+        try:
+            job_dir(folder.name)
+        except ValueError:
+            continue
+        wanted.append(folder)
+    names = {folder.name for folder in wanted}
+    index = _read_session_index()
+    if index is not None and set(index) == names:
+        return index
+    try:
+        with file_lock(_session_index_path().with_suffix(".lock"), timeout=30.0):
+            index = _read_session_index()
+            if index is not None and set(index) == names:
+                return index
+            rebuilt = _scan_session_index(wanted)
+            try:
+                _write_session_index(rebuilt)
+            except OSError:
+                pass
+            return rebuilt
+    except (OSError, ValueError):
+        return _scan_session_index(wanted)
+
+
 def create_job(**kwargs: Any) -> dict[str, Any]:
     """Validate a request, check the limits, write the job record and start its runner.
 
@@ -360,6 +519,8 @@ def _create_job(
         # (start=True) records carry no marker and keep the grace recovery.
         status["stub"] = True
     write_json(folder / "status.json", status)
+    record_session_index(spec.job_id, session=spec.host_session_id, parent=spec.parent_job,
+                         continues=resume_job or None)
     if start:
         try:
             entry = str(Path(__file__).resolve().with_name("__main__.py"))

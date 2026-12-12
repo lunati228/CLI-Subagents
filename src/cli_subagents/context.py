@@ -6,10 +6,9 @@ there, between markers, that names the user's Claude Code instructions, skills a
 Nothing is copied: the block points at the originals, and text outside the markers is never touched.
 Antigravity can also read another skills folder through a discovery manifest
 (`~/.gemini/config/skills.json`), so csa adds one entry there for the Claude skills folder.
-Codex has no such setting, so the block's pointer covers its skills.
+Codex gets a SessionStart hook and links to the user's Claude skills.
 
-`csa setup` installs or refreshes both; each job start refreshes a block or entry that is
-already there when it is stale, and never adds one; `csa context` shows, installs or removes them.
+`csa setup` installs both; each job start refreshes an existing installation.
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ from cli_subagents.config import Config, load_config
 from cli_subagents.fsutil import write_private
 
 # Raise when the block's wording or layout changes, so csa rewrites stale blocks.
-CONTEXT_VERSION = 2
+CONTEXT_VERSION = 3
 START = "<!-- cli-subagents:context:start -->"
 END = "<!-- cli-subagents:context:end -->"
 VERSION_LINE = ("<!-- cli-subagents:context:version {version}; Claude Code folder: {claude}; "
@@ -80,7 +79,10 @@ def memory_dir(cwd: str | Path, claude: Path) -> Path | None:
         folder = Path(cwd).resolve()
     except (OSError, RuntimeError):
         return None
-    root = main_checkout(folder) or folder
+    return memory_for_folder(main_checkout(folder) or folder, claude)
+
+
+def memory_for_folder(root: Path, claude: Path) -> Path | None:
     projects = claude / "projects"
     slug = memory_slug(root)
     candidates = [projects / slug]
@@ -277,6 +279,8 @@ def update_manifest(config: Config, install: bool, dry_run: bool = False, only_e
 # Install, refresh, remove -----------------------------------------------------------
 
 def install(config: Config, targets: tuple[str, ...] = TARGETS, dry_run: bool = False) -> list[str]:
+    from cli_subagents import codex_context
+
     block = render_block(claude_dir(config))
     lines = []
     for target in targets:
@@ -286,16 +290,22 @@ def install(config: Config, targets: tuple[str, ...] = TARGETS, dry_run: bool = 
             lines.append(f"{path} also has text of your own outside the block; csa leaves it as it is.")
         if target == "antigravity":
             lines.append(update_manifest(config, True, dry_run))
+        else:
+            lines.extend(codex_context.update(path.parent, claude_dir(config), True, dry_run))
     return lines
 
 
 def remove(config: Config, targets: tuple[str, ...] = TARGETS, dry_run: bool = False) -> list[str]:
+    from cli_subagents import codex_context
+
     lines = []
     for target in targets:
         path = target_file(config, target)
         lines.append(rules.update_file(path, None, dry_run, markers=(START, END), label=LABEL, backup_suffix=BACKUP))
         if target == "antigravity":
             lines.append(update_manifest(config, False, dry_run))
+        else:
+            lines.extend(codex_context.update(path.parent, claude_dir(config), False, dry_run))
     return lines
 
 
@@ -307,26 +317,30 @@ def block_version(path: Path) -> tuple[int, Path] | None:
     return (int(found.group(1)), Path(found.group(2))) if found else None
 
 
-def refresh(config: Config) -> list[str]:
-    """Rewrite blocks of another version and stale manifest entries. Adds nothing new.
+def refresh(config: Config, dry_run: bool = False) -> list[str]:
+    """Refresh existing installations, including upgrades from a block-only Codex setup.
 
     A refresh keeps the Claude Code folder the block already names, so a job started with other
     settings (a test, another CLAUDE_CONFIG_DIR) never repoints it; `csa context --install` does that.
     """
+
+    from cli_subagents import codex_context
 
     changed = []
     for target in TARGETS:
         path = target_file(config, target)
         installed = block_version(path)
         if installed is not None and installed[0] != CONTEXT_VERSION:
-            changed.append(rules.update_file(path, render_block(installed[1]), markers=(START, END), label=LABEL,
+            changed.append(rules.update_file(path, render_block(installed[1]), dry_run, markers=(START, END), label=LABEL,
                                              backup_suffix=BACKUP))
+        if target == "codex" and installed and installed[1].is_dir():
+            changed.extend(codex_context.update(path.parent, installed[1], True, dry_run, refresh=True))
     manifest = _read_manifest(manifest_file(config))
     if manifest:
         entry = manifest_entry(config)
         current = [item for item in manifest.get("entries") or [] if isinstance(item, dict) and _same(item.get("path"), entry["path"])]
         if current and current[0] != entry:
-            changed.append(update_manifest(config, True, only_existing=True))
+            changed.append(update_manifest(config, True, dry_run, only_existing=True))
     return changed
 
 
@@ -341,12 +355,18 @@ def refresh_quietly(config: Config) -> None:
         pass
 
 
-def status(config: Config) -> list[str]:
+def status(config: Config, targets: tuple[str, ...] = TARGETS) -> list[str]:
+    from cli_subagents import codex_context
+
     block = render_block(claude_dir(config))
     words = {"current": "current", "stale": "differs from the current block (`csa context --install` rewrites it)",
              "none": "no block", "missing": "no file"}
     lines = [f"{target}: {target_file(config, target)}: {words[block_state(target_file(config, target), block)]}"
-             for target in TARGETS]
+             for target in targets]
+    if "codex" in targets:
+        lines.extend(codex_context.status(target_file(config, "codex").parent, claude_dir(config)))
+    if "antigravity" not in targets:
+        return lines
     manifest = _read_manifest(manifest_file(config))
     entry = manifest_entry(config)
     found = manifest is not None and any(
@@ -364,17 +384,23 @@ def add_parser(subparsers) -> None:
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--show", action="store_true", help="Print the block (the default).")
     actions.add_argument("--status", action="store_true", help="Say where the block is installed and whether it is current.")
-    actions.add_argument("--install", action="store_true", help="Install or refresh the block (and Antigravity's skills entry).")
-    actions.add_argument("--remove", action="store_true", help="Remove only the block and csa's skills entry.")
+    actions.add_argument("--install", action="store_true", help="Install or refresh the block, hook and skills.")
+    actions.add_argument("--remove", action="store_true", help="Remove only csa's block, hook and skills links or entry.")
     parser.add_argument("--target", choices=("all", *TARGETS), default="all", help="Which app (default: all).")
     parser.add_argument("--dry-run", action="store_true", help="Print what would change; write nothing.")
+    hook = parser.add_subparsers(dest="context_action").add_parser("hook", help="Read a Codex SessionStart event on stdin.")
+    hook.add_argument("--claude-dir", type=Path, help=argparse.SUPPRESS)
 
 
 def command(args: argparse.Namespace) -> int:
+    if args.context_action == "hook":
+        from cli_subagents.codex_context import run_hook
+
+        return run_hook(args.claude_dir)
     config = load_config()
     targets = TARGETS if args.target == "all" else (args.target,)
     if args.status:
-        print("\n".join(status(config)))
+        print("\n".join(status(config, targets)))
         return 0
     if not args.install and not args.remove:
         print(render_block(claude_dir(config)))

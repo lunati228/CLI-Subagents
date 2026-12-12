@@ -418,6 +418,7 @@ def _merge_json_file(
     merge: Callable[[dict[str, Any]], dict[str, Any] | None],
     *,
     dry_run: bool,
+    backup_suffix: str | None = None,
 ) -> tuple[bool, Path | None]:
     """Serialize CSA writers, detect external writes and reapply the merge."""
 
@@ -435,7 +436,14 @@ def _merge_json_file(
             current_raw = target.read_bytes() if target.exists() else None
             if current_raw != before_raw:
                 continue
-            backup = _reserve_backup(target) if before_raw is not None else None
+            backup = None
+            if before_raw is not None:
+                if backup_suffix:
+                    from cli_subagents import rules
+
+                    backup = rules._backup(target, backup_suffix, before_raw, fresh=False)
+                else:
+                    backup = _reserve_backup(target)
             after_backup = target.read_bytes() if target.exists() else None
             if after_backup != before_raw:
                 if backup is not None:
@@ -1330,11 +1338,10 @@ def run_update(config: Config, hosts: list[str], dry_run: bool = False, package:
             found.append(host)
     if "claude" in candidates and ("claude" in found or _claude_settings_need_cleanup(config)):
         sync_claude_sandbox_hooks(config, report)
-    if not dry_run:
-        try:
-            report.done += shared_context.refresh(config)
-        except (OSError, ValueError) as exc:
-            report.failed.append(f"Shared context: {exc}")
+    try:
+        report.done += shared_context.refresh(config, dry_run)
+    except (OSError, ValueError) as exc:
+        report.failed.append(f"Shared context: {exc}")
     if not found and not any("couldn't check whether" in line for line in report.failed):
         # With an unknown-check failure the plugin may well be installed; saying no
         # host has it (beside that failure) would contradict the failure line.

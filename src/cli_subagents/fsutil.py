@@ -338,7 +338,7 @@ def link_target(path: Path) -> str | None:
     return target
 
 
-def make_dir_link(source: Path, link: Path) -> str:
+def make_dir_link(source: Path, link: Path, *, allow_copy: bool = True) -> str:
     """Link a directory without admin rights. Returns 'junction', 'symlink' or 'copy'."""
 
     link.parent.mkdir(parents=True, exist_ok=True)
@@ -354,6 +354,8 @@ def make_dir_link(source: Path, link: Path) -> str:
         os.symlink(source, link, target_is_directory=True)
         return "symlink"
     except OSError:
+        if not allow_copy:
+            raise
         shutil.copytree(source, link)
         return "copy"
 

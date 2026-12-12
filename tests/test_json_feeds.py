@@ -494,13 +494,15 @@ class JobsFeedTests(JobFiles):
         claude = self.make_job(events=[claude_result])
         deepseek = self.make_job(model="deepseek/deepseek-v4.1-flash-1017", account="deepseek",
                                  events=[claude_result])
-        codex = self.make_job("codex", model="gpt-6.2-sol", events=[
+        codex_events = [
             {"type": "thread.started", "thread_id": "test-thread"},
             {"type": "turn.completed", "usage": {"input_tokens": 200, "output_tokens": 20,
                                                   "cached_input_tokens": 150}},
             {"type": "turn.completed", "usage": {"input_tokens": 1000, "output_tokens": 100,
                                                   "cached_input_tokens": 600, "cache_write_input_tokens": 100}},
-        ])
+        ]
+        codex = self.make_job("codex", model="gpt-6.2-sol", events=codex_events)
+        astra = self.make_job("codex", model="gpt-6.3-astra", events=codex_events)
         agy = self.make_job("antigravity", model="gemini-4-neon-medium", events=[
             {"event": "result", "result": {"usage": {"input_tokens": 1000, "output_tokens": 200,
                                                      "thinking_tokens": 50, "cache_read_tokens": 2000}}},
@@ -516,6 +518,8 @@ class JobsFeedTests(JobFiles):
         self.assertAlmostEqual(rows[deepseek]["usd"], 0.00036456)
         self.assertEqual(rows[codex]["tokens"], {"input": 300, "output": 100, "cache_read": 600, "cache_write": 100})
         self.assertAlmostEqual(rows[codex]["usd"], 0.00191)
+        self.assertEqual(rows[astra]["kind"], rows[codex]["kind"])
+        self.assertAlmostEqual(rows[astra]["usd"], 0.00764)
         self.assertAlmostEqual(rows[agy]["usd"], 0.0063)
         self.assertEqual(rows[missing], {"usd": None, "kind": "none", "tokens": dict.fromkeys(rows[claude]["tokens"])})
         self.assertEqual(rows[unknown], {**rows[claude], "usd": None, "kind": "none"})

@@ -43,9 +43,9 @@ The table is an example. Order the pools so your paid quota goes last on work, a
 | Tier | Work | Personal projects |
 |---|---|---|
 | low | the cheap builder or a small model on `<your-second-codex-account>`; a fast search model after asking (section 9) | quick lookups and checks: the fast search model (for example Gemini 4 Hydrogen medium), then a small model on `<your-second-codex-account>`; code edits: a free cheap builder, then the small model |
-| medium | the cheap builder loop (section 6), then a strong model from another vendor (for example Sol 6.2 medium), then the main vendor | the same as on work |
-| high | a feature to build: the cheap builder loop with a strong orchestrator (section 6). Everything else: your strongest model at high (for example Opus 5.5), or the other vendor's at high if it is as strong (for example Sol 6.2) | the same as on work; the cheap builder loop only when the user asks for it |
-| xhigh | your strongest model at xhigh (for example Opus 5.5), or the other vendor's at xhigh if it is as strong (for example Sol 6.2) | the same as on work |
+| medium | the cheap builder loop (section 6), then a strong model from another vendor (for example Astra 6.3 medium), then the main vendor | the same as on work |
+| high | a feature to build: the cheap builder loop with a strong orchestrator (section 6). Everything else: your strongest model at high (for example Opus 5.5), or the other vendor's at high if it is as strong (for example Astra 6.3) | the same as on work; the cheap builder loop only when the user asks for it |
+| xhigh | your strongest model at xhigh (for example Opus 5.5), or the other vendor's at xhigh if it is as strong (for example Astra 6.3 high, which is about Opus 5.5 xhigh) | the same as on work |
 | max | your top model, after asking (section 13) | your top model, after asking (section 13) |
 
 - On work, the cheap builder pool comes before the main vendor at medium and high so your main accounts keep their quota. Drop this rule if you have no cheap pool.
@@ -60,7 +60,7 @@ The table is an example. Order the pools so your paid quota goes last on work, a
 - **Animation:** 2D pixel-art sprites and sprite animation for games, and coded animation (CSS, JavaScript, three.js): your top model if it's stronger there (for example Fable 5.2), section 13.
 - **Web research, Reddit, forums:** a CLI whose search reaches those sites, for example Codex or Antigravity, never the main vendor's own search (section 8).
 - **The user asked for speed:** the main vendor. Record the other vendor's speed here, for example: Codex measured at about 4x slower. A cheap builder loop also takes longer than one strong worker.
-- **Two strong models of about equal strength** (for example Opus 5.5 and Sol 6.2 at the same effort): take whichever has more room, unless you prefer one for UI and for code review outside the loop. Write that preference here, as an example setting: "prefer Opus 5.5 for UI and for code review outside the loop".
+- **Two strong models of about equal strength** (for example Opus 5.5 xhigh and Astra 6.3 high): take whichever has more room, unless you prefer one for UI and for code review outside the loop. Write that preference here, as an example setting: "prefer Opus 5.5 for UI and for code review outside the loop".
 - **A frontier model from a third vendor** (for example Gemini 4 Neon on Google AI Pro): about as strong as your strongest model at the same effort, and a good first pick for code review, debugging and security reviews. A different model catches bugs yours missed, and its guardrails may refuse fewer security jobs. It has its own quota: cap it, for example at 2 jobs at once.
 - **Your main vendor's model through another CLI** (for example Opus 5.5 through Antigravity on Google AI Pro) runs on that plan's own, smaller quota. Use it as a plain worker for narrow, short pieces: no manager or orchestrator jobs, no helpers of its own, and not at its top effort.
 - **Context size:** free models in an OpenCode or Antigravity pool may have 200K, so give them short jobs. A paid model with 1M gets long build sessions, repo-wide read-only sweeps, big diffs and log analysis.
@@ -81,7 +81,7 @@ A review or investigation that needs to run tests or try things out shouldn't be
 | Main vendor, primary account | native `worker-*` agents | Reset weekly on `<your reset day and time>` |
 | Main vendor, second account | `csa run --watch` with `--runtime claude`, `--account <your-second-account>`, `--model <the tier's model>`, `--effort <the tier's effort>`, `--access ...` | A separate 5-hour and weekly limit. No desktop-app tools (browser pane, terminal panel) |
 | Cheap reviewer, API account | `csa run --watch` with `--runtime claude`, `--account <your-api-account>`, `--model haiku` | Billed per token to your own key. Set your own caps, and read section 10 first |
-| Second vendor, strong model | `csa run --watch` with `--runtime codex`, `--model gpt-6.2-sol`, `--effort medium`, `high` or `xhigh` | `<your second vendor's account>`; for example Sol 6.2 |
+| Second vendor, strong model | `csa run --watch` with `--runtime codex`, `--model gpt-6.3-astra`, `--effort medium` or `high` | `<your second vendor's account>`; for example Astra 6.3 |
 | Second vendor, small model on a second account | `csa run --watch` with `--runtime codex`, `--account <your-second-codex-account>`, `--model gpt-6-luna` | A second, free account of the same vendor, offering only the small model. A GPT model, so its search reaches Reddit and forums like the strong one's |
 | Fast search model | `csa run --watch` with `--runtime antigravity`, `--model gemini-4-hydrogen-medium` | See section 4; for example Gemini 4 Hydrogen. Mind the plan's quota |
 | Third-vendor frontier model | `csa run --watch` with `--runtime antigravity`, `--model gemini-4-neon-medium` (`-high`, `-xhigh`) | On a plan that includes it (for example Google AI Pro). Its own quota; cap it |
@@ -96,8 +96,8 @@ A review or investigation that needs to run tests or try things out shouldn't be
 **Models in one line each (example notes, replace with yours):**
 - **Fable 5.2:** stronger than Opus and better at security work; used only on request (section 13).
 - **Opus 5.5** (1M context): the strongest model used without asking. Preferred for hard design, UI and code-review tasks.
-- **Sol 6.2** (`gpt-6.2-sol`, 500K): about as strong as Opus 5.5 at the same effort, and about 4x slower than the main vendor's models.
-- **GPT-6 Luna** (`gpt-6-luna`): a small, fast GPT model with the same Reddit and forum reach as Sol. Quick lookups and low work.
+- **GPT-6.3 Astra** (`gpt-6.3-astra`, 1M): about one effort step stronger than Opus 5.5 (Astra high is about Opus xhigh on Artificial Analysis, 61 vs 58). Its xhigh adds nothing on coding benchmarks over high, so it runs at medium or high.
+- **GPT-6 Luna** (`gpt-6-luna`): a small, fast GPT model with the same Reddit and forum reach as Astra. Quick lookups and low work.
 - **Sonnet 5.5:** near-Opus results on well-scoped work at a lower cost per task, at medium only.
 - **Haiku 5.5:** cheap and fast, the weakest model of the main vendor.
 - **DeepSeek V4.1 Flash:** working alone, about Sonnet's level on routine coding, above Haiku. Nearly free.
@@ -109,7 +109,7 @@ A review or investigation that needs to run tests or try things out shouldn't be
 When a cheap model builds or changes code, the work runs as described in the `loop-building` skill. Read that skill if, and only if, you will start and manage the loop's workers yourself.
 
 - The main session is the manager: it hands out features and doesn't run loops itself; its orchestrators do, and a child session can be one (section 12). A depth-2 agent can't orchestrate.
-- **High feature:** the orchestrator is a `worker-high` on your strongest model, or a strong model from another vendor at `high` (for example Sol 6.2) to keep your own quota free.
+- **High feature:** the orchestrator is a `worker-high` on your strongest model, or a strong model from another vendor at `high` (for example Astra 6.3) to keep your own quota free.
 - **Medium feature:** the orchestrator is a cheap model in a runtime that can start helpers: Claude Code with a pay-per-token key (`csa run --watch` with `--runtime claude`, `--account <your-cheap-model-account>`, `--model <provider/model>`, `--effort max`, `--access edit`), or a second account of that vendor. An OpenCode worker can't start helpers. Without such a pool, the manager starts the Builder and then the Reviewer itself, as `loop-building` describes. Don't make the main vendor's models a medium orchestrator just because they have room; only when the cheap pool and the second vendor have none.
 - Give one orchestrator one to three features: one if it is design-heavy or touches many parts of the app; two if they are related and don't edit the same files; three only if they are small and closely related. Related features share what the orchestrator learns about the code; unrelated ones only fill its context.
 - Start the orchestrator with the depth line `[depth 1 of 2: ...]` (section 11) and tell it to use `loop-building`. Tell the orchestrator to start its workers with `subagent_start`, not the Agent tool: inside a subagent an Agent call blocks until the worker reports.
@@ -136,7 +136,7 @@ When a cheap model builds or changes code, the work runs as described in the `lo
 For a quick lookup of your own, the main vendor's WebFetch and WebSearch come first, with the `playwright-cli` fallback, as your global instructions say. Use a second-vendor CLI for web research: finding facts, whether a tool or project already exists, how an app grew or marketed itself, what people say on Reddit or forums. Their search reaches sites such as Reddit that block the main vendor's web tools and automated browsers. Always `access=read`, and ask for sources with URLs and dates.
 
 - Quick lookups (one fact, a few links, what one page or thread says): the fast search model (for example Gemini 4 Hydrogen), or the small model on your second-vendor account. Prefer the one whose search reaches Reddit and forums when the answer is there. Check whatever you rely on against the URLs. If one is refused, use the other.
-- Important, deep or many-source research: your strong second-vendor model at `high` (for example Sol 6.2). Never the fast search model for this.
+- Important, deep or many-source research: your strong second-vendor model at `high` (for example Astra 6.3). Never the fast search model for this.
 - YouTube: a fast search model finds videos and reads their title, channel, date and description, but can't watch them or read transcripts. Don't rely on it for what a video says.
 - Deciding how to build something from that research stays with the main vendor.
 - Exception, your strongest model: studying how other projects solve a problem you're building yourself, so you can adopt their solution. Copy their code where the license allows it (e.g. MIT), or write your own from what you learned where it doesn't. That needs judgment, and GitHub isn't blocked for the main vendor.

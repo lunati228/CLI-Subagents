@@ -24,10 +24,12 @@ class Rate:
     cache_write: float | None = None
 
 
-# Standard text rates checked 2026-12-06. Use the short-context rates when a
-# provider has per-request price tiers. The CLI's totals omit request lengths.
+# Standard text rates checked 2026-12-06 (gpt-6.3-astra 2026-12-12). Use the
+# short-context rates when a provider has per-request price tiers. The CLI's
+# totals omit request lengths.
 # https://developers.openai.com/api/docs/pricing
 OPENAI = {
+    "gpt-6.3-astra": Rate(8, 40, 0.4, 10),
     "gpt-6.2-astra": Rate(8, 40, 0.4, 10),
     "gpt-6.2-sol": Rate(2, 10, 0.1, 2.5),
     "gpt-6.1-sol": Rate(2, 10, 0.1, 2.5),

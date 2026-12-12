@@ -144,7 +144,7 @@ export const tidyLine = (line: string) => line
 
 export const heartbeatLine = (job: Job) => (job.heartbeat ? tidyLine(job.heartbeat) : '') || null
 
-// Model ids in spoken form: `gpt-6.2-sol` is Sol 6.2, `claude-opus-5-5` Opus 5.5.
+// Model ids in spoken form: `gpt-6.3-astra` is Astra 6.3, `claude-opus-5-5` Opus 5.5.
 export const modelName = (id: string | null | undefined) => {
   if (!id) return null
   const model = id.replace(/^[a-z]+\//, '')
@@ -249,7 +249,7 @@ export type RowResult = 'done' | 'failed' | 'limit' | 'cancelled' | 'paused'
 export type AgentRow = {
   key: string
   title: string
-  // Model and where it runs, e.g. "Sol 6.2 high · Codex".
+  // Model and where it runs, e.g. "Astra 6.3 high · Codex".
   meta: string
   // Right of the title: age while running, outcome once finished.
   status: string

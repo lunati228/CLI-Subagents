@@ -18,7 +18,7 @@ In Claude Code, or any host whose shell runs commands in the background:
 1. Write the complete task to a file (your scratchpad), then start the job and its heartbeat in one Bash call with `run_in_background: true`:
 
    ```bash
-   csa run --watch --runtime codex --model gpt-6.2-sol --effort high --access edit --cwd <project> --prompt-file <task file>
+   csa run --watch --runtime codex --model gpt-6.3-astra --effort high --access edit --cwd <project> --prompt-file <task file>
    ```
 
    The first output line is `[csa] started job <JOB>`; read the output file once for JOB. The command makes no model calls and stays quiet: one neutral line every 5 minutes (`--every 0` for none). You are told when it exits: the job finished, failed, was cancelled, or asks you a question. Its last lines give the outcome, the question or the start of the result, and the exact command to run next. Start independent jobs one after another, one background command each, then keep working.

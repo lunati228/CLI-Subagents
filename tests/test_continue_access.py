@@ -17,7 +17,9 @@ from unittest.mock import patch
 
 from helpers import TempHome
 from cli_subagents import cli, jobs, limits, peek, tools
-from cli_subagents.config import load_config, save_config
+from cli_subagents import follow as follow_module
+from cli_subagents import watch as watch_module
+from cli_subagents.config import Account, load_config, save_config
 from cli_subagents.fsutil import read_json, write_json, write_text
 from cli_subagents.runtimes.antigravity import AntigravityRuntime
 from cli_subagents.runtimes.base import JobSpec
@@ -59,11 +61,19 @@ class ContinueAccessTests(TempHome):
 
     # Helpers -----------------------------------------------------------------
 
-    def stopped(self, runtime="codex", access="read", session="thread-1", add_dirs=None):
+    def add_account(self, runtime, name, *, explicit_only=False):
+        config = load_config()
+        home = self.root / "homes" / runtime / name
+        home.mkdir(parents=True, exist_ok=True)
+        config.runtime(runtime).accounts.append(Account(name, home, explicit_only=explicit_only))
+        save_config(config)
+
+    def stopped(self, runtime="codex", access="read", session="thread-1", add_dirs=None,
+                spec_account=None, status_account="primary"):
         status = jobs.create_job(runtime=runtime, prompt="map the area", cwd=str(self.project), access=access,
-                                 add_dirs=add_dirs, start=False)
+                                 account=spec_account, add_dirs=add_dirs, start=False)
         jobs.update_status(status["job_id"], state="done", outcome="success", session_id=session,
-                           account="primary", finished_at=time.time())
+                           account=status_account, finished_at=time.time())
         return status["job_id"]
 
     def running_record(self, session="thread-1"):
@@ -146,6 +156,145 @@ class ContinueAccessTests(TempHome):
         _reply, spec = self.cont(self.stopped(runtime="antigravity", session="conv-1"), access="edit")
         self.assertTrue(spec.prompt.startswith("[note] Your access is now edit"), spec.prompt[:80])
 
+    # Account moves -------------------------------------------------------------
+
+    def test_explicit_only_origin_moves_to_named_other_account(self):
+        self.add_account("claude", "other")
+        self.add_account("claude", "explicit1", explicit_only=True)
+        origin = self.stopped(runtime="claude", session="sess-1", spec_account="explicit1",
+                                status_account="explicit1")
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()):
+            status = jobs.create_job(runtime="claude", prompt="go", cwd=str(self.project),
+                                     account="other", resume_job=origin)
+        self.open_records.append(status["job_id"])
+        spec = jobs.read_spec(status["job_id"])
+        self.assertEqual(spec.account, "other")
+        self.assertEqual(spec.resume_account, "explicit1")
+        self.assertEqual(spec.resume_session, "sess-1")
+
+    def test_explicit_only_origin_unnamed_and_not_started_there_still_refused(self):
+        self.add_account("claude", "explicit1", explicit_only=True)
+        origin = self.stopped(runtime="claude", session="sess-1", spec_account=None,
+                                status_account="explicit1")
+        with self.assertRaisesRegex(ValueError, "Resuming explicit-only account 'explicit1' requires account='explicit1'"):
+            jobs.create_job(runtime="claude", prompt="go", cwd=str(self.project), resume_job=origin, start=False)
+        started_there = self.stopped(runtime="claude", session="sess-2", spec_account="explicit1",
+                                       status_account="explicit1")
+        status = jobs.create_job(runtime="claude", prompt="go", cwd=str(self.project),
+                                 resume_job=started_there, start=False)
+        self.open_records.append(status["job_id"])
+        self.assertEqual(jobs.read_spec(status["job_id"]).account, "explicit1")
+
+    def test_onto_explicit_only_by_naming_is_allowed(self):
+        self.add_account("claude", "explicit1", explicit_only=True)
+        origin = self.stopped(runtime="claude", session="sess-1")
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()):
+            status = jobs.create_job(runtime="claude", prompt="go", cwd=str(self.project),
+                                     account="explicit1", resume_job=origin)
+        self.open_records.append(status["job_id"])
+        spec = jobs.read_spec(status["job_id"])
+        self.assertEqual(spec.account, "explicit1")
+        self.assertEqual(spec.resume_account, "primary")
+
+    def test_continue_stopped_job_with_named_other_account(self):
+        self.add_account("claude", "other")
+        origin = self.stopped(runtime="claude", session="sess-1")
+        reply, spec = self.cont(origin, account="other")
+        self.assertEqual(spec.account, "other")
+        self.assertEqual(spec.resume_account, "primary")
+        self.assertEqual(spec.resume_session, "sess-1")
+        self.assertEqual(reply["changed"], {"account": "other"})
+        first, rest = spec.prompt.split("\n\n", 1)
+        self.assertTrue(first.startswith("[csa] Your account is now other"), first)
+        self.assertEqual(rest, "phase 2: make the edits")
+
+    def test_naming_the_current_owner_counts_as_a_change(self):
+        origin = self.stopped(runtime="claude", session="sess-1")
+        reply, spec = self.cont(origin, account="primary")
+        self.assertEqual(spec.account, "primary")
+        self.assertEqual(reply["changed"], {"account": "primary"})
+        self.assertIn("Your account is now primary", spec.prompt)
+
+    def test_reply_to_cannot_be_combined_with_an_account_change(self):
+        self.add_account("claude", "other")
+        with self.assertRaisesRegex(ValueError, "reply_to"):
+            tools.continue_job(self.stopped(runtime="claude", session="sess-1"), "yes",
+                                 reply_to="q1", account="other")
+
+    def test_no_transfer_runtime_stays_on_owner_with_a_notice(self):
+        self.add_account("codex", "other")
+        notice = ("Codex cannot move a conversation between accounts, so this continuation "
+                  "stays on 'primary' instead of 'other'.")
+        reply, spec = self.cont(self.stopped(), account="other")
+        self.assertEqual(spec.account, "primary")
+        self.assertEqual(spec.resume_account, "primary")
+        self.assertEqual(reply["changed"], {"account": "primary"})
+        self.assertEqual(reply["note"], notice)
+        self.assertIn(notice, reply["delivered"])
+        self.assertIn(notice, jobs.read_status(spec.job_id)["limit_notes"])
+        self.assertIn("Your account is now primary", spec.prompt)
+        self.assertIn(notice, spec.prompt)
+
+    def test_no_transfer_point_without_account_stays_on_the_pinned_owner(self):
+        # The reviewer probe shape: pinned primary, but the resume point carries no account.
+        self.add_account("codex", "other")
+        notice = ("Codex cannot move a conversation between accounts, so this continuation "
+                  "stays on 'primary' instead of 'other'.")
+        origin = self.stopped(spec_account="primary", status_account=None)
+        self.assertEqual(jobs.resume_point(origin), ("thread-1", "primary"))
+        reply, spec = self.cont(origin, account="other")
+        self.assertEqual(spec.account, "primary")
+        self.assertEqual(spec.resume_account, "primary")
+        self.assertEqual(reply["changed"], {"account": "primary"})
+        self.assertEqual(reply["note"], notice)
+        self.assertIn(notice, reply["delivered"])
+        self.assertIn(notice, jobs.read_status(spec.job_id)["limit_notes"])
+        self.assertIn(notice, spec.prompt)
+
+    def test_no_transfer_without_any_owner_record_refuses(self):
+        self.add_account("codex", "other")
+        origin = self.stopped(spec_account=None, status_account=None)
+        self.assertEqual(jobs.resume_point(origin), ("thread-1", None))
+        with self.assertRaisesRegex(ValueError, "no record of which account holds it"):
+            tools.continue_job(origin, "go", account="other")
+        self.assertEqual(jobs.latest_continuation(origin), origin)
+        origin2 = self.stopped(spec_account=None, status_account=None)
+        with self.assertRaisesRegex(ValueError, "no record of which account holds it"):
+            jobs.create_job(runtime="codex", prompt="go", cwd=str(self.project),
+                            account="other", resume_job=origin2, start=False)
+
+    def test_mcp_message_and_resume_carry_an_account(self):
+        self.add_account("claude", "other")
+        origin = self.stopped(runtime="claude", session="sess-1")
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()):
+            reply = tools.call("subagent_message", {"job_id": origin, "text": "go", "account": "other"})
+        self.open_records.append(reply["new_job"]["job_id"])
+        spec = jobs.read_spec(reply["new_job"]["job_id"])
+        self.assertEqual((spec.account, spec.resume_account), ("other", "primary"))
+        self.assertEqual(reply["changed"], {"account": "other"})
+
+        origin2 = self.stopped(runtime="claude", session="sess-2")
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()):
+            resumed = tools.call("subagent_resume", {"job_id": origin2, "text": "go", "account": "other"})
+        self.open_records.append(resumed["new_job"]["job_id"])
+        spec2 = jobs.read_spec(resumed["new_job"]["job_id"])
+        self.assertEqual((spec2.account, spec2.resume_account), ("other", "primary"))
+
+    def test_unknown_account_is_refused_before_any_pause(self):
+        job = self.running_record()
+        with self.assertRaisesRegex(ValueError, "no codex account named 'missing'"):
+            tools.continue_job(job, "phase 2", account="missing")
+        self.assertEqual(jobs.read_status(job)["state"], "running")
+        self.assertFalse((jobs.job_dir(job) / "pause").exists())
+        self.assertFalse((jobs.job_dir(job) / "cancel").exists())
+        self.assertEqual(jobs.latest_continuation(job), job)
+
+    def test_unknown_account_is_refused_for_a_stopped_job(self):
+        job = self.stopped(runtime="claude", session="sess-1")
+        with self.assertRaisesRegex(ValueError, "no claude account named 'missing'"):
+            tools.continue_job(job, "go", account="missing")
+        self.assertEqual(jobs.latest_continuation(job), job)
+
     # Running jobs --------------------------------------------------------------
 
     def test_running_job_is_paused_then_continued(self):
@@ -177,6 +326,65 @@ class ContinueAccessTests(TempHome):
         self.assertEqual(argv[argv.index("-C") + 1], str(self.other.resolve()))
         self.assertIn("sandbox_mode=workspace-write", argv)
         self.assertIn("[csa] Your access is now edit", record["stdin"])
+
+    def test_running_claude_job_with_account_pauses_then_continues_on_other_account(self):
+        self.add_account("claude", "other")
+        os.environ["FAKE_CLAUDE_SCENARIO"] = "success_pause"  # the worker keeps running after its turn
+        try:
+            job = jobs.create_job(runtime="claude", prompt="map the area", cwd=str(self.project),
+                                  access="read")["job_id"]
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                current = read_json(jobs.job_dir(job) / "status.json", {}) or {}
+                if current.get("state") == "running" and current.get("session_id"):
+                    break
+                time.sleep(0.2)
+            self.assertEqual(jobs.read_status(job)["state"], "running")
+            self.assertTrue(jobs.read_status(job).get("session_id"))
+        finally:
+            os.environ.pop("FAKE_CLAUDE_SCENARIO", None)
+        reply = tools.continue_job(job, "phase 2", account="other")
+        self.assertTrue(reply["paused"])
+        self.assertEqual(reply["changed"], {"account": "other"})
+        new_job = reply["new_job"]["job_id"]
+        self.open_records.append(new_job)
+        spec = jobs.read_spec(new_job)
+        self.assertEqual(spec.account, "other")
+        self.assertEqual(spec.resume_account, "primary")
+        self.assertIn("Your account is now other", spec.prompt)
+        old = jobs.read_status(job)
+        self.assertEqual((old["state"], old["outcome"]), ("paused", "paused"))
+        final = jobs.wait_for(new_job, 60)
+        self.assertEqual(final["outcome"], "success", final)
+        self.assertIn("[csa] Your account is now other", self.records()[-1]["stdin"])
+
+    def test_running_codex_job_with_other_account_pauses_and_stays_on_owner(self):
+        self.add_account("codex", "other")
+        os.environ["FAKE_CODEX_SCENARIO"] = "success_pause"  # the worker keeps running after its turn
+        try:
+            job = jobs.create_job(runtime="codex", prompt="map the area", cwd=str(self.project),
+                                  access="read")["job_id"]
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                current = read_json(jobs.job_dir(job) / "status.json", {}) or {}
+                if current.get("state") == "running" and current.get("session_id"):
+                    break
+                time.sleep(0.2)
+            self.assertEqual(jobs.read_status(job).get("session_id"), "thread-codex")
+        finally:
+            os.environ.pop("FAKE_CODEX_SCENARIO", None)
+        notice = ("Codex cannot move a conversation between accounts, so this continuation "
+                  "stays on 'primary' instead of 'other'.")
+        reply = tools.continue_job(job, "phase 2", account="other")
+        self.assertTrue(reply["paused"])
+        self.assertEqual(reply["note"], notice)
+        new_job = reply["new_job"]["job_id"]
+        self.open_records.append(new_job)
+        spec = jobs.read_spec(new_job)
+        self.assertEqual((spec.account, spec.resume_account), ("primary", "primary"))
+        final = jobs.wait_for(new_job, 60)
+        self.assertEqual(final["outcome"], "success", final)
+        self.assertIn(notice, self.records()[-1]["stdin"])
 
     def test_running_job_without_a_session_is_refused_and_left_running(self):
         job = self.running_record(session=None)
@@ -253,6 +461,57 @@ class ContinueAccessTests(TempHome):
             cli.main(["message", new_job, "drop it", "--no-add-dir"])
         self.assertEqual(jobs.read_spec(jobs.latest_continuation(job)).add_dirs, [])
 
+    def test_cli_message_with_account_moves_a_stopped_job(self):
+        self.add_account("claude", "other")
+        job = self.stopped(runtime="claude", session="sess-1")
+        output = io.StringIO()
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()), contextlib.redirect_stdout(output):
+            code = cli.main(["message", job, "phase 2", "--account", "other"])
+        self.assertEqual(code, 0)
+        new_job = json.loads(output.getvalue())["new_job"]["job_id"]
+        self.open_records.append(new_job)
+        spec = jobs.read_spec(new_job)
+        self.assertEqual((spec.account, spec.resume_account), ("other", "primary"))
+        self.assertEqual(json.loads(output.getvalue())["changed"], {"account": "other"})
+
+    def test_cli_resume_with_account_moves_a_stopped_job(self):
+        self.add_account("claude", "other")
+        job = self.stopped(runtime="claude", session="sess-1")
+        output = io.StringIO()
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()), contextlib.redirect_stdout(output):
+            code = cli.main(["resume", job, "carry on", "--account", "other"])
+        self.assertEqual(code, 0)
+        new_job = json.loads(output.getvalue())["new_job"]["job_id"]
+        self.open_records.append(new_job)
+        spec = jobs.read_spec(new_job)
+        self.assertEqual((spec.account, spec.resume_account), ("other", "primary"))
+
+    def test_cli_watch_follow_and_resume_watch_show_the_no_transfer_notice(self):
+        self.add_account("codex", "other")
+        notice = ("Codex cannot move a conversation between accounts, so this continuation "
+                  "stays on 'primary' instead of 'other'.")
+        def quiet(*args, **kwargs):
+            return 0  # stand-in for the watch()/follow() presentations themselves
+        scenarios = (
+            lambda job: ["message", job, "phase 2", "--account", "other", "--watch"],
+            lambda job: ["message", job, "phase 2", "--account", "other", "--follow"],
+            lambda job: ["resume", job, "carry on", "--account", "other", "--watch"],
+        )
+        for argv_of in scenarios:
+            with self.subTest(argv=argv_of(None)):
+                job = self.stopped()
+                output = io.StringIO()
+                with patch.object(jobs, "spawn_detached", return_value=os.getpid()), \
+                        patch.object(watch_module, "watch", quiet), \
+                        patch.object(follow_module, "follow", quiet), \
+                        contextlib.redirect_stdout(output):
+                    code = cli.main(argv_of(job))
+                self.assertEqual(code, 0)
+                self.assertEqual(jobs.read_spec(jobs.latest_continuation(job)).account, "primary")
+                self.open_records.append(jobs.latest_continuation(job))
+                self.assertIn(notice, output.getvalue())
+                self.assertIn("account primary", output.getvalue())
+
     def test_mcp_schema_offers_the_switch(self):
         definition = next(item for item in tools.definitions() if item["name"] == "subagent_message")
         properties = definition["inputSchema"]["properties"]
@@ -260,10 +519,18 @@ class ContinueAccessTests(TempHome):
         self.assertIn("cwd", properties)
         self.assertEqual(properties["add_dirs"]["type"], "array")
         self.assertIn("pauses", definition["description"])
+        self.assertIn("account", properties)
+        resume = next(item for item in tools.definitions() if item["name"] == "subagent_resume")
+        self.assertIn("account", resume["inputSchema"]["properties"])
+        start = next(item for item in tools.definitions() if item["name"] == "subagent_start")
+        resume_job = start["inputSchema"]["properties"]["resume_job"]["description"]
+        self.assertNotIn("(same account)", resume_job)
+        self.assertIn("move to another account", resume_job)
+        self.assertIn("Claude/Antigravity", resume_job)
 
     def test_message_help_says_how_to_switch(self):
         help_text = cli.build_parser()._subparsers._group_actions[0].choices["message"].format_help()
-        for option in ("--access", "--cwd", "--add-dir", "--no-add-dir"):
+        for option in ("--access", "--cwd", "--add-dir", "--no-add-dir", "--account"):
             self.assertIn(option, help_text)
 
 

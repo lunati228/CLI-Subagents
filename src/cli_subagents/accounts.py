@@ -98,6 +98,7 @@ def same_account_refusal(runtime: RuntimeConfig, names: list[str], native_tool: 
     text = (f"Account {seats} is signed in to the same account as this session, so it is not a separate seat: "
             f"a job there would spend this session's own quota. Use {native_tool} instead, or sign that seat in "
             f"to another account (for the CLI seat: `claude auth login` in a terminal).")
+    text += " To continue an earlier csa job here, `csa message <job> --account <name>` keeps its conversation."
     if overridden:
         text += " --allow-same-account cannot change this: the same account is never a second seat."
     return text

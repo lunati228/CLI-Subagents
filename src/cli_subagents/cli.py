@@ -500,6 +500,17 @@ def cmd_message(args: argparse.Namespace) -> int:
     return _message(args)
 
 
+def _continuation_suffix(result: dict[str, Any]) -> str:
+    """The delivered/notice tail for a continuation announcement, taken from the reply itself."""
+
+    delivered = str(result.get("delivered") or "")
+    note = str(result.get("note") or "")
+    suffix = f": {delivered}" if delivered else ""
+    if note and note not in delivered:
+        suffix += f" {note}"
+    return suffix
+
+
 def _message(args: argparse.Namespace) -> int:
     from cli_subagents import tools
 
@@ -530,6 +541,8 @@ def _message(args: argparse.Namespace) -> int:
         arguments["cwd"] = str(Path(args.cwd).resolve())
     if args.add_dir or args.no_add_dir:
         arguments["add_dirs"] = [str(Path(item).resolve()) for item in args.add_dir or []]
+    if getattr(args, "account", None):
+        arguments["account"] = args.account
     result = tools.call("subagent_message", arguments)
     if args.watch:
         from cli_subagents.watch import watch
@@ -538,7 +551,8 @@ def _message(args: argparse.Namespace) -> int:
         if result.get("paused"):
             print(f"[csa] job {args.job_id}: {result['delivered']}: job {new_job['job_id']}")
         elif new_job:
-            print(f"[csa] job {args.job_id} had stopped; continued its conversation as job {new_job['job_id']}")
+            print(f"[csa] job {args.job_id} had stopped; continued its conversation as job "
+                  f"{new_job['job_id']}{_continuation_suffix(result)}")
         else:
             print(f"[csa] {result.get('delivered')} (message {result.get('message_id')}) · job {result['job_id']}")
         sys.stdout.flush()
@@ -549,6 +563,10 @@ def _message(args: argparse.Namespace) -> int:
 
         new_job = result.get("new_job")
         job_id = new_job["job_id"] if new_job else args.job_id
+        if new_job:
+            print(f"[csa] job {args.job_id} had stopped; continued its conversation as job "
+                  f"{new_job['job_id']}{_continuation_suffix(result)}")
+            sys.stdout.flush()
         # A continuation has its own event log; an old job's offset cannot apply.
         start = None if new_job else args.from_offset
         return follow(job_id, start, _follow_wait(args))
@@ -604,12 +622,13 @@ def cmd_resume(args: argparse.Namespace) -> int:
     text = " ".join(args.text or []).strip() or None
     if text == "-":
         text = _read_stdin()
-    result = tools.resume_job(args.job_id, text, override=args.override or None)
+    result = tools.resume_job(args.job_id, text, override=args.override or None,
+                              account=getattr(args, "account", None) or None)
     if args.watch:
         from cli_subagents.watch import watch
 
         new_job = result.get("new_job")
-        print(f"[csa] job {args.job_id} resumed as job {new_job['job_id']}")
+        print(f"[csa] job {args.job_id} resumed as job {new_job['job_id']}{_continuation_suffix(result)}")
         sys.stdout.flush()
         return watch(new_job["job_id"], every=args.every, max_wait=args.max_wait, result_chars=args.result_chars)
     _print(result)
@@ -822,6 +841,9 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     )
     resume_parser.add_argument("job_id")
     resume_parser.add_argument("text", nargs="*", help="Optional follow-up text for the resumed worker ('-' reads stdin).")
+    resume_parser.add_argument("--account", metavar="NAME",
+                               help="Continue on this account instead of the job's own, keeping the conversation "
+                               "where the runtime supports moving it (Claude/Antigravity).")
     resume_parser.add_argument("--override", metavar="USER_WORDS",
                                help="The user's own words authorizing this start beyond csa's caps "
                                "(replaces the original job's override). Never on your own judgment.")
@@ -839,9 +861,9 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     message = sub.add_parser(
         "message", help="Send a follow-up or an answer to a job.",
         description="A running job gets the message as a follow-up; a stopped job continues its conversation as a "
-        "new job. --access, --cwd and --add-dir switch the job's access, folder or extra folders, up or down: a "
-        "stopped job continues with them, a running job is paused first (its worker stops, its conversation is "
-        "kept) and then continues with them. The worker is told what changed.",
+        "new job. --access, --cwd, --add-dir and --account switch the job's access, folder, extra folders or "
+        "account, up or down: a stopped job continues with them, a running job is paused first (its worker stops, "
+        "its conversation is kept) and then continues with them. The worker is told what changed.",
     )
     message.add_argument("job_id")
     message.add_argument("text", nargs="?", help="The message. Use '-' to read it from stdin.")
@@ -868,6 +890,9 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     message.add_argument("--add-dir", action="append", metavar="PATH",
                          help="Replace the job's extra folders (repeatable). Pauses a running job first.")
     message.add_argument("--no-add-dir", action="store_true", help="Drop the job's extra folders.")
+    message.add_argument("--account", metavar="NAME",
+                         help="Continue on this account instead of the job's own, keeping the conversation "
+                         "where the runtime supports moving it (Claude/Antigravity). Pauses a running job first.")
     watch_parser = sub.add_parser(
         "watch", help="Wait quietly for a job; exit when it ends or asks something (run it in the background).",
         description="The heartbeat for a manager: no model calls, one short neutral line every --every seconds, "

@@ -155,7 +155,7 @@ DEFINITIONS = [
                 "max_turns": {"type": "integer", "minimum": 1},
                 "timeout_seconds": {"type": "integer", "minimum": 30, "maximum": 21600, "default": 1800},
                 "add_dirs": {"type": "array", "items": {"type": "string"}, "description": "Extra absolute folders the subagent may use."},
-                "resume_job": {"type": "string", "description": "Continue the session of an earlier job (same account)."},
+                "resume_job": {"type": "string", "description": "Continue the session of an earlier job. With account, the continuation can move to another account keeping the conversation where the runtime supports it (Claude/Antigravity)."},
                 "wait_seconds": WAIT,
             },
             ["prompt", "cwd"],
@@ -184,7 +184,7 @@ DEFINITIONS = [
             "timeout, error, or lost when the PC or its runner died): continues the same worker conversation as a "
             "new job and returns that job. Always continue a stopped job this way; never start a new job for the "
             "same work. A continuation keeps the original job's override and waits for a free slot when a cap is full. "
-            "To switch the job's access, folder or extra folders, pass access, cwd or add_dirs: a stopped job "
+            "To switch the job's access, folder, extra folders or account, pass access, cwd, add_dirs or account: a stopped job "
             "continues with the new values; a running job first pauses (its worker stops, its conversation is kept), "
             "then continues with them. The worker is told what changed."
         ),
@@ -208,6 +208,9 @@ DEFINITIONS = [
                         "(Claude Code and Codex jobs only)."},
                 "add_dirs": {"type": "array", "items": {"type": "string"},
                              "description": "Replace the job's extra absolute folders; [] drops them all."},
+                "account": {"type": "string", "description": "Continue on this account instead of the job's own, "
+                            "keeping the conversation where the runtime supports moving it (Claude/Antigravity). "
+                            "Naming the current account still counts as a change: a running job is paused first."},
             },
             ["job_id", "text"],
         ),
@@ -262,12 +265,15 @@ DEFINITIONS = [
         "name": "subagent_resume",
         "description": (
             "Resume a stopped job (paused, cancelled, or stopped for a usage limit, timeout or error): continue "
-            "its conversation as a new job and return that job. A job that still runs is refused; watch or "
-            "message those instead."
+            "its conversation as a new job and return that job. With account, the continuation can move to another "
+            "account keeping the conversation where the runtime supports it (Claude/Antigravity). "
+            "A job that still runs is refused; watch or message those instead."
         ),
         "inputSchema": _schema({
             "job_id": JOB_ID,
             "text": {"type": "string", "description": "Optional follow-up for the resumed worker."},
+            "account": {"type": "string", "description": "Continue on this account instead of the job's own, "
+                        "keeping the conversation where the runtime supports moving it (Claude/Antigravity)."},
             "override": {
                 "type": "string", "minLength": 1, "pattern": "\\S",
                 "description": "Only when the user authorized this start beyond csa's caps, replacing the original "
@@ -613,12 +619,12 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
             _job_id(arguments), str(arguments.get("text") or ""), reply_to=arguments.get("reply_to") or None,
             override=arguments.get("override"), host=detect_host(client), helper_root=helper_root,
             access=arguments.get("access") or None, cwd=arguments.get("cwd") or None,
-            add_dirs=None if add_dirs is None else list(add_dirs),
+            add_dirs=None if add_dirs is None else list(add_dirs), account=arguments.get("account") or None,
         )
     if name == "subagent_start":
-        resume_job = arguments.get("resume_job")
-        if resume_job:
-            jobs.require_visible_job(resume_job, helper_root)
+        earlier_job = arguments.get("resume_job")
+        if earlier_job:
+            jobs.require_visible_job(earlier_job, helper_root)
         status = jobs.create_job(
             runtime=str(arguments.get("runtime") or "claude"),
             prompt=str(arguments.get("prompt") or ""),
@@ -632,7 +638,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
             max_turns=arguments.get("max_turns"),
             timeout_seconds=int(arguments.get("timeout_seconds") or 1800),
             add_dirs=list(arguments.get("add_dirs") or []),
-            resume_job=resume_job,
+            resume_job=earlier_job,
             host=detect_host(client),
             helper_root=helper_root,
         )
@@ -664,7 +670,8 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
         return summarize(jobs.pause(_job_id(arguments, helper_root)), helper_root=helper_root)
     if name == "subagent_resume":
         return resume_job(_job_id(arguments, helper_root), arguments.get("text") or None,
-                          override=arguments.get("override") or None, helper_root=helper_root)
+                          override=arguments.get("override") or None, helper_root=helper_root,
+                          account=arguments.get("account") or None)
     if name == "subagent_list":
         return {"jobs": jobs.list_jobs(int(arguments.get("limit") or 20),
                                        resumable_only=bool(arguments.get("resumable_only")), helper_root=helper_root)}
@@ -680,13 +687,15 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
 def continue_job(job_id: str, text: str, *, reply_to: str | None = None, override: str | None = None,
                  timeout_seconds: int | None = None, host: str | None = None,
                  model: str | None = None, helper_root: str | None = None, access: str | None = None,
-                 cwd: str | None = None, add_dirs: list[str] | None = None) -> dict[str, Any]:
+                 cwd: str | None = None, add_dirs: list[str] | None = None,
+                 account: str | None = None) -> dict[str, Any]:
     """Deliver a message to a running job, or continue a stopped job's conversation as a new job.
 
     The continuation keeps everything the original job was started with (runtime, folder,
     account pin, model, effort, access) and its override. A stopped Antigravity job can take an explicit model.
-    `access`, `cwd` and `add_dirs` replace the job's own values, checked as for a new job; a job that
+    `access`, `cwd`, `add_dirs` and `account` replace the job's own values, checked as for a new job; a job that
     still runs is paused first (its worker stops, its conversation is kept), then continued with them.
+    Naming an account counts as a change even when it is the conversation's current owner.
     """
 
     target = jobs.latest_continuation(job_id, helper_root=helper_root)
@@ -694,12 +703,23 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
     if model is not None and (status.get("runtime") != "antigravity" or status.get("state") in jobs.ACTIVE_STATES):
         raise ValueError("a model change requires a stopped Antigravity job")
     spec = jobs.read_spec(target)
-    changed = _switch(spec, access, cwd, add_dirs) if (access, cwd, add_dirs) != (None, None, None) else {}
+    if account is not None and load_config().runtime(spec.runtime).find(account) is None:
+        raise ValueError(f"no {spec.runtime} account named '{account}'")
+    point = jobs.resume_point(target)
+    owner = (point[1] if point else None) or status.get("account") or spec.account or spec.resume_account
+    if account is not None and point is not None and not owner \
+            and not hasattr(get_runtime(spec.runtime), "transfer_session"):
+        raise ValueError(f"job {target} has a conversation but no record of which account holds it, "
+                         f"so it cannot be continued on '{account}'")
+    transfer_notice = jobs.transfer_session_notice(spec.runtime, account, owner)
+    effective_account = (owner or account) if transfer_notice else account
+    changed = _switch(spec, access, cwd, add_dirs, effective_account) \
+        if (access, cwd, add_dirs, account) != (None, None, None, None) else {}
     paused = False
     if changed:
         if reply_to:
             raise ValueError("reply_to answers a question of the running job and can't be combined with a change of "
-                             "access, folder or extra folders; answer first, or put the answer in the message text")
+                             "access, folder, extra folders or account; answer first, or put the answer in the message text")
         if status.get("state") in jobs.ACTIVE_STATES:
             if jobs.resume_point(target) is None:
                 raise ValueError(
@@ -709,15 +729,20 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
             status = jobs.pause(target)
             paused = status.get("state") == "paused" and status.get("outcome") == "paused"
         note = _switch_note(spec, changed)
+        if transfer_notice:
+            note = f"{note} {transfer_notice}"
         text = f"{neutral_text(note) if spec.runtime == 'antigravity' else note}\n\n{text}"
     elif status.get("state") in jobs.ACTIVE_STATES:
         record = messages.queue_for_worker(target, text, reply_to)
         if record is not None:
             return {"job_id": target, "delivered": "queued for the running subagent", "message_id": record["id"]}
-    # A job pinned to an account (explicit-only ones must be) continues on that account.
+    # A job pinned to an account (explicit-only ones must be) continues on that account,
+    # unless the caller named another: that name goes through so jobs can move the
+    # conversation there, or keep it on the owner (with its notice) where it can't move.
     try:
         follow_up = jobs.create_job(
-            runtime=spec.runtime, prompt=text, cwd=changed.get("cwd", spec.cwd), account=spec.account,
+            runtime=spec.runtime, prompt=text, cwd=changed.get("cwd", spec.cwd),
+            account=account if account is not None else spec.account,
             model=model if spec.runtime == "antigravity" else spec.model, effort=spec.effort,
             override=override, access=changed.get("access", spec.access), max_turns=spec.max_turns,
             timeout_seconds=int(timeout_seconds or spec.timeout_seconds),
@@ -731,20 +756,23 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
     reply: dict[str, Any] = {"job_id": target, "new_job": summarize(follow_up, helper_root=helper_root)}
     if changed:
         reply["changed"] = changed
+    if transfer_notice:
+        reply["note"] = transfer_notice
     if paused:
         jobs.update_status(target, message=f"paused to continue as job {follow_up['job_id']} with "
                                            f"{_describe(changed)}")
         jobs.claim_delivery(target)  # the caller paused it: no wake-up for its "paused" result
         reply.update(paused=True, delivered=f"paused the running job and continued it as a new job with "
-                                            f"{_describe(changed)}")
+                                            f"{_describe(changed)}" + (f" {transfer_notice}" if transfer_notice else ""))
     else:
         reply["delivered"] = "continued the stopped conversation as a new job" + (
-            f" with {_describe(changed)}" if changed else "")
+            f" with {_describe(changed)}" if changed else "") + (f" {transfer_notice}" if transfer_notice else "")
     return reply
 
 
 def resume_job(job_id: str, text: str | None = None, *, override: str | None = None,
-               host: str | None = None, helper_root: str | None = None) -> dict[str, Any]:
+               host: str | None = None, helper_root: str | None = None,
+               account: str | None = None) -> dict[str, Any]:
     """Continue a stopped job's conversation as a new job, with an optional follow-up text.
 
     Works on paused, cancelled and otherwise stopped jobs, like subagent_message on a stopped
@@ -760,13 +788,19 @@ def resume_job(job_id: str, text: str | None = None, *, override: str | None = N
     if jobs.worker_alive(status):
         raise ValueError(jobs.still_running(target, f"its worker process {status.get('child_pid')} is still alive"))
     reply = continue_job(target, text or "Continue the task from where you stopped.",
-                         override=override, host=host, helper_root=helper_root)
+                         override=override, host=host, helper_root=helper_root, account=account)
     jobs.claim_delivery(target)  # the caller resumed it: no SessionStart pending listing for the old job
     return reply
 
 
-def _switch(spec: Any, access: str | None, cwd: str | None, add_dirs: list[str] | None) -> dict[str, Any]:
-    """The settings that differ from the job's own, checked as a new job from this session would be."""
+def _switch(spec: Any, access: str | None, cwd: str | None, add_dirs: list[str] | None,
+            account: str | None = None) -> dict[str, Any]:
+    """The settings that differ from the job's own, checked as a new job from this session would be.
+
+    `account` is the effective account the caller named (the owner, where the runtime cannot
+    move the conversation): naming one always counts as a change, even naming the current
+    owner, so the caller passes it whenever an account was named at all.
+    """
 
     new_access = access or spec.access
     new_cwd, new_dirs = jobs.check_access(new_access, cwd or spec.cwd, spec.add_dirs if add_dirs is None else add_dirs)
@@ -780,11 +814,13 @@ def _switch(spec: Any, access: str | None, cwd: str | None, add_dirs: list[str] 
         changed["cwd"] = new_cwd
     if new_dirs != list(spec.add_dirs):
         changed["add_dirs"] = new_dirs
+    if account is not None:
+        changed["account"] = account
     return changed
 
 
 def _changes(changed: dict[str, Any]) -> list[tuple[str, str]]:
-    labels = {"access": "access", "cwd": "folder", "add_dirs": "extra folders"}
+    labels = {"access": "access", "cwd": "folder", "add_dirs": "extra folders", "account": "account"}
     return [(labels[key], (", ".join(value) or "none") if key == "add_dirs" else value)
             for key, value in changed.items()]
 

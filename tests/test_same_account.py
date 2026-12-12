@@ -8,7 +8,7 @@ import time
 from unittest.mock import patch
 
 from helpers import TempHome
-from cli_subagents import accounts, cli, jobs, mcp_server
+from cli_subagents import accounts, cli, jobs, mcp_server, tools
 from cli_subagents.config import Account, load_config, save_config
 from cli_subagents.fsutil import write_json
 from cli_subagents.runner import Runner
@@ -203,6 +203,54 @@ class SameAccountTests(TempHome):
             self.assertTrue(messages[-1]["result"]["isError"])
             self.assertIn("cannot change this", messages[-1]["result"]["content"][0]["text"])
             spawn.assert_not_called()
+
+    def test_fresh_start_refusal_mentions_continuing_an_earlier_job_here(self):
+        own = self.configure("claude")
+        with patch.object(jobs, "spawn_detached") as spawn:
+            with self.assertRaises(ValueError) as caught:
+                jobs.create_job(runtime="claude", host="claude", account=own,
+                                cwd=str(self.project), prompt="fake task")
+            spawn.assert_not_called()
+        self.assertIn("To continue an earlier csa job here, `csa message <job> --account <name>` "
+                      "keeps its conversation.", str(caught.exception))
+        with patch.object(jobs, "spawn_detached") as spawn:
+            with self.assertRaises(ValueError) as overridden:
+                jobs.create_job(runtime="claude", host="claude", account=own, allow_same_account="user asked for more jobs",
+                                cwd=str(self.project), prompt="fake task")
+            spawn.assert_not_called()
+        self.assertIn("To continue an earlier csa job here, `csa message <job> --account <name>` "
+                      "keeps its conversation.", str(overridden.exception))
+        self.assertIn("--allow-same-account cannot change this", str(overridden.exception))
+
+    def test_continuation_onto_the_callers_own_account_is_not_excluded(self):
+        own = self.configure("claude")
+        origin = jobs.create_job(runtime="claude", prompt="fake task", cwd=str(self.project),
+                                 account="other", start=False)["job_id"]
+        jobs.update_status(origin, state="done", outcome="success", session_id="sess-1",
+                           account="other", finished_at=time.time())
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()):
+            status = jobs.create_job(runtime="claude", host="claude", prompt="carry on",
+                                     cwd=str(self.project), account=own, resume_job=origin)
+        spec = jobs.read_spec(status["job_id"])
+        self.assertEqual(spec.account, own)
+        self.assertEqual(spec.resume_account, "other")
+        self.assertEqual(spec.excluded_accounts, [])
+
+    def test_continue_job_onto_the_callers_own_account_is_not_excluded(self):
+        own = self.configure("claude")
+        origin = jobs.create_job(runtime="claude", prompt="fake task", cwd=str(self.project),
+                                 account="other", start=False)["job_id"]
+        jobs.update_status(origin, state="done", outcome="success", session_id="sess-1",
+                           account="other", finished_at=time.time())
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()):
+            reply = tools.continue_job(origin, "carry on", host="claude", account=own)
+        spec = jobs.read_spec(reply["new_job"]["job_id"])
+        self.assertEqual(spec.account, own)
+        self.assertEqual(spec.resume_account, "other")
+        self.assertEqual(spec.excluded_accounts, [])
+        self.assertEqual(reply["changed"], {"account": own})
+        self.assertIn(f"account {own}", reply["delivered"])
+        self.assertIn(f"Your account is now {own}", spec.prompt)
 
     def test_runner_does_not_fall_back_to_caller(self):
         self.configure("claude")

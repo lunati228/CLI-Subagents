@@ -309,6 +309,21 @@ def session_index(folders: list[Path]) -> dict[str, dict[str, Any]]:
         return _scan_session_index(wanted)
 
 
+def transfer_session_notice(runtime: str, requested_account: str | None, owner: str | None) -> str | None:
+    """Why a named account cannot take a conversation over: this runtime cannot move it.
+
+    None when there is nothing to say: no account was named, the named account is the
+    conversation's owner, or the runtime can copy the session to the named account.
+    """
+
+    if not requested_account or not owner or requested_account == owner:
+        return None
+    if hasattr(get_runtime(runtime), "transfer_session"):
+        return None
+    return (f"{runtime.capitalize()} cannot move a conversation between accounts, so this "
+            f"continuation stays on '{owner}' instead of '{requested_account}'.")
+
+
 def create_job(**kwargs: Any) -> dict[str, Any]:
     """Validate a request, check the limits, write the job record and start its runner.
 
@@ -386,6 +401,7 @@ def _create_job(
     resume_activity_at = None
     resume_from_model = None
     previous_host_session = None
+    transfer_notice = None
     title = _prompt_title(prompt)
     if resume_job:
         resume_job = latest_continuation(resume_job, helper_root=helper_root)
@@ -421,16 +437,29 @@ def _create_job(
         if override is None:
             # The user authorized this work when it started; continuing it is the same work.
             override = previous_spec.get("override") or None
+        requested_account = account
+        if requested_account is not None and runtime_config.find(requested_account) is None:
+            raise ValueError(f"no {runtime} account named '{requested_account}'")
         resume_config = runtime_config.find(resume_account) if resume_account else None
         if resume_config and resume_config.explicit_only and account != resume_account:
-            # Continuing a conversation that was started by naming this account names it again.
+            # An explicit-only conversation may move to a named other account (the runner
+            # copies the session there); unnamed, it may only stay where it was started by
+            # naming that account. Naming the explicit-only account itself stays above.
             # The account's limits, spend caps and cooldowns still apply below and in the runner.
             started_there = previous_spec.get("account") == resume_account
-            if account or not started_there:
+            if account is None and not started_there:
                 raise ValueError(f"Resuming explicit-only account '{resume_account}' requires account='{resume_account}'")
-            account = resume_account
+            if account is None:
+                account = resume_account
         if not hasattr(get_runtime(runtime), "transfer_session"):
-            # The session lives in one account's folder and can't be moved: stay there.
+            # The session lives in one account's folder and can't be moved: stay there. With
+            # no record of that folder at all, refuse a named account plainly instead of
+            # silently leasing the named one and resuming a conversation that isn't there.
+            if requested_account is not None and not resume_account:
+                raise ValueError(
+                    f"job {resume_job} has a conversation but no record of which account holds it, "
+                    f"so it cannot be continued on '{requested_account}'")
+            transfer_notice = transfer_session_notice(runtime, requested_account, resume_account)
             account = resume_account or account
         if runtime == "antigravity":
             if "resume_model" in closed:
@@ -460,6 +489,11 @@ def _create_job(
         if excluded_accounts and len(excluded_accounts) == len(candidates):
             raise ValueError(accounts.same_account_refusal(runtime_config, sorted(excluded_accounts), native_tool,
                                                            overridden=bool(allow_same_account)))
+
+    if resume_job and account:
+        # A continuation explicitly moved (or kept) on this account must not be excluded
+        # from it, even onto the caller's own account: excluded is a fresh-start guard.
+        excluded_accounts.discard(account)
 
     model, effort = plans.normalize_model(runtime, model, effort)
     try:
@@ -526,8 +560,8 @@ def _create_job(
         "attempts": [],
         "warnings": [],
         # The runner rewrites "warnings"; this key survives, and summarize() shows it with them.
-        "limit_notes": [note for note in admission.warnings if not note.startswith("effort lowered from")]
-        if admission else [],
+        "limit_notes": ([note for note in admission.warnings if not note.startswith("effort lowered from")]
+                        if admission else []) + ([transfer_notice] if transfer_notice else []),
     }
     if not start:
         # An unstarted stub (start=False) never had a runner to lose: mark it so the
@@ -689,7 +723,8 @@ def resume_point(job_id: str) -> tuple[str, str | None] | None:
 
     Looked up in order: the runner's final record (inbox-closed.json), the status, the
     event log (a runner that died before it saved the id, e.g. the PC was switched off),
-    and, for a continuation that never ran, the conversation it was meant to continue.
+    the job's own account pin, and, for a continuation that never ran, the conversation
+    it was meant to continue.
     None when the job never had a conversation.
     """
 
@@ -724,7 +759,7 @@ def _resume_point(job_id: str, status: dict[str, Any] | None = None,
     phantom = {item["session_id"] for item in attempts
                if item.get("before_start") is True and item.get("session_id") and item.get("session_id") != inherited}
     last_account = next((item.get("account") for item in reversed(attempts) if item.get("account")), None)
-    account = closed.get("account") or status.get("account") or last_account
+    account = closed.get("account") or status.get("account") or last_account or spec.get("account")
     closed_session = closed.get("session_id")
     session = closed_session or status.get("session_id")
     if session in phantom:

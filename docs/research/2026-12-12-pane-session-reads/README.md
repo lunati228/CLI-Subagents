@@ -126,3 +126,38 @@ a session with few jobs skips the other folders' reads entirely (covered by
 `tests/test_session_index.py`, which counts the reads). The CLI time also
 includes building every row (event-log streaming for cost), which this
 change does not touch.
+
+## Follow-up: the index write moved out of the admission lock
+
+CI on 0.2.83 (`70d6eda`) failed one job, Windows / Python 3.11, in
+`test_admission_queue.test_caps_exact_under_concurrency`: five starts timed out
+on `admission.lock`. That test runs fsutil's clock 40x fast, so a holder that
+sits still for 0.75 s real time counts as stuck. 0.2.83 had added the index
+write (lock, read, rewrite of the whole index) inside the admission lock, so
+every start held it longer, and the index grows with every job. It was the only
+failure of this test in the last 40 failed CI runs. The write now happens right
+after the lock is released; a session read in between sees a folder the index
+lacks and rebuilds it.
+
+Measurement: `admission_hold.py` (in this folder) times how long each start
+holds `admission.lock`, with fakes only (temp home, `spawn_detached` patched,
+no runner, $0). The index is seeded with 5,000 entries, about the size of the
+owner's real job folder. Before = `70d6eda` exported with `git archive`; after =
+the fix. Windows 11 (10.0.26300), Python 3.12.10, 2026-12-12, run while the full
+test suite was running on the same machine (noisy; three runs each,
+interleaved):
+
+```text
+python admission_hold.py <before>/src <before>/tests 100 5000
+python admission_hold.py src tests 100 5000
+
+before starts=100 seed=5000 median_ms=108.19 p90_ms=246.70 max_ms=505.91
+after  starts=100 seed=5000 median_ms=67.78 p90_ms=218.36 max_ms=393.16
+before starts=100 seed=5000 median_ms=90.88 p90_ms=158.38 max_ms=510.00
+after  starts=100 seed=5000 median_ms=41.55 p90_ms=72.40 max_ms=92.89
+before starts=100 seed=5000 median_ms=103.80 p90_ms=148.67 max_ms=269.67
+after  starts=100 seed=5000 median_ms=52.78 p90_ms=73.72 max_ms=178.01
+```
+
+Median hold per start: 91-108 ms before, 42-68 ms after. With an empty index
+(200 starts, no seed) the difference was within the noise.

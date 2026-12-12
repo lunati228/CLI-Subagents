@@ -317,9 +317,25 @@ def create_job(**kwargs: Any) -> dict[str, Any]:
     """
 
     if not kwargs.get("start", True):
-        return _create_job(**kwargs)
-    with progress_file_lock(state_dir() / "admission.lock", stall_timeout=ADMISSION_STALL_TIMEOUT_S):
-        return _create_job(**kwargs)
+        status = _create_job(**kwargs)
+    else:
+        with progress_file_lock(state_dir() / "admission.lock", stall_timeout=ADMISSION_STALL_TIMEOUT_S):
+            status = _create_job(**kwargs)
+    # After the admission lock: the index write (and any wait behind a session read
+    # rebuilding it) never holds up other starts. A read in between just sees a folder
+    # the index lacks and rebuilds it.
+    _index_new_job(status)
+    return status
+
+
+def _index_new_job(status: dict[str, Any]) -> None:
+    try:
+        spec = read_json(job_dir(status["job_id"]) / "spec.json", None)
+    except (OSError, ValueError):
+        return
+    if isinstance(spec, dict):
+        record_session_index(status["job_id"], session=spec.get("host_session_id"),
+                             parent=spec.get("parent_job"), continues=status.get("continues"))
 
 
 def _create_job(
@@ -519,8 +535,6 @@ def _create_job(
         # (start=True) records carry no marker and keep the grace recovery.
         status["stub"] = True
     write_json(folder / "status.json", status)
-    record_session_index(spec.job_id, session=spec.host_session_id, parent=spec.parent_job,
-                         continues=resume_job or None)
     if start:
         try:
             entry = str(Path(__file__).resolve().with_name("__main__.py"))

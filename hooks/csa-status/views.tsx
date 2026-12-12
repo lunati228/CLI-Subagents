@@ -25,6 +25,9 @@ export type BandModel = {
   session: { age: string; prompts: number } | null
   cost: number | null
   csaMissing: boolean
+  // The session jobs behind `agents` are stale (their last read failed, or no good read is
+  // recent): the count is the last known one, marked Updating…, and a zero never reads as none.
+  agentsStale: boolean
 }
 
 // The band is a quiet strip under the prompt, so it holds three type tiers mostly by weight and
@@ -108,13 +111,14 @@ export const band = (ui: Ui, columns: number, m: BandModel, press: { agents: Pre
     <Text key="csa-band-agent-count" color="warning" weight="bold" tabular>{`${m.agents}`}</Text>
   ) : null
   const agentPrefix = m.agents ? (compact ? 'Agents (' : '')
-    : m.agents === null ? 'Subagents …' : compact ? 'Agents (0)' : 'No subagents running'
+    : m.agents === null || m.agentsStale ? 'Subagents …' : compact ? 'Agents (0)' : 'No subagents running'
   const agentSuffix = m.agents ? (compact ? ')' : ` subagent${m.agents === 1 ? '' : 's'} running`) : ''
   const actions = (
     <Box key="csa-band-actions" flexDirection="row" alignItems="center" columnGap="xs" flexShrink={0}>
       <Button key="csa-agents" dimColor={!m.agents} onPress={press.agents}>
         {agentPrefix}{agentCount}{agentSuffix}
       </Button>
+      {m.agentsStale && <Text size="footnote" dimColor>{'Updating…'}</Text>}
       <Button key="csa-quota" label="Usage" onPress={press.usage} />
       {m.csaMissing && columns >= BAND_COLUMNS.resets && <Text size="footnote" dimColor>{'csa not available'}</Text>}
     </Box>

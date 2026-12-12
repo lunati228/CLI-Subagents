@@ -136,6 +136,9 @@ const JOBS_PANE_MS = 10_000
 const USAGE_FRESH_MS = 5 * 60_000
 const GIT_MS = 30_000
 const COMMAND_TIMEOUT_MS = 5_000
+// A jobs list is the band's and pane's lifeline and reads a whole feed, so it gets longer than
+// a peek: a slow, loaded machine must still answer within it rather than read as a failure.
+const JOBS_TIMEOUT_MS = 15_000
 // A control is not a read: cancel waits up to 15 s for the worker to stop, so it gets longer.
 const CONTROL_TIMEOUT_MS = 20_000
 // A read a press starts waits this long, so the redraw the press asked for goes out first.
@@ -176,14 +179,17 @@ const payload = async (command: () => Promise<ProcessRunResult>) => json(await r
 // poll's figures are unchanged (no redraw), so staleness is judged from these instead.
 let ownJobsCheckedAt = 0
 let allJobsCheckedAt = 0
+// The session list's last successful read: the band judges its freshness from this.
+let ownJobsOkAt = 0
 const jobsCheckedAt = (all: boolean) => all ? allJobsCheckedAt : ownJobsCheckedAt
 const jobsStale = (all: boolean, now: number, interval: number) => now - jobsCheckedAt(all) >= interval
 
-// A jobs list that keeps failing is retried less and less often: after 10s, 20s, 40s and so on,
-// capped at five minutes, until a read succeeds and puts it back on its normal cadence. The
-// delay doubles per failure and is kept per list, like the last-attempt times above.
+// A jobs list that keeps failing is retried less and less often: after 10s, 20s, then every
+// 30s, until a read succeeds and puts it back on its normal cadence. The delay doubles per
+// failure up to the cap and is kept per list, like the last-attempt times above. The cap stays
+// short on purpose: one slow csa must not hide a new job for minutes.
 const JOB_FAIL_BASE_MS = JOBS_PANE_MS
-const JOB_FAIL_MAX_MS = 5 * 60_000
+const JOB_FAIL_MAX_MS = 30_000
 let ownRetryDelay = JOB_FAIL_BASE_MS
 let allRetryDelay = JOB_FAIL_BASE_MS
 let ownRetryAt = 0
@@ -224,6 +230,7 @@ const keptJobs = (prev: Reading<Job[]> | null, data: Job[] | null, now: number, 
     return { ...prev, at: now, failed: true }
   }
   noteJobsSuccess(all)
+  if (!all) ownJobsOkAt = now
   if (prev?.data && JSON.stringify(prev.data) === JSON.stringify(data)) {
     // Unchanged figures skip the redraw, except once when this poll ends a stale stretch the
     // pane was showing as Updating…, or clears a failed mark: then the pane must redraw.
@@ -239,6 +246,13 @@ const output = async (command: () => Promise<ProcessRunResult>) => {
 }
 
 let panelsStarted = false
+// The band's session list is stale when its last read failed (marked, or never landed at all),
+// when polling has begun but no read has landed yet, or when the last good read is older than
+// the band's cadence by a poll's margin. A stale list is shown as such, never as a fresh zero.
+const BAND_STALE_MS = BAND_MS + JOBS_PANE_MS
+const sessionJobsStale = (own: Reading<Job[]> | null, now: number) =>
+  own === null ? panelsStarted
+    : own.data === null || own.failed === true || ownJobsOkAt === 0 || now - ownJobsOkAt >= BAND_STALE_MS
 let pollingJobs = false
 let readingAll = false
 let refreshingQuota = false
@@ -260,11 +274,11 @@ const refusesArgument = (result: ProcessRunResult | null) =>
 const readSessionJobs = async ($: EngineInterface): Promise<Job[] | null> => {
   const [id, cwd] = await Promise.all([$.session.id(), $.session.cwd()])
   if (hasSessionFilter) {
-    const result = await run(() => $.process.run(['csa', 'jobs', '--json', '--all', '--session', id], { timeoutMs: COMMAND_TIMEOUT_MS }))
+    const result = await run(() => $.process.run(['csa', 'jobs', '--json', '--all', '--session', id], { timeoutMs: JOBS_TIMEOUT_MS }))
     if (!refusesArgument(result)) return parseJobs(json(result))
     hasSessionFilter = false
   }
-  const all = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: COMMAND_TIMEOUT_MS })))
+  const all = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: JOBS_TIMEOUT_MS })))
   return all && sessionJobs(all, id, cwd)
 }
 
@@ -408,7 +422,7 @@ const readAllJobs = async ($: EngineInterface, now: number) => {
   if (readingAll) return
   readingAll = true
   try {
-    const data = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: COMMAND_TIMEOUT_MS })))
+    const data = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: JOBS_TIMEOUT_MS })))
     const prev = await read($, jobs)
     const next = keptJobs(prev, data, now, true)
     if (next !== prev) await update($, jobs, () => next)
@@ -472,6 +486,96 @@ const refreshJobLists = async ($: EngineInterface) => {
   if (await read($, allJobs)) await readAllJobs($, now)
   return data
 }
+
+// A job this session just started or continued, from a tool call: read the session list now,
+// with the failure back-off reset, instead of waiting for the next poll to notice the job.
+const refreshSessionJobsNow = async ($: EngineInterface) => {
+  if (!(await isOnDesktop($))) return
+  ownRetryAt = 0
+  ownRetryDelay = JOB_FAIL_BASE_MS
+  await refreshJobLists($)
+}
+
+// The verbs that start or continue a job, as opposed to reading about one (`csa jobs`, `peek`).
+const CSA_JOB_VERBS = new Set(['run', 'message', 'start', 'resume'])
+
+// Words that only wrap the real command (`time csa run`, `sudo csa ...`, `env FOO=1 csa ...`,
+// `nohup`/`command`/`nice` likewise). Wrappers that take their own arguments (`timeout 30`,
+// `sudo -u x`, `time -p`) are not recognised: telling them apart needs real argument parsing.
+const CSA_WRAPPERS = new Set(['time', 'sudo', 'env', 'nohup', 'command', 'nice'])
+
+// The command with heredoc bodies removed: lines between a `<<DELIM` opener (outside quotes)
+// and its terminator are data for the opener's command, never commands themselves. The opener
+// line itself stays, so a real command after it on the same line still counts.
+const withoutHeredocs = (command: string) => {
+  const kept: string[] = []
+  let delimiter: string | null = null
+  for (const line of command.split('\n')) {
+    if (delimiter) {
+      if (line.trim() === delimiter) delimiter = null
+      continue
+    }
+    kept.push(line)
+    let quote: string | null = null
+    for (let i = 0; i + 1 < line.length; i++) {
+      const ch = line[i]!
+      if (quote) { if (ch === quote) quote = null; continue }
+      if (ch === '"' || ch === "'") quote = ch
+      else if (ch === '<' && line[i + 1] === '<') {
+        const opener = /^<<-?\s*["']?([A-Za-z_][A-Za-z0-9_]*)/.exec(line.slice(i))
+        if (opener) delimiter = opener[1]!
+        break
+      }
+    }
+  }
+  return kept.join('\n')
+}
+
+// Splits a command into its segments at `&&`, `||`, `;`, `&`, `|` and newlines, ignoring
+// separators inside quotes (a backslash escapes the next character outside single quotes, and
+// inside double quotes where the shell lets it). Quote characters stay in the segments; the
+// word check below only ever reads a segment's first words.
+const commandSegments = (command: string) => {
+  const segments: string[] = []
+  let current = ''
+  let quote: string | null = null
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!
+    if (quote) {
+      current += ch
+      if (ch === '\\' && quote === '"' && i + 1 < command.length) current += command[++i]
+      else if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") { quote = ch; current += ch; continue }
+    if (ch === '\\' && i + 1 < command.length) { current += ch + command[++i]; continue }
+    if (ch === '&' || ch === '|' || ch === ';' || ch === '\n') { segments.push(current); current = ''; continue }
+    current += ch
+  }
+  segments.push(current)
+  return segments
+}
+
+// Whether a Bash command starts or continues a csa job: some command in it is `csa` (any case,
+// `csa.exe` included) with one of those verbs, after a separator, an env assignment or a
+// wrapper word, inside `$(...)` or `(...)`, possibly as a path's last part and possibly after
+// global flags (`csa --account a run`; `--account` is the one flag before the verb that takes a
+// separate value). The same words as another command's argument (`echo csa run`), inside
+// quotes or in a heredoc body, start nothing.
+const startsCsaJob = (command: string) =>
+  commandSegments(withoutHeredocs(command)).some(segment => {
+    let text = segment.trim()
+    while (text.startsWith('$(') || text.startsWith('(')) text = text.slice(text.startsWith('$(') ? 2 : 1).trimStart()
+    const words = text.split(/\s+/).filter(Boolean)
+    let at = 0
+    while (at < words.length && (CSA_WRAPPERS.has(words[at]!) || /^[A-Za-z_][A-Za-z0-9_]*=\S+$/.test(words[at]!))) at++
+    const program = (words[at] ?? '').replace(/^["']|["']$/g, '').split(/[\\/]/).pop()?.replace(/\.exe$/i, '').toLowerCase()
+    if (program !== 'csa') return false
+    let verbAt = at + 1
+    while (verbAt < words.length && words[verbAt]!.startsWith('-'))
+      verbAt += words[verbAt]!.includes('=') || words[verbAt] !== '--account' ? 1 : 2
+    return CSA_JOB_VERBS.has(words[verbAt] ?? '')
+  })
 
 // The job a resume started: the id its output names when the refreshed lists know it, else the
 // timestamped id it printed, else the newest job linked from the one it continues.
@@ -787,9 +891,28 @@ const renderPane = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'>)
 }
 
 // The desktop app attaches on its first ask to draw, so a session hook waits on nothing: the band
-// draws at once from what is known, and the figures fill in as their reads land.
+// draws at once from what is known, and the figures fill in as their reads land. Queued once at a
+// time: a reload can leave this instance drawing with no session.start or attach reaching it (or
+// with a start that ran before the desktop surface was bound, when starting polling no-ops), so
+// every band draw asks again until polling is running; the queue flag stops the asks doubling up.
+let beginQueued = false
+// The snapshot refresh timer, started wherever the module comes alive on the desktop: the guard
+// keeps one timer however often session.start (first prompt, again after a reload) or a band
+// draw after a reload asks for it. refresh() itself no-ops off the desktop.
+let refreshTimerStarted = false
+const startRefreshTimer = ($: EngineInterface) => {
+  if (refreshTimerStarted) return
+  refreshTimerStarted = true
+  $.clock.every(REFRESH_MS, () => void refresh($))
+}
 const begin = ($: EngineInterface) => {
-  $.clock.after(1, () => void Promise.all([refresh($), startPanelPolling($)]).catch(() => undefined))
+  if (beginQueued) return
+  beginQueued = true
+  $.clock.after(1, () => {
+    startRefreshTimer($)
+    void Promise.all([refresh($), startPanelPolling($)]).catch(() => undefined)
+      .finally(() => { beginQueued = false })
+  })
 }
 
 export const register: Register = (on, options) => {
@@ -800,7 +923,7 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     begin($)
-    $.clock.every(REFRESH_MS, () => void refresh($))
+    startRefreshTimer($)
 
     return started
   })
@@ -901,9 +1024,21 @@ export const register: Register = (on, options) => {
     return spawned
   }).catch((_$, e, next) => next(e))
 
-  // A spawned agent shows as running only once it has started; look again shortly after.
-  on('tool.call', { tool: 'Agent' }, ($, e, next) => {
-    $.clock.after(2000, () => void refresh($))
+  // A spawned agent shows as running only once it has started; look again shortly after. A csa
+  // job this session starts or continues (a Bash `csa run|message|start|resume`, or the subagent
+  // tools, whose names carry their server as a prefix) likewise: refresh this session's list
+  // right after the call, back-off or not, instead of waiting for the next poll.
+  on('tool.call', ($, e, next) => {
+    const { tool, input } = e as unknown as { tool?: unknown; input?: { command?: unknown } }
+    const name = typeof tool === 'string' ? tool : ''
+    if (name === 'Agent') {
+      $.clock.after(2000, () => void refresh($))
+    } else if (name === 'Bash') {
+      if (typeof input?.command === 'string' && startsCsaJob(input.command))
+        $.clock.after(2000, () => void refreshSessionJobsNow($).catch(() => undefined))
+    } else if (/(?:^|__)subagent_(?:start|message)$/.test(name)) {
+      $.clock.after(2000, () => void refreshSessionJobsNow($).catch(() => undefined))
+    }
 
     return next(e)
   })
@@ -944,11 +1079,14 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.surface !== 'desktop' || e.props.hasSurvey) return next(e)
+    // The draw itself proves this instance is live on the desktop, timers or not (a reload can
+    // strand it drawing on old atoms): (re)start them here, once, until polling is running.
+    if (!panelsStarted) begin($)
 
     const ui = $.ui.resolve(e)
     const { Box } = ui
     // The band is one site for every plugin: what the plugins beneath draw stays, under this one.
-    const [snap, turn, own, below] = await Promise.all([read($, snapshot), read($, lastTurn), read($, ownJobs), next(e)])
+    const [now, snap, turn, own, below] = await Promise.all([$.clock.now(), read($, snapshot), read($, lastTurn), read($, ownJobs), next(e)])
     const turnShown = snap !== null && turn !== null && turn.at >= snap.startedAt
     const idleMs = turnShown && !e.props.isWorking ? Math.max(0, snap.at - turn.at) : null
     const app = snap && appRow(snap.limits, snap.at)
@@ -974,6 +1112,7 @@ export const register: Register = (on, options) => {
           session: snap && { age: ago(snap.at - snap.startedAt), prompts: snap.prompts },
           cost: combinedCost(snap?.costUsd ?? null, csaJobs?.filter(job => !job.chain_context) ?? []),
           csaMissing: own !== null && own.data === null,
+          agentsStale: sessionJobsStale(own, now),
         }, {
           agents: () => openPanel($, AGENTS_PANE),
           usage: () => openPanel($, QUOTA_PANE),

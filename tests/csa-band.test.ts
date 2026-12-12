@@ -6,7 +6,10 @@ import { fullUsage, job, now, peek } from './csa-panel-fixtures'
 
 type World = {
   beneath?: string; agents: AgentInfo[]; weekly: number; appLimits?: SessionRateLimit[]; cwd?: string
+  surfaces?: string[]
   isNotifySent: boolean; toasts: string[]; notes: string[]
+  // How often the snapshot refresh read the agent list (once per refresh run).
+  agentLists?: number
   helpers?: Job[]
   activeJob?: Job
   // How the next `csa jobs --session` read ends: past its timeout, or refused by a csa without the flag.
@@ -25,7 +28,7 @@ type World = {
 // The engine beneath the plugin: a desktop session in a clean repo, its agents and limits from `w`.
 const world = (on: On, w: World, time = 1_000_000) => {
   const clock = mock.clock(on, { now: time })
-  on('session.surfaces', () => ({ value: ['desktop'] }) as never)
+  on('session.surfaces', () => ({ value: w.surfaces ?? ['desktop'] }) as never)
   on('session.cwd', () => ({ value: w.cwd ?? '/p/repo' }) as never)
   on('session.turns', () => ({ value: 3 }) as never)
   on('session.usage', () =>
@@ -38,7 +41,7 @@ const world = (on: On, w: World, time = 1_000_000) => {
       },
     }) as never,
   )
-  on('agent.list', () => ({ value: w.agents }) as never)
+  on('agent.list', () => { w.agentLists = (w.agentLists ?? 0) + 1; return { value: w.agents } as never })
   on('session.measure', (_$, e) => ({ changed: e.changed }))
   on('ui.notify', (_$, e) => {
     w.notes.push(e.text)
@@ -1532,10 +1535,11 @@ test('the live feed backs off while nothing new arrives and resets at once on ne
   await pane.unmount()
 })
 
-// A jobs list that keeps failing is retried after 10s, 20s, 40s, 80s, 160s, then every 300s.
+// A jobs list that keeps failing is retried after 10s, 20s, then every 30s: the delay is capped
+// at 30s, so one slow read cannot push the next try minutes away while a new job goes unnoticed.
 // Only the first failure redraws (the failed mark); the last figures stay, marked Updating…,
 // until a success closes the stretch and the normal cadence resumes.
-test('repeated jobs failures back off without redraws, keep the last list, and reset on success', async ($, on) => {
+test('repeated jobs failures retry at 10s, 20s, then every 30s, keep the last list, and reset on success', async ($, on) => {
   const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
   let renders = 0
   on('ui.render', { component: 'AbovePrompt' }, (_$, e, next) => {
@@ -1558,21 +1562,205 @@ test('repeated jobs failures back off without redraws, keep the last list, and r
   const failed = await paneText(pane)
   expect(failed).toContain('Fix the date parser')
   expect(failed).toContain('Updating…')
-  // Five more tries in the next 400s (at +10s, +30s, +70s, +150s, +310s from the first failure),
-  // where the plain 10s poll would try about 41 times; only the failed mark redraws.
-  await clock.advance(400_000)
-  expect(sessionCalls()).toBe(readsAtStart + 6)
-  expect(renders - rendersAtStart).toBe(1)
+  // The next tries land 10s, then 20s, then every 30s after the failure before them (the cap):
+  // covered by checking the exact tick each try is due on and the ticks before it.
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAtStart + 2)
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAtStart + 2)
+  await clock.advance(10_000)
+  expect(sessionCalls()).toBe(readsAtStart + 3)
+  await clock.advance(30_000)
+  expect(sessionCalls()).toBe(readsAtStart + 4)
+  await clock.advance(30_000)
+  expect(sessionCalls()).toBe(readsAtStart + 5)
+  // Only the failed mark redraws from the jobs polls, however many tries the cap allows in
+  // between; the one extra redraw is the snapshot refresh timer begin() now starts, firing
+  // once in this 100s window (it redraws with fresh figures on its own minute cadence).
+  expect(renders - rendersAtStart).toBe(2)
   const kept = await paneText(pane)
   expect(kept).toContain('Fix the date parser')
   expect(kept).toContain('Updating…')
-  // The next try is due 300s after the last failure; its success clears the mark…
+  // The next try is due 30s after the last failure; its success clears the mark…
   w.sessionRead = undefined
-  await clock.advance(210_000)
+  await clock.advance(30_000)
   expect(await paneText(pane)).not.toContain('Updating…')
   // …and the poll after it is back at the normal 10s cadence.
   const readsAfterReset = sessionCalls()
   await clock.advance(10_000)
   expect(sessionCalls()).toBe(readsAfterReset + 1)
   await pane.unmount()
+})
+
+// The band must not claim nothing is running from a read that never landed: a first read that
+// fails, and a last-good list kept past a failure, both read as unknown/stale instead. Only a
+// fresh successful read with no active jobs may say so.
+test('a failed first session read and a stale zero list never claim no subagents running', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], sessionRead: 'timeout' }
+  const { clock } = panelWorld(on, w)
+  await attachDesktop($, clock)
+  await clock.advance(1)
+  const failedFirst = await bandText($)
+  expect(failedFirst).not.toContain('No subagents running')
+  expect(failedFirst).toContain('Subagents …')
+  expect(failedFirst).toContain('Updating…')
+  // A fresh successful read whose list has nothing active may claim it.
+  w.sessionRead = undefined
+  w.activeJob = { ...job, state: 'done', outcome: 'success' }
+  await clock.advance(60_000)
+  const freshZero = await bandText($)
+  expect(freshZero).toContain('No subagents running')
+  expect(freshZero).not.toContain('Updating…')
+  // Once reads fail again, the kept zero list is stale: unknown again, never the none claim.
+  w.sessionRead = 'timeout'
+  await clock.advance(60_000)
+  const staleZero = await bandText($)
+  expect(staleZero).not.toContain('No subagents running')
+  expect(staleZero).toContain('Subagents …')
+  expect(staleZero).toContain('Updating…')
+})
+
+// A job this session starts or continues must show up at once, not at the next band poll: a Bash
+// `csa run|message|start|resume` (and the subagent tools) refresh the session list right after
+// the call, even while failure retries are backed off. Other commands, and a read-only
+// `csa jobs`, refresh nothing; `echo csa run` is not a csa command.
+test('a csa job tool call refreshes the session list at once, even during back-off', async ($, on) => {
+  on('tool.call', (_$, e) => ({ result: { tool: e.tool, ok: true } } as never))
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], sessionRead: 'timeout' }
+  const { calls, clock } = panelWorld(on, w)
+  const sessionCalls = () => calls.filter(call => call === 'csa jobs --json --all --session desktop-session').length
+  const toolCall = async (tool: string, input: object) => {
+    await $.tool.call({ tool, input } as never)
+    await clock.advance(2000)
+  }
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  await clock.advance(50)
+  // Two failures in: the next retry is backed off 20s, past any tick in this test's steps.
+  await clock.advance(10_000)
+  const backedOff = sessionCalls()
+  let expected = backedOff
+  // Alternating on purpose: a firing call attempts a read that resets the back-off, so no
+  // plain poll lands inside a non-firing call's step and muddies its count. Firing forms:
+  // plain, env-assigned, after a separator/background `&`, behind time/sudo/env, inside
+  // `$(...)` or `(...)`, as a path, and as `csa.exe`. Non-firing: other commands, a read-only
+  // jobs read, look-alike wrappers, and the words `csa run` as another command's argument.
+  const commands: [string, boolean][] = [
+    ['csa run --watch some-job', true],
+    ['ls -la', false],
+    ['csa message some-job -', true],
+    ['echo csa run', false],
+    ['CSA_X=1 csa start some-job', true],
+    ['csa jobs --json --all', false],
+    ['cd /p/repo && csa resume some-job', true],
+    ['grep csa run notes.txt', false],
+    ['start-job & csa run some-job', true],
+    ['times csa run some-job', false],
+    ['time csa run some-job', true],
+    ['sudo echo csa run', false],
+    ['sudo csa run some-job', true],
+    ['echo $(csa run some-job)', false],
+    ['env csa run some-job', true],
+    ['$(csa run some-job)', true],
+    ['env FOO=1 csa start some-job', true],
+    ['(csa run some-job)', true],
+    ['csa.exe run some-job', true],
+    ['/usr/bin/csa.exe message some-job -', true],
+    ['echo "a && csa run x"', false],
+    ['echo "a && b" && csa run x', true],
+    ["echo 'a; csa run x'", false],
+    ['cat <<EOF\ncsa run x\nEOF', false],
+    ['cat <<EOF\nbody\nEOF\ncsa run x', true],
+    ['CSA.EXE run x', true],
+    ['csa --account a jobs', false],
+    ['csa --account a run x', true],
+    ['nohup csa run x', true],
+    ['command csa run x', true],
+    ['nice csa run x', true],
+    ['csa --account=a message x -', true],
+  ]
+  for (const [command, fires] of commands) {
+    await toolCall('Bash', { command })
+    if (fires) expected++
+    expect(sessionCalls()).toBe(expected)
+  }
+  for (const tool of ['subagent_start', 'subagent_message', 'mcp__cli-subagents__subagent_start']) {
+    await toolCall(tool, {})
+    expected++
+    expect(sessionCalls()).toBe(expected)
+  }
+  await pane.unmount()
+})
+
+// After `csa update` reloads the mod in a running session, no session.start may reach this
+// instance (or it fires before the desktop surface is bound, so starting polling no-ops), and
+// the band keeps drawing from its atoms. The timers must still start on their own: with the
+// pane closed, a job started elsewhere shows up within one band cadence of the redraw.
+test('after a reload with no session.start, the band picks up a new job within one band cadence', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
+  const { calls, clock } = panelWorld(on, w)
+  const sessionCalls = () => calls.filter(call => call === 'csa jobs --json --all --session desktop-session').length
+  // No attach and no session.start: the module is live and the band draws, nothing else.
+  const band = await mountBand($)
+  expect(sessionCalls()).toBe(0)
+  await clock.advance(1)
+  expect(sessionCalls()).toBe(1)
+  expect(await paneText(band)).toContain('1 subagent running')
+  const listsAtStart = w.agentLists ?? 0
+  // A job starts elsewhere; the band's own once-a-minute poll, pane closed, picks it up, and
+  // the snapshot refresh timer recurs on the same cadence (one agent-list read per refresh).
+  w.helpers = [{ ...job, job_id: 'second', session_id: 'desktop-session' }]
+  await clock.advance(60_000)
+  expect(sessionCalls()).toBe(2)
+  expect((w.agentLists ?? 0) - listsAtStart).toBe(1)
+  expect(await paneText(band)).toContain('2 subagents running')
+  // A native agent appearing is the snapshot timer's news to carry: next minute, the count grows.
+  w.agents = [agent('native-1', 'running')]
+  await clock.advance(60_000)
+  expect(sessionCalls()).toBe(3)
+  expect((w.agentLists ?? 0) - listsAtStart).toBe(2)
+  expect(await paneText(band)).toContain('3 subagents running')
+  await band.unmount()
+})
+
+// Starting the timers more than once — the redraw that noticed the reload, then session.start
+// (twice), then an attach — must not double any timer: over five minutes the session list is
+// read once a minute and the snapshot refresh runs once a minute, exactly as with one start.
+test('timers started by a redraw, session.start and an attach together poll once per cadence', async ($, on) => {
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [] }
+  const { calls, clock } = panelWorld(on, w)
+  on('session.start', (_$, e) => ({ cwd: (e as { cwd?: string }).cwd ?? '/p/repo' } as never))
+  const sessionCalls = () => calls.filter(call => call === 'csa jobs --json --all --session desktop-session').length
+  const band = await mountBand($)
+  await clock.advance(1)
+  expect(sessionCalls()).toBe(1)
+  await $.session.start({ cwd: '/p/repo' } as never)
+  await $.session.start({ cwd: '/p/repo' } as never)
+  await attachDesktop($, clock)
+  const readsAtBaseline = sessionCalls()
+  const listsAtBaseline = w.agentLists ?? 0
+  await clock.advance(300_000)
+  expect(sessionCalls() - readsAtBaseline).toBe(5)
+  expect((w.agentLists ?? 0) - listsAtBaseline).toBe(5)
+  await band.unmount()
+})
+
+// The tool-call refresh is a desktop read like the polls: on a CLI session (no desktop
+// surface) a `csa run` Bash call must not spawn a jobs read nobody will draw from.
+test('on a CLI session a csa Bash call spawns no jobs read', async ($, on) => {
+  on('tool.call', (_$, e) => ({ result: { ok: true } } as never))
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], surfaces: [] }
+  const { calls, clock } = panelWorld(on, w)
+  const sessionCalls = () => calls.filter(call => call === 'csa jobs --json --all --session desktop-session').length
+  await $.tool.call({ tool: 'Bash', input: { command: 'csa run --watch some-job' } } as never)
+  await clock.advance(2000)
+  expect(sessionCalls()).toBe(0)
+  // Paired desktop assertion, so the test has teeth on its own: the same call, same mock,
+  // with a desktop surface present, does refresh the list.
+  w.surfaces = ['desktop']
+  await $.tool.call({ tool: 'Bash', input: { command: 'csa run --watch some-job' } } as never)
+  await clock.advance(2000)
+  expect(sessionCalls()).toBe(1)
 })

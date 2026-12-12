@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.82
 
-- Codex can now load Claude Code instructions and project and parent memory indexes at startup, on resume and after compaction. Setup links Claude skills for native discovery. Existing shared-context installations upgrade on update or job start. Review the new SessionStart hook with `/hooks` in Codex. The fallback instructions in Codex and Antigravity also cover context summaries. [Setup](docs/codex.md#claude-code-context-in-your-own-sessions) · [Measurements](docs/evidence/codex-context-hook.md)
+- Codex sessions you open yourself now load your Claude Code context at startup, on resume and again after every compaction. Before, csa's shared-context block only named the files, so Codex had to read them itself: in one real session that read was cut off before the notes index, and after compaction nothing brought the files back. Setup now adds a `SessionStart` hook to `~/.codex/hooks.json` that loads your Claude instruction files (following `@` imports that Codex doesn't load itself) and the `MEMORY.md` index of the project and of each parent folder that has notes. It also links your Claude skills into `~/.codex/skills`, so Codex lists them itself. Approve the hook once with `/hooks` in Codex. The block, now version 3, asks Codex and Antigravity to read the files again after every compaction. The hook prints 5.3K to 10.6K tokens in about 0.3 s for four real folders; the live before/after run is still open. Full suite: 1,811 tests passed (8 skipped). [Setup](docs/codex.md#claude-code-context-in-your-own-sessions) · [Measurements](docs/evidence/codex-context-hook.md)
 
 ## 0.2.81
 

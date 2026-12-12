@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.81
+
+- Codex jobs on `gpt-6.3-astra` now get a cost estimate at OpenAI's standard rate ($8 in, $0.40 cached, $40 out per 1M tokens; pricing page checked 2026-12-12). Before, they showed no cost because the rate table didn't know the model. The README, docs and example skills use Astra 6.3 instead of Sol 6.2 in their examples. Proof: `test_job_cost_for_subscriptions_deepseek_and_missing_usage` in `tests/test_json_feeds.py` (an Astra 6.3 job priced at $0.00764 for its fixture tokens; without the rate its cost kind is `none`).
+
 ## 0.2.80
 
 - A worker that ends its turn while helper jobs it started are still running no longer ends its own job with them. The runner resumes the same job and conversation in place (at most `auto_continue_max_turns` times, default 20; counter kept in the job status) with a fixed message naming the still-running helpers and telling the worker to wait with `subagent_wait` and carry on until its task is done. Each continue is a `csa.auto_continue` event and shows in `csa peek`. Automatic continues are separate from follow-up turns, never happen with an open question to the parent, and never continue past a job's timeout: a timed-out job's result instead notes the helpers still running, which keep running after it ends. Per runtime: `auto_continue_with_helpers = false` turns it off. See `docs/configuration.md`. Proof: `docs/research/2026-12-11-auto-continue/README.md`. Measured with a scripted fake orchestrator that ends its turn after starting a slow fake helper: with this off the job ended after 1 turn while the helper still ran; with it on the job was auto-continued 2 times and ended only after the helper finished (same script, `measure_auto_continue.py` there).

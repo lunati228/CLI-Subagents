@@ -1,6 +1,7 @@
 """Stand-in for `codex exec --json` used by the tests.
 
   FAKE_CODEX_LIMITED   comma-separated CODEX_HOME folder names that are "out of quota"
+  FAKE_CODEX_LIMIT_UNTIL_MARKER  path of a marker file; while it does not exist every run is usage-limited
   FAKE_CODEX_SCENARIO  success (default) | recovered_errors | success_exit_1 | success_pause |
                       success_quota | success_auth | success_failed | capacity | capacity_no_session
   FAKE_CODEX_CAPACITY_FAILURES  number of capacity failures before success (default 100)
@@ -51,7 +52,8 @@ def main():
         emit({"type": "error", "message": "Selected model is at capacity. Please try a different model."})
         emit({"type": "turn.failed", "error": {"message": "Selected model is at capacity. Please try a different model."}})
         return 1
-    if account in limited:
+    marker = os.environ.get("FAKE_CODEX_LIMIT_UNTIL_MARKER")
+    if account in limited or (marker and not Path(marker).exists()):
         emit({"type": "error", "message": "You've hit your usage limit. Try again at 3:05 PM."})
         emit({"type": "turn.failed", "error": {"message": "You've hit your usage limit. Try again at 3:05 PM."}})
         return 1

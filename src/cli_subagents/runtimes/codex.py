@@ -39,8 +39,10 @@ from cli_subagents.runtimes.base import (
     AttemptResult,
     JobSpec,
     Launch,
+    apply_proxy_env,
     cached_probe,
     clean_environment,
+    effective_proxy,
     env_fingerprint,
 )
 
@@ -803,6 +805,7 @@ class CodexRuntime:
 
     def account_env(self, config: RuntimeConfig, account: Account) -> dict[str, str]:
         env = clean_environment()
+        apply_proxy_env(env, effective_proxy(config, account))
         if self._uses_own_home(account):
             env["CODEX_HOME"] = str(account.home)
         return env

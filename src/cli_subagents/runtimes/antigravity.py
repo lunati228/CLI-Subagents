@@ -74,8 +74,10 @@ from cli_subagents.runtimes.base import (
     AttemptResult,
     JobSpec,
     Launch,
+    apply_proxy_env,
     cached_probe,
     clean_environment,
+    effective_proxy,
     env_fingerprint,
     delegate_server,
     parent_server,
@@ -680,6 +682,7 @@ class AntigravityRuntime:
         """The primary keeps the normal environment; an extra account gets its own HOME and a file login."""
 
         env = clean_environment()
+        apply_proxy_env(env, effective_proxy(config, account))
         if account.is_primary:
             return env
         for key in list(env):

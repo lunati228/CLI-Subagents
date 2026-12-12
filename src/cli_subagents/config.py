@@ -128,6 +128,12 @@ class Account:
     openrouter_weekly_cap_usd: float | None = None
     # Most one job may spend: its --max-budget-usd, so one job can't reserve the whole cap.
     job_budget_usd: float | None = None
+    # Per-account overrides of the runtime's `proxy` and `on_limit` (see "Proxy and usage-limit
+    # hooks" in docs/configuration.md). None: the runtime's value applies.
+    proxy: str | None = None
+    on_limit: str | None = None
+    on_limit_timeout: int | None = None
+    on_limit_retries: int | None = None
 
 
 ACCOUNT_KINDS = ("subscription", "api", "openrouter")
@@ -213,6 +219,11 @@ class RuntimeConfig:
     edit_permission_mode: str = "auto"
     default_model: str | None = None
     cooldown_minutes: int = 60
+    # Worker proxy and the usage-limit hook, for every runtime (docs/configuration.md).
+    proxy: str | None = None
+    on_limit: str | None = None
+    on_limit_timeout: int = 120  # seconds the hook may run before it counts as failed
+    on_limit_retries: int = 3  # hook-driven resumes of one job on the same account
     resume_cache_minutes: int = 60  # [antigravity]: Gemini prompt cache
     opus_resume_cache_minutes: int = 5  # [antigravity]: claude-opus-* prompt cache
     capacity_retries: int = 3
@@ -351,6 +362,22 @@ def _opt_text(value: Any) -> str | None:
 def _opt_trimmed(value: Any) -> str | None:
     """An opaque string (a model or account name): trimmed, case kept — account lookup is case-sensitive."""
     return str(value).strip() or None if value is not None else None
+
+
+def _opt_command(value: Any, label: str) -> str | None:
+    """A `proxy` or `on_limit` setting: trimmed text, or None when unset or empty."""
+
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    return value.strip() or None
+
+
+def _checked_int(value: Any, label: str, minimum: int) -> int:
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{label} must be an integer at least {minimum}")
+    return value
 
 
 def _opt_models(value: Any) -> list[str] | None:
@@ -522,6 +549,14 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
         kind = _opt_trimmed(item.get("kind"))
         if kind is not None and kind not in ACCOUNT_KINDS:
             raise ValueError(f"[{name}] account '{account_name}' kind must be one of {ACCOUNT_KINDS}")
+        proxy = _opt_command(item.get("proxy"), f"[{name}] account '{account_name}' proxy")
+        on_limit = _opt_command(item.get("on_limit"), f"[{name}] account '{account_name}' on_limit")
+        on_limit_timeout = item.get("on_limit_timeout")
+        if on_limit_timeout is not None:
+            on_limit_timeout = _checked_int(on_limit_timeout, f"[{name}] account '{account_name}' on_limit_timeout", 1)
+        on_limit_retries = item.get("on_limit_retries")
+        if on_limit_retries is not None:
+            on_limit_retries = _checked_int(on_limit_retries, f"[{name}] account '{account_name}' on_limit_retries", 0)
         accounts.append(
             Account(
                 name=account_name,
@@ -536,6 +571,10 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
                 kind=kind,
                 label=_opt_trimmed(item.get("label")),
                 section=_opt_trimmed(item.get("section")),
+                proxy=proxy,
+                on_limit=on_limit,
+                on_limit_timeout=on_limit_timeout,
+                on_limit_retries=on_limit_retries,
                 **_account_spend(name, account_name, item),
             )
         )
@@ -590,6 +629,10 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
     auto_continue_max_turns = data.get("auto_continue_max_turns", 20)
     if type(auto_continue_max_turns) is not int or auto_continue_max_turns < 0:
         raise ValueError(f"[{name}] auto_continue_max_turns must be an integer at least 0")
+    proxy = _opt_command(data.get("proxy"), f"[{name}] proxy")
+    on_limit = _opt_command(data.get("on_limit"), f"[{name}] on_limit")
+    on_limit_timeout = _checked_int(data.get("on_limit_timeout", 120), f"[{name}] on_limit_timeout", 1)
+    on_limit_retries = _checked_int(data.get("on_limit_retries", 3), f"[{name}] on_limit_retries", 0)
     return RuntimeConfig(
         runtime=name,
         enabled=enabled,
@@ -603,6 +646,10 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
         edit_permission_mode=str(data.get("edit_permission_mode", "accept-edits" if name == "antigravity" else "auto")),
         default_model=data.get("default_model") or None,
         cooldown_minutes=max(1, int(data.get("cooldown_minutes", 60))),
+        proxy=proxy,
+        on_limit=on_limit,
+        on_limit_timeout=on_limit_timeout,
+        on_limit_retries=on_limit_retries,
         resume_cache_minutes=max(0, int(data.get("resume_cache_minutes", 60))) if name == "antigravity" else 60,
         opus_resume_cache_minutes=max(0, int(data.get("opus_resume_cache_minutes", 5))) if name == "antigravity" else 5,
         capacity_retries=capacity_retries,
@@ -826,6 +873,14 @@ def dump_config(config: Config) -> str:
             f"capacity_retries = {runtime.capacity_retries}",
             f"capacity_retry_seconds = {runtime.capacity_retry_seconds}",
         ]
+        if runtime.proxy:
+            lines.append(f"proxy = {_toml_value(runtime.proxy)}")
+        if runtime.on_limit:
+            lines.append(f"on_limit = {_toml_value(runtime.on_limit)}")
+        if runtime.on_limit_timeout != 120:
+            lines.append(f"on_limit_timeout = {runtime.on_limit_timeout}")
+        if runtime.on_limit_retries != 3:
+            lines.append(f"on_limit_retries = {runtime.on_limit_retries}")
         if not runtime.auto_continue_with_helpers:
             lines.append("auto_continue_with_helpers = false")
         if runtime.auto_continue_max_turns != 20:
@@ -913,6 +968,14 @@ def dump_config(config: Config) -> str:
                 lines.append(f"openrouter_weekly_cap_usd = {_toml_value(account.openrouter_weekly_cap_usd)}")
             if account.job_budget_usd is not None:
                 lines.append(f"job_budget_usd = {_toml_value(account.job_budget_usd)}")
+            if account.proxy is not None:
+                lines.append(f"proxy = {_toml_value(account.proxy)}")
+            if account.on_limit is not None:
+                lines.append(f"on_limit = {_toml_value(account.on_limit)}")
+            if account.on_limit_timeout is not None:
+                lines.append(f"on_limit_timeout = {account.on_limit_timeout}")
+            if account.on_limit_retries is not None:
+                lines.append(f"on_limit_retries = {account.on_limit_retries}")
             for key, value in (("plan", account.plan), ("max_jobs", account.max_jobs), ("max_effort", account.max_effort)):
                 if value is not None:
                     lines.append(f"{key} = {_toml_value(value)}")

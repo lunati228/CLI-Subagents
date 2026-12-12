@@ -18,6 +18,37 @@ capacity_retry_seconds = 30   # initial wait, doubled for each retry
 
 See [the signal research](research/capacity-errors.md) for the overload messages each runtime recognizes.
 
+## Proxy and usage-limit hooks
+
+Two generic settings work under every runtime (`[claude]`, `[codex]`, `[antigravity]`, `[opencode]`), and an account entry may override either for its own jobs.
+
+`proxy` points workers at an HTTP proxy:
+
+```toml
+[opencode]
+proxy = "http://127.0.0.1:25345"   # example; unset or empty means no proxy env vars are added
+```
+
+Workers get `HTTP_PROXY`, `HTTPS_PROXY` and their lowercase forms set to that value, and `NO_PROXY`/`no_proxy` set to any existing `NO_PROXY`/`no_proxy` entries merged with `localhost`, `127.0.0.1` and `::1`. An account's `proxy` replaces the runtime's for that account's jobs.
+
+`on_limit` names a command to run when an attempt ends at a usage limit — including a shared provider limit that no other account can solve. It runs without a shell. A small tokenizer splits the string on whitespace except inside `'...'` or `"..."` spans, and removes the quote characters, so `"C:\a b\tool.exe"` and `--msg="hello world"` each stay one word. Inside double quotes, `\"` is a literal quote and `\\` a literal backslash; every other backslash is literal, so Windows paths survive — and a single quote is literal inside double quotes and vice versa (a single quote starts a span only at a word's start or after `=`, so `don't` stays one word). An unterminated quote is reported as a failed hook (below), never a crash. There are no pipes, chaining, redirection or variable expansion; quote a path that contains spaces. The hook is synchronous and contained: csa waits for the hook process itself (its stdout and stderr go to files in the job folder, so a helper it spawns that inherits stdout cannot delay exit detection), and when the hook exits or times out csa ends its whole process tree — background helpers the hook leaves running are ended as well, and are not a supported way to keep something running. The hook's combined stdout and stderr are capped (16 MiB, checked while it runs); exceeding the cap ends the hook as failed, and only the last output line, read from a bounded tail of the log files, is recorded. The command gets these environment variables: `CSA_LIMIT_RUNTIME`, `CSA_LIMIT_ACCOUNT`, `CSA_LIMIT_MODEL` (empty when the job named no model and the runtime has no default), `CSA_LIMIT_JOB`, `CSA_LIMIT_AT` (epoch seconds when the limited attempt started), `CSA_LIMIT_RESETS_AT` (epoch seconds, only when the limit reported a reset time) and `CSA_LIMIT_MESSAGE`. If a proxy is configured, the hook's `HTTP_PROXY`/`HTTPS_PROXY` carry it with any userinfo removed (`scheme://host:port` only): the hook's last output line is recorded in the job's warnings, so a hook that echoed its environment would otherwise persist proxy credentials there. Workers keep the configured proxy URL unchanged.
+
+The exit code is the contract:
+
+- Exit 0, within `on_limit_timeout` seconds: csa clears the account's cooldown (a pool cooldown included) and resumes the same job on the same account in the same conversation, up to `on_limit_retries` times per job. The status line reads `usage limit; on_limit succeeded, resuming`. The exit code and the command's last output line are recorded on the attempt and in the job's warnings.
+- Anything else (nonzero exit, timeout, or the command cannot start): the job behaves exactly as it would without a hook — the cooldown is published and the job finishes at its usage limit or fails over, as configured.
+
+```toml
+[opencode]
+on_limit = "C:/tools/switch-network-exit.cmd"  # example: a command that frees the limit, e.g. one that switches the network exit
+on_limit_timeout = 120   # seconds; default 120
+on_limit_retries = 3     # hook-driven resumes per job; default 3; 0 turns the hook off
+```
+
+Jobs limited at the same time on the same account share one hook run: csa holds a per-(runtime, account) lock under `state/` while the command runs, and keeps the last successful run's time there. A job whose limited attempt started before that success resumes without running the command again, so a burst of limited jobs runs it once. Waiting for the lock is re-checked against that success stamp every few seconds, and is bounded by `on_limit_timeout` + 60 seconds + `on_limit_retries` × `on_limit_timeout`; if the bound expires first, the hook counts as failed and the job follows the usual usage-limit path.
+
+An account entry can override any of the three keys (`on_limit`, `on_limit_timeout`, `on_limit_retries`) for its own jobs; unset account keys fall back to the runtime's.
+
 ## OpenCode discovery
 
 OpenCode is available without account registration when csa finds `opencode` on PATH. If it is missing, csa leaves it out of the available runtimes and checks again on later starts. OpenCode v2 (`@opencode/cli`) is required; v1 gets a clear upgrade message. To disable discovery:

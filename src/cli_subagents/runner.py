@@ -18,8 +18,11 @@ import time
 from typing import Any
 
 from cli_subagents import accounts, limits, messages, openrouter, plans, quota, sandbox, spend
-from cli_subagents.config import OPT_IN_FAILOVER, Account, RuntimeConfig, load_config
-from cli_subagents.fsutil import kill_tree, open_private, process_start_time, read_json, unlock, worker_process, write_text
+from cli_subagents.config import OPT_IN_FAILOVER, Account, RuntimeConfig, load_config, state_dir
+from cli_subagents.fsutil import (
+    file_lock, kill_tree, open_private, process_start_time, read_json, unlock,
+    worker_process, write_json, write_text,
+)
 from cli_subagents.hosts import detect_host
 from cli_subagents.jobs import active_children, job_dir, mark_pending, read_spec, record_continuation, update_status
 from cli_subagents.runtimes import get_runtime
@@ -36,6 +39,9 @@ from cli_subagents.runtimes.base import (
     AccountSetupBusy,
     AttemptResult,
     JobSpec,
+    apply_proxy_env,
+    clean_environment,
+    effective_proxy,
 )
 
 QUEUE_TIMEOUT_SECONDS = 15 * 60
@@ -48,6 +54,11 @@ EARLY_DRAIN_SECONDS = 3.0  # most we wait for already-written stdout to be parse
 STDERR_WINDOW = 8000  # characters of recent stderr a runtime's check_stderr sees
 EARLY_STOP = "early_stop"
 FINAL_STATUS_RETRY_SECONDS = 5.0
+# One on_limit run may write at most this much combined stdout+stderr (its log files are
+# checked while it runs; exceeding it ends the hook as failed). Only the tail is read back.
+ON_LIMIT_OUTPUT_CAP_BYTES = 16 * 1024 * 1024
+ON_LIMIT_OUTPUT_TAIL_BYTES = 64 * 1024  # bound on the tail read back for the last output line
+ON_LIMIT_POLL_SECONDS = 0.1  # wait slice between output-size checks of a running hook
 
 CONTINUE_NOTE = "Continue where you stopped."
 CAPACITY_CONTINUE_NOTE = CONTINUE_NOTE
@@ -63,6 +74,83 @@ def handoff_prompt(original: str, previous: AttemptResult) -> str:
         "then finish the task."
     )
     return f"{original}\n\n{note}"
+
+
+def split_on_limit_command(command: str) -> list[str]:
+    """Split an `on_limit` command for shell-less execution, with a small tokenizer.
+
+    Whitespace separates words except inside '...' or "..." spans, and the quote
+    characters themselves are removed, so `"C:\\a b\\tool.exe"` is one token and
+    `--msg="hello world"` stays one token (`--msg=hello world`). Inside double
+    quotes, `\\"` is a literal quote and `\\\\` a literal backslash; every other
+    backslash is literal, so Windows paths survive. Single quotes are literal
+    inside double quotes and vice versa; a single quote starts a span only at a
+    word's start or after `=`, so `don't` stays one word. An unterminated quote
+    raises ValueError. No shell features: no pipes, chaining, redirection or
+    variable expansion.
+    """
+
+    tokens: list[str] = []
+    current = ""
+    started = False
+    quote: str | None = None
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+            else:
+                current += char
+            index += 1
+            continue
+        if quote == '"':
+            if char == '"':
+                quote = None
+                index += 1
+                continue
+            if char == "\\" and index + 1 < len(command) and command[index + 1] in "\"\\":
+                current += command[index + 1]
+                index += 2
+                continue
+            current += char
+            index += 1
+            continue
+        if char.isspace():
+            if started:
+                tokens.append(current)
+                current = ""
+                started = False
+            index += 1
+            continue
+        if char == '"':
+            quote = '"'
+            started = True
+        elif char == "'" and (not started or current.endswith("=")):
+            quote = "'"
+            started = True
+        else:
+            current += char
+            started = True
+        index += 1
+    if quote is not None:
+        raise ValueError(f"unterminated quote in on_limit command: {command!r}")
+    if started:
+        tokens.append(current)
+    return tokens
+
+
+def strip_proxy_userinfo(value: str) -> str:
+    """A proxy URL with any userinfo removed (`scheme://host:port` only)."""
+
+    if "://" in value:
+        scheme, rest = value.split("://", 1)
+        if "@" in rest:
+            return f"{scheme}://{rest.rsplit('@', 1)[1]}"
+        return value
+    if "@" in value:
+        return value.rsplit("@", 1)[1]
+    return value
 
 
 class Runner:
@@ -94,11 +182,15 @@ class Runner:
         self._early: AttemptResult | None = None  # set when check_stderr stops a worker early
         self._spend_error: str | None = None
         self.follow_ups = 0  # follow-up turns taken from the inbox
+        self.on_limit_retries_used = 0  # hook-driven resumes of this job, all accounts
         # Automatic continues (helpers still running), restored from status so a runner
         # restart keeps counting against the same cap instead of starting over.
         saved = read_json(self.folder / "status.json", {}) or {}
         saved_turns = saved.get("auto_continue_turns")
         self.auto_continues = saved_turns if type(saved_turns) is int and saved_turns > 0 else 0
+        saved_on_limit = saved.get("on_limit_retries_used")
+        if type(saved_on_limit) is int and saved_on_limit > 0:
+            self.on_limit_retries_used = saved_on_limit
         saved_events = saved.get("auto_continue_events")
         self.auto_continue_events: list[dict[str, Any]] = (
             [item for item in saved_events if isinstance(item, dict)] if isinstance(saved_events, list) else [])
@@ -133,6 +225,8 @@ class Runner:
             fields["resume_decisions"] = self.resume_decisions
         if self.auto_continue_events:
             fields["auto_continue_events"] = self.auto_continue_events
+        if getattr(self, "on_limit_retries_used", 0):
+            fields.setdefault("on_limit_retries_used", self.on_limit_retries_used)
         update_status(self.job_id, runner_pid=os.getpid(), runner_started=self.started, attempts=self.attempts,
                       warnings=self.warnings, **fields)
 
@@ -537,6 +631,190 @@ class Runner:
         else:
             accounts.set_cooldown(self.spec.runtime, lease.account.name, until, last.message or USAGE_LIMIT, probe_at)
 
+    def _on_limit_settings(self, account: Account) -> tuple[str | None, int, int]:
+        """(command, timeout seconds, retries per job) for an account; account beats runtime."""
+
+        cfg = self.runtime_config
+
+        def pick(attr: str, fallback):
+            value = getattr(account, attr, None)
+            return fallback if value is None else value
+
+        command = pick("on_limit", getattr(cfg, "on_limit", None))
+        if isinstance(command, str) and not command.strip():
+            command = None
+        timeout = pick("on_limit_timeout", getattr(cfg, "on_limit_timeout", 120) or 120)
+        retries = pick("on_limit_retries", getattr(cfg, "on_limit_retries", 3))
+        if retries is None:
+            retries = 3
+        return (command.strip() if isinstance(command, str) else None), int(timeout), int(retries)
+
+    def _run_on_limit_hook(self, account: Account, result: AttemptResult) -> tuple[bool, dict[str, Any]]:
+        """Run the configured command for a usage-limited attempt, at most once per account
+        until it next succeeds. Returns (should_resume, info for the attempt record).
+
+        Jobs limited together share the work: while one holds the per-(runtime, account)
+        lock in the state folder, another waits; when it gets the lock and the recorded
+        last success is after its own attempt started, it resumes without running the
+        command again.
+        """
+
+        def info(exit_code, output, skipped, detail):
+            return {"exit_code": exit_code, "output": output, "skipped": skipped, "detail": detail}
+
+        def last_line(out: Any, err: Any) -> str:
+            def text(value: Any) -> str:
+                if isinstance(value, bytes):
+                    return value.decode("utf-8", errors="replace")
+                return str(value or "")
+
+            lines = [line.strip() for line in f"{text(out)}\n{text(err)}".splitlines() if line.strip()]
+            return lines[-1] if lines else ""
+
+        command, timeout, _retries = self._on_limit_settings(account)
+        if not command:
+            return False, info(None, "", False, "on_limit is not configured")
+        attempt = self.attempts[-1] if self.attempts else {}
+        try:
+            started_at = float(attempt.get("started_at") or attempt.get("attempted_at") or time.time())
+        except (TypeError, ValueError):
+            started_at = time.time()
+        stamp = state_dir() / f"on-limit-{self.spec.runtime}-{account.name}.json"
+        env = clean_environment()
+        apply_proxy_env(env, effective_proxy(self.runtime_config, account))
+        # The hook is not the worker: its last output line is recorded in the job log, so a
+        # hook that echoes its environment must not persist proxy credentials there. Workers
+        # keep the configured proxy URL as-is (above); only this copy loses the userinfo.
+        for key in list(env):
+            if key.upper() in ("HTTP_PROXY", "HTTPS_PROXY"):
+                env[key] = strip_proxy_userinfo(env[key])
+        env.update({
+            "CSA_LIMIT_RUNTIME": self.spec.runtime,
+            "CSA_LIMIT_ACCOUNT": account.name,
+            "CSA_LIMIT_MODEL": self.spec.model or self.runtime_config.default_model or "",
+            "CSA_LIMIT_JOB": self.job_id,
+            "CSA_LIMIT_AT": str(int(started_at)),
+            "CSA_LIMIT_MESSAGE": result.message or "",
+        })
+        if result.resets_at:
+            env["CSA_LIMIT_RESETS_AT"] = str(int(result.resets_at))
+        lock_path = stamp.with_suffix(".lock")
+        # Acquire the dedupe lock in short slices: after each failed slice the success stamp
+        # is re-checked, so a waiter whose attempt started before a success recorded meanwhile
+        # resumes without running the hook again (and without the lock). The total wait is
+        # bounded generously (each prior run can take up to the hook timeout); on expiry the
+        # hook counts as failed and the job follows the usual usage-limit path.
+        wait_bound = timeout + 60 + _retries * timeout
+        wait_deadline = time.monotonic() + wait_bound
+
+        def already_succeeded() -> bool:
+            saved = read_json(stamp, {}) or {}
+            succeeded_at = saved.get("succeeded_at") if isinstance(saved, dict) else None
+            return (isinstance(succeeded_at, (int, float)) and not isinstance(succeeded_at, bool)
+                    and succeeded_at > started_at)
+
+        lock_stack = ExitStack()
+        try:
+            while True:
+                if already_succeeded():
+                    return True, info(None, "", True,
+                                      "on_limit already succeeded after this attempt started")
+                if time.monotonic() >= wait_deadline:
+                    return False, info(None, "", False,
+                                       f"could not acquire the on_limit lock within {wait_bound} seconds")
+                try:
+                    lock_stack.enter_context(file_lock(lock_path, timeout=2.0))
+                    break
+                except TimeoutError:
+                    continue
+            saved = read_json(stamp, {}) or {}
+            succeeded_at = saved.get("succeeded_at") if isinstance(saved, dict) else None
+            if (isinstance(succeeded_at, (int, float)) and not isinstance(succeeded_at, bool)
+                    and succeeded_at > started_at):
+                return True, info(None, "", True, "on_limit already succeeded after this attempt started")
+            try:
+                argv = split_on_limit_command(command)
+            except ValueError as exc:
+                return False, info(None, "", False, f"could not parse the on_limit command: {exc}")
+            if not argv:
+                return False, info(None, "", False, "on_limit command is empty")
+            # Synchronous containment: stdout/stderr go to files in the job folder, not
+            # pipes, and we wait on the process itself in slices. A helper the hook spawns
+            # that inherits stdout therefore cannot delay exit detection (a pipe would stay
+            # open until the helper exits). Leaving worker_process ends the hook's whole
+            # tree: when the hook exits or times out, helpers it left running end too. The
+            # slices also bound how much a spewing hook can write before it is ended.
+            out_path = self.folder / "on-limit.stdout.log"
+            err_path = self.folder / "on-limit.stderr.log"
+
+            def output_size() -> int:
+                total = 0
+                for path in (out_path, err_path):
+                    try:
+                        total += os.path.getsize(path)
+                    except OSError:
+                        pass
+                return total
+
+            try:
+                with open_private(out_path, append=False) as out_handle, \
+                        open_private(err_path, append=False) as err_handle, \
+                        worker_process(
+                            argv, cwd=self.spec.cwd, env=env, stdin=subprocess.DEVNULL,
+                            stdout=out_handle, stderr=err_handle,
+                        ) as process:
+                    timed_out = False
+                    over_cap = False
+                    deadline = time.monotonic() + timeout
+                    while process.poll() is None:
+                        try:
+                            process.wait(timeout=min(ON_LIMIT_POLL_SECONDS,
+                                                      max(0.0, deadline - time.monotonic())))
+                            break
+                        except subprocess.TimeoutExpired:
+                            pass
+                        if process.poll() is not None:
+                            break
+                        if time.monotonic() >= deadline:
+                            timed_out = True
+                            break
+                        if output_size() > ON_LIMIT_OUTPUT_CAP_BYTES:
+                            over_cap = True
+                            break
+                    if not timed_out and not over_cap and output_size() > ON_LIMIT_OUTPUT_CAP_BYTES:
+                        over_cap = True  # exited fast, but already over the cap
+            except OSError as exc:
+                return False, info(None, "", False, f"could not start: {exc}")
+
+            def tail(path: Any) -> str:
+                try:
+                    return _read_tail(path, ON_LIMIT_OUTPUT_TAIL_BYTES // 4)
+                except OSError:
+                    return ""
+
+            line = last_line(tail(out_path), tail(err_path))
+            if over_cap:
+                detail = f"output exceeded the cap of {ON_LIMIT_OUTPUT_CAP_BYTES} bytes"
+                if line:
+                    detail += f": {line}"
+                return False, info(None, line, False, detail)
+            if timed_out:
+                detail = f"timed out after {timeout} seconds" + (f": {line}" if line else "")
+                return False, info(None, line, False, detail)
+            if process.returncode != 0:
+                detail = f"exit code {process.returncode}" + (f": {line}" if line else "")
+                return False, info(process.returncode, line, False, detail)
+            try:
+                write_json(stamp, {"succeeded_at": time.time(), "runtime": self.spec.runtime,
+                                   "account": account.name})
+            except OSError:
+                pass  # the hook succeeded; a lost stamp only costs a later re-run
+            return True, info(0, line, False, "exit code 0")
+        except (OSError, TimeoutError) as exc:
+            return False, info(None, "", False, f"could not run; {exc}")
+        finally:
+            lock_stack.close()
+
     def _attempt_with_capacity_retries(
         self, lease: accounts.Lease, prompt: str, session: str | None,
         owner: str | None, fallback: str,
@@ -547,6 +825,33 @@ class Runner:
         retries = 0
         while True:
             result = self._attempt(lease, prompt, session, owner, fallback)
+            if result.outcome == USAGE_LIMIT:
+                command, _timeout, limit = self._on_limit_settings(lease.account)
+                used = getattr(self, "on_limit_retries_used", 0)
+                if not command or used >= limit:
+                    return result
+                ok, info = self._run_on_limit_hook(lease.account, result)
+                if self.attempts:
+                    self.attempts[-1]["on_limit"] = info
+                if not ok:
+                    self.warnings.append(f"on_limit for {lease.account.name} failed: {info['detail']}")
+                    return result
+                self.on_limit_retries_used = used + 1
+                accounts.clear_cooldown(self.spec.runtime, lease.account.name)
+                message = "usage limit; on_limit succeeded, resuming"
+                if info.get("skipped"):
+                    message += " (already succeeded after this attempt started; command not run again)"
+                elif info.get("output"):
+                    message += f" (exit 0: {info['output']})"
+                else:
+                    message += " (exit 0)"
+                self.warnings.append(message)
+                self.status(state="running", message=message, session_id=result.session_id,
+                          on_limit_retries_used=self.on_limit_retries_used)
+                session = result.session_id or session
+                if session:
+                    owner, prompt = lease.account.name, CONTINUE_NOTE
+                continue
             if result.outcome != ERROR or not result.at_capacity:
                 return result
             if retries >= self.runtime_config.capacity_retries:

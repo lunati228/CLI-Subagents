@@ -151,6 +151,47 @@ def clean_environment(source: dict[str, str] | None = None) -> dict[str, str]:
     return result
 
 
+def effective_proxy(config: RuntimeConfig, account: Account) -> str | None:
+    """The proxy for a worker: the account's own `proxy` setting, else the runtime's."""
+
+    for value in (getattr(account, "proxy", None), getattr(config, "proxy", None)):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def apply_proxy_env(env: dict[str, str], proxy: str | None) -> dict[str, str]:
+    """Point a worker's environment at `proxy`, merging any existing NO_PROXY/no_proxy.
+
+    Sets HTTP_PROXY/HTTPS_PROXY and their lowercase forms; NO_PROXY and no_proxy both
+    become the merged list (existing entries first, then localhost, 127.0.0.1 and ::1
+    when missing). An empty or missing proxy changes nothing.
+    """
+
+    if not isinstance(proxy, str) or not proxy.strip():
+        return env
+    value = proxy.strip()
+    merged: list[str] = []
+    seen: set[str] = set()
+    for key in ("NO_PROXY", "no_proxy"):
+        for part in re.split(r"[,\s]+", str(env.get(key) or "")):
+            part = part.strip()
+            if part and part.casefold() not in seen:
+                seen.add(part.casefold())
+                merged.append(part)
+    for required in ("localhost", "127.0.0.1", "::1"):
+        if required not in seen:
+            merged.append(required)
+            seen.add(required)
+    for key in list(env):
+        if key.upper() in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+            del env[key]
+    env["HTTP_PROXY"] = env["http_proxy"] = value
+    env["HTTPS_PROXY"] = env["https_proxy"] = value
+    env["NO_PROXY"] = env["no_proxy"] = ",".join(merged)
+    return env
+
+
 # Version/auth probes spawn a subprocess per call, and account_report/doctor ask per
 # account, per call. 60s: a version or login only changes when the user installs or
 # signs in, so bursts within a minute share one spawn, while a long-lived MCP server

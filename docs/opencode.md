@@ -129,6 +129,8 @@ OpenCode's own terms apply on top of the providers' promises:
 
 The free DeepSeek offer is temporary, with no published end date. Its daily cap is shared by IP address and resets at UTC midnight. Parallel jobs share that allowance, and extra accounts do not add quota. When OpenCode reports `provider.free-limit`, csa returns `usage_limit` with the next reset time and does not rotate accounts. It doesn't put the account on cooldown either, so jobs on a paid or keyed model keep running. Wait for the reset or choose another runtime or a paid model yourself. See the [limit research and sources](research/opencode-runtime.md#deepseek-v41-flash-terms).
 
+The generic [proxy and usage-limit hook](configuration.md#proxy-and-usage-limit-hooks) settings apply here too. A `[opencode] proxy` reaches the OpenCode worker's environment like any other runtime's, and an `on_limit` command runs when an attempt ends at `usage_limit` — the shared free limit included, even though it never rotates accounts: when the command exits 0, csa resumes the same conversation instead of ending the job, which frees the limit when the command switches the network exit the worker's traffic leaves by.
+
 ## Shared setup and current limits
 
 csa passes the parent's instruction files and skill folders through generated `OPENCODE_CONFIG_CONTENT`, and the parent's MCP servers too for `full` jobs. The `csa-parent` server has `codemode: false`, so `message_parent`, `ask_parent` and `check_parent_messages` stay visible as individual tools. This does not translate the parent's plugins into OpenCode plugins.

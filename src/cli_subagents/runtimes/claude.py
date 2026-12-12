@@ -59,8 +59,10 @@ from cli_subagents.runtimes.base import (
     AttemptResult,
     JobSpec,
     Launch,
+    apply_proxy_env,
     cached_probe,
     clean_environment,
+    effective_proxy,
     env_fingerprint,
 )
 
@@ -416,6 +418,7 @@ class ClaudeRuntime:
 
     def account_env(self, config: RuntimeConfig, account: Account) -> dict[str, str]:
         env = clean_environment()
+        apply_proxy_env(env, effective_proxy(config, account))
         if not (account.is_primary and same_path(account.home, _default_dir())):
             env["CLAUDE_CONFIG_DIR"] = str(account.home)
         return env

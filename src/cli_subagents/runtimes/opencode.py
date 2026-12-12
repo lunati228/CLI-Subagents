@@ -27,7 +27,8 @@ from cli_subagents.config import Account, RuntimeConfig, home, jobs_dir, state_d
 from cli_subagents.fsutil import find_program, locate_program, make_private_dir, no_window_kwargs, python_executable, write_text
 from cli_subagents.runtimes.base import (
     AUTH, ERROR, PARENT_SERVER, STATUS_NOTE, SUCCESS, USAGE_LIMIT, WORKER_TOOLS_NOTE,
-    AttemptResult, JobSpec, Launch, cached_probe, clean_environment, env_fingerprint, parent_server, thinks_aloud,
+    AttemptResult, JobSpec, Launch, apply_proxy_env, cached_probe, clean_environment, effective_proxy,
+    env_fingerprint, parent_server, thinks_aloud,
 )
 from cli_subagents.runtimes.reviewers import OPENCODE_REVIEW_BUDGET, build_chain
 
@@ -650,6 +651,7 @@ class OpenCodeRuntime:
 
     def account_env(self, config: RuntimeConfig, account: Account) -> dict[str, str]:
         env = clean_environment()
+        apply_proxy_env(env, effective_proxy(config, account))
         # This runtime deliberately uses the user's own providers/config and XDG state.
         # Other runtimes scrub these variables; restore them only for OpenCode.
         env.update({key: value for key, value in os.environ.items() if key.upper().startswith("OPENCODE_")})

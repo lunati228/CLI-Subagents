@@ -6,12 +6,14 @@
 
 One new Python process per input, timed through exit, including imports and filesystem reads. The working directory stayed in the implementation worktree. Only the JSON input named the measured folder. Nothing ran in either work folder. The sizes count decoded `additionalContext`, not JSON escaping; tokens are characters divided by four, rounded, not tokenizer counts.
 
+After the import fix (`37d4700`), measured with the Python interpreter in the rebuilt preview venv. The child repository gained 8,889 characters from the workspace import (previously 33,378 chars, 8,344 estimated tokens, 267 ms, stdout hash prefix `7799b9152669`). The other three stdout hashes matched the first build.
+
 | Input under C:\GitHub | Chars | Approx. tokens | ms | Input SHA-256 prefix | Stdout SHA-256 prefix | Indexes |
 |---|---:|---:|---:|---|---|---:|
-| Work workspace | 32,318 | 8,080 | 325 | 2125658300b0 | 4dc4f3dd47a5 | 1 |
-| Child repository | 33,378 | 8,344 | 267 | bded46b9c4e4 | 7799b9152669 | 1 |
-| Personal\Rumblify | 30,272 | 7,568 | 267 | 4235ef2bc6f1 | 5fed1dc11699 | 1 |
-| Personal\CLI-Subagents | 21,211 | 5,303 | 265 | 6e17089f623c | b2624a4464cd | 1 |
+| Work workspace | 32,318 | 8,080 | 270 | 2125658300b0 | 4dc4f3dd47a5 | 1 |
+| Child repository | 42,267 | 10,567 | 280 | bded46b9c4e4 | a31fc4c1ef27 | 1 |
+| Personal\Rumblify | 30,272 | 7,568 | 305 | 4235ef2bc6f1 | 5fed1dc11699 | 1 |
+| Personal\CLI-Subagents | 21,211 | 5,303 | 281 | 6e17089f623c | b2624a4464cd | 1 |
 
 These are the raw counters. Private context stayed in memory. The work paths are anonymized. Reproduce in a normal shell outside a csa worker with `PYTHONPATH=src`, passing the four absolute paths as arguments to this Python snippet:
 
@@ -94,3 +96,10 @@ rules          Ran 28 tests in 0.824s   OK (skipped=3)
 ```
 
 Windows junction creation needed a shell outside the sandbox. Tests used temporary homes. The full suite, other CI platforms and adapter suite weren't run.
+
+For `37d4700`, repeated the two context modules and rebuilt the wheel with the same commands. Reinstalled the wheel (SHA-256 `a8104097baa409f8ce301f828d43d19c01922226517a951b18ff59ffa558e9f8`) in the same preview venv and repeated the Codex install and status checks. The block and hook were current with `additionalContextLimit: 120000`; no live model run.
+
+```text
+codex_context  Ran 9 tests in 3.267s   OK
+shared_context Ran 17 tests in 0.900s  OK
+```

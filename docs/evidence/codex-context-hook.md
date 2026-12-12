@@ -46,8 +46,9 @@ codex.cmd exec --json -C C:\GitHub\Personal\CLI-Subagents -m gpt-6-luna -c model
 | Run | Correct | Asked / guessed | Tool calls | Input | Cached | Output |
 |---|---|---|---:|---:|---:|---:|
 | v2, no hook | No, declined to answer | Neither | 0 | 18,333 | 6,272 | 32 |
-| v3, startup | Blocked before launch | n/a | n/a | n/a | n/a | n/a |
-| v3, after compaction | Not run | n/a | n/a | n/a | n/a | n/a |
+| v3 + hook, startup, run 1 | Yes: Thursday, from the "Two Claude seats" note | Neither | 0 | 24,109 | 6,272 | 29 |
+| v3 + hook, startup, run 2 | Yes: Thursday, from the memory index | Neither | 0 | 24,109 | 11,008 | 20 |
+| v3 + hook, resumed run 1 after 2 forced compactions | Yes: Thursday, opened the note to confirm | Neither | 1 | 78,062 | 21,120 | 147 |
 
 Baseline exit 0. The only completed item was an agent message: “I can’t determine the reset weekday from the repository instructions provided; they don’t specify it, and I haven’t inspected the Claude account.”
 
@@ -57,7 +58,17 @@ Baseline exit 0. The only completed item was an agent message: “I can’t dete
 
 One model run, no separate API charge. At this commit's Luna reference rates the estimate is `((18333-6272)*0.10 + 6272*0.01 + 32*0.50)/1e6 = $0.00128482`. Local checks used no model tokens.
 
-The approval reviewer blocked the same command with `--dangerously-bypass-hook-trust`: sending private Claude instructions and memory to the Codex service needs explicit approval. No trust setting was changed. A real before/after accuracy or usage delta remains unmeasured, as does a live `thread/compact/start` continuation.
+The approval reviewer blocked the same command with `--dangerously-bypass-hook-trust`, so the after-runs below were made once the user had approved the hook.
+
+## Live after-runs with the released hook (0.2.82)
+
+Run on 2026-12-12 on DESKTOP-4SSJMVR (Windows 11), csa 0.2.82 (`fbe41ca`) installed, codex-cli 0.177.3, after the user approved the hook with `/hooks` (no trust bypass). Same prompt (same SHA-256) and command as the baseline, minus `--dangerously-bypass-hook-trust`. An earlier attempt with that flag was refused, so no trust setting was bypassed.
+
+The compaction run resumed run 1 with `codex exec resume <thread> -c model_auto_compact_token_limit=20000` and the prompt "Forget your earlier answer. Again: on which weekday does the weekly limit of the Claude account that csa uses reset? One line, and say where you found it. Read only; no delegation." The low limit forces auto-compaction; its rollout file has 50 records, compactions at records 22 and 38, and the hook's context ("Claude Code files for this session") at 11 (startup), 28-29 and 44 (after each compaction). Its input tokens are high because the forced limit compacted twice in one turn; that number is not representative of normal use.
+
+Result: the baseline (block only) could not answer; with the hook both fresh runs answered correctly without opening a file, and the answer stayed correct after two compactions. The hook adds 5,776 input tokens per start in this folder (24,109 vs 18,333), close to the 5.3K-token size measured above.
+
+Cost at the Luna reference rates above (ChatGPT subscription, no separate charge): run 1 $0.00186, run 2 $0.00143, compaction run $0.00598. Raw JSONL and rollout files stay local (they contain private instructions); thread ids `01a26ac2-ae23-7203-808a-497ef75f610c` and `01a26ac2-c7ec-7553-b715-a3ea8a13859e`.
 
 ## Local checks after installation
 

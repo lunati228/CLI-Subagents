@@ -111,7 +111,7 @@ The commands above work on the same jobs as the MCP tools, which work in every h
 | `subagent_cancel` | Stop a job and everything it started (a paused job too) |
 | `subagent_pause` | Pause a running job: stop its worker, keep its conversation; it counts against no limit while paused |
 | `subagent_resume` | Resume a paused or cancelled job: continue its conversation as a new job |
-| `subagent_list` | Recent jobs |
+| `subagent_list` | Your session's recent jobs (`all_sessions` for every session's) |
 | `subagent_accounts` | Accounts, logins, usage with reset times, and cooldowns |
 
 From a terminal, the same jobs are available through `csa run` (add `--watch` for the heartbeat, `--follow` to watch each step), `csa start`, `csa watch`, `csa peek`, `csa follow`, `csa status`, `csa result`, `csa cancel`, `csa pause`, `csa resume`, `csa jobs`, `csa wait` and `csa message`. `csa --home <folder>` uses a different CLI Subagents folder for one command.

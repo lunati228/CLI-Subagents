@@ -18,7 +18,7 @@ For jobs started with `subagent_start`, a plugin hook wakes an idle session when
 
 ## Stopping a job
 
-csa starts the worker detached, so it survives a restart of Claude Code. Stopping the background watch doesn't stop the job: run `csa cancel <JOB>`. If you lost the job id, find it with `csa jobs` by its runtime, `cwd`, task and start time. The list holds every session's jobs, so don't take the first running one. In auto mode, Claude Code's safety check may refuse a cancel the user didn't clearly ask for, for example when they asked you to redo the work another way. Don't look for another route around the refusal: give the user the job ID and `csa cancel <ID>`, or ask them to confirm the cancel.
+csa starts the worker detached, so it survives a restart of Claude Code. Stopping the background watch doesn't stop the job: run `csa cancel <JOB>`. If you lost the job id, run `csa jobs`: it lists only the jobs this session started and their helpers, newest first, so any job it shows is yours. In the desktop app the session keeps its jobs across app restarts and rewinds. Never act on another session's jobs; `csa jobs --all-sessions` shows them only when the user asks about them. In auto mode, Claude Code's safety check may refuse a cancel the user didn't clearly ask for, for example when they asked you to redo the work another way. Don't look for another route around the refusal: give the user the job ID and `csa cancel <ID>`, or ask them to confirm the cancel.
 
 ## Continuing a job after a restart
 

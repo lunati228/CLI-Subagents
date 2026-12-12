@@ -694,7 +694,12 @@ def cmd_jobs(args: argparse.Namespace) -> int:
         _print(job_feed(limit, include_finished=args.all, session_id=args.session,
                         include_chain_history=default_history))
         return 0
-    listed = jobs.list_jobs(20 if args.limit is None else args.limit, resumable_only=getattr(args, "resumable", False))
+    owner = None if getattr(args, "all_sessions", False) else jobs.caller_owner()
+    listed = jobs.list_jobs(20 if args.limit is None else args.limit, resumable_only=getattr(args, "resumable", False),
+                            owner=owner, legacy_session=os.environ.get("CLAUDE_CODE_SESSION_ID") or None)
+    if owner:
+        print(f"Jobs of this session and their helpers, newest first{'' if listed else ': none yet'}. "
+              "`csa jobs --all-sessions` lists every session's.")
     for job in listed:
         created = time.strftime("%m-%d %H:%M", time.localtime(job.get("created_at") or 0))
         override = f"  override={json.dumps(job['override'], ensure_ascii=False)}" if job.get("override") else ""
@@ -965,8 +970,14 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
         parser_with_watch.add_argument(
             "--result-chars", type=int, default=1500,
             help="Watching: how much of the result to print at the end (default 1500).")
-    jobs_parser = sub.add_parser("jobs", help="List recent jobs.")
+    jobs_parser = sub.add_parser(
+        "jobs", help="List this session's recent jobs.",
+        description="Lists the jobs this session started and their helpers, newest first. Inside a desktop-app "
+        "session the owner is the app's session id, which survives restarts, rewinds and compactions. "
+        "--all-sessions lists every session's jobs.")
     jobs_parser.add_argument("--limit", type=int)
+    jobs_parser.add_argument("--all-sessions", action="store_true",
+                             help="List every session's jobs, not only this session's.")
     jobs_parser.add_argument("--all", action="store_true", help="With --json, include recent finished jobs.")
     jobs_parser.add_argument("--session", help="With --json, include only jobs in this host session and their helpers.")
     jobs_format = jobs_parser.add_mutually_exclusive_group()

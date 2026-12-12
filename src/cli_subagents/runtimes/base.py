@@ -244,6 +244,10 @@ class JobSpec:
     excluded_accounts: list[str] = field(default_factory=list)  # caller's own account names for this start
     parent_job: str | None = None
     host_session_id: str | None = None  # Claude Code session that started this job
+    # The calling session that owns this top-level job, stable across app restarts and
+    # rewinds where the host offers such an id (the desktop app's session id), else the
+    # host CLI's own session or thread id. Helpers have none: their root job's owner counts.
+    owner_session: str | None = None
     title: str | None = None  # original task, inherited by continuations
 
     def to_dict(self) -> dict[str, Any]:

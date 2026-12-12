@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import importlib
+import os
 import re
 import threading
 import time
@@ -284,13 +285,16 @@ DEFINITIONS = [
     {
         "name": "subagent_list",
         "description": (
-            "Recent jobs, newest first, with their task, whether each can be continued (resumable), and the "
-            "continuation chain (continues, continued_by). To pick up a stopped job, continue the newest job of its "
-            "chain with subagent_message. resumable_only lists only stopped jobs nobody continued yet."
+            "Your own recent jobs, newest first: the jobs this session started and their helpers (a worker sees "
+            "its own helpers). Each has its task, whether it can be continued (resumable), and the continuation "
+            "chain (continues, continued_by). To pick up a stopped job, continue the newest job of its chain with "
+            "subagent_message. resumable_only lists only stopped jobs nobody continued yet. all_sessions lists "
+            "every session's jobs; you rarely need it."
         ),
         "inputSchema": _schema({
             "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
             "resumable_only": {"type": "boolean", "default": False},
+            "all_sessions": {"type": "boolean", "default": False},
         }, []),
     },
     {
@@ -673,8 +677,14 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
                           override=arguments.get("override") or None, helper_root=helper_root,
                           account=arguments.get("account") or None)
     if name == "subagent_list":
-        return {"jobs": jobs.list_jobs(int(arguments.get("limit") or 20),
-                                       resumable_only=bool(arguments.get("resumable_only")), helper_root=helper_root)}
+        owner = None if helper_root is not None or arguments.get("all_sessions") else jobs.caller_owner()
+        listed = jobs.list_jobs(int(arguments.get("limit") or 20), resumable_only=bool(arguments.get("resumable_only")),
+                                helper_root=helper_root, owner=owner,
+                                legacy_session=os.environ.get("CLAUDE_CODE_SESSION_ID") or None)
+        reply: dict[str, Any] = {"jobs": listed}
+        if owner:
+            reply["scope"] = "this session's jobs and their helpers; all_sessions=true lists every session's"
+        return reply
     if name == "subagent_accounts":
         selected = arguments.get("runtime")
         reports = {"runtimes": [account_report(runtime) for runtime in offered_runtimes() if not selected or runtime == selected]}

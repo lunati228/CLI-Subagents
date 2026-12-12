@@ -70,7 +70,7 @@ Every worker run is a job with an ID and its own folder (`spec.json`, `status.js
 | `subagent_status` | State and progress, with a short wait option so hosts don't poll in a tight loop |
 | `subagent_result` | Final answer, outcome, session ID, cost, warnings (`max_chars` up to 80000) |
 | `subagent_cancel` | Stop the job and its whole process tree |
-| `subagent_list` | Recent jobs |
+| `subagent_list` | The calling session's recent jobs (`all_sessions` for every session's) |
 | `subagent_accounts` | Runtimes, accounts, login state, last known usage, cooldowns (no model calls) |
 
 `subagent_start` and `subagent_status` take `wait_seconds` (up to 600, or 240 from a Codex host), so short jobs can be run and collected in one call.

@@ -162,17 +162,40 @@ def job_title(spec: dict[str, Any], status: dict[str, Any]) -> str:
 SESSION_INDEX_NAME = "session-jobs.json"
 
 
+# Environment variables naming the calling session, most stable first. The desktop app's
+# session id survives restarts, rewinds and compactions; Claude Code's own session id
+# changes on each of those; Codex names its thread.
+OWNER_SESSION_VARS = ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
+
+
+def caller_owner(env: dict[str, str] | None = None) -> str | None:
+    """The id of the session calling csa, or None outside a known host session.
+
+    Inside a csa job (a worker or its helpers) there is no owner: those callers see
+    their own helpers through helper_root instead.
+    """
+
+    env = os.environ if env is None else env
+    if env.get("CLI_SUBAGENTS_JOB_ID"):
+        return None
+    return next((env[name] for name in OWNER_SESSION_VARS if env.get(name)), None)
+
+
 def _session_index_path() -> Path:
     return state_dir() / SESSION_INDEX_NAME
 
 
-def _session_index_entry(session: Any, parent: Any, continues: Any) -> dict[str, str | None]:
+def _session_index_entry(session: Any, parent: Any, continues: Any, owner: Any = None) -> dict[str, str | None]:
     # Empty strings normalize to None (a genuine link is a job/session id,
-    # never ""), so the writer never emits a value the reader rejects.
-    return {
+    # never ""), so the writer never emits a value the reader rejects. `owner`
+    # is optional in the file (indexes written before it existed lack it).
+    entry = {
         field: value if isinstance(value, str) and value else None
         for field, value in (("session", session), ("parent", parent), ("continues", continues))
     }
+    if isinstance(owner, str) and owner:
+        entry["owner"] = owner
+    return entry
 
 
 def _read_session_index() -> dict[str, dict[str, Any]] | None:
@@ -199,14 +222,17 @@ def _read_session_index() -> dict[str, dict[str, Any]] | None:
         if not isinstance(job_id, str) or not job_id or not isinstance(entry, dict):
             return None
         fields = ("session", "parent", "continues")
-        if set(entry) - {*fields, "unknown"} or set(fields) - set(entry):
+        if set(entry) - {*fields, "owner", "unknown"} or set(fields) - set(entry):
             return None
         if any(entry[field] is not None and (not isinstance(entry[field], str) or not entry[field])
                for field in fields):
             return None
+        if "owner" in entry and (not isinstance(entry["owner"], str) or not entry["owner"]):
+            return None
         if "unknown" in entry and entry["unknown"] is not True:
             return None
-        indexed = _session_index_entry(entry.get("session"), entry.get("parent"), entry.get("continues"))
+        indexed = _session_index_entry(entry.get("session"), entry.get("parent"), entry.get("continues"),
+                                       entry.get("owner"))
         if entry.get("unknown") is True:
             indexed["unknown"] = True
         index[job_id] = indexed
@@ -218,7 +244,7 @@ def _write_session_index(index: dict[str, dict[str, Any]]) -> None:
 
 
 def record_session_index(job_id: str, *, session: str | None, parent: str | None,
-                         continues: str | None) -> None:
+                         continues: str | None, owner: str | None = None) -> None:
     """Index a new job once its spec and status are durable.
 
     A failed write never fails the job start: the next session read sees a
@@ -228,7 +254,7 @@ def record_session_index(job_id: str, *, session: str | None, parent: str | None
     try:
         with file_lock(_session_index_path().with_suffix(".lock")):
             index = _read_session_index() or {}
-            index[job_id] = _session_index_entry(session, parent, continues)
+            index[job_id] = _session_index_entry(session, parent, continues, owner)
             _write_session_index(index)
     except (OSError, ValueError):
         pass
@@ -265,7 +291,7 @@ def _scan_session_index(folders: list[Path]) -> dict[str, dict[str, Any]]:
         spec = spec if isinstance(spec, dict) else {}
         entry = _session_index_entry(
             spec.get("host_session_id"), spec.get("parent_job"),
-            status.get("continues") if isinstance(status, dict) else None)
+            status.get("continues") if isinstance(status, dict) else None, spec.get("owner_session"))
         if unknown:
             entry["unknown"] = True
         scanned[folder.name] = entry
@@ -350,7 +376,8 @@ def _index_new_job(status: dict[str, Any]) -> None:
         return
     if isinstance(spec, dict):
         record_session_index(status["job_id"], session=spec.get("host_session_id"),
-                             parent=spec.get("parent_job"), continues=status.get("continues"))
+                             parent=spec.get("parent_job"), continues=status.get("continues"),
+                             owner=spec.get("owner_session"))
 
 
 def _create_job(
@@ -401,6 +428,7 @@ def _create_job(
     resume_activity_at = None
     resume_from_model = None
     previous_host_session = None
+    previous_owner = None
     transfer_notice = None
     title = _prompt_title(prompt)
     if resume_job:
@@ -433,6 +461,7 @@ def _create_job(
         # keeps the previous job's host session then, or the pane files it under another
         # session (chain_context) with no controls. The env var still wins when present.
         previous_host_session = previous_spec.get("host_session_id") or None
+        previous_owner = previous_spec.get("owner_session") or None
         title = job_title(previous_spec, previous)
         if override is None:
             # The user authorized this work when it started; continuing it is the same work.
@@ -536,6 +565,7 @@ def _create_job(
         excluded_accounts=sorted(excluded_accounts),
         parent_job=parent_job,
         host_session_id=os.environ.get("CLAUDE_CODE_SESSION_ID") or previous_host_session or None,
+        owner_session=(caller_owner() or previous_owner) if depth == 0 else None,
         depth=depth + 1,
         can_delegate=depth + 1 < config.max_depth,
         created=time.time(),
@@ -1278,19 +1308,62 @@ def _job_created_at(folder: Path, job_id: str) -> float:
         return 0.0
 
 
+def owned_jobs(owner: str, legacy_session: str | None = None,
+               folders: list[Path] | None = None) -> set[str]:
+    """Job ids that belong to the session `owner`: its top-level jobs and all their helpers.
+
+    A job belongs to a session when its spec names it as owner_session. Jobs from before
+    csa recorded owners match on `legacy_session` (the host CLI's current session id)
+    instead. Reads the session index, so a session with few jobs opens no other folders;
+    an index entry marked unknown is checked against its spec directly.
+    """
+
+    root = jobs_dir()
+    if folders is None:
+        folders = [path for path in root.iterdir() if path.is_dir()] if root.is_dir() else []
+    index = session_index(folders)
+    owned: set[str] = set()
+    children: dict[str, list[str]] = {}
+    for job_id, entry in index.items():
+        if entry.get("parent"):
+            children.setdefault(entry["parent"], []).append(job_id)
+        found, session = entry.get("owner"), entry.get("session")
+        if entry.get("unknown"):
+            try:
+                spec = read_json(root / job_id / "spec.json", None)
+            except (OSError, ValueError):
+                spec = None
+            if isinstance(spec, dict) and not spec.get("parent_job"):
+                found, session = spec.get("owner_session"), spec.get("host_session_id")
+        if entry.get("parent") and not entry.get("unknown"):
+            continue
+        if found == owner or (not found and legacy_session and session == legacy_session):
+            owned.add(job_id)
+    pending = list(owned)
+    while pending:
+        for child in children.get(pending.pop(), []):
+            if child not in owned:
+                owned.add(child)
+                pending.append(child)
+    return owned
+
+
 def list_jobs(limit: int = 20, *, resumable_only: bool = False,
-              helper_root: str | None = None) -> list[dict[str, Any]]:
+              helper_root: str | None = None, owner: str | None = None,
+              legacy_session: str | None = None) -> list[dict[str, Any]]:
     """Recent jobs, newest first, with what a caller needs to continue one.
 
     `continues` names the job a continuation resumed and `continued_by` the newest job that
     resumed this one, so the job to continue is the last one of its chain. With
     `resumable_only`, only stopped jobs (any outcome but success) that have a conversation
-    to continue and that no later job continued.
+    to continue and that no later job continued. With `owner`, only that session's jobs
+    and their helpers (see owned_jobs).
     """
 
     folder = jobs_dir()
     if not folder.is_dir():
         return []
+    owned = owned_jobs(owner, legacy_session) if owner else None
     # One scan reads each visible job's status.json once and serves ordering,
     # continued_by (which fundamentally needs every job's continues, even past
     # the limit) and the listed entries. The old code re-read status.json in
@@ -1353,13 +1426,15 @@ def list_jobs(limit: int = 20, *, resumable_only: bool = False,
     statuses: dict[str, Any] = {}
     created: dict[str, float] = {}
     for path in folder.iterdir():
+        if owned is not None and path.name not in owned:
+            continue
         if path.is_dir() and visible(path.name):
             statuses[path.name] = read_json(path / "status.json", missing)
             created[path.name] = created_of(path.name, statuses[path.name])
     # Newest first by the stored numeric created_at; jobs created within the same
     # second (1s timestamp plus a random suffix in the id) must not order by suffix.
     every = sorted(statuses, key=lambda job_id: (created[job_id], job_id), reverse=True)
-    visible_set = set(every) if helper_root is not None else None
+    visible_set = set(every) if helper_root is not None or owned is not None else None
     continued_by: dict[str, str] = {}
     for job_id in reversed(every):  # oldest first, so the newest continuation wins
         status = statuses[job_id]

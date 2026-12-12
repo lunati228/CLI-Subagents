@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from pathlib import Path
 from subprocess import CompletedProcess
 import unittest
@@ -87,8 +88,10 @@ class AntigravityUsageTests(TempHome):
     def test_opus_pool_cooldown_refuses_only_opus(self):
         # Snapshot-shaped state through the limits admission path: both accounts
         # hold Gemini quota, but the opus pool is cooling down on both.
-        now = 1797000000
-        until = 1797097232
+        # Real-clock based: the room line drops usage older than a day by the real clock,
+        # so a fixed timestamp turns this test red a day later.
+        now = int(time.time())
+        until = now + 97232
         config = load_config()
         item = config.runtime("antigravity")
         item.primary = self.root / "agy-primary"
@@ -124,7 +127,7 @@ class AntigravityUsageTests(TempHome):
     def test_opus_refusal_headlines_claude_group_even_when_gemini_is_spent(self):
         # Gemini is nearly spent (3% left) and Claude/GPT has half left, so a
         # max-utilization headline would lead Gemini; an opus refusal must not.
-        now = 1797000000
+        now = int(time.time())
         config = load_config()
         item = config.runtime("antigravity")
         item.primary = self.root / "agy-primary"

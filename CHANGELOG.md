@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.86
 
-- Runtimes gained a generic `proxy` setting and an `on_limit` hook command. `proxy` (on a runtime section, or per account) puts `HTTP_PROXY`/`HTTPS_PROXY` (and their lowercase forms) plus a merged `NO_PROXY` into worker environments. When an attempt ends at a usage limit and `on_limit` is set, csa runs that command without a shell — split by a small tokenizer that respects quoted spans and keeps Windows path backslashes — with `CSA_LIMIT_*` variables describing the limited attempt; the hook runs synchronously and its whole process tree ends when it exits or times out. Exit 0 clears the account's cooldown and resumes the same job on the same account and conversation (up to `on_limit_retries` per job, each run bounded by `on_limit_timeout` seconds); jobs limited together on one account share a single run. A nonzero exit, a timeout or an exhausted retry count ends the job exactly as before. Before → after with a fake worker that is limited until the hook runs: `usage_limit`, 1 attempt, 0 hook runs (0.203 s) → `success`, 2 attempts, 1 hook run. Proof: `docs/evidence/on-limit-measurement.md`.
+- New `proxy` and `on_limit` settings, on a runtime section or per account ([configuration](docs/configuration.md#proxy-and-usage-limit-hooks)). `proxy` sets `HTTP_PROXY`/`HTTPS_PROXY` and their lowercase forms for workers, and adds `localhost`, `127.0.0.1` and `::1` to `NO_PROXY`. `on_limit` is a command csa runs, without a shell, when a job hits a usage limit, with `CSA_LIMIT_*` variables describing the limit. If it exits 0 within `on_limit_timeout` (default 120 s), csa clears the account's cooldown and continues the same job and conversation on the same account, up to `on_limit_retries` times per job (default 3). Jobs limited together on one account share one run. A nonzero exit or a timeout ends the job as before. With a fake worker that stays limited until the hook runs, a job used to end at `usage_limit` after 1 attempt; now it succeeds after 2 attempts and 1 hook run (`docs/evidence/on-limit-measurement.md`).
 
 ## 0.2.85
 

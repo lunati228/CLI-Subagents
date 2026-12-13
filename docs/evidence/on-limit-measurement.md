@@ -9,7 +9,7 @@ Claim: a runtime or account `proxy` reaches every worker's environment, and an `
 | Machine | Windows 11 (64-bit), Python 3.12.10, 20-core host |
 | Date | 2026-12-12 (baseline, first measurement) – 2026-12-13 (final suite, measurement rerun) |
 | Before | commit `950fa41c944d8be56a6130fbde439edf26d77db1` (clean tree for the baseline suite; the new tests and the measurement script added on top for the before measurement) |
-| After | Code commit: 7d653c62c73d1a567ba454912180088913b1cb1e (parent of this evidence commit), applied from the builder patch on this branch (code, tests and docs; the release version bump is left to the release commit, so the changelog entry sits under Unreleased) |
+| After | Code commit: 37b2730 (rebased onto 0.2.85; originally 7d653c6, the parent of this evidence commit), applied from the builder patch on this branch (code, tests and docs; the release version bump is left to the release commit, so the changelog entry sits under Unreleased) |
 | CLIs | fake ones only (`tests/fake_codex.py` and friends). Temporary `CLI_SUBAGENTS_HOME` and account homes. No real CLI ran and no quota was spent. |
 
 Commands, from the repository root (PowerShell: `$env:PYTHONPATH="src;tests"`):

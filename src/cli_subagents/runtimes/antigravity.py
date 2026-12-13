@@ -28,13 +28,14 @@ folders without network unless the reviewer lets one out. Full jobs skip both.
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -651,6 +652,50 @@ class AntigravityParser:
         return (message + (f" agy said: {detail[:300]}" if detail else ""))[:900]
 
 
+# agy updates itself by renaming agy.exe to agy.EXE.<unix ns>.old and then having a
+# background copy of itself (`--bg-updater`) write the new agy.exe. When that copy dies
+# in between (a job object closing on it, a reboot), agy.exe is gone and only the
+# .old copy is left. A rename this recent may still be an update in progress.
+UPDATE_IN_PROGRESS_SECONDS = 15 * 60
+
+
+def restore_interrupted_update(folder: Path, now: float | None = None) -> Path | None:
+    """Put agy.exe back from the newest .old copy an unfinished self-update left, or None.
+
+    The .old copy stays (agy's next update removes it). The copy is written under a
+    temporary name and renamed into place, so a reader never sees half a binary.
+    """
+
+    target = folder / "agy.exe"
+    try:
+        if target.exists():
+            return None
+        olds = [path for path in folder.iterdir()
+                if path.is_file() and path.name.lower().startswith("agy.exe.") and path.name.lower().endswith(".old")]
+    except OSError:
+        return None
+    if not olds:
+        return None
+
+    def renamed_at(path: Path) -> float | None:
+        parts = path.name.split(".")
+        return int(parts[2]) / 1e9 if len(parts) == 4 and parts[2].isdigit() else None
+
+    newest = max(olds, key=lambda path: (renamed_at(path) or 0.0, path.name))
+    when = renamed_at(newest)
+    if when is not None and (time.time() if now is None else now) - when < UPDATE_IN_PROGRESS_SECONDS:
+        return None
+    partial = folder / f"agy.exe.csa-restore-{os.getpid()}.tmp"
+    try:
+        shutil.copy2(newest, partial)
+        os.replace(partial, target)
+    except OSError:
+        with suppress(OSError):
+            partial.unlink()
+        return None
+    return target
+
+
 class AntigravityRuntime:
     name = "antigravity"
     add_note = ADD_NOTE
@@ -658,6 +703,11 @@ class AntigravityRuntime:
     # documents nothing about resuming in another folder; refused until that is checked.
     resume_folder_fixed = ("Antigravity keeps each conversation's workspace with the conversation, and resuming "
                            "one in another folder is untested, so a continuation can't change its folder")
+
+    # agy's self-update runs as a background copy of agy; cutting it off between its
+    # rename and its write leaves no agy.exe, so a finished job waits for it this long.
+    spare_on_exit = ("--bg-updater",)
+    spare_seconds = 300.0
 
     def __init__(self) -> None:
         self._review_log: Path | None = None
@@ -674,6 +724,8 @@ class AntigravityRuntime:
         local = os.environ.get("LOCALAPPDATA")
         if local and (Path(local) / "agy" / "bin" / "agy.exe").is_file():
             return [str(Path(local) / "agy" / "bin" / "agy.exe")]
+        if local and (restored := restore_interrupted_update(Path(local) / "agy" / "bin")):
+            return [str(restored)]
         return None
 
     # Accounts -------------------------------------------------------------

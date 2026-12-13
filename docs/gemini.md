@@ -12,6 +12,8 @@ Check Google's terms first. The [Antigravity FAQ](https://antigravity.google/doc
 
 There is nothing else to configure. Jobs run on the account you signed in with in `agy`. Extra Google accounts are optional; see [More than one Google account](#more-than-one-google-account).
 
+agy updates itself: it renames `agy.exe` to `agy.EXE.<time>.old`, then a background copy of itself (`--bg-updater`) writes the new one. On Windows a job that ends while that copy runs waits for it, up to 5 minutes, before csa stops the job's processes. If an update was cut off anyway (a reboot, for example) and only the `.old` copy is left, csa puts `agy.exe` back from it before the next job.
+
 ## Native agents when Antigravity is the host
 
 Run `csa setup --host antigravity` and start a new session. The main agent

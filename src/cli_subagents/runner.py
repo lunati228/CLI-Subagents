@@ -1258,6 +1258,8 @@ class Runner:
                 with worker_process(
                     argv, cwd=self.spec.cwd, env=env, stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=stderr,
+                    spare=tuple(getattr(self.runtime, "spare_on_exit", ())),
+                    spare_seconds=float(getattr(self.runtime, "spare_seconds", 0.0)),
                 ) as process:
                     attempt.update(started_at=time.time(), before_start=False)
                     if self._pending_follow_up_ids:

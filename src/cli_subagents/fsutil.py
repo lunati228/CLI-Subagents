@@ -830,6 +830,40 @@ def new_group_kwargs() -> dict[str, Any]:
     return {"start_new_session": True}  # pragma: no cover
 
 
+def process_command_line(pid: int) -> str | None:
+    """A Windows process's command line, or None when it can't be read (gone, access denied)."""
+
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class UnicodeString(ctypes.Structure):
+        _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT), ("Buffer", ctypes.c_void_p)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes, kernel.OpenProcess.restype = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE
+    kernel.CloseHandle.argtypes, kernel.CloseHandle.restype = [wintypes.HANDLE], wintypes.BOOL
+    query = ctypes.WinDLL("ntdll").NtQueryInformationProcess
+    query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+    query.restype = ctypes.c_long
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        size = wintypes.ULONG(0)
+        query(handle, 60, None, 0, ctypes.byref(size))  # ProcessCommandLineInformation
+        if not size.value:
+            return None
+        buffer = ctypes.create_string_buffer(size.value)
+        if query(handle, 60, buffer, size, ctypes.byref(size)) < 0:
+            return None
+        text = UnicodeString.from_buffer(buffer)
+        return ctypes.wstring_at(text.Buffer, text.Length // 2) if text.Buffer else ""
+    finally:
+        kernel.CloseHandle(handle)
+
+
 class _WindowsJob:
     """Own a worker tree, including descendants whose original parent has exited.
 
@@ -894,9 +928,50 @@ class _WindowsJob:
         if status < 0:
             raise OSError(f"NtResumeProcess failed: {status:#x}")
 
-    def close(self) -> None:
+    def process_ids(self) -> list[int]:
+        """The processes still in the job (JobObjectBasicProcessIdList)."""
+
         import ctypes
         from ctypes import wintypes
+
+        class ProcessIdList(ctypes.Structure):
+            _fields_ = [("Assigned", wintypes.DWORD), ("Listed", wintypes.DWORD),
+                        ("Ids", ctypes.c_size_t * 1024)]
+
+        listing = ProcessIdList()
+        if not self.kernel.QueryInformationJobObject(self.handle, 3, ctypes.byref(listing),
+                                                     ctypes.sizeof(listing), None):
+            return []
+        return [int(listing.Ids[index]) for index in range(min(listing.Listed, 1024))]
+
+    def wait_for_spared(self, markers: tuple[str, ...], seconds: float) -> bool:
+        """Wait up to `seconds` while a process in the job has one of `markers` in its command line.
+
+        For a program's own background work that must not be cut off halfway, such as
+        agy's self-update, which renames agy.exe away before writing the new one.
+        True when such a process was found (and waited for).
+        """
+
+        if not markers or seconds <= 0:
+            return False
+        deadline = time.monotonic() + seconds
+        found = False
+        while True:
+            spared = [pid for pid in self.process_ids()
+                      if any(marker in (process_command_line(pid) or "") for marker in markers)]
+            if not spared:
+                return found
+            found = True
+            if time.monotonic() >= deadline:
+                return found
+            time.sleep(0.25)
+
+    def close(self, spare: tuple[str, ...] = (), spare_seconds: float = 0.0) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        with contextlib.suppress(Exception):
+            self.wait_for_spared(spare, spare_seconds)
 
         class Accounting(ctypes.Structure):
             _fields_ = [
@@ -951,8 +1026,13 @@ def batch_argument_problem(argv: list[str]) -> str | None:
 
 
 @contextlib.contextmanager
-def worker_process(argv: list[str], **kwargs: Any) -> Iterator[subprocess.Popen]:
-    """Launch a contained worker; destroy its whole tree before releasing its lease."""
+def worker_process(argv: list[str], *, spare: tuple[str, ...] = (), spare_seconds: float = 0.0,
+                   **kwargs: Any) -> Iterator[subprocess.Popen]:
+    """Launch a contained worker; destroy its whole tree before releasing its lease.
+
+    On Windows, processes whose command line holds one of `spare` get up to
+    `spare_seconds` to finish before the tree goes (see _WindowsJob.wait_for_spared).
+    """
 
     problem = batch_argument_problem(argv) if os.name == "nt" else None
     if problem:
@@ -971,7 +1051,7 @@ def worker_process(argv: list[str], **kwargs: Any) -> Iterator[subprocess.Popen]
     finally:
         try:
             if job is not None:
-                job.close()
+                job.close(spare, spare_seconds)
             elif process is not None:
                 # The group can outlive its leader, so cleanup is unconditional.
                 kill_tree(process.pid)

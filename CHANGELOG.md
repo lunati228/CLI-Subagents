@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.87
+
+- agy's self-update can no longer leave the PC without agy.exe. agy renames agy.exe to `agy.EXE.<time>.old` and then has a background copy of itself (`--bg-updater`) write the new one. csa ends each worker by killing every process it started, so a short agy job cut the updater off between those steps. On 2026-12-12 that left only the `.old` copy, and every Neon, Hydrogen and Opus-via-agy job failed at start until agy was restored by hand. On Windows a finished job now waits for agy's updater (up to 5 minutes) before stopping its processes, and if an update was cut off anyway, csa puts agy.exe back from the newest `.old` copy before the next job. With a fake agy that updates during a 0.5 s job: before, agy.exe was missing after 3 of 3 jobs; after, the update finished in 3 of 3 (the job closed about 1.8 s later), and with the updater still cut off csa restored agy.exe in 3 of 3. Proof: `docs/research/2026-12-13-agy-update-survives/README.md`.
+
 ## 0.2.86
 
 - New `proxy` and `on_limit` settings, on a runtime section or per account ([configuration](docs/configuration.md#proxy-and-usage-limit-hooks)). `proxy` sets `HTTP_PROXY`/`HTTPS_PROXY` and their lowercase forms for workers, and adds `localhost`, `127.0.0.1` and `::1` to `NO_PROXY`. `on_limit` is a command csa runs, without a shell, when a job hits a usage limit, with `CSA_LIMIT_*` variables describing the limit. If it exits 0 within `on_limit_timeout` (default 120 s), csa clears the account's cooldown and continues the same job and conversation on the same account, up to `on_limit_retries` times per job (default 3). Jobs limited together on one account share one run. A nonzero exit or a timeout ends the job as before. With a fake worker that stays limited until the hook runs, a job used to end at `usage_limit` after 1 attempt; now it succeeds after 2 attempts and 1 hook run (`docs/evidence/on-limit-measurement.md`).

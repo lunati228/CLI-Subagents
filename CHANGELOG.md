@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.88
+
+- OpenCode jobs that lose the connection, time out at the provider or hit a provider server error now resume the same conversation, on the capacity-retry schedule (30, 60 and 120 s). Before, they ended as `error` at once. New `on_limit_for_errors = true` also runs the `on_limit` command first in these cases and after capacity errors (off by default), so a network exit can be switched while the job is stopped anyway; if the command fails, the timed retries follow. The command gets `CSA_LIMIT_KIND` (`usage_limit` or `error`), and each resume is listed in the job's warnings with the original error. A missing model, a failed login or a sandbox problem still ends the job at once.
+- An OpenCode job whose answer was complete is no longer reported as `error` when OpenCode then cancels a question nobody can answer ("Cancelled a request for input this run cannot answer: Web Search"). It ends as `success` with that note in its message.
+- Re-judging 1,595 recorded OpenCode jobs (2026-12-10 to 12-16): of 574 errors, 478 were finished answers and now count as `success`, 89 were connection losses that now resume, and 7 stay errors; all 1,021 successes stay successes. Proof: `docs/research/2026-12-16-error-resume/README.md`.
+
 ## 0.2.87
 
 - agy's self-update can no longer leave the PC without agy.exe. agy renames agy.exe to `agy.EXE.<time>.old` and then has a background copy of itself (`--bg-updater`) write the new one. csa ends each worker by killing every process it started, so a short agy job cut the updater off between those steps. On 2026-12-12 that left only the `.old` copy, and every Neon, Hydrogen and Opus-via-agy job failed at start until agy was restored by hand. On Windows a finished job now waits for agy's updater (up to 5 minutes) before stopping its processes, and if an update was cut off anyway, csa puts agy.exe back from the newest `.old` copy before the next job. With a fake agy that updates during a 0.5 s job: before, agy.exe was missing after 3 of 3 jobs; after, the update finished in 3 of 3 (the job closed about 1.8 s later), and with the updater still cut off csa restored agy.exe in 3 of 3. Proof: `docs/research/2026-12-13-agy-update-survives/README.md`.

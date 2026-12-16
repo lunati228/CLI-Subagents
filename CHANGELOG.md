@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.89
+
+- An OpenCode job that had a web search question cancelled earlier now resumes when it later loses the connection or hits a limit. `opencode run` (2.4.2 and 2.5.1) reports only its first failure, so the cancelled question hid the real error and the job ended. csa now reads the error OpenCode was retrying. If there is none, it resumes the conversation, because a new process reports the real error.
+- Re-judging the recorded jobs (2026-12-10 to 12-16): 3 more of them now resume, 5 stay errors, and no success changes. Proof: `docs/research/2026-12-16-error-resume/README.md`.
+
 ## 0.2.88
 
 - OpenCode jobs that lose the connection, time out at the provider or hit a provider server error now resume the same conversation, on the capacity-retry schedule (30, 60 and 120 s). Before, they ended as `error` at once. New `on_limit_for_errors = true` also runs the `on_limit` command first in these cases and after capacity errors (off by default), so a network exit can be switched while the job is stopped anyway; if the command fails, the timed retries follow. The command gets `CSA_LIMIT_KIND` (`usage_limit` or `error`), and each resume is listed in the job's warnings with the original error. A missing model, a failed login or a sandbox problem still ends the job at once.

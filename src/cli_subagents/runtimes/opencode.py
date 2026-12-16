@@ -246,6 +246,17 @@ def _without_storage_errors(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if not STORAGE_RE.search(line))
 AUTH_RE = re.compile(r"\b401\b|unauthorized|authentication (?:failed|required)|invalid (?:api )?key|not logged in", re.IGNORECASE)
 CAPACITY_RE = re.compile(r"\boverloaded\b|\bat capacity\b|no capacity|high demand|\b503\b.*unavailable", re.IGNORECASE)
+# Failures between this PC and the provider. Judged on OpenCode's own error event only, never
+# on stderr or worker text, which can quote the same words.
+INTERRUPTION_KINDS = {"provider.transport": "connection lost", "provider.timeout": "provider timed out",
+                      "provider.internal": "provider server error"}
+CONNECTION_RE = re.compile(
+    r"^(?:Transport: |Connection lost while reading the response: )?"
+    r"(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EACCES|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENOTFOUND|EAI_AGAIN)\b"
+    r".*(?:connect|socket)", re.IGNORECASE | re.DOTALL)
+# `opencode run` cancels a form nobody can answer (web search's provider choice) and then exits 1,
+# even when the model went on and finished its answer.
+CANCELLED_INPUT_RE = re.compile(r"^Cancelled a request for input this run cannot answer\b")
 MODEL_UNAVAILABLE_RE = re.compile(r"Model unavailable: (\S+)")
 VARIANT_UNAVAILABLE_RE = re.compile(r"Variant unavailable for (\S+): (\S+)")
 
@@ -496,6 +507,8 @@ class OpenCodeParser:
         self.cost_usd = 0.0
         self.usage: dict[str, Any] = {}
         self.num_turns = 0
+        self._step_text = False
+        self._step_reason = ""
         self._seen: set[tuple[str, str]] = set()
         self._events = 0
 
@@ -515,8 +528,11 @@ class OpenCodeParser:
             if key in self._seen:
                 return None
             self._seen.add(key)
-        if kind == "text" and str(part.get("text") or "").strip():
+        if kind == "step_start":
+            self._step_text, self._step_reason = False, ""
+        elif kind == "text" and str(part.get("text") or "").strip():
             self.last_text = str(part["text"])
+            self._step_text = True
         elif kind == "reasoning":
             self.last_reasoning = str(part.get("text") or "")
         elif kind == "tool_use":
@@ -524,6 +540,7 @@ class OpenCodeParser:
             self.last_tool = str(part.get("tool") or "unknown")
         elif kind == "step_finish":
             self.num_turns += 1
+            self._step_reason = str(part.get("reason") or "")
             if _numeric(part.get("cost")):
                 self.cost_usd += float(part["cost"])
             tokens = part.get("tokens")
@@ -584,6 +601,10 @@ class OpenCodeParser:
                   "cost_usd": self.cost_usd if self.num_turns else None, "num_turns": self.num_turns or None}
         if exit_code == 0 and not self.errors and self._events:
             return AttemptResult(SUCCESS, **common)
+        # The latest step ended the turn with text, so the answer is complete.
+        if self._step_text and self._step_reason == "stop" and self.errors and all(
+                CANCELLED_INPUT_RE.search(self._message(item)) for item in self.errors):
+            return AttemptResult(SUCCESS, message=f"finished; {self._message(self.errors[-1])}", **common)
         error = self.errors[-1] if self.errors else {}
         kind = str(error.get("type") or "")
         details = "\n".join([*(self._message(item) for item in self.errors), stderr_tail]).strip()
@@ -610,7 +631,11 @@ class OpenCodeParser:
             return AttemptResult(USAGE_LIMIT, message=message or "OpenCode provider usage limit reached", resets_at=reset,
                                  error_text=details[-4000:], **common)
         detail = message or ("no JSON events" if not self._events else "run failed")
-        return AttemptResult(ERROR, message=f"opencode exited with status {exit_code}: {detail}", error_text=details[-4000:], **common)
+        interruption = INTERRUPTION_KINDS.get(kind, "")
+        if not interruption and kind in ("unknown", "") and error and CONNECTION_RE.search(self._message(error)):
+            interruption = INTERRUPTION_KINDS["provider.transport"]
+        return AttemptResult(ERROR, message=f"opencode exited with status {exit_code}: {detail}", interruption=interruption,
+                             error_text=details[-4000:], **common)
 
 
 class OpenCodeRuntime:

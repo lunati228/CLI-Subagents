@@ -1050,7 +1050,7 @@ class Follower:
                 retry = next((item["capacity_retry"] for item in self.status.get("attempts") or []
                               if item.get("capacity_retry", {}).get("event_offset") == offset), None)
                 if retry:
-                    self.control(f"model at capacity, retrying in {retry['seconds']} s "
+                    self.control(f"{retry.get('reason') or 'model at capacity'}, retrying in {retry['seconds']} s "
                                  f"({retry['number']} of {retry['total']})")
                     continue
             if event and event.get("type") == "csa.auto_continue":

@@ -695,6 +695,7 @@ class Runner:
             "CSA_LIMIT_JOB": self.job_id,
             "CSA_LIMIT_AT": str(int(started_at)),
             "CSA_LIMIT_MESSAGE": result.message or "",
+            "CSA_LIMIT_KIND": "usage_limit" if result.outcome == USAGE_LIMIT else "error",
         })
         if result.resets_at:
             env["CSA_LIMIT_RESETS_AT"] = str(int(result.resets_at))
@@ -836,34 +837,46 @@ class Runner:
                 if not ok:
                     self.warnings.append(f"on_limit for {lease.account.name} failed: {info['detail']}")
                     return result
-                self.on_limit_retries_used = used + 1
                 accounts.clear_cooldown(self.spec.runtime, lease.account.name)
-                message = "usage limit; on_limit succeeded, resuming"
-                if info.get("skipped"):
-                    message += " (already succeeded after this attempt started; command not run again)"
-                elif info.get("output"):
-                    message += f" (exit 0: {info['output']})"
-                else:
-                    message += " (exit 0)"
-                self.warnings.append(message)
-                self.status(state="running", message=message, session_id=result.session_id,
-                          on_limit_retries_used=self.on_limit_retries_used)
+                self._note_hook_resume("usage limit", result, info)
                 session = result.session_id or session
                 if session:
                     owner, prompt = lease.account.name, CONTINUE_NOTE
                 continue
-            if result.outcome != ERROR or not result.at_capacity:
+            reason = "model at capacity" if result.at_capacity else result.interruption
+            if result.outcome != ERROR or not reason:
                 return result
-            if retries >= self.runtime_config.capacity_retries:
-                return dataclasses.replace(result, message=f"model at capacity after {retries} retries: {result.message}")
             # Attempts and their waits share the task's timeout, including the time
             # already spent inside the CLI's own retry loop.
             self.deadline = min(self.deadline, active_deadline)
+            if self.runtime_config.on_limit_for_errors:
+                command, _timeout, limit = self._on_limit_settings(lease.account)
+                if command and getattr(self, "on_limit_retries_used", 0) < limit:
+                    ok, info = self._run_on_limit_hook(lease.account, result)
+                    if self.attempts:
+                        self.attempts[-1]["on_limit"] = info
+                    stopped = self._stop_outcome()
+                    if stopped:
+                        return dataclasses.replace(result, outcome=stopped, at_capacity=False, interruption="",
+                                                   message=stopped)
+                    if ok:
+                        self._note_hook_resume(reason, result, info)
+                        session = result.session_id or session
+                        if session:
+                            owner, prompt = lease.account.name, CONTINUE_NOTE
+                        continue
+                    # Unlike a usage limit, the same exit may work again in a moment.
+                    self.warnings.append(f"{reason}; on_limit for {lease.account.name} failed: {info['detail']}")
+            if retries >= self.runtime_config.capacity_retries:
+                return dataclasses.replace(result, message=f"{reason} after {retries} retries: {result.message}")
             retries += 1
             seconds = self.runtime_config.capacity_retry_seconds * 2 ** (retries - 1)
             retry = {"number": retries, "total": self.runtime_config.capacity_retries,
                      "seconds": seconds, "retry_at": time.time() + seconds}
-            message = f"model at capacity, retrying in {seconds} s ({retries} of {retry['total']})"
+            if reason != "model at capacity":
+                retry["reason"] = reason
+                self.warnings.append(f"{reason}, retried after {seconds} s: {result.message}")
+            message = f"{reason}, retrying in {seconds} s ({retries} of {retry['total']})"
             with open_private(self.folder / "events.jsonl") as events:
                 retry["event_offset"] = events.tell()
                 self.attempts[-1]["capacity_retry"] = retry
@@ -873,12 +886,27 @@ class Runner:
                 events.write((json.dumps({"type": "csa.capacity_retry", **retry, "message": message}) + "\n").encode())
             stopped = self._wait_for_capacity(retry["retry_at"])
             if stopped:
-                return dataclasses.replace(result, outcome=stopped, at_capacity=False,
+                return dataclasses.replace(result, outcome=stopped, at_capacity=False, interruption="",
                                            message=stopped if stopped in (CANCELLED, PAUSED)
                                            else "timed out during capacity retry wait")
             session = result.session_id or session
             if session:
                 owner, prompt = lease.account.name, CAPACITY_CONTINUE_NOTE
+
+    def _note_hook_resume(self, reason: str, result: AttemptResult, info: dict[str, Any]) -> None:
+        """Count a hook-driven resume and say why it happened, on the job's status and warnings."""
+
+        self.on_limit_retries_used = getattr(self, "on_limit_retries_used", 0) + 1
+        message = f"{reason}; on_limit succeeded, resuming"
+        if info.get("skipped"):
+            message += " (already succeeded after this attempt started; command not run again)"
+        elif info.get("output"):
+            message += f" (exit 0: {info['output']})"
+        else:
+            message += " (exit 0)"
+        self.warnings.append(message if result.outcome == USAGE_LIMIT else f"{message}. The error was: {result.message}")
+        self.status(state="running", message=message, session_id=result.session_id,
+                    on_limit_retries_used=self.on_limit_retries_used)
 
     def _wait_for_capacity(self, retry_at: float) -> str | None:
         last_status = time.monotonic()

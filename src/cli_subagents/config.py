@@ -224,6 +224,7 @@ class RuntimeConfig:
     on_limit: str | None = None
     on_limit_timeout: int = 120  # seconds the hook may run before it counts as failed
     on_limit_retries: int = 3  # hook-driven resumes of one job on the same account
+    on_limit_for_errors: bool = False  # also run on_limit when a connection, server or capacity error stops a job
     resume_cache_minutes: int = 60  # [antigravity]: Gemini prompt cache
     opus_resume_cache_minutes: int = 5  # [antigravity]: claude-opus-* prompt cache
     capacity_retries: int = 3
@@ -633,6 +634,7 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
     on_limit = _opt_command(data.get("on_limit"), f"[{name}] on_limit")
     on_limit_timeout = _checked_int(data.get("on_limit_timeout", 120), f"[{name}] on_limit_timeout", 1)
     on_limit_retries = _checked_int(data.get("on_limit_retries", 3), f"[{name}] on_limit_retries", 0)
+    on_limit_for_errors = _flag(data.get("on_limit_for_errors", False), f"[{name}] on_limit_for_errors")
     return RuntimeConfig(
         runtime=name,
         enabled=enabled,
@@ -650,6 +652,7 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
         on_limit=on_limit,
         on_limit_timeout=on_limit_timeout,
         on_limit_retries=on_limit_retries,
+        on_limit_for_errors=on_limit_for_errors,
         resume_cache_minutes=max(0, int(data.get("resume_cache_minutes", 60))) if name == "antigravity" else 60,
         opus_resume_cache_minutes=max(0, int(data.get("opus_resume_cache_minutes", 5))) if name == "antigravity" else 5,
         capacity_retries=capacity_retries,
@@ -881,6 +884,8 @@ def dump_config(config: Config) -> str:
             lines.append(f"on_limit_timeout = {runtime.on_limit_timeout}")
         if runtime.on_limit_retries != 3:
             lines.append(f"on_limit_retries = {runtime.on_limit_retries}")
+        if runtime.on_limit_for_errors:
+            lines.append("on_limit_for_errors = true")
         if not runtime.auto_continue_with_helpers:
             lines.append("auto_continue_with_helpers = false")
         if runtime.auto_continue_max_turns != 20:

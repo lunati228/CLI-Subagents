@@ -1,9 +1,10 @@
 """Fake OpenCode v2 JSON CLI; never imports or launches any installed agent.
 
 FAKE_OPENCODE_SCENARIO: success, free_limit, rate_limit, quota, auth, capacity,
-v1_error, plugin_missing, bad_variant, exit_1,
+v1_error, plugin_missing, bad_variant, exit_1, transport, cancelled_input,
 success_exit_1, pause, denied_command. FAKE_OPENCODE_VERSION
-chooses --version output. Records only run calls, using FAKE_OPENCODE_RECORD
+chooses --version output. FAKE_OPENCODE_FAIL_UNTIL: with transport, the error stops
+once this file exists. Records only run calls, using FAKE_OPENCODE_RECORD
 or the shared FAKE_CLAUDE_RECORD.
 """
 
@@ -51,6 +52,17 @@ def main():
         "bad_variant": {"type": "provider.no-route",
                         "message": "Variant unavailable for opencode/deepseek-v4.1-flash-free: medium"},
     }
+    fail_until = os.environ.get("FAKE_OPENCODE_FAIL_UNTIL")
+    if scenario == "transport" and not (fail_until and Path(fail_until).exists()):
+        emit("error", session, error={"type": "provider.transport", "message":
+             "ECONNREFUSED: Unable to connect. Is the computer able to access the url?"})
+        return 1
+    if scenario == "cancelled_input":
+        emit("text", session, part={"id": "answer", "type": "text", "text": "the full answer"})
+        emit("step_finish", session, part={"id": "finish", "type": "step-finish", "reason": "stop"})
+        emit("error", session, error={"type": "unknown", "message":
+             "Cancelled a request for input this run cannot answer: Web Search"})
+        return 1
     if scenario in errors:
         emit("error", session, error=errors[scenario])
         return 1

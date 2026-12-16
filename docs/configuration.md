@@ -18,7 +18,7 @@ capacity_retry_seconds = 30   # initial wait, doubled for each retry
 
 See [the signal research](research/capacity-errors.md) for the overload messages each runtime recognizes.
 
-OpenCode jobs use the same schedule when the connection to the provider drops, the provider times out or its server fails. The notices then say `connection lost`, `provider timed out` or `provider server error` instead of `model at capacity`, and each retry is listed in the job's warnings with the original error. Other errors (a missing model, a failed login, a sandbox problem) still end the job at once.
+OpenCode jobs use the same schedule when the connection to the provider drops, the provider times out or its server fails. The notices then say `connection lost`, `provider timed out` or `provider server error` instead of `model at capacity`, and each retry is listed in the job's warnings with the original error. If OpenCode hid the error behind an earlier cancelled question and csa can't tell what it was, the notice says `stopped by an error OpenCode did not report`. Other errors (a missing model, a failed login, a sandbox problem) still end the job at once.
 
 ## Proxy and usage-limit hooks
 

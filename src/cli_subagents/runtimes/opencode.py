@@ -509,11 +509,15 @@ class OpenCodeParser:
         self.num_turns = 0
         self._step_text = False
         self._step_reason = ""
+        self._retry_error: dict[str, Any] | None = None  # the provider error OpenCode is still retrying
         self._seen: set[tuple[str, str]] = set()
         self._events = 0
 
     def feed(self, event: dict[str, Any]) -> dict[str, Any] | None:
         kind = str(event.get("type") or "")
+        if kind == "retry" and isinstance(event.get("error"), dict):
+            self._retry_error = event["error"]
+            return None
         if kind not in ("text", "reasoning", "tool_use", "step_start", "step_finish", "error"):
             return None
         self._events += 1
@@ -528,6 +532,8 @@ class OpenCodeParser:
             if key in self._seen:
                 return None
             self._seen.add(key)
+        if kind != "error":
+            self._retry_error = None  # the retry got through
         if kind == "step_start":
             self._step_text, self._step_reason = False, ""
         elif kind == "text" and str(part.get("text") or "").strip():
@@ -605,12 +611,20 @@ class OpenCodeParser:
         if self._step_text and self._step_reason == "stop" and self.errors and all(
                 CANCELLED_INPUT_RE.search(self._message(item)) for item in self.errors):
             return AttemptResult(SUCCESS, message=f"finished; {self._message(self.errors[-1])}", **common)
+        # `opencode run` reports only its first failure, so an earlier cancelled form hides the error
+        # that really stopped the turn (v2.4.2 and v2.5.1). Judge the one it was retrying instead.
+        hidden = bool(self.errors) and all(CANCELLED_INPUT_RE.search(self._message(item)) for item in self.errors)
+        if hidden and self._retry_error:
+            self.errors.append(self._retry_error)
+            hidden = False
         error = self.errors[-1] if self.errors else {}
         kind = str(error.get("type") or "")
         details = "\n".join([*(self._message(item) for item in self.errors), stderr_tail]).strip()
         # Old error shapes are parsed for a clear failure, even though v1 launches are refused.
         serial = json.dumps(error, ensure_ascii=False)
         message = next((line.strip() for line in details.splitlines() if line.strip()), "")[:400]
+        if error is self._retry_error:
+            message = self._message(error)[:400] or message
         no_route = self._no_route(details, common)
         if no_route is not None:
             return no_route
@@ -634,6 +648,9 @@ class OpenCodeParser:
         interruption = INTERRUPTION_KINDS.get(kind, "")
         if not interruption and kind in ("unknown", "") and error and CONNECTION_RE.search(self._message(error)):
             interruption = INTERRUPTION_KINDS["provider.transport"]
+        if hidden:
+            # A resumed run is a new process: it either carries on or reports the real error.
+            interruption = "stopped by an error OpenCode did not report"
         return AttemptResult(ERROR, message=f"opencode exited with status {exit_code}: {detail}", interruption=interruption,
                              error_text=details[-4000:], **common)
 

@@ -67,6 +67,33 @@ class ClassificationTests(unittest.TestCase):
         other = {"type": "error", "error": {"type": "unknown", "message": "Failed to execute statement"}}
         self.assertEqual(self.finish({"type": "step_start"}, text, stop, other, form).outcome, "error")
 
+    def test_error_hidden_behind_a_cancelled_form_is_judged(self):
+        form = {"type": "error", "error": {"type": "unknown", "message": CANCELLED}}
+        calls = {"type": "step_finish", "part": {"id": "f", "reason": "tool-calls"}}
+        start = {"type": "step_start"}
+
+        def retry(kind, message):
+            return {"type": "retry", "attempt": 1, "error": {"type": kind, "message": message}}
+
+        refused = retry("provider.transport", "ECONNREFUSED: Unable to connect. Is the computer able to access the url?")
+        result = self.finish(start, calls, start, refused, refused, form)
+        self.assertEqual((result.outcome, result.interruption), ("error", "connection lost"))
+        self.assertIn("ECONNREFUSED", result.message)
+        self.assertNotIn("Web Search", result.message)
+        limit = self.finish(start, calls, start, retry("provider.free-limit", "Free usage limit reached"), form)
+        self.assertEqual(limit.outcome, "usage_limit")
+        auth = self.finish(start, retry("provider.auth", "Invalid API key"), form)
+        self.assertEqual((auth.outcome, auth.interruption), ("auth", ""))
+        # A retry that got through says nothing about the end; the real error is unknown then.
+        text = {"type": "text", "part": {"id": "t", "text": "working on it"}}
+        for events in ((start, refused, text, calls, start, form), (start, calls, form)):
+            result = self.finish(*events)
+            self.assertEqual((result.outcome, result.interruption),
+                             ("error", "stopped by an error OpenCode did not report"))
+        # A finished answer stays a success whatever was retried before it.
+        stop = {"type": "step_finish", "part": {"id": "s", "reason": "stop"}}
+        self.assertEqual(self.finish(start, refused, text, stop, form).outcome, "success")
+
 
 class ResumeTests(OpenCodeHome):
     def setUp(self):
@@ -135,6 +162,18 @@ class ResumeTests(OpenCodeHome):
                 status = self.run_job()
                 self.assertEqual((len(status["attempts"]), self.hook_calls(), self.waits), (1, [], []))
                 self.assertNotEqual(status["outcome"], "success")
+
+    def test_hidden_error_switches_and_resumes(self):
+        os.environ["FAKE_OPENCODE_SCENARIO"] = "hidden_transport"
+        for shown, reason in (("1", "connection lost"), ("0", "stopped by an error OpenCode did not report")):
+            with self.subTest(reason=reason):
+                self.marker.unlink(missing_ok=True)
+                self.calls.unlink(missing_ok=True)
+                os.environ["FAKE_OPENCODE_SHOW_RETRY"] = shown
+                self.configure()
+                status = self.run_job()
+                self.assertEqual((status["outcome"], len(status["attempts"]), self.hook_calls()), ("success", 2, ["error"]))
+                self.assertTrue(any(f"{reason}; on_limit succeeded" in w for w in status["warnings"]), status["warnings"])
 
     def test_cancelled_form_after_the_answer_is_a_success(self):
         os.environ["FAKE_OPENCODE_SCENARIO"] = "cancelled_input"

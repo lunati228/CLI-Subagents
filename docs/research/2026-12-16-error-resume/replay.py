@@ -33,6 +33,8 @@ for folder in sorted((Path.home() / ".cli-subagents" / "jobs").iterdir()):
             event = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(event, dict):
+            continue
         if event.get("type") == "step_start" and parser.errors:
             parser.errors.clear()  # an earlier attempt's error
         parser.feed(event)

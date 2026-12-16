@@ -2,6 +2,7 @@
 
 FAKE_OPENCODE_SCENARIO: success, free_limit, rate_limit, quota, auth, capacity,
 v1_error, plugin_missing, bad_variant, exit_1, transport, cancelled_input,
+hidden_transport (transport, reported as an earlier cancelled form),
 success_exit_1, pause, denied_command. FAKE_OPENCODE_VERSION
 chooses --version output. FAKE_OPENCODE_FAIL_UNTIL: with transport, the error stops
 once this file exists. Records only run calls, using FAKE_OPENCODE_RECORD
@@ -56,6 +57,13 @@ def main():
     if scenario == "transport" and not (fail_until and Path(fail_until).exists()):
         emit("error", session, error={"type": "provider.transport", "message":
              "ECONNREFUSED: Unable to connect. Is the computer able to access the url?"})
+        return 1
+    if scenario == "hidden_transport" and not (fail_until and Path(fail_until).exists()):
+        if os.environ.get("FAKE_OPENCODE_SHOW_RETRY", "1") == "1":
+            emit("retry", session, attempt=1, error={"type": "provider.transport", "message":
+                 "ECONNREFUSED: Unable to connect. Is the computer able to access the url?"})
+        emit("error", session, error={"type": "unknown", "message":
+             "Cancelled a request for input this run cannot answer: Web Search"})
         return 1
     if scenario == "cancelled_input":
         emit("text", session, part={"id": "answer", "type": "text", "text": "the full answer"})

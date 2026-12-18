@@ -4,8 +4,8 @@ FAKE_OPENCODE_SCENARIO: success, free_limit, rate_limit, quota, auth, capacity,
 v1_error, plugin_missing, bad_variant, exit_1, transport, cancelled_input,
 hidden_transport (transport, reported as an earlier cancelled form),
 success_exit_1, pause, denied_command. FAKE_OPENCODE_VERSION
-chooses --version output. FAKE_OPENCODE_FAIL_UNTIL: with transport, the error stops
-once this file exists. Records only run calls, using FAKE_OPENCODE_RECORD
+chooses --version output. FAKE_OPENCODE_FAIL_UNTIL: with transport or an error scenario, the
+error stops once this file exists. Records only run calls, using FAKE_OPENCODE_RECORD
 or the shared FAKE_CLAUDE_RECORD.
 """
 
@@ -71,7 +71,7 @@ def main():
         emit("error", session, error={"type": "unknown", "message":
              "Cancelled a request for input this run cannot answer: Web Search"})
         return 1
-    if scenario in errors:
+    if scenario in errors and not (fail_until and Path(fail_until).exists()):
         emit("error", session, error=errors[scenario])
         return 1
     if scenario == "plant_protected_pause":

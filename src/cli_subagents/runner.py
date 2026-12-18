@@ -48,6 +48,16 @@ QUEUE_TIMEOUT_SECONDS = 15 * 60
 # A continuation waits longer for a slot: giving up would push the caller towards a fresh job.
 # An Antigravity continuation can extend this wait to the end of its cache window.
 CONTINUATION_QUEUE_SECONDS = 45 * 60
+
+
+def queue_seconds(runtime: Any, continuation: bool) -> int:
+    """How long a job may wait for a free slot: the runtime's queue_minutes, and for a
+    continuation at least CONTINUATION_QUEUE_SECONDS."""
+    minutes = getattr(runtime, "queue_minutes", None)
+    configured = minutes * 60 if type(minutes) is int and minutes > 0 else QUEUE_TIMEOUT_SECONDS
+    return max(configured, CONTINUATION_QUEUE_SECONDS) if continuation else configured
+
+
 MAX_FOLLOW_UP_TURNS = 5
 STATUS_INTERVAL = 2.0
 EARLY_DRAIN_SECONDS = 3.0  # most we wait for already-written stdout to be parsed after an early stop
@@ -164,7 +174,7 @@ class Runner:
         self.runtime = get_runtime(self.spec.runtime)
         self.pool = quota.pool_for(self.runtime_config, self.spec.model)
         # The whole job, failovers and queueing included, ends by this time.
-        self.queue_seconds = CONTINUATION_QUEUE_SECONDS if self.spec.resume_session else QUEUE_TIMEOUT_SECONDS
+        self.queue_seconds = queue_seconds(self.runtime_config, bool(self.spec.resume_session))
         self.switching_resume_model = self.spec.resume_from_model is not None
         self.resume_cache_until = 0.0
         if (self.spec.runtime == "antigravity" and self.spec.resume_session and self.spec.resume_account
@@ -622,9 +632,11 @@ class Runner:
             minutes,
             now,
         )
-        # Other runtimes may probe early. agy gives a reset for the depleted model group.
+        # Other runtimes may probe early. agy gives a reset for the depleted model group, and
+        # OpenCode's free tier (no_rotation) resets at a fixed time, so neither probes.
         probe = now + minutes * 60
-        probe_at = probe if until > probe and not (is_agy and reset and reset > now) else None
+        exact = (is_agy or last.no_rotation) and reset and reset > now
+        probe_at = probe if until > probe and not exact else None
         if self.pool:
             accounts.set_pool_cooldown(self.spec.runtime, lease.account.name, self.pool.name, until,
                                        last.message or USAGE_LIMIT, probe_at)
@@ -985,6 +997,14 @@ class Runner:
                 f"every {self.spec.runtime} account is at its usage limit; the earliest resets around {when}")
         if time.time() >= self.deadline:
             return self._with_rotation_hint("the job ran out of time before an account was free")
+        workers = self.runtime_config.worker_accounts()
+        if len(workers) <= 1 and not self.config.max_jobs and not self.runtime_config.max_jobs:
+            # One account: its job slots stayed taken by other jobs; another account doesn't exist.
+            slots = self.runtime_config.max_jobs_per_account
+            return (f"{limits.NAMES.get(self.spec.runtime, self.spec.runtime)}'s {slots} job slot"
+                    f"{'s' if slots != 1 else ''} stayed taken by other jobs for {self.queue_seconds // 60} "
+                    f"minutes, so this job never started. Start it again when one of them has finished, "
+                    f"or raise queue_minutes under [{self.spec.runtime}].")
         return self._with_rotation_hint(
             f"no {self.spec.runtime} account was free within {self.queue_seconds // 60} minutes")
 

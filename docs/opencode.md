@@ -127,9 +127,21 @@ OpenCode's own terms apply on top of the providers' promises:
 - [Anomaly's Terms of Use](https://opencode.ai/legal/terms-of-service), effective 2026-08-15, allow it to use unpaid-account input and output to develop and improve its services. The [privacy policy](https://opencode.ai/legal/privacy-policy), effective 2026-03-06, gives no fixed prompt-retention period.
 - The [Go documentation](https://opencode.ai/v2/docs/console/go/#enable-restricted-models) says DeepSeek's zero-retention agreement is renewed monthly and was valid through 2026-10-31. It does not establish whether that agreement also covers the free variant. Check the current terms before relying on them.
 
-The free DeepSeek offer is temporary, with no published end date. Its daily cap is shared by IP address and resets at UTC midnight. Parallel jobs share that allowance, and extra accounts do not add quota. When OpenCode reports `provider.free-limit`, csa returns `usage_limit` with the next reset time and does not rotate accounts. It doesn't put the account on cooldown either, so jobs on a paid or keyed model keep running. Wait for the reset or choose another runtime or a paid model yourself. See the [limit research and sources](research/opencode-runtime.md#deepseek-v41-flash-terms).
+The free DeepSeek offer is temporary, with no published end date. Its daily cap is shared by IP address and resets at UTC midnight. Parallel jobs share that allowance, and extra accounts do not add quota. When OpenCode reports `provider.free-limit`, csa returns `usage_limit` with the next reset time and does not rotate accounts. It doesn't put the account on cooldown either, so jobs on a paid or keyed model keep running. Wait for the reset or choose another runtime or a paid model yourself.
+
+To stop new jobs and continuations from starting while the free quota is used up, give the free models a [pool](configuration.md#model-pools) of their own:
+
+```toml
+[[opencode.pools]]
+name = "deepseek-free"
+models = ["opencode/*-free"]
+```
+
+Then a free-limit stop that no `on_limit` command fixed puts that pool on cooldown until the reset (UTC midnight), and csa refuses free-model starts and continuations at once, with the reset time, instead of starting them to fail again a few seconds later. Paid and keyed models stay available. When the hook switched the network exit and the job resumed, no cooldown is set. See the [limit research and sources](research/opencode-runtime.md#deepseek-v41-flash-terms).
 
 The generic [proxy and usage-limit hook](configuration.md#proxy-and-usage-limit-hooks) settings apply here too. A `[opencode] proxy` reaches the OpenCode worker's environment like any other runtime's, and an `on_limit` command runs when an attempt ends at `usage_limit`, the shared free limit included, even though it never rotates accounts: when the command exits 0, csa resumes the same conversation instead of ending the job, which frees the limit when the command switches the network exit the worker's traffic leaves by.
+
+OpenCode runs one job per account at a time unless `max_jobs_per_account` says otherwise. A job that finds the slot taken waits up to `queue_minutes` (default 15) and then ends as `no_account` with a message saying the slot stayed taken. Raise `queue_minutes` under `[opencode]` when agents start several jobs at once.
 
 ## Shared setup and current limits
 

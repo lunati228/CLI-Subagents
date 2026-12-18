@@ -219,6 +219,7 @@ class RuntimeConfig:
     edit_permission_mode: str = "auto"
     default_model: str | None = None
     cooldown_minutes: int = 60
+    queue_minutes: int = 15  # how long a new job waits for a free slot before it ends as no_account
     # Worker proxy and the usage-limit hook, for every runtime (docs/configuration.md).
     proxy: str | None = None
     on_limit: str | None = None
@@ -627,6 +628,7 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
                                 ("capacity_retry_seconds", capacity_retry_seconds, 1)):
         if type(value) is not int or value < minimum:
             raise ValueError(f"[{name}] {key} must be an integer at least {minimum}")
+    queue_minutes = _checked_int(data.get("queue_minutes", 15), f"[{name}] queue_minutes", 1)
     auto_continue_max_turns = data.get("auto_continue_max_turns", 20)
     if type(auto_continue_max_turns) is not int or auto_continue_max_turns < 0:
         raise ValueError(f"[{name}] auto_continue_max_turns must be an integer at least 0")
@@ -648,6 +650,7 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
         edit_permission_mode=str(data.get("edit_permission_mode", "accept-edits" if name == "antigravity" else "auto")),
         default_model=data.get("default_model") or None,
         cooldown_minutes=max(1, int(data.get("cooldown_minutes", 60))),
+        queue_minutes=queue_minutes,
         proxy=proxy,
         on_limit=on_limit,
         on_limit_timeout=on_limit_timeout,
@@ -876,6 +879,8 @@ def dump_config(config: Config) -> str:
             f"capacity_retries = {runtime.capacity_retries}",
             f"capacity_retry_seconds = {runtime.capacity_retry_seconds}",
         ]
+        if runtime.queue_minutes != 15:
+            lines.append(f"queue_minutes = {runtime.queue_minutes}")
         if runtime.proxy:
             lines.append(f"proxy = {_toml_value(runtime.proxy)}")
         if runtime.on_limit:

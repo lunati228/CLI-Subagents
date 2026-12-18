@@ -1,0 +1,16 @@
+OpenCode jobs: 84; ended no_account without starting: 26; median job run 14.3 min
+slots=1 queue_minutes= 15: 3 of 26 would have started, median wait 11 min, longest 12 min
+slots=1 queue_minutes= 30: 8 of 26 would have started, median wait 22 min, longest 29 min
+slots=1 queue_minutes= 60: 11 of 26 would have started, median wait 44 min, longest 57 min
+slots=1 queue_minutes=120: 19 of 26 would have started, median wait 86 min, longest 118 min
+slots=2 queue_minutes= 15: 17 of 26 would have started, median wait 6 min, longest 15 min
+slots=2 queue_minutes= 30: 20 of 26 would have started, median wait 12 min, longest 29 min
+slots=2 queue_minutes= 60: 24 of 26 would have started, median wait 20 min, longest 58 min
+slots=2 queue_minutes=120: 26 of 26 would have started, median wait 23 min, longest 72 min
+slots=3 queue_minutes= 15: 23 of 26 would have started, median wait 0 min, longest 13 min
+slots=3 queue_minutes= 30: 26 of 26 would have started, median wait 2 min, longest 30 min
+slots=3 queue_minutes= 60: 26 of 26 would have started, median wait 2 min, longest 30 min
+slots=3 queue_minutes=120: 26 of 26 would have started, median wait 2 min, longest 30 min
+first 'all exits used up': 2026-12-18 10:10:46 UTC; jobs started after it: 2
+  20261218-111054-fe06c5  outcome usage_limit, 1 run(s), 6 s, continues 20261218-103506-a2e38c
+  20261218-111156-16337e  outcome usage_limit, 1 run(s), 6 s, continues 20261218-111054-fe06c5

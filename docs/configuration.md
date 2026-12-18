@@ -128,6 +128,8 @@ edit_permission_mode = "auto"  # permission mode for access="edit"
 cooldown_minutes = 60        # cooldown when the limit error has no Retry-After, "try again at" time or reset time (any cooldown
                              # is capped at 7 days); a longer cooldown lets a start try again after this many minutes,
                              # in case the vendor resets usage early
+# queue_minutes = 15        # how long a new job waits for a free job slot before it ends as no_account
+                             # (continuations wait at least 45 minutes)
 # binary = "C:/path/to/claude.exe"   # only if auto-detection fails
 # default_model = "sonnet"
 # auto_continue_with_helpers = true  # resume the same job in place when its turn ends but helpers it started still run (default: true)

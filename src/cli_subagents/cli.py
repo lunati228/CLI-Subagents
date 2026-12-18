@@ -433,9 +433,13 @@ def _runner_deadline(spec: Any) -> float:
     """The runner's effective deadline for a job: created + timeout + queue wait (runner.Runner)."""
 
     from cli_subagents.config import load_config
-    from cli_subagents.runner import CONTINUATION_QUEUE_SECONDS, QUEUE_TIMEOUT_SECONDS
+    from cli_subagents.runner import queue_seconds
 
-    queue = CONTINUATION_QUEUE_SECONDS if getattr(spec, "resume_session", None) else QUEUE_TIMEOUT_SECONDS
+    try:
+        runtime = load_config().runtime(spec.runtime)
+    except (ValueError, OSError, KeyError):
+        runtime = None
+    queue = queue_seconds(runtime, bool(getattr(spec, "resume_session", None)))
     deadline = spec.created + spec.timeout_seconds + queue
     # An Antigravity continuation may wait to the end of its resume cache window (runner).
     if (getattr(spec, "runtime", None) == "antigravity" and getattr(spec, "resume_session", None)

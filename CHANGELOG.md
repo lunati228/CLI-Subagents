@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.90
+
+- New `queue_minutes` per runtime (default 15): how long a new job waits for a free job slot before it ends as `no_account`. Continuations still wait at least 45 minutes. With a single account, the final message now says the job slot stayed taken by other jobs, instead of suggesting another account that doesn't exist. On 2026-12-17 and 12-18, 26 OpenCode jobs waited 15 minutes behind OpenCode's one slot and never started. Replaying them: with one slot, a 60-minute wait would have started 11 of the 26; with three slots, a 60-minute wait starts all 26 (median wait 2 minutes). Proof: `docs/research/2026-12-18-free-quota-queue/README.md`.
+- A free-tier limit that the `on_limit` command could not fix now cools down only until the known reset time, without letting a job through early to check. Together with a model pool for the free models ([OpenCode](docs/opencode.md#free-model-limits-and-data-terms)), csa refuses free-model starts and continuations at once once every network exit is used up. On 2026-12-18 two "resume" messages after that point each started a job that failed 6 seconds later; with the pool both are refused before they start.
+
 ## 0.2.89
 
 - An OpenCode job that had a web search question cancelled earlier now resumes when it later loses the connection or hits a limit. `opencode run` (2.4.2 and 2.5.1) reports only its first failure, so the cancelled question hid the real error and the job ended. csa now reads the error OpenCode was retrying. If there is none, it resumes the conversation, because a new process reports the real error.

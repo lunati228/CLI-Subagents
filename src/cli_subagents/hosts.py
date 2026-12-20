@@ -12,12 +12,13 @@ import os
 from pathlib import Path
 from typing import Any
 
-HOSTS = ("claude", "codex", "antigravity")
+HOSTS = ("claude", "codex", "antigravity", "rovo")
 # Project instruction files each host reads, relative to the project folder.
 INSTRUCTION_RELPATHS: dict[str, tuple[str, ...]] = {
     "claude": ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md", ".claude/rules"),
     "codex": ("AGENTS.md", "AGENTS.override.md"),
     "antigravity": ("GEMINI.md", "AGENTS.md", ".agents/rules"),
+    "rovo": ("AGENTS.md",),
 }
 NATIVE_SUBAGENTS = {
     "claude": "Claude Code's Agent tool",
@@ -96,19 +97,26 @@ def _project_folders(project: Path, host: str) -> list[Path]:
 
     Claude Code reads CLAUDE.md files from every parent folder; csa stops at the home folder when
     the working folder is inside it, else at the drive root. Codex and Antigravity stop at the git
-    checkout root (only the working folder outside git).
+    checkout root (only the working folder outside git). Rovo requires a checkout.
     """
 
     try:
         start = project.resolve()
+        if host == "rovo":
+            home = Path.home().resolve()
+            if any(_inside_resolved(start, home / name) for name in (".rovo", ".rovodev")):
+                return []
     except (OSError, RuntimeError):
-        return [project]
+        return [] if host == "rovo" else [project]
     if host == "claude":
         user_home = Path.home().resolve()
         inside_home = start == user_home or user_home in start.parents
         stop = user_home if inside_home else Path(start.anchor or start)
     else:
-        stop = _checkout_root(start) or start
+        checkout = _checkout_root(start)
+        if host == "rovo" and checkout is None:
+            return []
+        stop = checkout or start
     folders = [start]
     for parent in start.parents:
         if len(folders) >= MAX_PARENT_LEVELS or _key(folders[-1]) == _key(stop):
@@ -154,6 +162,14 @@ def host_context(host: str, cwd: str, env: dict[str, str] | None = None) -> dict
     p_inst: list[str] = []
     if names:
         for folder in _project_folders(project, host):
+            if host == "rovo":
+                # Only shared project instructions, never user memory, local notes or links.
+                instructions = folder / "AGENTS.md"
+                try:
+                    if _key(folder) == user_home or instructions.is_symlink() or not instructions.is_file():
+                        continue
+                except OSError:
+                    continue
             # A .claude folder with a projects/ folder (the home folder's, say) is a Claude Code config
             # folder holding a global setup, not a project's.
             config_folder = _key(folder) == user_home or os.path.isdir(folder / ".claude" / "projects")
@@ -172,7 +188,7 @@ def host_context(host: str, cwd: str, env: dict[str, str] | None = None) -> dict
     }
 
 
-HOST_LABELS = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity CLI"}
+HOST_LABELS = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity CLI", "rovo": "Rovo CLI"}
 
 
 def parent_note(parent: dict[str, Any] | None, runtime: str, global_file: Path | None = None) -> str:

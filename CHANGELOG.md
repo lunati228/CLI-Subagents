@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.91
+
+- [Rovo CLI](docs/hosts.md#rovo-cli) can use `csa mcp --host rovo` to point new Claude Code, Codex and Antigravity workers at the checkout's `AGENTS.md` files.
+
 ## 0.2.90
 
 - New `queue_minutes` per runtime (default 15): how long a new job waits for a free job slot before it ends as `no_account`. Continuations still wait at least 45 minutes. With a single account, the final message now says the job slot stayed taken by other jobs, instead of suggesting another account that doesn't exist. On 2026-12-17 and 12-18, 26 OpenCode jobs waited 15 minutes behind OpenCode's one slot and never started. Replaying them: with one slot, a 60-minute wait would have started 11 of the 26; with three slots, a 60-minute wait starts all 26 (median wait 2 minutes). Proof: `docs/research/2026-12-18-free-quota-queue/README.md`.

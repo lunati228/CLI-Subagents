@@ -788,7 +788,7 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     mcp_parser = sub.add_parser("mcp", help="Run the MCP server on stdio.")
     mcp_parser.add_argument("--worker", help=argparse.SUPPRESS)
     # A delegating worker's own job tools (see runtimes.base.delegate_server).
-    mcp_parser.add_argument("--host", choices=("claude", "codex", "antigravity"), help=argparse.SUPPRESS)
+    mcp_parser.add_argument("--host", choices=("claude", "codex", "antigravity", "rovo"), help=argparse.SUPPRESS)
     mcp_parser.add_argument("--neutral", action="store_true", help=argparse.SUPPRESS)
 
     accounts_parser = sub.add_parser("accounts", help="List, add, log in, sync, reset or remove accounts.")

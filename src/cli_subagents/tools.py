@@ -490,11 +490,12 @@ def _was_cancelled(cancelled) -> bool:
 
 
 def call(name: str, arguments: dict[str, Any], progress=None, worker_job: str | None = None,
-         client: str | None = None, *, helper_root: str | None = None, cancelled=None) -> Any:
+         client: str | None = None, *, host: str | None = None, helper_root: str | None = None, cancelled=None) -> Any:
     try:
         if worker_job:
             return _call_worker(worker_job, name, arguments, progress, cancelled=cancelled)
-        return _call(name, arguments, progress, client, helper_root=helper_root, cancelled=cancelled)
+        # An explicit --host can opt into project context. A client's reported name cannot opt into Rovo.
+        return _call(name, arguments, progress, host or client, host=host, helper_root=helper_root, cancelled=cancelled)
     except ToolError:
         raise
     except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
@@ -610,7 +611,7 @@ def wait_any(job_ids: list[str], timeout: float, progress=None, *,
 
 
 def _call(name: str, arguments: dict[str, Any], progress=None, client: str | None = None, *,
-          helper_root: str | None = None, cancelled=None) -> Any:
+          host: str | None = None, helper_root: str | None = None, cancelled=None) -> Any:
     if name == "subagent_wait":
         job_ids = arguments.get("job_ids") or ([arguments["job_id"]] if arguments.get("job_id") else [])
         limit = CODEX_MAX_WAIT_SECONDS if _is_codex(client) else MAX_LONG_WAIT_SECONDS
@@ -621,7 +622,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
         add_dirs = arguments.get("add_dirs")
         return continue_job(
             _job_id(arguments), str(arguments.get("text") or ""), reply_to=arguments.get("reply_to") or None,
-            override=arguments.get("override"), host=detect_host(client), helper_root=helper_root,
+            override=arguments.get("override"), host=host or detect_host(client), helper_root=helper_root,
             access=arguments.get("access") or None, cwd=arguments.get("cwd") or None,
             add_dirs=None if add_dirs is None else list(add_dirs), account=arguments.get("account") or None,
         )
@@ -643,7 +644,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
             timeout_seconds=int(arguments.get("timeout_seconds") or 1800),
             add_dirs=list(arguments.get("add_dirs") or []),
             resume_job=earlier_job,
-            host=detect_host(client),
+            host=host or detect_host(client),
             helper_root=helper_root,
         )
         wait = _wait(arguments, client)

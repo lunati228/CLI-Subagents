@@ -250,8 +250,16 @@ class OverrideTests(TempHome):
         # A restriction introduced after admission must still apply at execution.
         self.runtime.primary_max_effort = "medium"
         save_config(self.config)
+        real_sleep = time.sleep
+
+        def no_queue_wait(seconds):
+            # The runner polls every 0.05s for a finished worker to exit; waits for a slot are longer.
+            if seconds > 0.05:
+                raise AssertionError("override queued")
+            real_sleep(seconds)
+
         try:
-            with patch("cli_subagents.runner.time.sleep", side_effect=AssertionError("override queued")):
+            with patch("cli_subagents.runner.time.sleep", side_effect=no_queue_wait):
                 self.assertEqual(Runner(status["job_id"]).run(), 0)
         finally:
             held.release()

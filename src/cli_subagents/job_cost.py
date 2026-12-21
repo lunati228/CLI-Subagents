@@ -24,9 +24,9 @@ class Rate:
     cache_write: float | None = None
 
 
-# Standard text rates checked 2026-12-06 (gpt-6.3-astra 2026-12-12). Use the
-# short-context rates when a provider has per-request price tiers. The CLI's
-# totals omit request lengths.
+# Standard text rates checked 2026-12-06 (gpt-6.3-astra 2026-12-12, Opus and
+# Sonnet 5.6 2026-12-21). Use the short-context rates when a provider has
+# per-request price tiers. The CLI's totals omit request lengths.
 # https://developers.openai.com/api/docs/pricing
 OPENAI = {
     "gpt-6.3-astra": Rate(8, 40, 0.4, 10),
@@ -51,11 +51,13 @@ ANTHROPIC = {
     "claude-fable-5-2": Rate(8, 40, 0.20, 10),
     "claude-fable-5-1": Rate(10, 50, 0.25, 12.5),
     "claude-fable-5": Rate(10, 50, 1, 12.5),
+    "claude-opus-5-6": Rate(4, 20, 0.20, 5),
     "claude-opus-5-5": Rate(4, 20, 0.20, 5),
     "claude-opus-5": Rate(5, 25, 0.5, 6.25),
     "claude-opus-4-8": Rate(5, 25, 0.5, 6.25),
     "claude-opus-4-7": Rate(5, 25, 0.5, 6.25),
     "claude-opus-4-6": Rate(5, 25, 0.5, 6.25),
+    "claude-sonnet-5-6": Rate(2, 10, 0.10, 2.5),
     "claude-sonnet-5-5": Rate(2, 10, 0.10, 2.5),
     "claude-sonnet-5": Rate(2, 10, 0.20, 2.5),
     "claude-sonnet-4-6": Rate(3, 15, 0.30, 3.75),

@@ -30,6 +30,7 @@ test('titles drop the routing header and heartbeats read as what a command does'
   expect(tidyLine('Neon: running C:\\GitHub\\repo\\tools\\build.cmd  --fast')).toBe('Neon: running build.cmd --fast')
   expect(modelName('gpt-6.2-sol')).toBe('Sol 6.2')
   expect(modelName('claude-opus-5-5')).toBe('Opus 5.5')
+  expect(modelName('claude-opus-5-6')).toBe('Opus 5.6')
   expect(modelName('gemini-4-neon-medium')).toBe('Gemini 4 Neon')
   expect(modelName('deepseek/deepseek-v4.1-flash-1017')).toBe('DeepSeek V4.1 Flash')
   expect(modelName('opencode/deepseek-v4.1-flash-free')).toBe('DeepSeek V4.1 Flash (free)')

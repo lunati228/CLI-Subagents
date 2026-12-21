@@ -1,8 +1,8 @@
 """Admission lock queueing: many concurrent starts wait instead of timing out.
 
 A scaled fake clock (time.monotonic only; sleep stays real) makes each
-admission's real 0.25s hold count as ~10s, so a queue of 8 spans far more
-than the 30s stall timeout. With the old fixed deadline the tail of the
+admission's real 0.5s hold count as 6s, so a queue of 8 spans more than the
+30s stall timeout, while one hold may still take 2.5s real on a slow machine. With the old fixed deadline the tail of the
 queue raised TimeoutError; queued starts must instead wait for the holder
 to change, while one stuck holder still raises it naming the holder's pid.
 """
@@ -21,8 +21,8 @@ from cli_subagents import accounts, fsutil, jobs, limits
 from cli_subagents.config import Account, QuotaPool, load_config, save_config
 
 REAL_MONOTONIC = time.monotonic
-HOLD_SECONDS = 0.25
-CLOCK_FACTOR = 40
+HOLD_SECONDS = 0.5
+CLOCK_FACTOR = 12
 
 
 @contextlib.contextmanager
@@ -144,8 +144,8 @@ class AdmissionQueueTests(TempHome):
                 self.assertTrue(wait_until(entered.is_set), "holder never entered admission")
                 waiter_thread = threading.Thread(target=run, args=(waiter,))
                 waiter_thread.start()
-                # 1.25s real is 50s on the scaled clock: past one holder's stall budget.
-                time.sleep(1.25)
+                # 3s real is 36s on the scaled clock: past one holder's stall budget.
+                time.sleep(3)
                 self.assertTrue(wait_until(lambda: bool(waiter), timeout=10),
                                 f"waiter never timed out: {waiter}")
                 waiter_thread.join()
@@ -174,7 +174,7 @@ class AdmissionQueueTests(TempHome):
         original_acquire = accounts._acquire
 
         def slow_acquire(*args, **kwargs):
-            time.sleep(0.2)  # 6 holders span 48s on the scaled clock
+            time.sleep(HOLD_SECONDS)  # 6 holders span 36s on the scaled clock
             return original_acquire(*args, **kwargs)
 
         results = []

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.91
+
+- Claude Opus 5.6 and Sonnet 5.6 jobs now show a cost. csa had no price for the two models, so `csa jobs`, `csa usage` and the Agents pane left their cost out. Rates are from Anthropic's pricing page (2026-12-21): $4 / $20 per million input / output tokens for Opus 5.6 and $2 / $10 for Sonnet 5.6, the same as the 5.5 models. Proof: `test_opus_and_sonnet_5_6_jobs_have_a_cost` in `tests/test_json_feeds.py` fails without the new prices. The [delegation rules](docs/delegation.md) examples now name Opus 5.6.
+
 ## 0.2.90
 
 - New `queue_minutes` per runtime (default 15): how long a new job waits for a free job slot before it ends as `no_account`. Continuations still wait at least 45 minutes. With a single account, the final message now says the job slot stayed taken by other jobs, instead of suggesting another account that doesn't exist. On 2026-12-17 and 12-18, 26 OpenCode jobs waited 15 minutes behind OpenCode's one slot and never started. Replaying them: with one slot, a 60-minute wait would have started 11 of the 26; with three slots, a 60-minute wait starts all 26 (median wait 2 minutes). Proof: `docs/research/2026-12-18-free-quota-queue/README.md`.

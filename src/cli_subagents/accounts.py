@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import math
 import os
 from pathlib import Path
 import re
@@ -28,8 +29,15 @@ from cli_subagents.fsutil import (
 # (admission) and sorts after every other account (ranking).
 NEARLY_FULL = 0.95
 MAX_COOLDOWN_SECONDS = 7 * 86400
-RETRY_AFTER_RE = re.compile(
-    r"retry[- ]after\b[\s:=]*(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?|m|min|mins|minutes?|h|hours?)?\b", re.IGNORECASE
+# One or more "4 hours" parts, joined by "and", a comma or nothing (L1). The unit must be a whole word:
+# "2 months" is not "2 m".
+DURATION = (r"((?:\d+(?:\.\d+)?\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])(?![A-Za-z])"
+            r"\s*(?:and|,)?\s*)+)")
+UNIT_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+RETRY_AFTER_RE = re.compile(r"retry[- ]after\b[\s:=]*" + DURATION, re.IGNORECASE)
+# A bare number is seconds, unless it begins a clock time, a date or a longer unit ("2 weeks").
+RETRY_AFTER_SECONDS_RE = re.compile(
+    r"retry[- ]after\b[\s:=]*(\d+(?:\.\d+)?)(?![\w:/-]|\.\d|\s*(?:weeks?|months?|mo|years?)\b)", re.IGNORECASE
 )
 # Codex: "try again at 5:34 PM", or for a weekly limit "try again at Nov 8th, 2026 9:10 PM" (local time).
 TRY_AGAIN_RE = re.compile(
@@ -247,6 +255,10 @@ def update_usage(runtime: str, account: str, **fields: Any) -> dict[str, Any]:
                 if isinstance(entry, dict):
                     _satisfied(entry)
         record["updated"] = time.time()
+        if record.get("observed_at") == record["updated"]:
+            # Windows clocks tick coarsely: a genuine stamp taken just before this write can equal it
+            # and would pass for a backfilled one, so the next lease would drop it.
+            record["updated"] = math.nextafter(record["updated"], math.inf)
         data[account] = record
         write_json(path, data)
     return record
@@ -263,19 +275,21 @@ def record_rate_limit_event(runtime: str, account: str, info: dict[str, Any]) ->
     """Store the windows reported by a `rate_limit_event` (Claude) or equivalent."""
 
     windows: dict[str, Any] = {}
+
+    def add(name: Any, window: dict[str, Any]) -> None:
+        # Some events name a window without its figure. Storing that would erase the known one,
+        # and a full account would look free.
+        used = _number(window.get("utilization"))
+        if used is not None and math.isfinite(used):
+            windows[str(name)] = {"utilization": used, "resets_at": _number(window.get("resetsAt"))}
+
     unified = info.get("unifiedWindows")
     if isinstance(unified, dict):
         for name, window in unified.items():
             if isinstance(window, dict):
-                windows[str(name)] = {
-                    "utilization": _number(window.get("utilization")),
-                    "resets_at": _number(window.get("resetsAt")),
-                }
+                add(name, window)
     elif info.get("rateLimitType"):
-        windows[str(info["rateLimitType"])] = {
-            "utilization": _number(info.get("utilization")),
-            "resets_at": _number(info.get("resetsAt")),
-        }
+        add(info["rateLimitType"], info)
     # Only usage figures are stored here. A cooldown comes from the runner, and only
     # when an attempt actually ended with a usage limit.
     update_usage(runtime, account, status=info.get("status"), windows=windows or None,
@@ -284,19 +298,18 @@ def record_rate_limit_event(runtime: str, account: str, info: dict[str, Any]) ->
 
 RETRY_AFTER_DATE_RE = re.compile(r"retry[- ]after\b[\s:=]*([^\n;]+)", re.IGNORECASE)
 # X-2 residual wordings: "will reset in 5h", "resets in 4 hours 12 minutes".
-# L1: components may be joined by "and" or a comma ("5 hours and 12 minutes");
-# every component sums.
-RESET_IN_RE = re.compile(
-    # (?![A-Za-z]) after the unit: "2 months" must not parse as "2 m" (minutes);
-    # month durations fall back to the configured cooldown instead of a wrong deadline.
-    r"\b(?:will\s+reset|resets?|resetting)\s+in\s+((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])(?![A-Za-z])\s*(?:and|,)?\s*)+)",
-    re.IGNORECASE,
-)
+# Month durations fall back to the configured cooldown instead of a wrong deadline.
+RESET_IN_RE = re.compile(r"\b(?:will\s+reset|resets?|resetting)\s+in\s+" + DURATION, re.IGNORECASE)
 # L2: an optional trailing "tomorrow"/"yesterday" ("will reset at 5:34 PM tomorrow").
 RESET_AT_RE = re.compile(
     r"\b(?:will\s+reset|resets?|resetting)\s+at\s+(?:(?P<month>[A-Za-z]{3,9})\.? (?P<day>\d{1,2})(?:st|nd|rd|th)?,? (?P<year>\d{4}),? (?:at )?)?"
     r"(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*(?P<half>[AaPp])?\.?[Mm]?\.?(?:\s+(?P<when>tomorrow|yesterday)\b)?", re.IGNORECASE
 )
+
+
+def _duration_seconds(text: str) -> float:
+    return sum(float(amount) * UNIT_SECONDS[unit.lower()]
+               for amount, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([dhms])", text, re.IGNORECASE))
 
 
 def retry_after_seconds(text: str, now: float | None = None) -> float | None:
@@ -305,9 +318,10 @@ def retry_after_seconds(text: str, now: float | None = None) -> float | None:
 
     match = RETRY_AFTER_RE.search(text or "")
     if match:
-        unit = (match.group(2) or "s").lower()
-        scale = 3600 if unit.startswith("h") else 60 if unit.startswith("m") else 1
-        return float(match.group(1)) * scale
+        return _duration_seconds(match.group(1))
+    match = RETRY_AFTER_SECONDS_RE.search(text or "")
+    if match:
+        return float(match.group(1))
     date_match = RETRY_AFTER_DATE_RE.search(text or "")
     if date_match:
         from datetime import timezone
@@ -365,15 +379,7 @@ def stated_reset(text: str, now: float | None = None) -> float | None:
         return _clock_reset(match, now)
     duration = RESET_IN_RE.search(text or "")
     if duration:
-        unit_seconds = {"d": 86400, "day": 86400, "days": 86400, "h": 3600, "hr": 3600, "hrs": 3600,
-                        "hour": 3600, "hours": 3600, "m": 60, "min": 60, "mins": 60, "minute": 60,
-                        "minutes": 60, "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1}
-        seconds = 0
-        for amount, unit in re.findall(r"(\d+)\s*([A-Za-z]+)", duration.group(1)):
-            scale = unit_seconds.get(unit.lower())
-            if scale is None:  # e.g. a month word: never guess it as minutes
-                return None
-            seconds += int(amount) * scale
+        seconds = _duration_seconds(duration.group(1))
         return now + seconds if seconds else None
     clock = RESET_AT_RE.search(text or "")
     if clock:
@@ -406,26 +412,22 @@ def cooldown_end(error_text: str, resets_at: float | None, cooldown_minutes: int
 def _merge_cooldown(entry: dict[str, Any], until: float, reason: str, probe_at: float | None) -> None:
     """Store a cooldown on an account/pool entry (ACCT-18).
 
-    An overlapping shorter limit response (e.g. a 60s Retry-After seen during the
-    probe of a weekly cooldown) must not shorten the active cooldown: while the
-    old deadline still governs, the deadline stays and the probe never moves
-    earlier than the stored one. Once the old cooldown has expired, the new
-    values win immediately. Probe successes clear through `update_usage`.
+    An overlapping limit response (e.g. a 60s Retry-After seen during the probe of a
+    weekly cooldown) must not shorten the active cooldown: while the old deadline still
+    governs, the later deadline stays and the next start waits for the later of the two
+    probe times (a cooldown with no probe opens at its deadline). Once the old cooldown
+    has expired, the new values win immediately. Probe successes clear through `update_usage`.
     """
 
     def stamp(value: Any) -> float | None:
         return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
     old_until, old_probe = stamp(entry.get("cooldown_until")), stamp(entry.get("cooldown_probe_at"))
-    if old_until is not None and old_until > time.time() and old_until >= float(until):
-        entry["cooldown_until"] = old_until
-        entry["cooldown_reason"] = entry.get("cooldown_reason") or reason
-        merged_probe = max((value for value in (old_probe, stamp(probe_at)) if value is not None), default=None)
-        if merged_probe is None:
-            entry.pop("cooldown_probe_at", None)
-        else:
-            entry["cooldown_probe_at"] = merged_probe
-        return
+    if old_until is not None and old_until > time.time():
+        opens = max(old_until if old_probe is None else old_probe, until if probe_at is None else probe_at)
+        if old_until >= until:
+            until, reason = old_until, entry.get("cooldown_reason") or reason
+        probe_at = opens if opens < until else None
     entry.update(cooldown_until=until, cooldown_reason=reason)
     if probe_at is None:
         entry.pop("cooldown_probe_at", None)

@@ -300,10 +300,10 @@ def refresh_antigravity(config: RuntimeConfig, *, account: Account | None = None
 
 
 def refresh_claude(config: Config) -> None:
-    """X-1: merge the CLI seat's fresh /usage reading into the stored Claude record.
+    """X-1: merge every subscription seat's fresh /usage reading into its stored Claude record.
 
-    `claude_usage.observation(refresh=True)` is throttled (180s cache, 60s after a failed
-    check) and degrades to the last reading on any failure. The merge happens under
+    `claude_usage.observations(refresh=True)` reads the seats in parallel, is throttled per seat
+    (180s cache, 60s after a failed check) and degrades to the last reading on any failure. The merge happens under
     `update_usage`'s lock, which refuses to overwrite windows newer than this reading
     (a runner rate-limit event may have landed while the CLI was being asked).
     Admission then judges (and its Room line shows) fresh figures.
@@ -313,14 +313,13 @@ def refresh_claude(config: Config) -> None:
 
     try:
         runtime = config.runtime("claude")
-        observation = claude_usage.observation(runtime, refresh=True)
-        windows = observation.get("windows") if isinstance(observation, dict) else None
-        observed_at = observation.get("observed_at") if isinstance(observation, dict) else None
-        if not windows:
-            return
-        account = runtime.primary_account()
-        accounts.update_usage("claude", account.name, windows=windows,
-                              groups=observation.get("groups") or None, observed_at=observed_at)
+        # A job can name the primary even when it is not listed.
+        seats = {account.name: account for account in (runtime.primary_account(), *runtime.listed_accounts())}
+        for name, observation in claude_usage.observations(runtime, refresh=True, accounts=list(seats.values())).items():
+            if observation.get("windows"):
+                accounts.update_usage("claude", name, windows=observation["windows"],
+                                      groups=observation.get("groups") or None,
+                                      observed_at=observation.get("observed_at"))
     except Exception:
         pass  # a refresh must never prevent admission; the stored figure still applies
 

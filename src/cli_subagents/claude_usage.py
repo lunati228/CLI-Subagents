@@ -249,14 +249,15 @@ def observation(config: RuntimeConfig, *, refresh: bool, force: bool = False,
     return record
 
 
-def observations(config: RuntimeConfig, *, refresh: bool, force: bool = False) -> dict[str, dict[str, Any]]:
-    """Every subscription seat's reading, by account name, in listed order.
+def observations(config: RuntimeConfig, *, refresh: bool, force: bool = False,
+                 accounts: list[Account] | None = None) -> dict[str, dict[str, Any]]:
+    """The reading of every listed subscription seat, or of `accounts`, by account name, in listed order.
 
     Seats read in parallel (each still one `/usage` at a time behind its own home's lock) behind
     one shared version probe, so a refresh costs the slowest seat, not their sum.
     """
 
-    accounts = subscription_accounts(config)
+    accounts = subscription_accounts(config) if accounts is None else accounts
     if not accounts:
         return {}
     shared = _ProbeOnce(config, accounts[0])

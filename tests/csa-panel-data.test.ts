@@ -30,6 +30,7 @@ test('titles drop the routing header and heartbeats read as what a command does'
   expect(tidyLine('Neon: running C:\\GitHub\\repo\\tools\\build.cmd  --fast')).toBe('Neon: running build.cmd --fast')
   expect(modelName('gpt-6.2-sol')).toBe('Sol 6.2')
   expect(modelName('claude-opus-5-5')).toBe('Opus 5.5')
+  expect(modelName('claude-opus-5-6')).toBe('Opus 5.6')
   expect(modelName('gemini-4-neon-medium')).toBe('Gemini 4 Neon')
   expect(modelName('deepseek/deepseek-v4.1-flash-1017')).toBe('DeepSeek V4.1 Flash')
   expect(modelName('opencode/deepseek-v4.1-flash-free')).toBe('DeepSeek V4.1 Flash (free)')
@@ -147,16 +148,17 @@ test('usage shows extra subscription seats under the CLI seat with its refresh n
     seat('teamseat', 'team', { checked_at: now - 4000, updated_at: now - 4000 }),
   ], spend: [] }, [], now * 1000)
   const claude = view.sections.find(section => section.key === 'claude')!
-  // Right under the CLI seat (and its nested Fable row), named by plan.
+  // Right under the CLI seat (and its nested Fable row), named by plan unless another seat has the same one.
   expect(claude.items.map(item => item.kind === 'row' ? item.name : item.label))
-    .toEqual(['This app', 'CLI seat', 'Fable', 'Pro', 'Max', 'Team'])
+    .toEqual(['This app', 'CLI seat', 'Fable', 'Pro', 'maxseat', 'Team'])
   const pro = claude.items.find(item => item.kind === 'row' && item.name === 'Pro')!
   expect(pro.kind === 'row' && pro.plan).toBe(null)
   expect(pro.kind === 'row' && pro.five).toEqual({ left: 80, reset: '2h' })
   expect(pro.kind === 'row' && pro.week?.left).toBe(40)
   expect(pro.kind === 'row' && pro.note).toContain('checked <1m ago')
   expect(pro.kind === 'row' && pro.note).not.toContain('refresh failed')
-  const expired = claude.items.find(item => item.kind === 'row' && item.name === 'Max')!
+  const expired = claude.items.find(item => item.kind === 'row' && item.name === 'maxseat')!
+  expect(expired.kind === 'row' && expired.plan).toBe('Max')
   expect(expired.kind === 'row' && expired.note).toContain('refresh failed')
   expect(expired.kind === 'row' && expired.five).toBeNull()
   const stale = claude.items.find(item => item.kind === 'row' && item.name === 'Team')!

@@ -252,7 +252,7 @@ def serve(stdin=None, stdout=None, worker_job: str | None = None, *, host: str |
     lock = threading.Lock()
 
     def write(message: dict[str, Any]) -> None:
-        data = (json.dumps(message, ensure_ascii=False, default=str) + "\n").encode("utf-8")
+        data = (json.dumps(message, ensure_ascii=False, default=str) + "\n").encode("utf-8", "replace")
         with lock:
             stdout.write(data)
             stdout.flush()
@@ -290,7 +290,7 @@ def serve(stdin=None, stdout=None, worker_job: str | None = None, *, host: str |
             continue
         try:
             message = json.loads(line)
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (ValueError, RecursionError):  # not JSON, a number too long to read, or nested too deep
             write({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
             continue
         batch = message if isinstance(message, list) else [message]

@@ -12,7 +12,7 @@ After the import fix (`37d4700`), measured with the Python interpreter in the re
 |---|---:|---:|---:|---|---|---:|
 | Work workspace | 32,318 | 8,080 | 270 | 2125658300b0 | 4dc4f3dd47a5 | 1 |
 | Child repository | 42,267 | 10,567 | 280 | bded46b9c4e4 | a31fc4c1ef27 | 1 |
-| Personal\Rumblify | 30,272 | 7,568 | 305 | 4235ef2bc6f1 | 5fed1dc11699 | 1 |
+| Personal\demo-app | 30,272 | 7,568 | 305 | 4235ef2bc6f1 | 5fed1dc11699 | 1 |
 | Personal\CLI-Subagents | 21,211 | 5,303 | 281 | 6e17089f623c | b2624a4464cd | 1 |
 
 These are the raw counters. Private context stayed in memory. The work paths are anonymized. Reproduce in a normal shell outside a csa worker with `PYTHONPATH=src`, passing the four absolute paths as arguments to this Python snippet:

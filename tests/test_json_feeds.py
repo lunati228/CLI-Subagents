@@ -532,6 +532,16 @@ class JobsFeedTests(JobFiles):
         self.assertEqual(rows[missing], {"usd": None, "kind": "none", "tokens": dict.fromkeys(rows[claude]["tokens"])})
         self.assertEqual(rows[unknown], {**rows[claude], "usd": None, "kind": "none"})
 
+    def test_opus_and_sonnet_5_6_jobs_have_a_cost(self):
+        usage = {"input_tokens": 1000, "output_tokens": 200, "cache_read_input_tokens": 4000,
+                 "cache_creation_input_tokens": 2000}
+        expected = {self.make_job(model="claude-opus-5-6", events=[{"type": "result", "usage": usage}]): 0.0188,
+                    self.make_job(model="claude-sonnet-5-6", events=[{"type": "result", "usage": usage}]): 0.0094}
+        rows = {row["job_id"]: row["cost"] for row in json_command("jobs", "--all")["jobs"]}
+        for job, usd in expected.items():
+            self.assertEqual(rows[job]["kind"], "api_estimate")
+            self.assertAlmostEqual(rows[job]["usd"], usd)
+
     def test_resumed_antigravity_cost_uses_only_new_tokens(self):
         def result(input_tokens):
             return {"event": "result", "result": {"conversation_id": "conversation", "usage": {

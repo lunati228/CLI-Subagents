@@ -113,6 +113,8 @@ OpenCode can't be a reviewer: its free models' data terms allow use of the conte
 
 ## config.toml
 
+Folder settings expand `~` and environment variables. Write a literal `$` as `$$`, and on Windows a literal `%` as `%%`; `csa` does this itself when it saves the file.
+
 ```toml
 job_retention_days = 7       # finished job records older than this are deleted
 max_depth = 1                # 1 = workers can't start their own subagents; 2 = workers started from a session may, their helpers can't
@@ -434,7 +436,7 @@ the modes, required Claude Code version and command boundary.
 |---|---|
 | `config.toml` | The configuration above |
 | `homes/<runtime>/<account>/` | Account folders (login, state, sessions, linked shared setup) |
-| `homes/antigravity/primary/` | The folder Antigravity jobs on your primary account run in (its login stays in the OS keyring) |
+| `homes/antigravity/primary/` | The folder Antigravity jobs on your primary account run in (its login stays in the OS keyring; an empty `antigravity-unified-session` file in it tells `agy` which entry to use) |
 | `homes/antigravity/.reviewer/<account>/` | The bare folder the Antigravity reviewer runs from |
 | `jobs/<job_id>/` | `spec.json`, `status.json`, `events.jsonl`, `result.md`, `stderr-*.log`, `runner.log`, the message logs `channel/inbox.jsonl` and `channel/outbox.jsonl`, for Claude workers the `mcp.json` and `settings.json` they launch with, and for Antigravity and OpenCode workers the review gate's `review-context.json`, `review.jsonl` (every decision) and `review-cache.json`. OpenCode command sandboxes add `sandbox-bin/` and private one-use requests/backend policies in `sandbox/`, removed after use |
 | `sandbox/mxc-<version>/<arch>/` | The MXC release csa installed (`wxc-exec.exe` and its files) with `csa-install.json`, its record of what it installed |

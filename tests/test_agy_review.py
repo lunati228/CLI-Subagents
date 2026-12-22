@@ -2610,6 +2610,55 @@ class Round3PathsRulesTests(TempCase):
         verdict = self._decide_hardlink_to(claude_dir / "zzz-target.txt")
         self.assertEqual(verdict.action, "review", verdict.why)
 
+    def _flooded_home_folder(self) -> Path:
+        folder = self.user_home / ".claude"
+        folder.mkdir()
+        for index in range(300):
+            (folder / f"filler{index:04d}.txt").touch()
+        return folder
+
+    def _decide_edit(self, target: Path) -> rules.Verdict:
+        return self.decide("write_to_file", {"TargetFile": str(target), "CodeContent": "y"})
+
+    def test_large_home_agent_folder_does_not_review_a_file_with_one_name(self) -> None:
+        # A real ~/.claude holds tens of thousands of files, so the cap alone sent every edit to the reviewer.
+        self._flooded_home_folder()
+        target = self.ws / "notes.md"
+        target.write_text("x", encoding="utf-8")
+        verdict = self._decide_edit(target)
+        self.assertEqual(verdict.action, "approve", verdict.why)
+        # A second name anywhere, or a file system that doesn't count names, keeps the strict answer.
+        for count in (0, 2):
+            real = os.stat(target)
+            fake = os.stat_result((real.st_mode, real.st_ino, real.st_dev, count, *real[4:10]))
+            with self.subTest(count=count), \
+                    mock.patch.object(paths.os, "stat", return_value=fake):
+                self.assertFalse(paths._has_one_name(str(target)))
+        self._hardlink(target, self.other / "second-name.md")
+        self.assertEqual(self._decide_edit(target).action, "review")
+
+    def test_large_home_agent_folder_linked_into_the_workspace_still_reviews_its_files(self) -> None:
+        # Reached through a linked folder, a file is an agent file although it has one name.
+        folder = self.ws / "dotfiles"
+        folder.mkdir()
+        for index in range(300):
+            (folder / f"filler{index:04d}.txt").touch()
+        if not make_link(self.user_home / ".claude", folder):
+            self.skipTest("links can't be created here")
+        target = folder / "zzz-target.txt"
+        target.write_text("x", encoding="utf-8")
+        self.assertEqual(self._decide_edit(target).action, "review")
+        (self.ws / "notes.md").write_text("x", encoding="utf-8")
+        self.assertEqual(self._decide_edit(self.ws / "notes.md").action, "approve")
+
+    def test_large_workspace_agent_folder_still_reviews_every_edit(self) -> None:
+        folder = self.ws / ".claude"
+        folder.mkdir()
+        for index in range(1030):
+            (folder / f"filler{index:04d}.txt").touch()
+        (self.ws / "notes.md").write_text("x", encoding="utf-8")
+        self.assertEqual(self._decide_edit(self.ws / "notes.md").action, "review")
+
     def test_round4_podman_global_flags_and_attached_password_redacted(self) -> None:
         # (2) podman global flags may intervene before `login`; -p may be attached.
         text = self._round3_summary("podman --root /tmp/r login -p secret123 registry.example")

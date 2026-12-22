@@ -323,20 +323,20 @@ time.sleep(30)
 
 
 class AgyUsageTimeoutTests(unittest.TestCase):
-    def test_usage_command_probe_is_bounded_by_about_two_seconds(self):
-        from cli_subagents.runtimes.antigravity import AntigravityRuntime
+    def test_a_hanging_usage_command_probe_is_cut_off(self):
+        from cli_subagents.runtimes import antigravity
 
         base_module.clear_probe_cache()
         self.addCleanup(base_module.clear_probe_cache)
-        with tempfile.TemporaryDirectory() as folder:
+        with patch.object(antigravity, "USAGE_VERSION_TIMEOUT_SECONDS", 2), tempfile.TemporaryDirectory() as folder:
             script = Path(folder) / "hanging_agy.py"
             script.write_text(HANGING_AGY, encoding="utf-8")
             config = RuntimeConfig(runtime="antigravity", primary=Path(folder) / "primary")
             with patch.dict(os.environ, {"CLI_SUBAGENTS_AGY_COMMAND": json.dumps([sys.executable, str(script)])}):
                 start = time.monotonic()
-                command = AntigravityRuntime().usage_command(config)
+                with self.assertRaisesRegex(antigravity.UsageUnavailable, "did not answer"):
+                    antigravity.AntigravityRuntime().usage_command(config)
                 elapsed = time.monotonic() - start
-        self.assertIsNone(command)  # a hanging --version probe times out: no usage command
         self.assertGreaterEqual(elapsed, 1.5)
         self.assertLess(elapsed, 10.0)
 

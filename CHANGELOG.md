@@ -1,8 +1,59 @@
 # Changelog
 
-## 0.2.91
+## 0.2.96
 
 - [Rovo CLI](docs/hosts.md#rovo-cli) can use `csa mcp --host rovo` to point new Claude Code, Codex and Antigravity workers at the checkout's `AGENTS.md` files.
+
+## 0.2.95
+
+- Antigravity jobs on the primary account no longer fail with "Authentication required" after an update of the Antigravity app. The app moves the login to a new keyring entry and marks that with an empty file in `~/.gemini`; without that file in the job's own folder, `agy` 1.6.1 found no login. Job and reviewer folders now get the same marker.
+
+## 0.2.94
+
+- Ordinary edits by Antigravity and OpenCode jobs no longer go to the reviewer just because `~/.claude`, `~/.codex` or `~/.gemini` holds more than 256 files. Of 482 files in this repo, 482 needed a reviewer before and 4 do now. A file with a second hard link is still reviewed there. Numbers and limits: `docs/evidence/edit-review-rate.md`.
+
+## 0.2.93
+
+The most serious bugs fixed so far are now covered by property tests: each checks one rule against many generated cases instead of one example. Writing them turned up 40 more bugs, all fixed here. What each property covers, and how it was seen to fail: `docs/research/2026-12-22-property-tests/`.
+
+Accounts and limits:
+
+- A start now checks the `/usage` reading of every Claude subscription seat, not only the primary's, so a seat whose week is used up takes no more jobs. The seats are read in parallel: 7.4 to 10.1 s for three seats, 9.1 to 11.0 s for one, at most once in 3 minutes.
+- A rate-limit event without a figure no longer erases the stored one, which made a full account look free.
+- `retry after 2 days` was read as 2 seconds. Durations with days or several parts now count in full, and a second limit answer never opens a cooling account early.
+
+Jobs and messages:
+
+- Half an emoji in a worker's text no longer ends its job as an error or blocks a message; a `?` takes its place in the job record.
+- A Codex run whose failure arrives as plain text no longer counts as a success.
+- Resuming an old job with a damaged link goes to the newest job of the conversation, instead of running two turns on it at once. Other damaged job files no longer crash a resume.
+- A cut-short or malformed line in a job's message log no longer loses or blocks the messages after it.
+
+Review gate:
+
+- The gate judges a command by what it runs. Quoted words, typographic quotes, wrappers such as `bash -c`, blocks and other spellings of a path no longer get a milder verdict.
+- More secrets are masked in the gate's log: quoted flag values, escaped JSON and any `Authorization` scheme.
+- A linked folder under `.claude` no longer sends every edit to the reviewer.
+- None of 12,005 recorded calls gets another verdict than before (file edits not included).
+
+Setup, account sync and MCP servers:
+
+- An interrupted account sync no longer loses the last copy of a shared folder, leaves half a folder behind or replaces a link you pointed elsewhere. Shared entries are no longer removed and added again on every sync.
+- MCP servers you rejected in a project's settings or turned off in a plugin are no longer shared with workers. A server that would put a secret on a Codex worker's command line (`-e SERVICE_TOKEN=...`, `https://token@host`, a secret variable in the url) is left out, with a warning.
+- Folder names with `$` or `%` survive a save of `config.toml`, and a Codex `config.toml` with a byte order mark is read.
+- Installing and removing csa's block in an instruction file no longer adds blank lines.
+- One malformed frame no longer stops the MCP server.
+- Text piped to csa on Windows (`csa message JOB -`) and hook events keep their accents and emoji.
+
+## 0.2.92
+
+- The Usage pane and `csa usage` show every Claude seat's 5-hour and weekly figures again. Claude Code 2.1.354 prints parts such as `day 5 of 7` between a figure and its reset, and csa dropped each window written that way, so a nearly full seat could look like one with room. Unknown parts are now skipped, and a window csa can't read marks the check as failed instead of disappearing. Proof: `tests/test_props_usage_text.py` fails on 0.2.91.
+- Antigravity quota checks no longer fail at random. `agy usage` takes about 5 s with agy 1.6.1, right at csa's old 5 s limit; it now gets 14 s and the version check 6 s. A failed check names its own cause instead of always blaming an old agy version.
+- When two Claude seats have the same plan, the Usage pane shows the second one by its account name instead of a plan name both share.
+
+## 0.2.91
+
+- Claude Opus 5.6 and Sonnet 5.6 jobs now show a cost. csa had no price for the two models, so `csa jobs`, `csa usage` and the Agents pane left their cost out. Rates are from Anthropic's pricing page (2026-12-21): $4 / $20 per million input / output tokens for Opus 5.6 and $2 / $10 for Sonnet 5.6, the same as the 5.5 models. Proof: `test_opus_and_sonnet_5_6_jobs_have_a_cost` in `tests/test_json_feeds.py` fails without the new prices. The [delegation rules](docs/delegation.md) examples now name Opus 5.6.
 
 ## 0.2.90
 

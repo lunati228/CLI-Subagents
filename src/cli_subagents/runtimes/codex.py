@@ -174,7 +174,7 @@ def is_project_trusted(home: Path, project_dir: Path) -> bool:
     if not cfg.is_file():
         return False
     try:
-        data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+        data = tomllib.loads(cfg.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return False
     projects = data.get("projects")
@@ -239,7 +239,7 @@ def self_server_overrides(files: list[Path], delegate_env: dict[str, str] | None
     own: set[str] = {PLUGIN_SERVER}
     for path in files:
         try:
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
             raise RuntimeError(
                 f"could not read Codex config {path}: {exc}. Fix it so CLI Subagents can turn its own MCP "
@@ -283,7 +283,7 @@ def configured_server_names(files: list[Path]) -> set[str]:
     names: set[str] = set()
     for path in files:
         try:
-            servers = tomllib.loads(path.read_text(encoding="utf-8")).get("mcp_servers")
+            servers = tomllib.loads(path.read_text(encoding="utf-8-sig")).get("mcp_servers")
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
             continue
         if isinstance(servers, dict):
@@ -331,7 +331,7 @@ def reasoning_summary_args(config: RuntimeConfig, files: list[Path]) -> list[str
     for path in files:
         try:
             # RT-21: a malformed (e.g. untrusted) project file must not abort the launch here.
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
             continue
         if "model_reasoning_summary" in data:
@@ -349,7 +349,7 @@ def configured_windows_sandbox(home: Path) -> str | None:
     """The `[windows] sandbox` value in the account home's config.toml, or None when it sets none."""
 
     try:
-        data = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+        data = tomllib.loads((home / "config.toml").read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return None
     table = data.get("windows")
@@ -687,8 +687,10 @@ class CodexParser:
             self.usage = event.get("usage")
             self._completed_error_count = len(self.error_events)
         elif kind == "turn.failed":
-            message = (event.get("error") or {}).get("message") or "turn failed"
-            info = (event.get("error") or {}).get("codex_error_info") or (event.get("error") or {}).get("code")
+            error = event.get("error")
+            error = error if isinstance(error, dict) else {"message": error}
+            message = error.get("message") or "turn failed"
+            info = error.get("codex_error_info") or error.get("code")
             if info:
                 message = f"{message} ({info})"
             self.failures.append(str(message))
@@ -915,14 +917,14 @@ class CodexRuntime:
         # the destination untouched: never overwrite a valid account config with
         # unvalidated TOML, and never create one from it either.
         try:
-            primary_text = source.read_text(encoding="utf-8") if source.is_file() else ""
+            primary_text = source.read_text(encoding="utf-8-sig") if source.is_file() else ""
             tomllib.loads(primary_text)
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
             report["conflicts"].append(
                 f"config.toml: primary config is not valid TOML ({exc}); left the account config untouched"
             )
             return
-        current = destination.read_text(encoding="utf-8") if destination.is_file() else None
+        current = destination.read_text(encoding="utf-8-sig") if destination.is_file() else None
         content = primary_text
         if current is not None:
             try:

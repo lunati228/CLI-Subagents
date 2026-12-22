@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import locale
 import math
 import os
 from pathlib import Path
@@ -34,8 +35,20 @@ def _print(value: Any) -> None:
 
 
 def _read_stdin() -> str:
-    # Some PowerShell pipes prepend a UTF-8 byte order mark; it is never part of the text.
-    return sys.stdin.read().removeprefix("﻿")
+    # Read as UTF-8, not in the Windows code page Python picks for a pipe. Text that isn't UTF-8 came from
+    # a program that does write in that code page.
+    raw = getattr(sys.stdin, "buffer", None)
+    if raw is None:
+        text = sys.stdin.read()
+    else:
+        data = raw.read()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = data.decode(locale.getencoding(), "replace")
+        text = text.replace("\r\n", "\n")
+    # Some PowerShell pipes prepend a byte order mark; it is never part of the text.
+    return text.removeprefix("\ufeff")
 
 
 def _read_file(path: str) -> str:

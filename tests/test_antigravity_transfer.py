@@ -314,11 +314,13 @@ class CrossAccountResumeTests(AgyHome):
         sleeps = []
 
         def advance(seconds):
-            nonlocal now
-            sleeps.append(seconds)
+            nonlocal now, after_sleep
+            if seconds >= 1:  # waits for a slot, not the 0.05 s checks on a running worker
+                sleeps.append(seconds)
             now += seconds
-            if after_sleep:
-                after_sleep()
+            if after_sleep:  # once: the runner sleeps again while its worker runs
+                after_sleep, once = None, after_sleep
+                once()
 
         with patch("time.time", side_effect=lambda: now):
             with patch.object(jobs, "spawn_detached", return_value=os.getpid()):

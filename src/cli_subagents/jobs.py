@@ -97,6 +97,13 @@ def require_visible_job(job_id: str, helper_root: str | None) -> None:
         raise ValueError(f"Job {job_id!r} is not one of your helpers.")
 
 
+def _read_record(path: Path) -> dict[str, Any]:
+    """A JSON object from a job folder; empty when the file is missing, torn or holds something else."""
+
+    data = read_json(path)
+    return data if isinstance(data, dict) else {}
+
+
 def new_job_id() -> str:
     return time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
 
@@ -434,7 +441,7 @@ def _create_job(
     if resume_job:
         resume_job = latest_continuation(resume_job, helper_root=helper_root)
         previous = read_status(resume_job)
-        closed = read_json(job_dir(resume_job) / "inbox-closed.json", {}) or {}
+        closed = _read_record(job_dir(resume_job) / "inbox-closed.json")
         if previous.get("state") in ACTIVE_STATES:
             if not closed.get("session_id"):
                 raise ValueError(still_running(resume_job))
@@ -456,7 +463,7 @@ def _create_job(
                 "Start the task again as a new job."
             )
         resume_session, resume_account = point
-        previous_spec = read_json(job_dir(resume_job) / "spec.json", {}) or {}
+        previous_spec = _read_record(job_dir(resume_job) / "spec.json")
         # A pane-spawned `csa resume` may lack CLAUDE_CODE_SESSION_ID: the continuation
         # keeps the previous job's host session then, or the pane files it under another
         # session (chain_context) with no controls. The env var still wins when present.
@@ -598,7 +605,7 @@ def _create_job(
         # queued-launch grace in read_status() never reaps it as lost. Production
         # (start=True) records carry no marker and keep the grace recovery.
         status["stub"] = True
-    write_json(folder / "status.json", status)
+    write_json(folder / "status.json", status, errors="replace")
     if start:
         try:
             entry = str(Path(__file__).resolve().with_name("__main__.py"))
@@ -714,6 +721,24 @@ def record_continuation(parent_job_id: str, child_job_id: str) -> None:
         pass
 
 
+def next_continuation(job_id: str) -> Any:
+    """The job recorded as continuing this one, or None.
+
+    With an unreadable link the newest job that names this one as its predecessor counts:
+    otherwise a resume would start a second turn on the same conversation.
+    """
+
+    link = job_dir(job_id) / "continued-by.json"
+    record = read_json(link)
+    if isinstance(record, dict):
+        return record.get("job_id")
+    if not link.exists():
+        return None
+    root = jobs_dir()
+    later = [path.name for path in root.iterdir() if _read_record(path / "status.json").get("continues") == job_id]
+    return max(later, key=lambda name: _job_created_at(root, name), default=None)
+
+
 def latest_continuation(job_id: str, *, helper_root: str | None = None) -> str:
     """Follow recorded continuations to the latest started or completed job for this conversation."""
 
@@ -722,7 +747,7 @@ def latest_continuation(job_id: str, *, helper_root: str | None = None) -> str:
     seen = {current}
     while True:
         try:
-            nxt = (read_json(job_dir(current) / "continued-by.json", {}) or {}).get("job_id")
+            nxt = next_continuation(current)
         except ValueError:
             return current
         if not isinstance(nxt, str) or not nxt or nxt in seen:
@@ -773,9 +798,9 @@ def _resume_point(job_id: str, status: dict[str, Any] | None = None,
     folder = job_dir(job_id)
     if status is None:
         status = load_status(folder) or {}
-    closed = read_json(folder / "inbox-closed.json", {}) or {}
+    closed = _read_record(folder / "inbox-closed.json")
     if spec is None:
-        spec = read_json(folder / "spec.json", {}) or {}
+        spec = _read_record(folder / "spec.json")
     inherited = spec.get("resume_session")
     attempts = [item for item in status.get("attempts") or [] if isinstance(item, dict)]
 
@@ -968,7 +993,7 @@ def _rebuilt_status(folder: Path, repair: bool) -> dict[str, Any]:
         try:
             if not (folder / DAMAGED_COPY).exists():
                 write_private(folder / DAMAGED_COPY, (folder / "status.json").read_bytes())
-            write_json(folder / "status.json", status)
+            write_json(folder / "status.json", status, errors="replace")
         except OSError:
             pass  # rebuilt again on the next read
     return status
@@ -1080,7 +1105,7 @@ def update_status(job_id: str, **fields: Any) -> dict[str, Any]:
         del status["damaged"], status["message"]  # the live runner's stand-in: its own fields replace it
     status.update(fields)
     status["updated_at"] = time.time()
-    write_json(folder / "status.json", status)
+    write_json(folder / "status.json", status, errors="replace")
     return status
 
 

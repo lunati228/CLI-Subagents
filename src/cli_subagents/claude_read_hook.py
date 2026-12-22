@@ -65,7 +65,8 @@ def validate(payload: dict[str, Any]) -> dict[str, Any] | None:
 
 def main(stream: TextIO | None = None) -> int:
     try:
-        payload = json.load(stream or sys.stdin)
+        stream = stream or sys.stdin
+        payload = json.load(getattr(stream, "buffer", stream))  # bytes: Claude Code writes UTF-8
         if not isinstance(payload, dict):
             raise ValueError("expected a hook object")
         output = validate(payload)

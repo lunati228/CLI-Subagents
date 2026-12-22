@@ -213,21 +213,43 @@ def program_name(word: str) -> str:
     return name
 
 
+# PowerShell reads typographic quotes and dashes as the ASCII ones; sh and cmd read them as plain text.
+_TYPOGRAPHIC = str.maketrans({**dict.fromkeys("\u201c\u201d\u201e", '"'), **dict.fromkeys("\u2018\u2019\u201a\u201b", "'"),
+                              **dict.fromkeys("\u2013\u2014\u2015", "-")})
+
+
+def ascii_punctuation(command: str) -> str:
+    """The command as PowerShell reads its quotes and dashes."""
+
+    return command.translate(_TYPOGRAPHIC)
+
+
+_PLAIN_WORD_RE = re.compile(r"[\w./\\:=+,@~-]*")
+
+
 def unquoted(command: str) -> str:
-    """The command with the contents of quoted strings removed (commit messages and the like)."""
+    """The command with quoted text (commit messages and the like) removed.
+
+    A quoted plain word stays, without its quotes: `git push "--force"` runs `git push --force`.
+    """
 
     out: list[str] = []
+    text: list[str] = []
     quote = ""
     for char in command:
         if quote:
             if char == quote:
+                content = "".join(text)
+                out.append(content if _PLAIN_WORD_RE.fullmatch(content) else quote * 2)
                 quote = ""
-                out.append(char)
+            else:
+                text.append(char)
             continue
         if char in "'\"":
-            quote = char
-        out.append(char)
-    return "".join(out)
+            quote, text = char, []
+        else:
+            out.append(char)
+    return "".join(out) + quote
 
 
 _SEPARATOR_RE = re.compile(r"&&|\|\||[|;&\n\r()`]")
@@ -799,7 +821,20 @@ def _start_process_command_strings(words: list[str], index: int) -> list[str]:
     return [f"{program} " + " ".join(arglist)]
 
 
-def _interpreter_command_strings(command: str) -> list[str]:
+def _command_words(words: list[str]) -> set[int]:
+    """The indexes of the words in one statement that run as a program."""
+
+    starts = _command_starts((" " + " ".join(words) + " ").lower())
+    found: set[int] = set()
+    offset = 1
+    for index, word in enumerate(words):
+        if any(offset <= start < offset + len(word) for start in starts):
+            found.add(index)
+        offset += len(word) + 1
+    return found
+
+
+def _interpreter_command_strings(command: str, *, blocks: bool = False) -> list[str]:
     """The code argument of each interpreter invocation at a command position in `command`.
 
     Gated by _command_starts, so `rg powershell -Command shutdown` (a search for that
@@ -811,16 +846,8 @@ def _interpreter_command_strings(command: str) -> list[str]:
     """
 
     found: list[str] = []
-    for words in _statements(command):
-        synthetic = " " + " ".join(words) + " "
-        starts = _command_starts(synthetic.lower())
-        command_words: set[int] = set()
-        offset = 1
-        for index, word in enumerate(words):
-            if any(offset <= start < offset + len(word) for start in starts):
-                command_words.add(index)
-            offset += len(word) + 1
-        for index in sorted(command_words):
+    for words in _statements(command, blocks=blocks):
+        for index in sorted(_command_words(words)):
             program = _word_program(words[index])
             if program in ("powershell", "pwsh"):
                 found.extend(_powershell_command_strings(words, index))
@@ -919,8 +946,15 @@ _DELETE_PATH_FLAGS = {"-path", "-literalpath"}
 _HOME_TARGET_RE = re.compile(r"^(~|\$home|\$\{home\}|%userprofile%|%home%|\$env:userprofile|\$env:home)([\\/]\*?)?$", re.IGNORECASE)
 
 
-def _statements(text: str) -> list[list[str]]:
-    """Split a command at top-level pipes, semicolons, &&, || and newlines into word lists."""
+# `{a,b}` and `{1..3}` are brace expansions, not a block.
+_BRACE_EXPANSION_RE = re.compile(r"\{[^\s{}]*(,|\.\.)[^\s{}]*\}|\{\}")
+
+
+def _statements(text: str, *, blocks: bool = False) -> list[list[str]]:
+    """Split a command at top-level pipes, semicolons, &&, || and newlines into word lists.
+
+    With `blocks`, also at a single `&` and at the parentheses and braces of a subshell or block.
+    """
 
     segments: list[list[str]] = [[]]
     word: list[str] = []
@@ -939,6 +973,7 @@ def _statements(text: str) -> list[list[str]]:
             segments.append([])
 
     index = 0
+    depth = 0
     while index < len(text):
         char = text[index]
         if quote:
@@ -948,6 +983,15 @@ def _statements(text: str) -> list[list[str]]:
                 word.append(char)
             index += 1
             continue
+        if blocks:
+            redirect = char == "&" and (text[index - 1 : index] == ">" or text[index + 1 : index + 2] == ">")
+            opens = char == "{" and not started and not _BRACE_EXPANSION_RE.match(text, index)
+            closes = char == "}" and (not started or depth > 0)
+            if (char in "()" or opens or closes or char == "&") and not redirect:
+                depth += opens - (closes and depth > 0)
+                end_stmt()
+                index += 1
+                continue
         if char in "'\"":
             quote, started = char, True
         elif char in "|;\r\n":
@@ -965,8 +1009,20 @@ def _statements(text: str) -> list[list[str]]:
     return [seg for seg in segments if seg]
 
 
+def _delete_statements(command: str, _depth: int = 0) -> list[list[str]]:
+    """Every delete in `command`, from its program word on: after a separator, in a block, behind a
+    wrapper (`sudo rm`) and in an interpreter's code argument (`bash -c "rm ..."`)."""
+
+    found = [words[index:] for words in _statements(command, blocks=True) for index in sorted(_command_words(words))
+             if not any(char.isspace() for char in words[index]) and program_name(words[index]) in DELETE_COMMANDS]
+    if _depth < 3:
+        for inner in _interpreter_command_strings(command, blocks=True):
+            found.extend(_delete_statements(inner, _depth + 1))
+    return found
+
+
 def _delete_targets_in(words: list[str]) -> list[str]:
-    """Positional and -Path/-LiteralPath targets of one delete statement."""
+    """Positional and -Path/-LiteralPath targets of one delete statement, each part of a PowerShell `a,b` list too."""
 
     targets: list[str] = []
     index = 1
@@ -990,17 +1046,14 @@ def _delete_targets_in(words: list[str]) -> list[str]:
         if _flag(word):
             continue
         targets.append(word)
-    return targets
+    parts = [part for target in targets if "{" not in target for part in target.split(",") if "," in target and part]
+    return targets + parts
 
 
 def delete_targets(command: str) -> list[str]:
     """Every target argument of every delete command in `command`."""
 
-    found: list[str] = []
-    for words in _statements(command):
-        if words and program_name(words[0]) in DELETE_COMMANDS:
-            found.extend(_delete_targets_in(words))
-    return found
+    return [target for words in _delete_statements(command) for target in _delete_targets_in(words)]
 
 
 def _is_home_target(target: str, cwd: str, homes: Iterable[str]) -> bool:
@@ -1031,9 +1084,7 @@ def _is_home_target(target: str, cwd: str, homes: Iterable[str]) -> bool:
 def hard_delete_denial(command: str, *, cwd: str, homes: Iterable[str] = ()) -> str | None:
     """Hard-deny only deletes at a drive/filesystem root or the home folder itself."""
 
-    for words in _statements(command):
-        if not words or program_name(words[0]) not in DELETE_COMMANDS:
-            continue
+    for words in _delete_statements(command):
         for target in _delete_targets_in(words):
             if _is_home_target(target, cwd, homes):
                 return "it deletes the home folder"
@@ -1048,14 +1099,12 @@ def hard_delete_denial(command: str, *, cwd: str, homes: Iterable[str] = ()) -> 
 def delete_review(command: str, *, cwd: str, inside_workspace: Callable[[str], bool]) -> str | None:
     """Ask the reviewer when a delete targets outside the workspace or an unclear/variable target."""
 
-    for words in _statements(command):
-        if not words or program_name(words[0]) not in DELETE_COMMANDS:
-            continue
+    for words in _delete_statements(command):
         targets = _delete_targets_in(words)
         if not targets:
             return "it deletes without a clear target"
         for target in targets:
-            if any(char in target for char in "$%`") or target.startswith("~"):
+            if any(char in target for char in "$%`{") or target.startswith("~"):
                 return "it deletes with a target that isn't resolved yet (a variable or under the home folder)"
             if paths.network_path(target):
                 return "it deletes a network path"
@@ -1074,9 +1123,25 @@ def destructive_delete(command: str, *, cwd: str, inside_workspace: Callable[[st
     )
 
 
+_NAME_SUFFIX_RE = re.compile(r"(?<=[^/\s.])(\.+|:[^/\s]*)(?=/)")  # `.git./x` and `.git::$DATA/x` are .git/x on Windows
+_PARENT_STEP_RE = re.compile(r"(^|[\s/=>(,])(?!\.\.?/)[^/\s]+/\.\./")
+_GIT_CONFIG_RE = re.compile(r"\bgit(\.exe)?( -\S+( (?!config\b)[^\s-]\S*)?)* config\b")
+
+
 def touches_protected(command: str) -> bool:
+    """Whether the command names git internals, hooks or agent settings, in any spelling of their path."""
+
     text = command.lower().replace("\\", "/")
-    return any(marker in text for marker in PROTECTED_MARKERS)
+    if any(marker in text for marker in PROTECTED_MARKERS):
+        return True
+    text = " ".join(text.replace('"', "").replace("'", "").split())
+    text = re.sub(r"/(\.?/)+", "/", _NAME_SUFFIX_RE.sub("", text))
+    for _step in range(50):
+        shorter = _PARENT_STEP_RE.sub(r"\1", text)
+        if shorter == text:
+            return bool(_GIT_CONFIG_RE.search(text)) or any(marker in text for marker in PROTECTED_MARKERS)
+        text = shorter
+    return True  # a path nested this oddly isn't plain
 
 
 def _option_value(word: str) -> str:
@@ -1111,6 +1176,12 @@ def path_words(command: str, cwd: str | None = None) -> list[str]:
 
 
 _PIECE_CHUNK_RE = re.compile(r"[;,|&<>()`]+|[^;,|&<>()`]+")
+
+
+def _object_path(value: str) -> str:
+    """The path in git's `rev:path`, or in `:0:path` (a stage of the index)."""
+
+    return value[3:] if re.match(r":[0-3]:", value) else value.split(":", 1)[1]
 
 
 def path_candidates(command: str) -> list[tuple[str, bool]]:
@@ -1215,6 +1286,10 @@ def path_candidates(command: str) -> list[tuple[str, bool]]:
                         web_url = after.startswith("//") and not after.startswith(("///", "//\\"))
                         if not (web_url and WEB_SCHEME_END_RE.search(before)):
                             candidates.append(after)
+                            if _object_path(value) != after:
+                                candidates.append(_object_path(value))
+                            if "::" in value:  # PowerShell's FileSystem::path
+                                candidates.append(value.split("::", 1)[1])
                     for index, candidate in enumerate(candidates):
                         if not candidate:
                             continue
@@ -1458,12 +1533,13 @@ def _arguments(
     return result
 
 
-_GIT_UNSAFE_CONFIG_SECTIONS = {"include", "includeif", "alias"}
+_GIT_UNSAFE_CONFIG_SECTIONS = {"include", "includeif", "alias", "pager"}
+_GIT_SECTION_RE = re.compile(r"^\[\s*([^\s\"\]\.]+)[^\]\"]*(?:\"(?:\\.|[^\"\\])*\"[^\]]*)?\]")
 _GIT_UNSAFE_CONFIG_KEYS = {
     "fsmonitor", "sshcommand", "pager", "editor", "sequenceeditor", "askpass",
     "hookspath", "external", "command", "cmd", "textconv", "cachetextconv",
     "clean", "smudge", "process", "helper", "driver", "gitproxy", "browser",
-    "templatedir", "alternate",
+    "templatedir", "alternate", "program",
 }
 _GIT_CONFIG_MAX_BYTES = 128 * 1024
 
@@ -1543,15 +1619,17 @@ def _git_config_safe(config_files: list[str]) -> bool:
             text = Path(cfg).read_text(encoding="utf-8", errors="replace")
         except OSError:
             return False
-        for raw_line in text.splitlines():
+        for raw_line in text.removeprefix("\ufeff").splitlines():
             line = raw_line.strip()
             if not line or line.startswith(("#", ";")):
                 continue
             if line.startswith("["):
-                section = re.match(r"^\[\s*([^\s\"\]\.]+)", line)
+                section = _GIT_SECTION_RE.match(line)
                 if not section or section.group(1).lower() in _GIT_UNSAFE_CONFIG_SECTIONS:
                     return False
-                continue
+                line = line[section.end():].strip()  # git takes `[core] fsmonitor = x` on one line
+                if not line or line.startswith(("#", ";")):
+                    continue
             key = line.split("=", 1)[0].strip().lower()
             if key in _GIT_UNSAFE_CONFIG_KEYS or key.endswith(("command", "cmd", "pager", "editor", "helper", "textconv")):
                 return False
@@ -1642,7 +1720,7 @@ def _git_ok(words: list[str], cwd: str, path_ok: Callable[[str], bool]) -> bool:
             if is_git_revision_operand(value):
                 continue
             if ":" in value and not re.match(r"^[a-zA-Z]:[\\/]", value):
-                value = value.split(":", 1)[1]
+                value = _object_path(value)
         if not check_path(value):
             return False
     return True
@@ -1655,9 +1733,12 @@ def each_part(path_ok: Callable[[str], bool]) -> Callable[[str], bool]:
     `Get-Content README.md,C:/elsewhere/x` reads both files, and a
     provider-qualified `FileSystem::C:/elsewhere/x` names C:/elsewhere/x.
     A grep pattern such as `std::vector` just adds a harmless relative name.
+    A shell expands `~name`, `~+` and `~-` to folders the caller can't resolve, so they never pass.
     """
 
     def check(value: str) -> bool:
+        if any(re.match(r"~[A-Za-z_+-]", part) for part in value.split(",")):
+            return False
         parts = [value]
         for part in value.split(","):
             parts.append(part)
@@ -1684,6 +1765,9 @@ def read_only(
     """
 
     if not command.strip() or any(char in UNSAFE_CHARS for char in command):
+        return False
+    if ascii_punctuation(command) != command and not read_only(
+            ascii_punctuation(command), cwd=cwd, path_ok=path_ok, workspaces=workspaces):
         return False
     path_ok = each_part(path_ok)
     # This grammar is shared by sh, cmd and PowerShell. Single quotes do not

@@ -115,6 +115,8 @@ def translate(event: dict[str, Any], context: dict[str, Any]) -> list[dict[str, 
         raise ValueError("tool input must be an object")
     base = str((context.get("workspaces") or [os.getcwd()])[0])
     path = args.get("path") or args.get("filePath")
+    if args.get("filePath") not in (None, "", path):
+        raise Denied("CLI Subagents review: denied, this call names two different files.")
     if name in DENIED_TOOLS:
         raise Denied(f"CLI Subagents review: denied, {DENIED_TOOLS[name]}.")
     if name in ("shell", "bash"):

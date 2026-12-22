@@ -297,7 +297,7 @@ class Runner:
             self.warnings.append(still)
             text = f"{text}\n\n{still}" if text else still
         if text:
-            write_text(self.folder / "result.md", text)
+            write_text(self.folder / "result.md", text, errors="replace")
         reported = [float(item["cost_usd"]) for item in self.attempts if item.get("cost_usd") is not None]
         total_cost = sum(reported) if reported else None
         now = time.time()

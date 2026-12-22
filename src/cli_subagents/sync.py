@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
+import glob
 import os
 from pathlib import Path
 import re
@@ -119,7 +120,12 @@ def sync(primary: Path, target: Path, plan: SyncPlan, report: dict[str, Any]) ->
         source = primary / folder
         if not source.is_dir():
             continue
-        if _can_link_whole(target, folder, items, report):
+        try:
+            whole = _can_link_whole(source, target, folder, items, report)
+        except OSError as exc:
+            report["warnings"].append(f"could not make room for {folder}: {exc}")
+            whole = False
+        if whole:
             desired[folder] = source
         else:
             per_entry.append(folder)  # the account has its own content here; share entry by entry
@@ -182,7 +188,7 @@ def fallback_copies(target: Path) -> list[str]:
     )
 
 
-def _can_link_whole(target: Path, folder: str, items: dict, report: dict) -> bool:
+def _can_link_whole(source: Path, target: Path, folder: str, items: dict, report: dict) -> bool:
     """Make room for a whole-folder link; False if the account keeps its own content there."""
 
     destination = target / folder
@@ -191,16 +197,19 @@ def _can_link_whole(target: Path, folder: str, items: dict, report: dict) -> boo
     if not destination.is_dir():
         report["conflicts"].append(f"{folder}: account has a file with this name, left in place")
         return False
-    # Clear entries an earlier per-entry sync created, then take over the folder if it's empty.
-    for key in sorted((key for key in items if key.startswith(folder + "/")), key=len, reverse=True):
+    if folder in items and _removal_conflict(target, folder, items[folder]) is None:
+        return True  # our own copy of the whole folder, made where a link was refused
+    # Take over the folder only if everything in it came from an earlier per-entry sync. Checked before
+    # anything is removed: otherwise every sync would take the shared entries out and put them back.
+    keys = [f"{folder}/{entry.name}" for entry in destination.iterdir()]
+    if any(key not in items or _removal_conflict(target, key, items[key]) for key in keys):
+        # A whole copy that a crash left newer than its manifest entry is adopted by _sync_dir.
+        return items.get(folder, {}).get("kind") == "copydir" and _matching_signatures(source, destination) is not None
+    for key in keys:
         if _remove(target, key, items[key], report):
             items.pop(key)
-    try:
-        next(destination.iterdir())
-    except StopIteration:
-        destination.rmdir()
-        return True
-    return False
+    destination.rmdir()
+    return True
 
 
 def _file_identity(path: Path) -> dict[str, int]:
@@ -226,19 +235,26 @@ def _copydir_unchanged(destination: Path, info: dict[str, Any]) -> bool:
     return isinstance(recorded, str) and recorded.startswith("v2:") and tree_signature(destination) == recorded
 
 
-def _remove(target: Path, relative: str, info: dict[str, Any], report: dict[str, Any]) -> bool:
+def _is_managed_link(destination: Path, info: dict[str, Any]) -> bool:
+    """False when the link points somewhere the sync never linked: then it is the account's own."""
+
+    source, current = info.get("source"), link_target(destination)
+    return not isinstance(source, str) or current is None or same_path(current, source)
+
+
+def _removal_conflict(target: Path, relative: str, info: dict[str, Any]) -> str | None:
+    """Why a managed entry must stay in the account folder, or None when it is still what the sync put there."""
+
     if not _inside(target, relative):
-        report["conflicts"].append(f"{relative}: its folder in the account is a link or outside it; left alone")
-        return False
+        return "its folder in the account is a link or outside it; left alone"
     destination = target / relative
     kind = info.get("kind")
     if is_link(destination):
-        remove_link(destination)
-        return True
+        return None if _is_managed_link(destination, info) else "account has its own link, left in place"
     if not destination.exists():
-        return True
+        return None
     if kind == "hardlink" and destination.is_file():
-        # Unlink only if the file still matches the managed digest or is still linked to another name.
+        # Only if the file still matches the managed digest or is still linked to another name.
         recorded = info.get("sha256")
         try:
             st = destination.stat()
@@ -247,25 +263,33 @@ def _remove(target: Path, relative: str, info: dict[str, Any], report: dict[str,
         unchanged = (recorded is not None and sha256_file(destination) == recorded) or (
             st is not None and st.st_nlink > 1 and _matches_identity(destination, info)
         )
-        if unchanged:
-            destination.unlink()
-            return True
-        report["conflicts"].append(f"{relative}: edited in the account folder, left in place")
-        return False
+        return None if unchanged else "edited in the account folder, left in place"
     if kind == "copy" and destination.is_file():
-        if sha256_file(destination) == info.get("sha256"):
-            destination.unlink()
-            return True
-        report["conflicts"].append(f"{relative}: edited in the account folder, left in place")
-        return False
+        return None if sha256_file(destination) == info.get("sha256") else "edited in the account folder, left in place"
     if kind == "copydir" and destination.is_dir():
-        if _copydir_unchanged(destination, info):
-            shutil.rmtree(destination)
-            return True
-        report["conflicts"].append(f"{relative}: changed in the account folder, left in place")
+        return None if _copydir_unchanged(destination, info) else "changed in the account folder, left in place"
+    return "unexpected entry, left in place"
+
+
+def _remove(target: Path, relative: str, info: dict[str, Any], report: dict[str, Any]) -> bool:
+    conflict = _removal_conflict(target, relative, info)
+    if conflict:
+        report["conflicts"].append(f"{relative}: {conflict}")
         return False
-    report["conflicts"].append(f"{relative}: unexpected entry, left in place")
-    return False
+    destination = target / relative
+    if info.get("kind") == "copydir":
+        _sweep_stale_siblings(destination, relative, report)
+    if is_link(destination):
+        remove_link(destination)
+    elif destination.is_dir():
+        # Out of the way first: a tree deleted halfway in place would look edited from then on and stay.
+        # The entry stays in the manifest until the tree is gone, so a later sync sweeps what is left.
+        doomed = _fresh_sibling(destination)
+        _rename_dir(destination, doomed)
+        shutil.rmtree(doomed)
+    elif destination.exists():
+        destination.unlink()
+    return True
 
 
 def _rename_dir(source_dir: Path, destination_dir: Path) -> None:
@@ -315,6 +339,20 @@ def _sweep_stale_siblings(destination: Path, relative: str, report: dict) -> Non
             shutil.rmtree(sibling)
         except OSError as exc:
             report["warnings"].append(f"could not remove stale staging for {relative}: {exc}")
+
+
+def _restore_superseded(destination: Path, info: dict[str, Any]) -> None:
+    """Put the old copy back after a refresh that died between its two renames.
+
+    The tree is then only under its backup name, where the sweep would delete it before a new copy exists.
+    """
+
+    if info.get("kind") != "copydir" or os.path.lexists(destination) or not destination.parent.is_dir():
+        return
+    for sibling in destination.parent.glob(f".{glob.escape(destination.name)}.*.tmp"):
+        if sibling.is_dir() and not is_link(sibling) and _copydir_unchanged(sibling, info):
+            _rename_dir(sibling, destination)
+            return
 
 
 def _refresh_copydir(
@@ -436,14 +474,15 @@ def _sync_dir(source: Path, destination: Path, relative: str, items: dict, repor
     # _refresh_copydir's save (which precedes the backup removal) leaves the
     # backup sibling behind, and the adoption/unchanged returns below would
     # otherwise strand it forever.
-    _sweep_stale_siblings(destination, relative, report)
     info = items.get(relative)
+    _restore_superseded(destination, info or {})
+    _sweep_stale_siblings(destination, relative, report)
     if is_link(destination):
         current = link_target(destination)
         if current and same_path(current, source):
             items[relative] = {"kind": "link", "source": str(source)}
             return
-        if not info:
+        if not info or not _is_managed_link(destination, info):
             report["conflicts"].append(f"{relative}: account has its own link, left in place")
             return
         remove_link(destination)

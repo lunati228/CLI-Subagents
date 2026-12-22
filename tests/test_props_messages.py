@@ -7,7 +7,7 @@ import unittest
 from helpers import TempHome
 from prop import prop
 from cli_subagents import jobs, messages
-from cli_subagents.fsutil import make_private_dir
+from cli_subagents.fsutil import make_private_dir, read_json, write_json
 
 # Line ends to str.splitlines(), but not in a JSONL file.
 SEPARATORS = ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\r", "\n", "  ", "")
@@ -76,6 +76,18 @@ class DeliveryProperties(TempHome):
         self.assertEqual([record["text"] for record in take(job)], sent)
         self.assertEqual(take(job), [])
         messages.open_questions(job)
+
+    @prop(cases=30)
+    def test_only_job_records_replace_half_an_emoji(self, g):
+        # Anywhere else (config, sandbox policy, sync manifest) the write fails and the old file stays.
+        path = self.root / "settings.json"
+        write_json(path, {"folder": "old"})
+        value = g.word() + "\ud83d" + g.word()
+        with self.assertRaises(UnicodeEncodeError):
+            write_json(path, {"folder": value})
+        self.assertEqual(read_json(path), {"folder": "old"})
+        write_json(path, {"folder": value}, errors="replace")
+        self.assertEqual(read_json(path), {"folder": value.replace("\ud83d", "?")})
 
 
 if __name__ == "__main__":

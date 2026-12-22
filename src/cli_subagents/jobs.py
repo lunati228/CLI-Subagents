@@ -605,7 +605,7 @@ def _create_job(
         # queued-launch grace in read_status() never reaps it as lost. Production
         # (start=True) records carry no marker and keep the grace recovery.
         status["stub"] = True
-    write_json(folder / "status.json", status)
+    write_json(folder / "status.json", status, errors="replace")
     if start:
         try:
             entry = str(Path(__file__).resolve().with_name("__main__.py"))
@@ -993,7 +993,7 @@ def _rebuilt_status(folder: Path, repair: bool) -> dict[str, Any]:
         try:
             if not (folder / DAMAGED_COPY).exists():
                 write_private(folder / DAMAGED_COPY, (folder / "status.json").read_bytes())
-            write_json(folder / "status.json", status)
+            write_json(folder / "status.json", status, errors="replace")
         except OSError:
             pass  # rebuilt again on the next read
     return status
@@ -1105,7 +1105,7 @@ def update_status(job_id: str, **fields: Any) -> dict[str, Any]:
         del status["damaged"], status["message"]  # the live runner's stand-in: its own fields replace it
     status.update(fields)
     status["updated_at"] = time.time()
-    write_json(folder / "status.json", status)
+    write_json(folder / "status.json", status, errors="replace")
     return status
 
 

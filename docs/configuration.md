@@ -113,6 +113,8 @@ OpenCode can't be a reviewer: its free models' data terms allow use of the conte
 
 ## config.toml
 
+Folder settings expand `~` and environment variables. Write a literal `$` as `$$`, and on Windows a literal `%` as `%%`; `csa` does this itself when it saves the file.
+
 ```toml
 job_retention_days = 7       # finished job records older than this are deleted
 max_depth = 1                # 1 = workers can't start their own subagents; 2 = workers started from a session may, their helpers can't

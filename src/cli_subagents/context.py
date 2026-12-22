@@ -233,6 +233,8 @@ def update_manifest(config: Config, install: bool, dry_run: bool = False, only_e
     """Add, refresh or remove the Claude skills entry in Antigravity's skills.json; other entries stay."""
 
     path = manifest_file(config)
+    if not dry_run:
+        path = path.resolve()  # a symlinked file (dotfiles) stays a symlink
     data = _read_manifest(path)
     if data is None:
         return f"Left {path} alone: it isn't a JSON object csa can edit."

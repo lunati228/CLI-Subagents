@@ -346,10 +346,23 @@ class Config:
         return self.runtimes[name]
 
 
+# A literal "$" is written "$$"; Windows also expands %NAME%, so "%" is written "%%" there.
+_ESCAPED_RE = re.compile(r"(\$\$|%%)" if os.name == "nt" else r"(\$\$)")
+
+
 def _path(value: Any, fallback: Path) -> Path:
     if isinstance(value, str) and value.strip():
-        return Path(os.path.expandvars(value)).expanduser()
+        parts = _ESCAPED_RE.split(value)  # every second part is an escape
+        return Path("".join(part[0] if index % 2 else os.path.expandvars(part)
+                            for index, part in enumerate(parts))).expanduser()
     return fallback
+
+
+def _path_text(path: Path) -> str:
+    """The text `_path` reads back as exactly this folder, whatever variables the environment has."""
+
+    text = str(path).replace("$", "$$")
+    return text.replace("%", "%%") if os.name == "nt" else text
 
 
 def _opt_int(value: Any, minimum: int = 1) -> int | None:
@@ -855,7 +868,7 @@ def dump_config(config: Config) -> str:
         if config.sandbox.enabled is not None:
             lines.append(f"enabled = {_toml_value(config.sandbox.enabled)}")
         if config.sandbox.path:
-            lines.append(f"path = {_toml_value(str(config.sandbox.path))}")
+            lines.append(f"path = {_toml_value(_path_text(config.sandbox.path))}")
     claude = config.sandbox.claude
     if claude != ClaudeSandboxSettings():
         lines += ["", "[sandbox.claude]", f"mode = {_toml_value(claude.mode)}",
@@ -869,7 +882,7 @@ def dump_config(config: Config) -> str:
         lines += [
             "",
             f"[{name}]",
-            f"primary = {_toml_value(str(runtime.primary))}",
+            f"primary = {_toml_value(_path_text(runtime.primary))}",
             f"include_primary = {_toml_value(runtime.include_primary)}",
             f"failover = {_toml_value(runtime.failover)}",
             f"max_jobs_per_account = {runtime.max_jobs_per_account}",
@@ -952,7 +965,7 @@ def dump_config(config: Config) -> str:
                 "",
                 f"[[{name}.accounts]]",
                 f"name = {_toml_value(account.name)}",
-                f"home = {_toml_value(str(account.home))}",
+                f"home = {_toml_value(_path_text(account.home))}",
                 f"enabled = {_toml_value(account.enabled)}",
             ]
             if account.fallback:

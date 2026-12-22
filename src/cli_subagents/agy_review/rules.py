@@ -102,7 +102,7 @@ class Scope:
         ))
         self.gitdirs = paths.gitdir_roots(listed)
         self.access = str(context.get("access") or "read")
-        self.sandbox = bool(context.get("sandbox"))
+        self.sandbox = context.get("sandbox") is True
         self.trusted_mcp = {str(item) for item in context.get("trusted_mcp_servers") or []}
         self.base = self.workspaces[0] if self.workspaces else os.getcwd()
 
@@ -169,6 +169,13 @@ def path_args(args: dict[str, Any]) -> list[str]:
     return found
 
 
+def _unreadable_path(args: dict[str, Any]) -> bool:
+    """Whether a path argument holds something other than text, which path_args leaves out."""
+
+    return any(not all(isinstance(item, str) for item in (value if isinstance(value, list) else [value]))
+               for key, value in args.items() if key.lower() in PATH_KEYS and value is not None)
+
+
 def _truthy(value: Any) -> bool:
     return value is True or (isinstance(value, str) and value.strip().strip('"').lower() == "true")
 
@@ -194,6 +201,8 @@ def decide(tool_call: dict[str, Any], payload: dict[str, Any], context: dict[str
     verdict = _decide_tool(name, args, scope)
     if verdict.action == "approve" and short_name:
         return review(short_name)
+    if verdict.action == "approve" and _unreadable_path(args):
+        return review("a path argument isn't plain text, so the rules can't check it")
     return verdict
 
 
@@ -289,6 +298,16 @@ def _command(args: dict[str, Any], scope: Scope) -> Verdict:
     line = str(args.get("CommandLine") or args.get("Command") or "").strip()
     if not line:
         return deny("empty command")
+    verdict = _command_line(line, args, scope)
+    plain = commands.ascii_punctuation(line)
+    if plain == line or verdict.action == "deny":
+        return verdict
+    # PowerShell and sh read typographic quotes and dashes differently: the stricter verdict holds.
+    other = _command_line(plain, args, scope)
+    return other if verdict.action == "approve" or other.action == "deny" else verdict
+
+
+def _command_line(line: str, args: dict[str, Any], scope: Scope) -> Verdict:
     cwd_value = str(args.get("Cwd") or scope.base)
     cwd, cwd_reason = scope.check(cwd_value)
     if cwd_reason:
@@ -414,13 +433,17 @@ _URL_PARAM_RE = re.compile(r"([?&])([^=&\s\"']+)=([^&\s\"']*)")
 # sensitive assignment quoted inside an ordinary one (msg="password=x") is still caught.
 # Round 2: the key may be quoted (JSON {"apiKey": "…"}), the closing quote mirroring the opening.
 _SENSITIVE_ASSIGN_RE = re.compile(
-    r"(?i)(\$env:|\$)?([\"']?)([A-Za-z_][A-Za-z0-9_-]*)(\2)(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
+    r"(?i)(\$env:|\$)?(\\?[\"']?)([A-Za-z_][A-Za-z0-9_-]*)(\2)(\s*[:=]\s*)"
+    r"(\\\"[^\"]*\"|\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
 )
 _SENSITIVE_FLAG_RE = re.compile(
     r"(?i)(-{1,2}[\w-]*(?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?token|refresh[-_]?token"
-    r"|auth|credential|client[-_]?secret|private[-_]?key)[\w-]*\s+)([^\s\"',;&\]]+)"
+    r"|auth|credential|client[-_]?secret|private[-_]?key)[\w-]*\s+)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
 )
 _AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]+")
+# Any other scheme (Authorization: token abc): the word after it is the credential.
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(\bauthorization\s*[:=]\s*(?!(?:Bearer|Basic) \*\*\*)[A-Za-z][\w-]*\s+)[^\s\"',;&]+")
 # curl/wget-style user:password: spaced (-u user:pass, --user user:pass), attached (-uuser:pass)
 # and --user=user:pass. Only the part after the colon is a password, so only it is masked.
 _CURL_USER_RE = re.compile(
@@ -489,6 +512,7 @@ def _redact(text: str) -> str:
 
     text = _URL_PARAM_RE.sub(query_param, text)
     text = _AUTH_SCHEME_RE.sub(r"\1 ***", text)  # before assignments, which would eat only the scheme word
+    text = _AUTH_HEADER_RE.sub(r"\1***", text)
     text = _CURL_USER_RE.sub(_curl_user_repl, text)
     text = _SSHPASS_P_RE.sub(r"\1***", text)
     text = _DOCKER_LOGIN_P_RE.sub(r"\1***", text)

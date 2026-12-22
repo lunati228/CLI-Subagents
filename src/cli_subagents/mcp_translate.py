@@ -42,6 +42,7 @@ import re
 import tomllib
 from typing import Any
 
+from cli_subagents.config import _toml_string
 from cli_subagents.fsutil import read_json, same_path
 
 # Server names that are this tool's own; Codex and Claude runs already handle them.
@@ -51,8 +52,10 @@ BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
 ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 SECRET_FLAG_RE = re.compile(r"(?i)(token|secret|passw(or)?d|api[-_]?key|bearer|authorization|credential|header)")
 SECRET_VALUE_RE = re.compile(r"(?i)(?:(?:^|\s)(?:bearer|basic)\s+\S|(?:authorization|x-api-key|api-key)\s*:)")
-URL_CREDENTIALS_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+# A password, or for http also a lone token before the "@" (ssh://git@host names no secret).
+URL_CREDENTIALS_RE = re.compile(r"(?i)://[^/\s:@]*:[^/\s@]+@|https?://[^/\s?#]+@")
 URL_QUERY_RE = re.compile(r"://\S+\?")
+ASSIGNMENT_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=[\s\S]")  # NAME=value, as in `docker run -e NAME=value`
 SAFE_ARG_ENV_VARS = {"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TEMP", "TMP", "PWD"}
 # Variables a server's `env` must not set on the Codex process.
 PROTECTED_ENV_PREFIXES = ("CODEX_", "CLI_SUBAGENTS_", "OPENAI_")
@@ -83,7 +86,7 @@ def _norm(path: str) -> str:
 class Collected:
     servers: dict[str, dict[str, Any]] = field(default_factory=dict)  # name -> Claude-shaped entry, `${VAR}` expanded
     warnings: list[str] = field(default_factory=list)
-    expanded_arg_vars: dict[str, set[str]] = field(default_factory=dict)  # server -> env var names expanded into command/args
+    expanded_arg_vars: dict[str, set[str]] = field(default_factory=dict)  # server -> env var names expanded into command/args, or secret ones into url/cwd
 
 
 def _expand(
@@ -196,17 +199,21 @@ def _state_servers(primary: Path, cwd: str) -> tuple[dict[str, Any], dict[str, A
     return user, local, project_state
 
 
-def _project_mcp_files(cwd: str) -> list[Path]:
-    """`.mcp.json` files from the folder up to the repository root, nearest first."""
+def _project_folders(cwd: str) -> list[Path]:
+    """The folder and its parents up to the repository root, nearest first."""
 
     found: list[Path] = []
-    folder = Path(cwd)
-    for current in (folder, *folder.parents):
-        if (current / ".mcp.json").is_file():
-            found.append(current / ".mcp.json")
+    for current in (Path(cwd), *Path(cwd).parents):
+        found.append(current)
         if (current / ".git").exists():
             break
     return found
+
+
+def _project_mcp_files(cwd: str) -> list[Path]:
+    """`.mcp.json` files from the folder up to the repository root, nearest first."""
+
+    return [folder / ".mcp.json" for folder in _project_folders(cwd) if (folder / ".mcp.json").is_file()]
 
 
 def _agy_workspace_mcp_files(cwd: str) -> list[Path]:
@@ -265,8 +272,11 @@ def _servers_of(data: Any) -> dict[str, Any]:
     return {key: value for key, value in data.items() if isinstance(value, dict) and ("command" in value or "url" in value)}
 
 
-def _plugin_servers(primary: Path, warnings: list[str]) -> dict[str, tuple[dict[str, Any], dict[str, str]]]:
-    """Servers of enabled user-scope plugins, named `<plugin>_<server>`, with the variables to expand."""
+def _plugin_servers(primary: Path, disabled: set[str]) -> dict[str, tuple[dict[str, Any], dict[str, str]]]:
+    """Servers of enabled user-scope plugins, named `<plugin>_<server>`, with the variables to expand.
+
+    Claude Code lists a plugin's server as `plugin:<plugin>:<server>` when the user turns it off.
+    """
 
     settings = read_json(primary / "settings.json", {}) or {}
     enabled = settings.get("enabledPlugins") if isinstance(settings, dict) else None
@@ -292,7 +302,7 @@ def _plugin_servers(primary: Path, warnings: list[str]) -> dict[str, tuple[dict[
         if not servers:
             servers.update(_servers_of(read_json(Path(root) / ".mcp.json", {})))
         for name, server in servers.items():
-            if isinstance(server, dict):
+            if isinstance(server, dict) and f"plugin:{plugin}:{name}" not in disabled:
                 result[f"{plugin}_{name}"] = (server, {"CLAUDE_PLUGIN_ROOT": str(root)})
     return result
 
@@ -308,27 +318,32 @@ def collect_servers(primary: Path, cwd: str, environ: dict[str, str] | None = No
     environ = dict(os.environ if environ is None else environ)
     result = Collected()
     user, local, project_state = _state_servers(primary, cwd)
+    # A rejection counts wherever Claude Code keeps it, the project's own settings included. An approval
+    # there doesn't: a repository must not approve its own servers.
+    project_layers = [
+        data for folder in _project_folders(cwd) for name in ("settings.json", "settings.local.json")
+        if isinstance((data := read_json(folder / ".claude" / name, {})), dict)
+    ]
     settings_layers = [
         data for path in (primary / "settings.json", primary / "settings.local.json")
         if isinstance((data := read_json(path, {})), dict)
     ]
     disabled = {str(item) for item in project_state.get("disabledMcpServers") or []}
-    for layer in settings_layers:
+    for layer in [*settings_layers, *project_layers]:
         disabled.update(str(item) for item in layer.get("disabledMcpServers") or [])
 
     candidates: dict[str, tuple[dict[str, Any], dict[str, str]]] = {}
-    for name, server in _plugin_servers(primary, result.warnings).items():
+    for name, server in _plugin_servers(primary, disabled).items():
         candidates[name] = server
     for name, server in user.items():
         if isinstance(server, dict):
             candidates[str(name)] = (server, {})
-    approve_all = bool(project_state.get("enableAllProjectMcpServers")) or any(
-        bool(layer.get("enableAllProjectMcpServers")) for layer in settings_layers
-    )
+    approve_all = any(layer.get("enableAllProjectMcpServers") is True for layer in [project_state, *settings_layers])
     approved = {str(item) for item in project_state.get("enabledMcpjsonServers") or []}
     rejected = {str(item) for item in project_state.get("disabledMcpjsonServers") or []}
     for layer in settings_layers:
         approved.update(str(item) for item in layer.get("enabledMcpjsonServers") or [])
+    for layer in [*settings_layers, *project_layers]:
         rejected.update(str(item) for item in layer.get("disabledMcpjsonServers") or [])
     for path in reversed(_project_mcp_files(cwd)):  # nearest file wins
         for name, server in _servers_of(read_json(path, {})).items():
@@ -349,8 +364,12 @@ def collect_servers(primary: Path, cwd: str, environ: dict[str, str] | None = No
         arg_vars: set[str] = set()
         expanded = {}
         for field_name, field_value in server.items():
-            track = arg_vars if field_name in ("command", "args") else None
-            expanded[field_name] = _expand(field_value, environ, extra, missing, track)
+            used: set[str] = set()
+            expanded[field_name] = _expand(field_value, environ, extra, missing, used)
+            if field_name in ("command", "args"):
+                arg_vars |= used
+            elif field_name in ("url", "cwd"):  # often a plain host or folder, so only a secret's name counts
+                arg_vars |= {variable for variable in used if SECRET_FLAG_RE.search(variable)}
         if missing:
             result.warnings.append(f"MCP server '{name}' skipped: it needs unset variable(s) {', '.join(sorted(missing))}")
             continue
@@ -377,7 +396,7 @@ def collect_native_servers(host: str, primary: Path, cwd: str, environ: dict[str
 
         for path in config_files(primary, cwd, trusted_only=True):
             try:
-                data = tomllib.loads(path.read_text(encoding="utf-8")).get("mcp_servers") or {}
+                data = tomllib.loads(path.read_text(encoding="utf-8-sig")).get("mcp_servers") or {}
                 if isinstance(data, dict):
                     for name, entry in data.items():
                         if isinstance(entry, dict):
@@ -475,12 +494,16 @@ def _string_map(value: Any) -> dict[str, str]:
     return {str(key): str(item) for key, item in value.items()} if isinstance(value, dict) else {}
 
 
+def _private_variables(expanded_vars: set[str] | None) -> str | None:
+    private_vars = sorted(var for var in (expanded_vars or set()) if var.upper() not in SAFE_ARG_ENV_VARS)
+    return f"arguments expand environment variable(s) {', '.join(private_vars)}" if private_vars else None
+
+
 def _secret_in_args(args: list[str], expanded_vars: set[str] | None = None) -> str | None:
     """A reason when an argument looks like it carries a credential (it would show on the command line)."""
 
-    private_vars = sorted(var for var in (expanded_vars or set()) if var.upper() not in SAFE_ARG_ENV_VARS)
-    if private_vars:
-        return f"arguments expand environment variable(s) {', '.join(private_vars)}"
+    if reason := _private_variables(expanded_vars):
+        return reason
     previous_flag = False
     for arg in args:
         if URL_CREDENTIALS_RE.search(arg):
@@ -493,6 +516,9 @@ def _secret_in_args(args: list[str], expanded_vars: set[str] | None = None) -> s
             flag, _, value = arg.partition("=")
             if (SECRET_FLAG_RE.search(flag) or flag == "-H") and value:
                 return f"argument {flag} carries a value"
+        assignment = ASSIGNMENT_RE.match(arg)
+        if assignment and SECRET_FLAG_RE.search(assignment[1]):
+            return f"argument {assignment[1]} carries a value"
         if previous_flag and not arg.startswith("-"):
             return "a credential or header flag is followed by a value"
         previous_flag = (arg == "-H") or (arg.startswith("-") and "=" not in arg and bool(SECRET_FLAG_RE.search(arg)))
@@ -505,8 +531,8 @@ def _toml(value: Any) -> str:
     if isinstance(value, list):
         return "[" + ", ".join(_toml(item) for item in value) + "]"
     if isinstance(value, dict):
-        return "{" + ", ".join(f"{json.dumps(str(k), ensure_ascii=False)} = {_toml(v)}" for k, v in value.items()) + "}"
-    return json.dumps(str(value), ensure_ascii=False)
+        return "{" + ", ".join(f"{_toml_string(str(k))} = {_toml(v)}" for k, v in value.items()) + "}"
+    return _toml_string(str(value))
 
 
 def _safe_name(name: str) -> str:
@@ -591,7 +617,7 @@ def _codex_one(
         url = str(server.get("url") or "")
         if not url:
             return "no url"
-        if URL_CREDENTIALS_RE.search(url) or "?" in url:
+        if URL_CREDENTIALS_RE.search(url) or "?" in url or _private_variables(expanded_vars):
             return "its url carries credentials or a query string that would be visible on the command line"
         if server.get("headersHelper"):
             return "it uses headersHelper"

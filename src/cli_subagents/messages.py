@@ -37,10 +37,22 @@ def channel_dir(job_id: str) -> Path:
     return channel
 
 
+def _write_line(path: Path, record: dict[str, Any]) -> None:
+    """Append one record, on its own line even when an earlier write was cut short (a full disk)."""
+
+    # A lone surrogate (half an emoji from a cut JSON string) has no UTF-8 form: "?" stands in.
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8", "replace")
+    with path.open("ab+") as handle:
+        if handle.seek(0, 2):
+            handle.seek(-1, 2)
+            if handle.read(1) != b"\n":
+                line = b"\n" + line
+        handle.write(line)
+
+
 def _append(path: Path, record: dict[str, Any]) -> dict[str, Any]:
     with file_lock(path.with_suffix(".lock")):
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        _write_line(path, record)
     return record
 
 
@@ -54,7 +66,7 @@ def _read(path: Path) -> list[dict[str, Any]]:
             value = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(value, dict):
+        if isinstance(value, dict) and isinstance(value.get("id"), str):  # every record csa writes has an id
             records.append(value)
     return records
 
@@ -155,8 +167,7 @@ def queue_for_worker(job_id: str, text: str, reply_to: str | None = None) -> dic
             return None
         inbox = channel_dir(job_id) / "inbox.jsonl"
         make_private_dir(inbox.parent)
-        with inbox.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        _write_line(inbox, record)
     return record
 
 

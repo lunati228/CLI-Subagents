@@ -26,16 +26,16 @@ MODEL_TURN_BACKOFF_SECONDS = 1800
 # If Claude Code ever sends `/usage` to a model, it goes to the cheapest one at low effort.
 USAGE_MODEL = ("--model", "claude-haiku-5-5", "--effort", "low")
 USAGE_TIMEOUT_SECONDS = 15
+# With USAGE_TIMEOUT_SECONDS this stays inside the Usage pane's 22 s budget for one refresh.
+USAGE_VERSION_TIMEOUT_SECONDS = 6
 
 
 class ModelTurn(Exception):
     """`/usage` was answered by a model, not locally."""
 # Earlier releases may send the text as a model prompt.
 MIN_PRINTED_USAGE = (2, 1, 178)
-USAGE_LINE = re.compile(
-    r"^Current (session|week(?: \((?:all models|Fable)\))?):\s*"
-    r"(\d+(?:\.\d+)?)% used(?:\s*·\s*resets (.+))?$", re.IGNORECASE,
-)
+USAGE_LABEL = re.compile(r"Current (session|week(?: \((?:all models|Fable)\))?):\s*(.*)", re.IGNORECASE)
+USED = re.compile(r"(\d+(?:\.\d+)?)% used", re.IGNORECASE)
 RESET = re.compile(r"(?:(\w{3} \d{1,2})(?:,| at)\s+)?(\d{1,2}(?::\d{2})?[ap]m)(?: \(([^)]+)\))?",
                    re.IGNORECASE)
 
@@ -75,15 +75,26 @@ def _reset_epoch(text: str, now: float) -> float | None:
 
 
 def parse_windows(text: str, now: float) -> dict[str, Any]:
+    """The plan windows `/usage` printed, or {} when one of them can't be read.
+
+    A figure is followed by parts split by "·" in no fixed set: 2.1.354 added "17m of 5h" and
+    "day 5 of 7" ahead of the reset. Unknown parts are skipped. A window with no readable figure fails
+    the whole reading, because leaving it out would show a full seat as one with room.
+    """
+
     windows: dict[str, Any] = {}
     groups: dict[str, Any] = {}
     for line in text.splitlines():
-        match = USAGE_LINE.fullmatch(line.strip())
+        match = USAGE_LABEL.fullmatch(line.strip())
         if not match:
             continue
-        label, used, reset = match.groups()
-        label = label.lower()
-        window = {"utilization": min(float(used), 100) / 100,
+        label = match.group(1).lower()
+        figure, *parts = (part.strip() for part in match.group(2).split("·"))
+        used = USED.fullmatch(figure)
+        if not used:
+            return {}
+        reset = next((part[7:] for part in parts if part.lower().startswith("resets ")), None)
+        window = {"utilization": min(float(used.group(1)), 100) / 100,
                   "resets_at": _reset_epoch(reset, now) if reset else None}
         if label == "week (fable)":
             groups["Fable"] = {"seven_day": window}
@@ -145,7 +156,8 @@ def _probe_command(config: RuntimeConfig, account: Account) -> list[str] | None:
     command = ClaudeRuntime().find_binary(config)
     if not command:
         return None
-    version = subprocess.run([*command, "--version"], timeout=2, **_options(config, account))
+    version = subprocess.run([*command, "--version"], timeout=USAGE_VERSION_TIMEOUT_SECONDS,
+                             **_options(config, account))
     release = re.match(r"(\d+)\.(\d+)\.(\d+)\b", version.stdout or "")
     if version.returncode or not release or tuple(map(int, release.groups())) < MIN_PRINTED_USAGE:
         return None

@@ -87,7 +87,10 @@ from cli_subagents.runtimes.reviewers import AGY_REVIEW_BUDGET, build_chain
 
 MAX_PROMPT_CHARS = 24_000  # the prompt travels as one command-line argument
 MAX_WINDOWS_CMDLINE_UTF16 = 32_000  # Windows limits the whole quoted command line, in UTF-16 code units
-USAGE_TIMEOUT_SECONDS = 5
+# `agy usage` took 4.6 to 5.4 s and `agy --version` up to 2.0 s with agy 1.6.1 (2026-12-22). Together the
+# limits stay inside the Usage pane's 22 s budget for one refresh.
+USAGE_TIMEOUT_SECONDS = 14
+USAGE_VERSION_TIMEOUT_SECONDS = 6
 
 
 def _on_windows() -> bool:
@@ -696,6 +699,10 @@ def restore_interrupted_update(folder: Path, now: float | None = None) -> Path |
     return target
 
 
+class UsageUnavailable(RuntimeError):
+    """agy can't report its quota; the message is safe to store and show."""
+
+
 class AntigravityRuntime:
     name = "antigravity"
     add_note = ADD_NOTE
@@ -819,16 +826,22 @@ class AntigravityRuntime:
 
         return cached_probe(key, probe, cacheable=lambda value: value is not None)
 
-    def usage_command(self, config: RuntimeConfig) -> list[str] | None:
+    def usage_command(self, config: RuntimeConfig) -> list[str]:
+        """The `agy usage` command. Raises UsageUnavailable, naming the cause, when agy can't run it."""
+
+        command = self.find_binary(config)
+        if not command:
+            raise UsageUnavailable("agy not found")
+        # Through version() with its own bound, cached apart from the 60s probe.
+        output = self.version(config, timeout=USAGE_VERSION_TIMEOUT_SECONDS)
+        if output is None:
+            raise UsageUnavailable("agy did not answer its version check")
+        version = re.match(r"^v?(\d+\.\d+\.\d+)\b", output.strip())
         # Older versions may interpret a bare positional argument as a prompt.
-        # Through version() with its original 2s bound, cached apart from the 60s probe.
-        output = self.version(config, timeout=2) or ""
-        version = re.match(r"^v?(\d+)\.(\d+)\.(\d+)\b", output.strip())
-        if version and tuple(map(int, version.groups())) >= (1, 5, 23):
-            command = self.find_binary(config)
-            if command:
-                return [*command, "usage", "--json"]
-        return None
+        if not version or tuple(map(int, version.group(1).split("."))) < (1, 5, 23):
+            found = f"agy {version.group(1)}" if version else "this agy"
+            raise UsageUnavailable(f"{found} has no usage command (needs agy 1.5.23 or newer)")
+        return [*command, "usage", "--json"]
 
     def usage_windows(self, config: RuntimeConfig, account: Account, command: list[str]) -> dict:
         completed = subprocess.run(

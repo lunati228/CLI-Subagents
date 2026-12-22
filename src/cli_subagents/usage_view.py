@@ -258,7 +258,7 @@ def refresh_antigravity(config: RuntimeConfig, *, account: Account | None = None
                         checked_since: float = 0, force: bool = False) -> None:
     """Refresh expired account observations, with a cross-process lock and a short timeout."""
 
-    from cli_subagents.runtimes.antigravity import AntigravityRuntime
+    from cli_subagents.runtimes.antigravity import AntigravityRuntime, UsageUnavailable
 
     runtime = AntigravityRuntime()
     try:
@@ -271,11 +271,15 @@ def refresh_antigravity(config: RuntimeConfig, *, account: Account | None = None
             ]
             if not pending:
                 return
-            command = runtime.usage_command(config)
+            command, unavailable = None, ""
+            try:
+                command = runtime.usage_command(config)
+            except UsageUnavailable as exc:
+                unavailable = str(exc)
 
             def read_groups(item: Account) -> tuple[dict, str]:
                 if not command:
-                    return {}, "agy usage command unavailable (needs agy 1.5.23 or newer)"
+                    return {}, unavailable
                 try:
                     groups = runtime.usage_windows(config, item, command)
                     return groups, "" if groups else "agy usage returned no data"

@@ -148,16 +148,17 @@ test('usage shows extra subscription seats under the CLI seat with its refresh n
     seat('teamseat', 'team', { checked_at: now - 4000, updated_at: now - 4000 }),
   ], spend: [] }, [], now * 1000)
   const claude = view.sections.find(section => section.key === 'claude')!
-  // Right under the CLI seat (and its nested Fable row), named by plan.
+  // Right under the CLI seat (and its nested Fable row), named by plan unless another seat has the same one.
   expect(claude.items.map(item => item.kind === 'row' ? item.name : item.label))
-    .toEqual(['This app', 'CLI seat', 'Fable', 'Pro', 'Max', 'Team'])
+    .toEqual(['This app', 'CLI seat', 'Fable', 'Pro', 'maxseat', 'Team'])
   const pro = claude.items.find(item => item.kind === 'row' && item.name === 'Pro')!
   expect(pro.kind === 'row' && pro.plan).toBe(null)
   expect(pro.kind === 'row' && pro.five).toEqual({ left: 80, reset: '2h' })
   expect(pro.kind === 'row' && pro.week?.left).toBe(40)
   expect(pro.kind === 'row' && pro.note).toContain('checked <1m ago')
   expect(pro.kind === 'row' && pro.note).not.toContain('refresh failed')
-  const expired = claude.items.find(item => item.kind === 'row' && item.name === 'Max')!
+  const expired = claude.items.find(item => item.kind === 'row' && item.name === 'maxseat')!
+  expect(expired.kind === 'row' && expired.plan).toBe('Max')
   expect(expired.kind === 'row' && expired.note).toContain('refresh failed')
   expect(expired.kind === 'row' && expired.five).toBeNull()
   const stale = claude.items.find(item => item.kind === 'row' && item.name === 'Team')!

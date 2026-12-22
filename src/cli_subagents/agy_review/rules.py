@@ -415,6 +415,21 @@ def _without_folders(line: str, folders: list[str]) -> str:
     return line
 
 
+def touches_agent_setup(args: dict[str, Any], own_folders: list[str]) -> bool:
+    """Whether a tool call names agent hooks, settings or a job's records, so no message can permit it.
+
+    Git worktrees under `.claude/worktrees` are project copies, and `own_folders` (the workspaces and the
+    agent's scratch folder) may lie inside an agent folder themselves.
+    """
+
+    named = [str(value) for key, value in args.items() if key.lower() in ("commandline", "command", "cwd")]
+    for text in [*named, *path_args(args)]:
+        text = re.sub(r"\.claude[\\/]+worktrees[\\/]+(?!\.\.)[^\\/\s\"']+", " ", text, flags=re.IGNORECASE)
+        if commands.touches_protected(_without_folders(text, own_folders), commands.AGENT_SETUP_MARKERS):
+            return True
+    return False
+
+
 def _bypass(args: dict[str, Any]) -> bool:
     return _truthy(args.get("BypassSandbox"))
 

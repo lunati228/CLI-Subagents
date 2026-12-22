@@ -112,10 +112,11 @@ class ReviewerFactsTests(unittest.TestCase):
         self.assertIn("the agent's own scratch folder", with_scratch)
         self.assertNotIn("the agent's own scratch folder", reviewer.build_prompt(base, policy="p"))
 
-    def test_policy_names_the_new_allowances_and_keeps_always_deny(self) -> None:
+    def test_policy_names_the_new_allowances_and_keeps_the_denials(self) -> None:
         text = reviewer.POLICY_PATH.read_text(encoding="utf-8")
         for phrase in ("gh search", "changing files inside the workspace is the job", "own scratch folder",
-                       "Downloading code and running it in the same step", "Always deny"):
+                       "Downloading code and running it in the same step", "Never allowed",
+                       "Denied without a direct permission"):
             self.assertIn(phrase, text)
 
 

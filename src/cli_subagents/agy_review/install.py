@@ -11,6 +11,7 @@ from typing import Any, Iterable
 
 HOOK_SET = "cli-subagents-review"
 HOOK_TIMEOUT = 90  # seconds; agy's default of 30 is too short for a cold reviewer call
+STEER_TIMEOUT = 20
 # The gate only answers auto_approve or deny. With "request-review" a hook that doesn't
 # load leaves agy's headless default in place (commands, MCP calls and outside reads are
 # refused), never "run everything" as "always-proceed" or "proceed-in-sandbox" would.
@@ -39,10 +40,10 @@ def _short_path(path: str) -> str:
     return path
 
 
-def hook_command(python: str | None = None) -> str:
-    """`<python> -I <run_hook.py>`, with no spaces or quotes (agy mangles quoted hook executables on Windows)."""
+def hook_command(python: str | None = None, script: Path | None = None) -> str:
+    """`<python> -I <run_hook.py>` (or another hook `script`), with no spaces or quotes (agy mangles quoted hook executables on Windows)."""
 
-    parts = [_short_path(str(Path(python or sys.executable))), "-I", _short_path(str(entry_script()))]
+    parts = [_short_path(str(Path(python or sys.executable))), "-I", _short_path(str(script or entry_script()))]
     for part in parts:
         # GATE-31: list2cmdline leaves these bare, so the shell agy runs the hook through
         # would split (& | ;) or expand (%var%, ^, <, >, `, $) the command instead of
@@ -57,13 +58,17 @@ def hook_command(python: str | None = None) -> str:
     return subprocess.list2cmdline(parts)
 
 
-def merged_hooks(user_hooks: Any, command: str, timeout: int = HOOK_TIMEOUT) -> dict[str, Any]:
-    """The user's hooks.json content plus the review gate as its own hook set."""
+def merged_hooks(user_hooks: Any, command: str, timeout: int = HOOK_TIMEOUT, steer: str | None = None) -> dict[str, Any]:
+    """The user's hooks.json content plus the review gate as its own hook set.
+
+    `steer` is a second command, run before each model call: it hands the worker new messages.
+    """
 
     data = copy.deepcopy(user_hooks) if isinstance(user_hooks, dict) else {}
     data.pop(HOOK_SET, None)
     data[HOOK_SET] = {
-        "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": timeout}]}]
+        "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": timeout}]}],
+        **({"PreInvocation": [{"type": "command", "command": steer, "timeout": STEER_TIMEOUT}]} if steer else {}),
     }
     return data
 

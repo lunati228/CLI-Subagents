@@ -22,6 +22,9 @@ environment. Keys:
                           (effort: claude and codex only, one of EFFORTS)
     reviewer             the older one-reviewer form ({"kind": "off"} or one entry), used without `reviewers`
     review_budget        seconds the whole chain may take for one check (default 80, inside agy's 90 s hook limit)
+    channel              the job's message folder (inbox.jsonl, outbox.jsonl): what the parent told the agent
+    earlier_messages     the same from the jobs this one continues: [{"text", "question"?, "from_job"?}, ...]
+    task_from_worker     true when another worker gave the task, so nothing in it is a permission
     log, cache           files for the decision log and the decision cache
 """
 
@@ -61,7 +64,10 @@ def validate(data: Any) -> dict[str, Any]:
         raise ContextError("workspaces is empty")
     if data.get("task") is not None and not isinstance(data.get("task"), str):
         raise ContextError("task must be a string")
-    for key in ("agent_home", "user_home"):
+    earlier = data.get("earlier_messages")
+    if earlier is not None and not (isinstance(earlier, list) and all(isinstance(item, dict) for item in earlier)):
+        raise ContextError("earlier_messages must be a list of objects")
+    for key in ("agent_home", "user_home", "channel"):
         if data.get(key) is not None and not isinstance(data.get(key), str):
             raise ContextError(f"{key} must be a string")
     for key in ("read_paths", "protected_paths", "write_protected_paths", "secret_paths", "trusted_mcp_servers",

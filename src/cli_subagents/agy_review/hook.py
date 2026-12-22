@@ -188,7 +188,11 @@ def evaluate(
 
     cache_path = Path(context["cache"]) if context.get("cache") and name not in rules.COMMAND_TOOLS else None
     target_ids, resolved_paths = _resolved_targets(args, payload, context) if name not in rules.COMMAND_TOOLS else ({}, {})
-    key = store.action_key(name, args, extra=target_ids or None)
+    from . import parent
+
+    said = parent.messages(context)
+    # A new message can permit or forbid the action, so a verdict from before it doesn't count.
+    key = store.action_key(name, args, extra=[target_ids, parent.digest(said)] if said else target_ids or None)
     cached = store.cache_get(cache_path, key) if cache_path else None
     if cached:
         record.update(decision=cached["decision"], source="cache", reason=cached.get("reason", ""), risk=cached.get("risk"),
@@ -212,6 +216,9 @@ def evaluate(
                 request["resolved_paths"] = resolved_paths
             if context.get("task"):
                 request["task"] = str(context["task"])
+            request["task_from_worker"] = context.get("task_from_worker") is True
+            if said:
+                request["messages"] = said
             history = _recent_calls(context.get("log"))
             if history:
                 request["history"] = history

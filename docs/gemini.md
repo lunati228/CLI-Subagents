@@ -51,7 +51,9 @@ Workers get `message_parent`, `ask_parent` and `check_parent_messages` through `
 
 Jobs started from Claude Code also get that session's MCP servers in the same file (`share_parent_mcp = true`, the default). Your own Gemini servers win when a name appears in both.
 
-Follow-ups still reach an Antigravity worker. A `subagent_message` sent while the job runs is given to the worker by the runner as a follow-up turn once its current turn ends. A `subagent_message` sent to a finished job continues the same conversation as a new job.
+A message steers a running Antigravity worker, no pause needed. A `csa message` or `subagent_message` sent while the job runs is added to its conversation before the next model call, by a `PreInvocation` hook (`agy_steer.py`) in the worker's temporary home; a command or model call already under way finishes first. If agy doesn't report the message as added (it came after the last model call, for example), the runner delivers it as a follow-up turn.
+
+The review gate reads the same messages. A direct permission from the main session, in the task, a message or an answer to `ask_parent`, lets the reviewer allow exactly the action it names ("you may force-push the branch docs-old"), and a later message can withdraw it. General wording permits nothing extra. No permission lifts the fixed rules or covers credentials, sending secrets out, the sandbox or the gate itself, and a message from another worker is never a permission. OpenCode jobs use the same gate and the same rule. A `subagent_message` sent to a finished job continues the same conversation as a new job.
 
 ## Helpers of their own
 

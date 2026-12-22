@@ -16,6 +16,7 @@ the rest of CLI Subagents, so it can be published on its own later.
     commands.py  shell command rules (read-only parser, hard denials)
     reviewer.py  the reviewer call and its strict JSON answer
     store.py     decision cache and decision log
+    parent.py    what the parent session told the agent (its messages and answers)
     hook.py      the hook itself (stdin -> decision on stdout)
     install.py   hooks.json and settings.json helpers, the hook command line
     policy.md    the reviewer's policy

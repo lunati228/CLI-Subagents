@@ -325,6 +325,7 @@ class AttemptResult:
     at_capacity: bool = False  # terminal provider overload; stays ERROR, never a quota cooldown
     interruption: str = ""  # why the provider dropped a run that may simply continue ("connection lost"); stays ERROR
     no_rotation: bool = False  # shared provider limits cannot be solved with another account
+    messages_seen: int = 0  # messages from the main session the CLI reported adding while the worker ran
     account_cooldown: bool = True  # False: the limit covers some models only (OpenCode's free tier)
 
 

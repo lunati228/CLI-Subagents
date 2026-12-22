@@ -17,6 +17,10 @@
                      "mcp <server>/<tool>: <JSON result>" to its answer. "$JOB" in the arguments is the job id
                      the last subagent_start returned.
   FAKE_AGY_MCP_BARRIER  return the worker's MCP config, waiting for this file if the task asks to wait
+  A task line "FAKE_AGY_STEER: <file>" makes the model wait (up to 20 s) for that file to appear, then run the
+                     PreInvocation hooks like agy does before a model call: each injected user message is
+                     reported as a user_input step and repeated in the answer ("told: <text>").
+                     FAKE_AGY_DROP_STEER=1 ignores what the hooks inject.
   FAKE_AGY_REVIEW    the answer the fake gives as a reviewer (a plan-mode run whose prompt starts like
                      the review gate's prompt); default: allow, low risk.
 
@@ -78,6 +82,21 @@ def run_hooks(home, call, conversation, step):
                 if decision == "deny":
                     return decision
     return decision
+
+
+def before_model_call(home, conversation, number):
+    """Run the PreInvocation hooks; the user messages they inject."""
+
+    sets = json.loads((home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
+    payload = {"hookEventName": "PreInvocation", "invocationNum": number, "conversationId": conversation,
+               "rootConversationId": conversation}
+    told = []
+    for hook_set in sets.values():
+        for hook in (hook_set or {}).get("PreInvocation") or []:
+            done = subprocess.run(hook["command"], shell=True, input=json.dumps(payload), capture_output=True, text=True,
+                                  encoding="utf-8", timeout=hook.get("timeout", 30))
+            told += [step["userMessage"] for step in json.loads(done.stdout).get("injectSteps") or []]
+    return [] if os.environ.get("FAKE_AGY_DROP_STEER") else told
 
 
 def call_mcp(home, args, state):
@@ -149,6 +168,7 @@ def main():
     new_conversation = os.environ.get("FAKE_AGY_CONVERSATION") or "conv-1"
     conversation = argv[argv.index("--conversation") + 1] if "--conversation" in argv else new_conversation
     emit({"event": "init", "conversation_id": conversation, "init": {"model": "gemini-test", "permission_mode": "request-review", "tools": ["a", "b"]}})
+    emit({"event": "step_update", "step_update": {"conversation_id": conversation, "step_index": 0, "state": "DONE", "step_type": "user_input"}})
     barrier = os.environ.get("FAKE_AGY_MCP_BARRIER")
     if barrier and prompt.endswith("read MCP after the other job"):
         deadline = time.monotonic() + 20
@@ -200,6 +220,14 @@ def main():
         if call["name"] == "call_mcp_tool" and decision in ("auto_approve", "allow") and os.environ.get("FAKE_AGY_MCP_ENV"):
             value = call_mcp(home, call.get("args") or {}, state)
             mcp_lines.append(f"mcp {call['args'].get('ServerName')}/{call['args'].get('ToolName')}: {json.dumps(value)}")
+    steer = next((line.split(":", 1)[1].strip() for line in prompt.splitlines() if line.startswith("FAKE_AGY_STEER:")), None)
+    if steer:
+        deadline = time.monotonic() + 20
+        while not Path(steer).exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        for index, text in enumerate(before_model_call(home, conversation, 1), start=50):
+            emit({"event": "step_update", "step_update": {"conversation_id": conversation, "step_index": index, "state": "DONE", "step_type": "user_input"}})
+            mcp_lines.append(f"told: {text}")
     emit({"event": "step_update", "step_update": {"conversation_id": conversation, "step_index": 1, "state": "ACTIVE", "step_type": "tool_call"}})
     emit({"event": "step_update", "step_update": {"conversation_id": conversation, "step_index": 90, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "gemini "}})
     emit({"event": "step_update", "step_update": {"conversation_id": conversation, "step_index": 90, "state": "DONE", "step_type": "agent_response", "text_delta": "done"}})

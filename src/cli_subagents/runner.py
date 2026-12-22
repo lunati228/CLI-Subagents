@@ -518,6 +518,14 @@ class Runner:
                 lease.release()
             if self._pending_follow_up_ids and not last.before_start:
                 self._pending_follow_up_ids = set()
+            if last.messages_seen and last.outcome in (SUCCESS, USAGE_LIMIT):
+                # Messages the worker already got mid-turn: no follow-up turn repeats them (its short
+                # "already done" would replace the real answer), but a restart must still know them.
+                for item in messages.settle_shown(self.job_id, last.messages_seen):
+                    told = f"\n\nFollow-up from the main session:\n\n{item['text']}"
+                    task += told
+                    if self._fallback_rich:
+                        fallback += told
 
             if self.switching_resume_model:
                 failure = last.message if last.outcome == ERROR else None

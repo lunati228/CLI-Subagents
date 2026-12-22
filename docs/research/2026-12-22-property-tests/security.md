@@ -46,3 +46,17 @@ sandbox properties found nothing new. Search run: 1500 cases per gate property a
 | A job context took any truthy `sandbox` value and unchecked home folders | `"sandbox": "false"` |
 | A quoted search program lost its exemption | `"rg" shutdown README.md` went to the reviewer |
 | The hard-link check walked through junctions, so one under `.claude` sent every edit to the reviewer | a junction to a folder with over 1024 files |
+
+## Effect on real calls
+
+2026-12-22, Windows 11, Python 3.12: every recorded gate call of 223 jobs (Antigravity and OpenCode), except file edits and
+writes, judged by the fixed rules before and after the commits above. No command was run and no reviewer asked.
+
+| | approve | review | deny |
+|---|---:|---:|---:|
+| before | 7,946 | 3,813 | 246 |
+| after | 7,946 | 3,813 | 246 |
+
+None of the 12,005 verdicts changed. The calls come from the test PC's own job records, so only the totals are kept here. The
+method is `docs/research/2026-11-28-gate-false-positives/gate_replay.py`, with the edit and write tools skipped and the jobs split
+over four processes. A run with edits included was cut off after 85 jobs (8,360 calls) and also showed no change.

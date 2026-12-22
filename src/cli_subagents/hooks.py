@@ -45,7 +45,8 @@ WATCH_LOCK_SECONDS = 5.0
 
 def read_input(stream: TextIO | None = None) -> dict[str, Any]:
     try:
-        data = json.loads((stream or sys.stdin).read() or "{}")
+        stream = stream or sys.stdin
+        data = json.loads(getattr(stream, "buffer", stream).read() or "{}")  # bytes: hosts write UTF-8
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}

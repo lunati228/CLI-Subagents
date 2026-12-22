@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.92
+
+- The Usage pane and `csa usage` show every Claude seat's 5-hour and weekly figures again. Claude Code 2.1.354 prints parts such as `day 5 of 7` between a figure and its reset, and csa dropped each window written that way, so a nearly full seat could look like one with room. Unknown parts are now skipped, and a window csa can't read marks the check as failed instead of disappearing. Proof: `tests/test_props_usage_text.py` fails on 0.2.91.
+- Antigravity quota checks no longer fail at random. `agy usage` takes about 5 s with agy 1.6.1, right at csa's old 5 s limit; it now gets 14 s and the version check 6 s. A failed check names its own cause instead of always blaming an old agy version.
+- When two Claude seats have the same plan, the Usage pane shows the second one by its account name instead of a plan name both share.
+
 ## 0.2.91
 
 - Claude Opus 5.6 and Sonnet 5.6 jobs now show a cost. csa had no price for the two models, so `csa jobs`, `csa usage` and the Agents pane left their cost out. Rates are from Anthropic's pricing page (2026-12-21): $4 / $20 per million input / output tokens for Opus 5.6 and $2 / $10 for Sonnet 5.6, the same as the 5.5 models. Proof: `test_opus_and_sonnet_5_6_jobs_have_a_cost` in `tests/test_json_feeds.py` fails without the new prices. The [delegation rules](docs/delegation.md) examples now name Opus 5.6.

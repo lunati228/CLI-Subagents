@@ -8,7 +8,7 @@ First install the `csa` command once (Python 3.11+, no dependencies):
 pipx install git+https://github.com/lunati228/CLI-Subagents
 ```
 
-Then `csa setup` installs the plugin into every host below that is installed, using each host's own terminal commands, so an agent can run it for you. It skips what's already there, `--dry-run` shows the plan, and `--host` limits it to one host. It also registers account folders that are already logged in (`--account max-2=~/.claude-2`) and ends with what you still have to do, such as logins and restarts. The sections below give the commands it runs.
+Then `csa setup` installs the plugin into Claude Code, Codex and Antigravity where installed, using each host's own terminal commands, so an agent can run it for you. It skips what's already there, `--dry-run` shows the plan, and `--host` limits it to one host. It also registers account folders that are already logged in (`--account max-2=~/.claude-2`) and ends with what you still have to do, such as logins and restarts. The sections below give the commands it runs.
 
 ## Claude Code
 
@@ -112,6 +112,34 @@ csa context --remove     # remove csa's block, hook, skill links and manifest en
 `csa setup --no-context` skips these changes. MCP servers are not part of the block: each app keeps its own server list.
 
 Jobs that csa starts in another CLI still get a short per-job note. When the worker's own global file already carries a current block, that note leaves out the global files and skill folders and keeps what belongs to the job's folder: the instruction files of the folder and its parents (up to your home folder inside it, else the drive root, for Claude Code; up to the git checkout root for Codex and Antigravity) and the folder's project notes.
+
+## Rovo CLI
+
+Use [Rovo CLI](https://community.atlassian.com/forums/discussion/3315222/introducing-rovo-cli-beta/p1)
+as the host for workers you already have set up. Run `rovo mcp` to open
+`~/.rovo/mcp.json` and merge this entry into your existing `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "cli-subagents": {
+      "command": "csa",
+      "args": ["mcp", "--host", "rovo"],
+      "transport": "stdio"
+    }
+  }
+}
+```
+
+In Rovo, use `/mcp` to check that `cli-subagents` lists tools such as
+`subagent_start`. Rovo is a host only. Choose an existing worker for the job.
+
+`--host rovo` opts into [project instructions](https://support.atlassian.com/rovo/docs/use-memory-in-rovo-dev-cli/).
+For new Claude Code, Codex and Antigravity sessions in a Git checkout, csa
+points the worker to existing `AGENTS.md` files from the checkout root down
+to the job folder. The worker can read those files. The note skips symlinks,
+`AGENTS.local.md` and personal files in `~/.rovo`. For plain MCP without
+Rovo project hints, use `"args": ["mcp"]`.
 
 ## Any other MCP client
 

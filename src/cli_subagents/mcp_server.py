@@ -216,7 +216,7 @@ class Server:
                 progress_cb = progress_fn
             try:
                 value = tools.call(str(name), arguments, progress=progress_cb, worker_job=self._worker_job,
-                                   client=self._host or self._client, helper_root=self._helper_root,
+                                   client=self._client, host=self._host, helper_root=self._helper_root,
                                    cancelled=lambda: self._is_cancelled(request_id, cancel_after_seq))
                 is_error = False
             except tools.ToolError as exc:

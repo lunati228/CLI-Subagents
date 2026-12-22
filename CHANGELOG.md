@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.97
+
+- [Rovo CLI](docs/hosts.md#rovo-cli) can use `csa mcp --host rovo` to point new Claude Code, Codex and Antigravity workers at the checkout's `AGENTS.md` files.
+
 ## 0.2.96
 
 - A message now steers a running Antigravity job: the worker reads it before its next model call, so there is no need to pause the job first. In two live runs it arrived 2.3 s after sending; before, it waited for the whole turn to end. How: `docs/research/2026-12-22-agy-steering.md`.

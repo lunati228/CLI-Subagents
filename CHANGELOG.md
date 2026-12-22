@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.95
+
+- Antigravity jobs on the primary account no longer fail with "Authentication required" after an update of the Antigravity app. The app moves the login to a new keyring entry and marks that with an empty file in `~/.gemini`; without that file in the job's own folder, `agy` 1.6.1 found no login. Job and reviewer folders now get the same marker.
+
 ## 0.2.94
 
 - Ordinary edits by Antigravity and OpenCode jobs no longer go to the reviewer just because `~/.claude`, `~/.codex` or `~/.gemini` holds more than 256 files. Of 482 files in this repo, 482 needed a reviewer before and 4 do now. A file with a second hard link is still reviewed there. Numbers and limits: `docs/evidence/edit-review-rate.md`.

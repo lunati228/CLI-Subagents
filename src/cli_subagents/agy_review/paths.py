@@ -357,6 +357,15 @@ def _file_identity(path: str) -> tuple[int, int] | None:
     return stat.st_dev, stat.st_ino
 
 
+def _has_one_name(path: str) -> bool:
+    """True only when the file system says no hard link to `path` exists (a count of 0 means unknown)."""
+
+    try:
+        return os.stat(path).st_nlink == 1
+    except (OSError, ValueError):
+        return False
+
+
 def _is_link(path: str) -> bool:
     """True for symlinks and Windows junctions (os.path.isjunction needs Python 3.12)."""
 
@@ -391,6 +400,13 @@ def hardlink_review_reason(target: str, workspaces: Iterable[str] = (),
     WRITE_PROTECTED_NAMES under each AGENT_DIRS folder), and a bounded walk of every file
     under REVIEW_WRITE_DIRS / AGENT_DIRS in a workspace (and AGENT_DIRS in a home), which
     is what needs_review_for_write / write_protection already protect directly.
+
+    A home agent folder is usually far over its cap (session logs, caches), which alone sent
+    every edit to the reviewer. Past the cap only a target with a second name still goes there:
+    a file with one name can't be a hard link to anything in the unseen rest. What could still
+    match is a symlink in that rest pointing at the target; the user would have made it, since
+    workers can't write to these folders. An agent folder that itself leads to the target's
+    folder is checked. The workspace cap stays strict for every target.
     """
 
     if not target or network_path(target):
@@ -507,7 +523,8 @@ def hardlink_review_reason(target: str, workspaces: Iterable[str] = (),
                  (resolve(home, rel) for rel in _home_hardlink_relpaths()) if candidate]
         for rel in sorted(AGENT_DIRS):
             walked, truncated = files_under(home, rel, 256)
-            if truncated:
+            if truncated and (not _has_one_name(target)
+                              or inside(os.path.realpath(target), os.path.realpath(str(resolve(home, rel))))):
                 return "a home agent folder was too large to check fully"
             found += walked
         if any(same_file(candidate) for candidate in dict.fromkeys(found)):

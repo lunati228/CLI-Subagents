@@ -7,7 +7,9 @@ accounts also keep their XDG folders on macOS and Linux. The shared setup (rules
 skills, plugins, instructions) is linked from the primary ~/.gemini.
 
 * The primary account keeps its state in `homes/antigravity/primary`. agy keeps its login in
-  the OS keyring, which it finds from any HOME (verified on Windows with agy 1.3.6).
+  the OS keyring, which it finds from any HOME (verified on Windows with agy 1.3.6 and 1.6.1).
+  Once the Antigravity app has moved the login to its unified entry, agy looks there only when
+  an empty marker file is in HOME's .gemini, so the marker is repeated in every folder used here.
   Where the primary's login is a token file in the real home (agy does that when it
   has no keyring, typical on Linux servers), the worker can't use another folder:
   it then runs in the real home without the review gate and without the parent
@@ -119,6 +121,7 @@ def takes_effort(model: str | None) -> bool:
 MODES = {"read": "plan", "full": "accept-edits"}
 VALID_MODES = ("plan", "accept-edits", "auto")
 GATED_ACCESS = ("read", "edit")
+UNIFIED_LOGIN_MARKER = "antigravity-unified-session"  # empty, in .gemini: the login is in the unified keyring entry
 PRIMARY_FOLDER = "primary"  # homes/antigravity/primary; "primary" can't be an account name
 REVIEWER_FOLDER = ".reviewer"  # homes/antigravity/.reviewer/<account>; account names can't start with a dot
 HOST_IMPORT_ROOT = Path(__file__).resolve().parents[2]  # active csa package import root: readable, never editable by a worker
@@ -1092,6 +1095,26 @@ class AntigravityRuntime:
                 continue
             self._write_generated(dest, content, report, root=home)
 
+    @staticmethod
+    def _mirror_login_marker(config: RuntimeConfig, account: Account, gemini: Path, report: dict[str, Any]) -> None:
+        """Give `gemini` the unified-login marker exactly when the account's own .gemini has it.
+
+        Only whether the file exists is looked at: its content is never read or copied.
+        """
+
+        source = gemini_root(config) if account.is_primary else Path(account.home).expanduser() / ".gemini"
+        marker = gemini / UNIFIED_LOGIN_MARKER
+        if same_path(source, gemini):
+            return
+        try:
+            if not (source / UNIFIED_LOGIN_MARKER).is_file():
+                marker.unlink(missing_ok=True)
+            elif not os.path.lexists(marker):
+                gemini.mkdir(parents=True, exist_ok=True)
+                marker.touch()
+        except OSError as exc:
+            report["warnings"].append(f"could not update {marker}, so agy may ask for a login: {exc}")
+
     def prepare(self, config: RuntimeConfig, account: Account, spec: JobSpec) -> dict[str, Any]:
         """Sync the persistent account folder for account commands and interactive launches."""
         return self._prepare(config, account, spec)
@@ -1145,11 +1168,13 @@ class AntigravityRuntime:
             # launch keeps the plain gated settings, and no earlier job's folders linger here.
             read_folders = [spec.cwd, *spec.add_dirs] if worker is not None else ()
             self._write_settings(root, gemini, account, report, read_folders)
+            self._mirror_login_marker(config, account, gemini, report)
             if worker is not None:
                 self._link_worker_state(gemini, worker / ".gemini")
                 if self._uses_own_agy_reviewer(config):
                     reviewer_home = self._prepare_reviewer_home(account, home, report)
                     if reviewer_home is not None:
+                        self._mirror_login_marker(config, account, reviewer_home / ".gemini", report)
                         report["reviewer_home"] = str(reviewer_home)
             else:
                 # Interactive sessions and account sync share this folder. It carries no job identity.
@@ -1162,6 +1187,7 @@ class AntigravityRuntime:
                 if folder != "antigravity-cli":
                     self._sync_folder(root, private_gemini, folder, plan, report)
             self._sync_identity_files(root, private_gemini, account, report)
+            self._mirror_login_marker(config, account, private_gemini, report)
             report["review_gate"] = self._write_hooks(root, private_gemini, report)
             if not self._write_mcp_config(config, root, private_gemini, spec, report):
                 raise RuntimeError("could not write the Antigravity worker's MCP configuration")
@@ -1454,6 +1480,8 @@ class AntigravityRuntime:
         report = sync.new_report()
         with file_lock(state_dir() / "sync" / f"antigravity-{account.name}.lock", timeout=30):
             folder = self._prepare_reviewer_home(account, worker, report)
+            if folder is not None:
+                self._mirror_login_marker(config, account, folder / ".gemini", report)
         warnings.extend(report["warnings"])
         return folder
 

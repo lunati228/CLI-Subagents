@@ -195,6 +195,33 @@ class GateJobTests(AgyHome):
             hooks = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(sorted(hooks), ["cli-subagents-review", "mine"])
 
+    def test_every_folder_agy_runs_from_follows_the_unified_login_marker(self):
+        # The Antigravity app moved the keyring login to a unified entry; agy looks there only when HOME's
+        # .gemini has this empty marker, so jobs from a folder without it asked for a login (2026-12-21).
+        name = "antigravity-unified-session"
+        self.write_agy_config(accounts=("a1",))
+        config = load_config().runtime("antigravity")
+        runtime = AntigravityRuntime()
+        own = Path(config.find("a1").home) / ".gemini"
+        for account, source in ((config.primary_account(), self.gemini), (config.find("a1"), own)):
+            source.mkdir(parents=True, exist_ok=True)
+            for present in (False, True, True, False):
+                with self.subTest(account=account.name, present=present):
+                    if present:
+                        (source / name).write_text("never copied", encoding="utf-8")
+                    else:
+                        (source / name).unlink(missing_ok=True)
+                    warnings: list[str] = []
+                    reviewer = runtime.standalone_reviewer_home(config, account, warnings)
+                    folders = [runtime.worker_home(config, account), reviewer]
+                    spec = JobSpec("test-login", "antigravity", "task", str(self.project))
+                    with runtime.prepare_attempt(config, account, spec) as report:
+                        markers = [Path(folder) / ".gemini" / name for folder in (*folders, report["worker_home"])]
+                        self.assertEqual([marker.is_file() for marker in markers], [present] * 3)
+                        copies = [marker for marker in markers if present and marker.parent != source]
+                        self.assertEqual([marker.read_bytes() for marker in copies], [b""] * len(copies))
+                    self.assertEqual(warnings, [])
+
     def test_generated_settings_allow_reads_in_job_folders(self):
         extra = self.root / "extra"
         extra.mkdir()

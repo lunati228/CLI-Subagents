@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.2.93
+
+The most serious bugs fixed so far are now covered by property tests: each checks one rule against many generated cases instead of one example. Writing them turned up 40 more bugs, all fixed here. What each property covers, and how it was seen to fail: `docs/research/2026-12-22-property-tests/`.
+
+Accounts and limits:
+
+- A start now checks the `/usage` reading of every Claude subscription seat, not only the primary's, so a seat whose week is used up takes no more jobs. The seats are read in parallel: 7.4 to 10.1 s for three seats, 9.1 to 11.0 s for one, at most once in 3 minutes.
+- A rate-limit event without a figure no longer erases the stored one, which made a full account look free.
+- `retry after 2 days` was read as 2 seconds. Durations with days or several parts now count in full, and a second limit answer never opens a cooling account early.
+
+Jobs and messages:
+
+- Half an emoji in a worker's text no longer ends its job as an error or blocks a message; a `?` takes its place in the job record.
+- A Codex run whose failure arrives as plain text no longer counts as a success.
+- Resuming an old job with a damaged link goes to the newest job of the conversation, instead of running two turns on it at once. Other damaged job files no longer crash a resume.
+- A cut-short or malformed line in a job's message log no longer loses or blocks the messages after it.
+
+Review gate:
+
+- The gate judges a command by what it runs. Quoted words, typographic quotes, wrappers such as `bash -c`, blocks and other spellings of a path no longer get a milder verdict.
+- More secrets are masked in the gate's log: quoted flag values, escaped JSON and any `Authorization` scheme.
+- A linked folder under `.claude` no longer sends every edit to the reviewer.
+- None of 12,005 recorded calls gets another verdict than before (file edits not included).
+
+Setup, account sync and MCP servers:
+
+- An interrupted account sync no longer loses the last copy of a shared folder, leaves half a folder behind or replaces a link you pointed elsewhere. Shared entries are no longer removed and added again on every sync.
+- MCP servers you rejected in a project's settings or turned off in a plugin are no longer shared with workers. A server that would put a secret on a Codex worker's command line (`-e SERVICE_TOKEN=...`, `https://token@host`, a secret variable in the url) is left out, with a warning.
+- Folder names with `$` or `%` survive a save of `config.toml`, and a Codex `config.toml` with a byte order mark is read.
+- Installing and removing csa's block in an instruction file no longer adds blank lines.
+- One malformed frame no longer stops the MCP server.
+- Text piped to csa on Windows (`csa message JOB -`) and hook events keep their accents and emoji.
+
 ## 0.2.92
 
 - The Usage pane and `csa usage` show every Claude seat's 5-hour and weekly figures again. Claude Code 2.1.354 prints parts such as `day 5 of 7` between a figure and its reset, and csa dropped each window written that way, so a nearly full seat could look like one with room. Unknown parts are now skipped, and a window csa can't read marks the check as failed instead of disappearing. Proof: `tests/test_props_usage_text.py` fails on 0.2.91.

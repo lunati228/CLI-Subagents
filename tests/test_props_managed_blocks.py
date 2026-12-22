@@ -64,6 +64,9 @@ class ManagedBlockProperties(TempHome):
         installed = path.read_bytes()
         self.assertTrue(installed.startswith(original), installed)
         self.assertEqual(installed[len(original):].lstrip(b"\r\n")[:len(kind[0][0])], kind[0][0].encode())
+        if original:  # a blank line stands between the user's text and the block
+            before = installed[:installed.index(kind[0][0].encode())]
+            self.assertTrue(before.replace(b"\r\n", b"\n").replace(b"\r", b"\n").endswith(b"\n\n"), before)
         # The user writes around the block, and the other command keeps its own block in the same file.
         head, tail = original + self.draw(g) + b"\n", b"\n" + self.draw(g)
         if g.boolean():

@@ -163,8 +163,9 @@ def _update_file(path: Path, target: Path, block: str | None, dry_run: bool, mar
         if span is None:
             # The separator is appended; no existing byte is rewritten.
             # A blank line that is already there is used, so repeated installs and removals add nothing.
-            blank = re.search(rb"(\r\n|\n|\r)(\r\n|\n|\r)\Z", original)
-            separator = b"" if not original or blank else newline if original.endswith((b"\n", b"\r")) else newline * 2
+            separator = b""
+            while original and not re.search(rb"(\r\n|\n|\r(?!\n))(\r\n|\n|\r)\Z", original + separator):
+                separator += newline
             updated = original + separator + rendered
             action = "Installed"
         else:

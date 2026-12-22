@@ -1,8 +1,13 @@
 # Changelog
 
-## 0.2.96
+## 0.2.97
 
 - [Rovo CLI](docs/hosts.md#rovo-cli) can use `csa mcp --host rovo` to point new Claude Code, Codex and Antigravity workers at the checkout's `AGENTS.md` files.
+
+## 0.2.96
+
+- A message now steers a running Antigravity job: the worker reads it before its next model call, so there is no need to pause the job first. In two live runs it arrived 2.3 s after sending; before, it waited for the whole turn to end. How: `docs/research/2026-12-22-agy-steering.md`.
+- The review gate for Antigravity and OpenCode jobs now reads the main session's messages and answers, also those from before a pause, and up to 6,000 characters of the task instead of 1,200. A direct permission lets the reviewer allow exactly the action it names; a later message withdraws it. It never covers credentials, sending secrets out, the sandbox, the gate itself or the fixed rules, and a message from another worker is never shown as one. Measured: `docs/evidence/direct-permission.md`.
 
 ## 0.2.95
 

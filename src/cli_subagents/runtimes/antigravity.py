@@ -43,7 +43,7 @@ from tempfile import TemporaryDirectory
 import time
 from typing import Any, Iterable, Iterator
 
-from cli_subagents import agy_review, mcp_translate, sync
+from cli_subagents import agy_review, agy_steer, mcp_translate, messages, sync
 from cli_subagents.agy_review import store as review_store
 from cli_subagents.config import Account, RuntimeConfig, home as csa_home, homes_dir, jobs_dir, state_dir
 from cli_subagents.fsutil import (
@@ -133,7 +133,8 @@ WORKER_NOTE = (
 )
 GATE_NOTE = (
     " An automatic reviewer approves or denies each of your tool calls. If one is denied, the reason "
-    "comes back to you: don't repeat it, find another way or say in your final message what you couldn't do."
+    "comes back to you: don't repeat it, find another way, ask the main session for permission if you need "
+    "exactly that action (its clear yes counts), or say in your final message what you couldn't do."
 )
 SANDBOX_NOTE = (
     " Shell commands run in a sandbox: no network, and writes only to the workspace and temp folders. "
@@ -554,6 +555,7 @@ class AntigravityParser:
         self.review_log = review_log  # set when the job ran behind the review gate
         self._texts: dict[int, str] = {}
         self._steps_seen: set[int] = set()
+        self._user_steps: set[int] = set()  # the prompt, then every message a hook added while it ran
 
     def feed(self, event: dict[str, Any]) -> dict[str, Any] | None:
         kind = event.get("event")
@@ -574,7 +576,9 @@ class AntigravityParser:
                 self._texts[index] = self._texts.get(index, "") + str(step.get("text_delta") or "")
                 if self._texts[index].strip():
                     self.last_text = self._texts[index]
-            elif step_type not in (None, "user_input") and index not in self._steps_seen:
+            elif step_type == "user_input":
+                self._user_steps.add(index)
+            elif step_type is not None and index not in self._steps_seen:
                 self._steps_seen.add(index)
                 self.tool_uses += 1
                 self.last_tool = str(step.get("tool_name") or step_type)
@@ -608,7 +612,8 @@ class AntigravityParser:
 
     def finish(self, exit_code: int | None, stderr_tail: str) -> AttemptResult:
         result = self.result or {}
-        common = {"session_id": self.session_id, "usage": result.get("usage"), "num_turns": result.get("num_turns")}
+        common = {"session_id": self.session_id, "usage": result.get("usage"), "num_turns": result.get("num_turns"),
+                  "messages_seen": max(0, len(self._user_steps) - 1)}
         raw_response = str(result.get("response") or "").strip()
         response = self.final_text((raw_response or self.last_text).strip())
         if result.get("status") == "SUCCESS" and exit_code == 0:
@@ -1264,7 +1269,8 @@ class AntigravityRuntime:
             report["warnings"].append(f"the review gate is off for Antigravity workers: {exc}")
             content, gate = user, False
         else:
-            content, gate = agy_review.merged_hooks(user, command), True
+            steer = agy_review.hook_command(python_executable(), Path(agy_steer.__file__).resolve())
+            content, gate = agy_review.merged_hooks(user, command, steer=steer), True
         written = self._write_generated(
             gemini / "config" / "hooks.json", json.dumps(content, indent=2) + "\n", report, root=gemini.parent
         )
@@ -1513,6 +1519,7 @@ class AntigravityRuntime:
             ],
             "reviewers": self._reviewer_chain(config, job, warnings, setup.get("reviewer_home")),
             "review_budget": AGY_REVIEW_BUDGET,
+            **messages.review_context(spec.job_id, spec.depth),
             "log": str(job / "review.jsonl"),
             "cache": str(job / "review-cache.json"),
         }
@@ -1583,6 +1590,7 @@ class AntigravityRuntime:
         env = self.worker_env(config, account, home)
         env["CLI_SUBAGENTS_DEPTH"] = str(spec.depth)
         env["CLI_SUBAGENTS_JOB_ID"] = spec.job_id
+        env[agy_steer.INBOX_ENV] = str(jobs_dir() / spec.job_id / messages.CHANNEL)
         self._review_log = None
         if gate and home is not None:
             context = self._review_context(config, spec, home, sandbox, warnings, setup)

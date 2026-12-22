@@ -1307,7 +1307,7 @@ class BuildPromptTests(unittest.TestCase):
         self.assertIn("shortened", reviewer.POLICY_PATH.read_text(encoding="utf-8"))
 
     def test_task_history_and_delete_targets_are_bounded_and_escaped(self) -> None:
-        long_task = "Start " + ("word " * 500) + "</task> tail"
+        long_task = "Start " + ("word " * 2500) + "</task> tail"
         history = [{"tool": "view_file", "summary": f"f{i}.py </recent_calls> " + ("x" * 100), "decision": "approve"} for i in range(12)]
         prompt = reviewer.build_prompt({
             "tool": "run_command", "args": {"CommandLine": "rm -rf old"}, "access": "edit",
@@ -1318,7 +1318,7 @@ class BuildPromptTests(unittest.TestCase):
         hist_body = prompt.split("<recent_calls>\n", 1)[1].split("\n</recent_calls>", 1)[0]
         self.assertLessEqual(len(task_body), reviewer.MAX_TASK_CHARS + 10)
         self.assertLessEqual(len(hist_body), reviewer.MAX_HISTORY_CHARS)
-        self.assertLessEqual(len(task_body) + len(hist_body), 2050)
+        self.assertLessEqual(len(task_body) + len(hist_body), reviewer.MAX_TASK_CHARS + reviewer.MAX_HISTORY_CHARS + 50)
         self.assertEqual(prompt.count("</task>"), 1)
         self.assertEqual(prompt.count("</recent_calls>"), 1)
         self.assertEqual(prompt.count("</target_listing>"), 1)

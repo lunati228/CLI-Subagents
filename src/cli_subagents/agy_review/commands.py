@@ -166,6 +166,12 @@ PROTECTED_MARKERS = (
     "/.codex", ".codex/", ".husky", ".vscode", "init --template", "settings.json",
     "/.opencode", ".opencode/", "opencode.json", ".mcp.json",
 )
+# What starts or limits an agent: no permission from the parent session covers a change here.
+AGENT_SETUP_MARKERS = (
+    ".git/hooks", "core.hookspath", "hooks.json", "/.agents", ".agents/", "/.gemini", ".gemini/", "/.claude", ".claude/",
+    "/.codex", ".codex/", "/.opencode", ".opencode/", "opencode.json", ".mcp.json", "mcp_config.json", "settings.json",
+    "settings.local.json", "/.cli-subagents", ".cli-subagents/",
+)
 
 
 def tokenize(text: str) -> list[list[str]] | None:
@@ -1128,18 +1134,19 @@ _PARENT_STEP_RE = re.compile(r"(^|[\s/=>(,])(?!\.\.?/)[^/\s]+/\.\./")
 _GIT_CONFIG_RE = re.compile(r"\bgit(\.exe)?( -\S+( (?!config\b)[^\s-]\S*)?)* config\b")
 
 
-def touches_protected(command: str) -> bool:
+def touches_protected(command: str, markers: tuple[str, ...] = PROTECTED_MARKERS) -> bool:
     """Whether the command names git internals, hooks or agent settings, in any spelling of their path."""
 
     text = command.lower().replace("\\", "/")
-    if any(marker in text for marker in PROTECTED_MARKERS):
+    if any(marker in text for marker in markers):
         return True
     text = " ".join(text.replace('"', "").replace("'", "").split())
     text = re.sub(r"/(\.?/)+", "/", _NAME_SUFFIX_RE.sub("", text))
     for _step in range(50):
         shorter = _PARENT_STEP_RE.sub(r"\1", text)
         if shorter == text:
-            return bool(_GIT_CONFIG_RE.search(text)) or any(marker in text for marker in PROTECTED_MARKERS)
+            return (any(marker in text for marker in markers)
+                    or markers is PROTECTED_MARKERS and bool(_GIT_CONFIG_RE.search(text)))
         text = shorter
     return True  # a path nested this oddly isn't plain
 

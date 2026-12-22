@@ -15,6 +15,7 @@ Jobs created before the channel folder existed keep their files in the job folde
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import time
 from pathlib import Path
@@ -98,6 +99,13 @@ def _record(kind: str, text: str, **extra: Any) -> dict[str, Any]:
     return {"id": secrets.token_hex(4), "time": time.time(), "kind": kind, "text": text, **extra}
 
 
+def _to_worker(text: str, reply_to: str | None) -> dict[str, Any]:
+    record = _record("answer" if reply_to else "follow_up", text, reply_to=reply_to)
+    # A message a worker sent (to its helper) isn't the main session's word: the review gate tells them apart.
+    sender = os.environ.get("CLI_SUBAGENTS_JOB_ID")
+    return {**record, "from_job": sender} if sender else record
+
+
 # Worker side ------------------------------------------------------------------
 
 
@@ -161,7 +169,7 @@ def queue_for_worker(job_id: str, text: str, reply_to: str | None = None) -> dic
     """Accept a message only while the runner can still drain its inbox."""
 
     folder = job_dir(job_id)
-    record = _record("answer" if reply_to else "follow_up", text, reply_to=reply_to)
+    record = _to_worker(text, reply_to)
     with file_lock(folder / "inbox.lock"):
         if (folder / "inbox-closed.json").exists():
             return None
@@ -172,10 +180,77 @@ def queue_for_worker(job_id: str, text: str, reply_to: str | None = None) -> dic
 
 
 def take_for_hook(job_id: str) -> list[dict[str, Any]]:
-    """Inbox entries the worker's PostToolUse hook hasn't shown yet (doesn't mark them read)."""
+    """Inbox entries the worker's message hook hasn't shown yet (doesn't mark them read)."""
 
     read = set(read_json(channel_dir(job_id) / "inbox-read.json", []) or [])
     return [item for item in _take_unseen(job_id, "inbox.jsonl", "inbox-hooked.json") if item.get("id") not in read]
+
+
+def texts_for_hook(job_id: str) -> list[str]:
+    """What the worker's message hook tells the model: one text per new inbox entry."""
+
+    return [
+        f"Answer from the main session to your question {item['reply_to']}: {item.get('text')}" if item.get("reply_to")
+        else f"New instruction from the main session, apply it to your current task: {item.get('text')}"
+        for item in take_for_hook(job_id)
+    ]
+
+
+def settle_shown(job_id: str, seen: int) -> list[dict[str, Any]]:
+    """Mark the entries the message hook showed as read, once the worker's CLI reported adding that many.
+
+    Returns them. With fewer reported, nothing changes and the runner's follow-up turn repeats them.
+    """
+
+    shown = [item for item in undelivered(job_id) if item["hinted"]]
+    if not shown or seen < len(shown):
+        return []
+    _mark_seen(job_id, "inbox-read.json", {item["id"] for item in shown})
+    return shown
+
+
+def earlier_from_parent(job_id: str) -> list[dict[str, Any]]:
+    """What the parent said in the jobs this one continues, oldest first: each job's prompt, then its messages.
+
+    The review gate judges an action by it, so a permission given before a pause still counts after it.
+    """
+
+    from cli_subagents.agy_review import parent as review_parent  # deferred: read-only commands never need it
+
+    chain: list[str] = []
+    current = _json_object(job_dir(job_id) / "status.json").get("continues")
+    while isinstance(current, str) and current and current not in chain and len(chain) < 20:
+        chain.append(current)
+        try:
+            current = _json_object(job_dir(current) / "status.json").get("continues")
+        except ValueError:  # not a job id
+            break
+    said: list[dict[str, Any]] = []
+    for job in reversed(chain):
+        try:
+            spec = _json_object(job_dir(job) / "spec.json")
+            if spec.get("prompt"):
+                said.append({"text": str(spec["prompt"]), **({"from_job": "worker"} if (spec.get("depth") or 1) > 1 else {})})
+            said += review_parent.read_messages(channel_dir(job))
+        except (OSError, ValueError):
+            continue
+    # The reviewer reads less than this of each; the context file has a size limit.
+    return [{**item, "text": review_parent.clip(item["text"], 2500)} for item in said[-40:]]
+
+
+def review_context(job_id: str, depth: int) -> dict[str, Any]:
+    """The review gate's context keys for what the parent says to this job."""
+
+    return {"channel": str(job_dir(job_id) / CHANNEL), "earlier_messages": earlier_from_parent(job_id),
+            "task_from_worker": depth > 1}
+
+
+def _json_object(path: Path) -> dict[str, Any]:
+    try:
+        data = read_json(path, {})
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 WAIT_FOR_REPLY_POLL_SECONDS = 1.0
@@ -217,7 +292,7 @@ def wait_for_reply(job_id: str, question_id: str, timeout: float) -> dict[str, A
 
 
 def post_to_worker(job_id: str, text: str, reply_to: str | None = None) -> dict[str, Any]:
-    return _append(channel_dir(job_id) / "inbox.jsonl", _record("answer" if reply_to else "follow_up", text, reply_to=reply_to))
+    return _append(channel_dir(job_id) / "inbox.jsonl", _to_worker(text, reply_to))
 
 
 def take_for_host(job_id: str) -> list[dict[str, Any]]:

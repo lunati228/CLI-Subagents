@@ -311,15 +311,9 @@ def pending_context(payload: dict[str, Any]) -> dict[str, Any] | None:
 def inbox_context(job_id: str) -> dict[str, Any] | None:
     # Shown once, but not marked read: the runner re-delivers anything the worker
     # didn't read explicitly, because hook context is only a hint to the model.
-    new = messages.take_for_hook(job_id)
-    if not new:
+    parts = messages.texts_for_hook(job_id)
+    if not parts:
         return None
-    parts = []
-    for item in new:
-        if item.get("reply_to"):
-            parts.append(f"Answer from the main session to your question {item['reply_to']}: {item.get('text')}")
-        else:
-            parts.append(f"New instruction from the main session, apply it to your current task: {item.get('text')}")
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "\n\n".join(parts)}}
 
 

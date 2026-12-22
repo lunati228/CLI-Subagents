@@ -21,7 +21,7 @@ import subprocess
 import time
 from typing import Any
 
-from cli_subagents import mcp_translate, opencode_review
+from cli_subagents import mcp_translate, messages, opencode_review
 from cli_subagents.agy_review import write_context
 from cli_subagents.config import Account, RuntimeConfig, home, jobs_dir, state_dir
 from cli_subagents.fsutil import find_program, locate_program, make_private_dir, no_window_kwargs, python_executable, write_text
@@ -58,7 +58,8 @@ WORKER_NOTE = (
 GATE_NOTE = (
     " CLI Subagents' review gate approves or denies your tool calls: fixed rules first, then reviewer "
     "models for commands and other actions the rules can't settle. If denied, don't repeat "
-    "the action; find another way or say what you couldn't do."
+    "the action; find another way, ask the main session for permission if you need exactly that action "
+    "(its clear yes counts), or say what you couldn't do."
 )
 SANDBOX_GATE_NOTE = (
     " Your shell commands run in csa's OS sandbox; OpenCode's own file tools use the review gate. "
@@ -847,6 +848,7 @@ class OpenCodeRuntime:
                 "agent_home": "", "user_home": str(Path.home()),
                 "trusted_mcp_servers": [PARENT_SERVER], "reviewers": reviewers,
                 "review_budget": OPENCODE_REVIEW_BUDGET,
+                **messages.review_context(spec.job_id, spec.depth),
                 "log": str(records / "review.jsonl"), "cache": str(records / "review-cache.json"),
             })
         source = opencode_review.plugin_source(python_executable(), Path(opencode_review.__file__).with_name("__main__.py"),

@@ -147,7 +147,7 @@ def _chain(job_id: str, helper_root: str | None = None, status: dict[str, Any] |
     current, seen = job_id, {job_id}
     while True:
         try:
-            nxt = (read_json(jobs.job_dir(current) / "continued-by.json", {}) or {}).get("job_id")
+            nxt = jobs.next_continuation(current)
             if (not isinstance(nxt, str) or not nxt or nxt in seen
                     or not jobs.job_visible(nxt, helper_root) or not jobs.job_dir(nxt).is_dir()):
                 break

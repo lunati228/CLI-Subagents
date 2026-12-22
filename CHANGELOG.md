@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.94
+
+- Ordinary edits by Antigravity and OpenCode jobs no longer go to the reviewer just because `~/.claude`, `~/.codex` or `~/.gemini` holds more than 256 files. Of 482 files in this repo, 482 needed a reviewer before and 4 do now. A file with a second hard link is still reviewed there. Numbers and limits: `docs/evidence/edit-review-rate.md`.
+
 ## 0.2.93
 
 The most serious bugs fixed so far are now covered by property tests: each checks one rule against many generated cases instead of one example. Writing them turned up 40 more bugs, all fixed here. What each property covers, and how it was seen to fail: `docs/research/2026-12-22-property-tests/`.

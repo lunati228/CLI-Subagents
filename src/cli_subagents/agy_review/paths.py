@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import stat
 from typing import Iterable
 
 IS_WINDOWS = os.name == "nt"
@@ -356,6 +357,16 @@ def _file_identity(path: str) -> tuple[int, int] | None:
     return stat.st_dev, stat.st_ino
 
 
+def _is_link(path: str) -> bool:
+    """True for symlinks and Windows junctions (os.path.isjunction needs Python 3.12)."""
+
+    try:
+        tag = getattr(os.lstat(path), "st_reparse_tag", 0)
+    except OSError:
+        return False
+    return os.path.islink(path) or tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
+
+
 def hardlink_review_reason(target: str, workspaces: Iterable[str] = (),
                            gitdirs: Iterable[str] = (), homes: Iterable[str] = ()) -> str | None:
     """GATE-20: why writing `target` should go to the reviewer because it is the same file
@@ -438,8 +449,8 @@ def hardlink_review_reason(target: str, workspaces: Iterable[str] = (),
 
         A folder's own files are collected before descending, so a folder's top-level
         config files are candidates even in a large subtree. Exploration continues past
-        the limit only far enough to prove whether another file exists. Symlinked
-        folders are candidates themselves, never descended into.
+        the limit only far enough to prove whether another file exists. Linked folders
+        (symlinks and junctions) are candidates themselves, never descended into.
         """
 
         base = resolve(root, rel)
@@ -452,7 +463,7 @@ def hardlink_review_reason(target: str, workspaces: Iterable[str] = (),
             folder = stack.pop()
             for entry in entries(folder):
                 path = os.path.join(folder, entry)
-                if os.path.isdir(path) and not os.path.islink(path):
+                if os.path.isdir(path) and not _is_link(path):
                     stack.append(path)
                     continue
                 if len(found) >= limit:

@@ -38,3 +38,15 @@ All five are in the commit "Keep full and cooling accounts out of reach of new s
    look like a copied time, so the next lease dropped it and an old figure looked fresh. The two times always differ now.
 
 The spend, cost and panel properties found no new bug.
+
+## Cost of reading every seat
+
+2026-12-22, Windows 11, Python 3.12, Claude Code 2.1.354, three subscription seats. Forced reads, alternating, in seconds:
+
+| | run 1 | run 2 | run 3 | run 4 |
+|---|---:|---:|---:|---:|
+| primary seat only (before) | 11.03 | 10.86 | 9.38 | 9.07 |
+| all three seats (now) | 9.87 | 10.08 | 9.21 | 7.36 |
+
+A reading younger than 3 minutes is reused (0.04 s). Measured by timing `claude_usage.observation(runtime, refresh=True,
+force=True)` against `claude_usage.observations(...)` with the same arguments.

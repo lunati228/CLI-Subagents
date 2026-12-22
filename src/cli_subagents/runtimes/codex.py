@@ -687,8 +687,10 @@ class CodexParser:
             self.usage = event.get("usage")
             self._completed_error_count = len(self.error_events)
         elif kind == "turn.failed":
-            message = (event.get("error") or {}).get("message") or "turn failed"
-            info = (event.get("error") or {}).get("codex_error_info") or (event.get("error") or {}).get("code")
+            error = event.get("error")
+            error = error if isinstance(error, dict) else {"message": error}
+            message = error.get("message") or "turn failed"
+            info = error.get("codex_error_info") or error.get("code")
             if info:
                 message = f"{message} ({info})"
             self.failures.append(str(message))

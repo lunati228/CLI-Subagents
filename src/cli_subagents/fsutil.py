@@ -157,11 +157,13 @@ def write_private(path: Path, data: bytes, *, mode: int = 0o600) -> None:
 
 
 def write_json(path: Path, value: Any) -> None:
-    write_private(path, (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    write_text(path, json.dumps(value, indent=2, ensure_ascii=False) + "\n")
 
 
 def write_text(path: Path, text: str) -> None:
-    write_private(path, text.encode("utf-8"))
+    # Worker output can hold half an emoji (a lone surrogate from a cut JSON string), which UTF-8 can't
+    # store. A "?" in its place is better than a failed write that ends the job.
+    write_private(path, text.encode("utf-8", "replace"))
 
 
 def sha256_file(path: Path) -> str:

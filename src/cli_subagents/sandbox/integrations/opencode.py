@@ -53,7 +53,11 @@ def prepare(event: dict[str, Any], context_path: Path) -> dict[str, str]:
                                  context_path, on_record=records.append)
     if answer.get("decision") != "auto_approve" or not records:
         raise PolicyError(answer.get("reason") or "shell command denied")
-    network = Network.EGRESS if records[-1].get("source") in ("reviewer", "cache") else Network.LOOPBACK
+    network = Network.LOOPBACK
+    if records[-1].get("source") in ("reviewer", "cache"):
+        network = Network.EGRESS
+    elif records[-1].get("offline"):
+        network = Network.NONE  # the rule approved it only without a network
     raw_env = event.get("env")
     if not isinstance(raw_env, dict):
         raise PolicyError("shell environment must be an object")

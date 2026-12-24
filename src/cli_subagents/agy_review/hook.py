@@ -168,6 +168,8 @@ def evaluate(
     verdict = (decide or rules.decide)(call, payload, context)
     if verdict.action == "approve":
         record.update(decision="approve", source="rule", reason=verdict.reason, quiet=verdict.quiet)
+        if verdict.offline:
+            record["offline"] = True
         return _answer("auto_approve", f"{GATE_LABEL}: {verdict.reason}"), record
     if verdict.action == "deny":
         record.update(decision="deny", source="rule", reason=verdict.reason)

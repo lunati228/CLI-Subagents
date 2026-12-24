@@ -8,7 +8,8 @@ reviewer fails, times out or answers anything but valid JSON, the call is denied
 
 When csa contains shell commands in an OS sandbox (`"sandbox": true` in the context),
 ordinary build and test commands inside the workspace pass without a reviewer
-call (see build.py). Everything else follows the same rules either way.
+call (see build.py), and so does any other command the sandbox contains without a
+network (see contained.py). Everything else follows the same rules either way.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from typing import Any, Callable
 from cli_subagents.agy_review import hook, paths, rules
 from cli_subagents.agy_review.context import load_context
 from cli_subagents.agy_review import store
-from cli_subagents.opencode_review import build
+from cli_subagents.opencode_review import build, contained
 
 
 def _call(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -182,12 +183,13 @@ def translate(event: dict[str, Any], context: dict[str, Any]) -> list[dict[str, 
 
 
 def decide(tool_call: dict[str, Any], payload: dict[str, Any], context: dict[str, Any]) -> rules.Verdict:
-    """The shared fixed rules, plus ordinary build and test commands when the job runs sandboxed.
+    """The shared fixed rules, plus what csa's own sandbox contains when the job runs sandboxed.
 
-    The shared rules never see the sandbox flag: their sandbox branch is written for
-    agy's sandbox (no network, BypassSandbox to leave it) and passes any command the
-    rules don't flag. The reviewer still learns that commands run in a sandbox,
-    because hook.evaluate builds its request from the full context.
+    The shared rules first judge the command as if there were no sandbox. Their sandbox branch
+    is written for agy's sandbox, which has no network, so its approval counts only for a
+    command that then runs without one (`offline`, enforced by sandbox/integrations/opencode.py).
+    The reviewer still learns that commands run in a sandbox, because hook.evaluate builds its
+    request from the full context.
     """
 
     rule_context = {**context, "sandbox": False}
@@ -208,7 +210,17 @@ def decide(tool_call: dict[str, Any], payload: dict[str, Any], context: dict[str
     if build.build_or_test(str(args.get("CommandLine") or ""), cwd=cwd, path_ok=path_ok,
                            sandbox_network=context.get("sandbox_network") is not False):
         return rules.approve("an ordinary build or test command inside the workspace, run in an OS sandbox")
-    return verdict
+    # Only csa's own command sandbox can take the network away from a single command.
+    if verdict.risky or not isinstance(context.get("command_sandbox"), dict):
+        return verdict
+    inside = rules.decide(tool_call, payload, {**context, "sandbox": True})
+    if inside.action != "approve":
+        return inside
+    held = contained.held_back(str(args.get("CommandLine") or ""))
+    if held:
+        why, risky = held
+        return rules.review(why, risky=risky)
+    return rules.Verdict("approve", "runs in the OS sandbox without a network and writes only in the workspace", offline=True)
 
 
 def run(raw: bytes, context_path: Path, *, on_record: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:

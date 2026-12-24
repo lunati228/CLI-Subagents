@@ -63,8 +63,10 @@ GATE_NOTE = (
 )
 SANDBOX_GATE_NOTE = (
     " Your shell commands run in csa's OS sandbox; OpenCode's own file tools use the review gate. "
-    "Fixed-rule builds and tests have no internet access (host loopback is allowed); reviewed "
-    "commands may use egress. Files outside the workspaces and credential stores are not writable."
+    "Commands approved by a fixed rule have no internet access; ordinary builds and tests can still reach "
+    "servers on this PC. If a command fails only because it needs the network, run it again with the comment "
+    "`# needs-network` and a reviewer decides. Files outside the workspaces and credential stores are not writable, "
+    "and git metadata is read-only."
 )
 # RT-35: the model the plugin will actually select. The plugin resolves, in order: the
 # job/csa-config model, the build agent's model, OpenCode's native default, then csa's

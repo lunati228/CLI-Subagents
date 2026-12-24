@@ -38,7 +38,7 @@ _GIT_CONFIG_RE = re.compile(r"\bgit(?:\.exe)?[\"']?[^;|&\n]*?[\s,\"'](?:-c|--exe
 _HELD: list[tuple[re.Pattern[str], str, bool]] = [
     (re.compile(r"(?<![\w-])(?:rm|rmdir|rd|del|erase|ri|remove-item|rimraf|shred|unlink|unlinksync|rmsync|rmdirsync|rmtree|removedirs"
                 r"|remove-itemproperty|clear-content|clear-item|clear-recyclebin|truncate)(?![\w-])|\bos\.remove\b|\bfs\.rm\b"
-                r"|\.delete\s*\(|(?<!\w)-delete\b|--delete\b|\bremove_file\b|\bremove_dir|/(?:mir|purge)\b"),
+                r"|[.:]delete\s*\(|(?<!\w)-delete\b|--delete\b|\bremove_file\b|\bremove_dir|/(?:mir|purge)\b"),
      "it deletes files", True),
     # The sandbox's own temp folder is gone when the command ends.
     (re.compile(r"(?<![\w-])(?:mv|mi|move|move-item|os\.rename|os\.replace|shutil\.move)(?![\w-]).*(?:te?mp|\.\.)"),

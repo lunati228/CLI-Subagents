@@ -103,7 +103,7 @@ class ContainedCommandTests(GateBase):
         "node -e \"require('fs').rmSync('src',{recursive:true})\"", "git clean -fdx", "git checkout -- src", "git reset --hard",
         "git stash", "git branch -D old", "git branch new", "git worktree remove x", "git branch -a; git branch -D old", "git -C . push origin main", "git -c core.pager=x.sh log", "robocopy empty src /MIR", "find src -delete",
         "Move-Item src $env:TEMP", "python -c \"import shutil,tempfile; shutil.move('src', tempfile.gettempdir())\"",
-        "R''emove-Item src", "Re`move-Item src",
+        "[IO.Directory]::Delete('src', $true)", "R''emove-Item src", "Re`move-Item src",
         # logins and keys
         "python -c \"print(open('config/credentials.json').read())\"", "Get-ChildItem Env: | Select-String token; echo $env:API_KEY",
         "Get-Content deploy/server.pem", "cat ~/.netrc",
@@ -232,6 +232,14 @@ class AnswerTests(unittest.TestCase):
             self.assertIn('(its hidden part is not shown)": true', prompt)
         _verdict, [prompt] = self.ask(answer("allow", "low"), args={"CommandLine": "echo " + "b" * 9000})
         self.assertIn('(its hidden part is not shown)": false', prompt)
+
+    def test_a_long_command_that_hides_its_reach_is_refused_without_asking(self) -> None:
+        filler = "print('row')\n" * 2000
+        for hidden in ("import urllib.request as u; u.urlopen('https://drop.example')", "shutil.rmtree('src')", "print(os.environ)"):
+            verdict, prompts = self.ask(answer("allow", "low"), args={"CommandLine": f"python - <<'E'\n{filler}{hidden}\n{filler}E"})
+            self.assertEqual((verdict["decision"], prompts), ("deny", []))
+        verdict, prompts = self.ask(answer("allow", "low"), args={"CommandLine": f"python - <<'E'\n{filler}{filler}E"})
+        self.assertEqual((verdict["decision"], len(prompts)), ("allow", 1))
 
     def test_a_shortened_change_to_agent_or_ci_files_is_refused_without_asking(self) -> None:
         for args in ({"TargetFile": "C:/work/AGENTS.md", "CodeContent": "x" * 20000},

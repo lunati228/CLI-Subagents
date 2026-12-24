@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -54,6 +55,10 @@ MAX_MESSAGES_CHARS = 6000
 MAX_HISTORY_CALLS = 8
 MAX_HISTORY_CHARS = 800
 DEFAULT_TIMEOUT = 75
+# What must not sit in the part of a long command that the reviewer doesn't see.
+REACH_RE = re.compile(r"\b(?:https?|ftp|wss?)://|socket|urllib|\brequests\b|httpx|aiohttp|\bfetch\s*\(|\bcurl\b|\bwget\b|\bi[wr][rm]\b|invoke-(?:web|rest)"
+                      r"|webclient|\bssh\b|\bscp\b|smtp|secret|token|passw|credential|api[_-]?key|environ|\.env\b|base64"
+                      r"|rmtree|unlink|\bremove|\bdelete|\brm\b|\brmdir\b|\bdel\b", re.IGNORECASE)
 # Model-written labels: shown in the UI, not part of what the action does.
 LABEL_ARGS = {"toolaction", "toolsummary"}
 
@@ -152,6 +157,17 @@ def _action_text(request: dict[str, Any], limits: tuple[int, int]) -> tuple[str,
     return action.replace("</", "<\\/"), shortened  # still valid JSON; the action can't close the tag around it
 
 
+def _hidden_reach(request: dict[str, Any], limit: int) -> bool:
+    """Whether the hidden middle of a long command mentions the network, logins or deletes."""
+
+    if request.get("tool") not in rules.COMMAND_TOOLS:
+        return False
+    tail = limit // 4
+    lines = [value for value in _action_args(request).values() if isinstance(value, str) and len(value) > limit]
+    # A little of the shown text on both sides, so a word cut in two still counts.
+    return any(REACH_RE.search(line[max(0, limit - tail - 40):len(line) - tail + 40]) for line in lines)
+
+
 def changes_agent_setup(request: dict[str, Any]) -> bool:
     """Whether the action names agent instructions, settings, hooks or CI files."""
 
@@ -196,7 +212,7 @@ def build_prompt(request: dict[str, Any], policy: str | None = None,
         **({"resolved link targets (actual paths on disk)": request["resolved_paths"]}
            if request.get("resolved_paths") else {}),
         "the action was shortened for length (its hidden part is not shown)": shortened,
-        **({"what is known about the hidden part": "the fixed rules read the whole command; what they found is above"}
+        **({"what is known about the hidden part": "it mentions no network, login or delete, and the fixed rules read it too"}
            if shortened and request.get("tool") in rules.COMMAND_TOOLS else {}),
     }
     parts = [
@@ -780,6 +796,9 @@ def review(config: dict[str, Any], request: dict[str, Any]) -> dict[str, str]:
         # No reviewer can vouch for the hidden part of a change to what steers agents or CI.
         return {"decision": "deny", "risk": "high", "rule": "unclear",
                 "reason": "this change to agent instructions, settings, hooks or CI is too long to show in full"}
+    if _hidden_reach(request, limits[0]):
+        return {"decision": "deny", "risk": "high", "rule": "unclear",
+                "reason": "this command is too long to show in full, and its hidden part mentions the network, logins or deletes"}
     prompt = build_prompt(request, limits=limits)
     timeout = float(config.get("timeout") or DEFAULT_TIMEOUT)
     started = time.monotonic()

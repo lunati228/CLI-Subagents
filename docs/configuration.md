@@ -542,7 +542,7 @@ the modes, required Claude Code version and command boundary.
 
 ## Scratch copies
 
-`folder` under `[scratch]` is the full path of the folder in which [`csa scratch make`](scratch.md) puts its copies. Without it they go to `.worktrees` beside the repository.
+`folder` under `[scratch]` is the full path of the folder in which [`csa scratch make`](scratch.md) puts its copies. `{parent}` in it stands for the name of the folder that the repository lies in. Without the setting they go to `.worktrees` beside the repository.
 
 ```toml
 [scratch]

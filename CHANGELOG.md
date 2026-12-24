@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.97
 
 - New: `[[model_rules]]` says which model may run at which effort. A start that breaks a rule is refused with the right pair in the message, from every app and for helpers. A rule with one effort fills it in when a start names none. `helpers = false` keeps a rule's models from jobs csa started: such a job is told to take another model, do the work itself or report back. Without rules nothing changes. [Details](docs/configuration.md#model-rules)
 - New account setting `soft_model_limits = true`: `models` and `max_effort` on that account are your own rules, so `override_model` passes them. Without it they stay hard, as before.

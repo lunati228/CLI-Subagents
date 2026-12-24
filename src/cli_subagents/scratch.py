@@ -327,7 +327,10 @@ def _destination(source: Checkout, name: str, folder: str | None) -> Path:
         target = Path(folder).expanduser()
     else:
         main = main_checkout(source.root) or source.root
-        target = (load_config(config_path()).scratch_folder or main.parent / ".worktrees") / f"{main.name}-{name}"
+        place = load_config(config_path()).scratch_folder
+        if place is not None:  # {parent}: the folder the repository lies in, so work and private copies can stay apart
+            place = Path(str(place).replace("{parent}", main.parent.name))
+        target = (place or main.parent / ".worktrees") / f"{main.name}-{name}"
     target = Path(os.path.abspath(target)).resolve()
     if os.path.lexists(target):
         raise ScratchError(f"{target} exists already. Take another name, or remove it with csa scratch remove.")

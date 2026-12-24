@@ -27,8 +27,10 @@ Copies lie in `.worktrees/<repository>-<name>` beside the repository. To keep th
 
 ```toml
 [scratch]
-folder = "~/copies"
+folder = "~/copies"   # "~/copies/{parent}" keeps repositories from different folders apart
 ```
+
+`{parent}` stands for the name of the folder that the repository lies in: `~/code/work/shop` puts its copies in `~/copies/work`.
 
 `make` also works inside a copy, for example for a reviewer who gets a copy of the builder's. `land` then goes to the copy it was made from.
 

@@ -149,6 +149,9 @@ class MakeTests(ScratchHome):
     def test_the_folder_from_the_config(self):
         (self.home / "config.toml").write_text(f"[scratch]\nfolder = {json.dumps(str(self.root / 'copies'))}\n", encoding="utf-8")
         self.assertEqual(self.make(), self.root / "copies" / "shop-try")
+        (self.home / "config.toml").write_text(
+            f"[scratch]\nfolder = {json.dumps(str(self.root / 'by' / '{parent}' / 'copies'))}\n", encoding="utf-8")
+        self.assertEqual(self.make("next"), self.root / "by" / self.repo.parent.name / "copies" / "shop-next")
         config = load_config()
         save_config(config)
         self.assertEqual(load_config().scratch_folder, config.scratch_folder)

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.98
+
+- csa now says when a Claude Code or Antigravity job runs on another model than the start named: `csa run --watch` and `csa watch` return at once with a `[csa] WRONG MODEL` line, `csa peek` shows it, and the job carries a warning. The job itself runs on until you cancel it. In 834 recorded jobs every reported model was the one asked for, so it would have said nothing there.
+
 ## 0.2.97
 
 - New: `[[model_rules]]` says which model may run at which effort. A start that breaks a rule is refused with the right pair in the message, from every app and for helpers. A rule with one effort fills it in when a start names none. `helpers = false` keeps a rule's models from jobs csa started: such a job is told to take another model, do the work itself or report back. Without rules nothing changes. [Details](docs/configuration.md#model-rules)

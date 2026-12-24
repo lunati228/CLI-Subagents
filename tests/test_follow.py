@@ -339,7 +339,7 @@ class FollowTests(TempHome):
         self.assertRegex(lines[0], r"^\[csa\] CLI Subagents · Claude Code · model haiku · access edit · (account a1 \(separate process, not part of this app\) · )?job \S+ · token [0-9a-f]{32}$")
         self.assertIn("| tool: Read", lines)
         self.assertIn("| says: done on a1", lines)
-        self.assertTrue(any(line.startswith("| started: Claude Code 9.9.9 · claude-haiku-5-5 · 1 MCP server") for line in lines))
+        self.assertTrue(any(line.startswith("| started: Claude Code 9.9.9 · haiku · 1 MCP server") for line in lines))
         self.assertRegex(lines[-1], r"^\[csa\] DONE · success · \d+s · 1 tool call · account a1 · job \S+ · token [0-9a-f]{32}$")
         self.assertEqual(lines[-4:-1], ["===== RESULT =====", "| done on a1", "===== END RESULT ====="])
         job_id, token = FRAME_RE.search(lines[0]).groups()

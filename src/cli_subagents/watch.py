@@ -26,7 +26,7 @@ import sys
 import time
 from typing import Any, TextIO
 
-from cli_subagents import jobs, messages
+from cli_subagents import jobs, messages, ran_model
 from cli_subagents.accounts import account_text
 from cli_subagents.follow import (
     RUNTIME_LABELS, Activity, decode, describer_for, duration, first_line, model_name, read_lines, short,
@@ -44,6 +44,8 @@ MAX_NOTES = 3
 
 
 class Watcher:
+    wrong_model: str | None = None  # the line about another model than asked for
+
     def __init__(self, job_id: str, *, every: float = DEFAULT_EVERY, max_wait: float | None = None,
                  result_chars: int = RESULT_CHARS, out: TextIO | None = None) -> None:
         self.asked = job_id
@@ -89,6 +91,7 @@ class Watcher:
             except Exception:
                 output = []
             self.activity.observe(event, output)
+            self.wrong_model = ran_model.problem(self.spec.model, ran_model.reported(event)) or self.wrong_model
         self.activity.steps.clear()  # only the step count and the latest step are used here
 
     @property
@@ -178,6 +181,8 @@ class Watcher:
             message = first_line(self.status.get("message") or "", 300)
             head = f"[csa] FAILED · {outcome} · job {job} · {self.elapsed()}" + (f" · {message}" if message else "")
         lines = [head]
+        if self.wrong_model:
+            lines.append(f"[csa] {self.wrong_model}.")
         if text:
             label = f" (first {self.result_chars} of {total} characters)" if result.get("result_truncated") else ""
             lines += [f"===== RESULT{label} =====", text, "===== END RESULT ====="]
@@ -222,6 +227,23 @@ class Watcher:
         self.emit(*lines)
         return 0
 
+    def model_shown(self) -> bool:
+        """Whether a watch of this job returned for its model before; notes it when not, so it happens once a job."""
+
+        try:
+            with open(self.spec_folder / "wrong-model-shown", "x"):
+                return False
+        except OSError:
+            return True
+
+    def other_model(self) -> int:
+        """Return at once: a caller reads a background watch only when it ends, and the job may run for hours."""
+
+        self.emit(f"[csa] {self.wrong_model}.",
+                  f"[csa] STILL RUNNING · job {self.job_id} · {self.elapsed()} · cancel it: csa cancel {self.job_id} · "
+                  f"only if your user wants this model: csa watch {self.job_id}")
+        return 0
+
     def still_running(self) -> int:
         self.emit(f"[csa] STILL RUNNING · job {self.job_id} · {self.elapsed()} · watch again: csa watch {self.job_id}")
         return 0
@@ -253,6 +275,8 @@ class Watcher:
                 questions = self.new_questions()
                 if questions:
                     return self.question(questions)
+                if self.wrong_model and not self.model_shown():
+                    return self.other_model()
             except OSError:
                 pass  # a file being replaced or locked for a moment; the next poll reads it
             now = time.monotonic()

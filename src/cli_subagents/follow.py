@@ -32,7 +32,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Iterator, TextIO
 
-from cli_subagents import identity, jobs, messages
+from cli_subagents import identity, jobs, messages, ran_model
 from cli_subagents.accounts import account_text
 from cli_subagents.config import load_config
 from cli_subagents.constants import DEFAULT_MAX_WAIT, OVERRIDES
@@ -903,6 +903,8 @@ def decode(raw: bytes) -> dict[str, Any] | None:
 
 
 class Follower:
+    wrong_model: str | None = None  # the line about another model than asked for, once it was shown
+
     def __init__(self, job_id: str, start: int | None, max_wait: float, out: TextIO | None = None) -> None:
         self.job_id = job_id
         self.spec = jobs.read_spec(job_id)
@@ -1072,6 +1074,10 @@ class Follower:
             output = self._feed(offset, raw)
             if output:
                 self.emit_worker(*output)
+            ran = ran_model.reported(event) if event else None
+            if ran and (wrong := ran_model.problem(self.spec.model, ran)) and wrong != self.wrong_model:
+                self.wrong_model = wrong
+                self.control(wrong)
 
     def resume_offset(self) -> int:
         pending = self.describer.pending_offset

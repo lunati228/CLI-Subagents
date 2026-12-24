@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Any
 
-from cli_subagents import accounts, limits, messages, model_rules, openrouter, plans, quota, sandbox, spend
+from cli_subagents import accounts, limits, messages, model_rules, openrouter, plans, quota, ran_model, sandbox, spend
 from cli_subagents.account_names import own_name
 from cli_subagents.config import OPT_IN_FAILOVER, Account, RuntimeConfig, load_config, state_dir
 from cli_subagents.fsutil import (
@@ -1579,6 +1579,10 @@ class Runner:
             usage = parser.feed(event)
             if usage:
                 accounts.record_rate_limit_event(self.spec.runtime, account.name, usage)
+            wrong = ran_model.problem(self.spec.model, ran_model.reported(event))
+            if wrong and wrong not in self.warnings:
+                self.warnings.append(wrong)
+                self.status()
         except Exception:
             # One malformed event must not end the job or orphan the worker.
             return

@@ -12,7 +12,7 @@ The plugin's MCP tools appear as `mcp__plugin_cli-subagents_cli-subagents__subag
 
 ## Waiting
 
-Don't poll. A background `csa run --watch` or `csa message --watch` exits when the job finishes, fails, is cancelled or asks you something, and Claude Code tells you then. Background commands have no time limit in an interactive session; in a `-p` run they stop after 30 minutes, so add `--max-wait 1700` there and watch again after STILL RUNNING. Claude Code stops background commands when it exits; the jobs keep running, so after a restart run `csa watch <JOB>` again (`csa jobs` lists them).
+Don't poll. A background `csa run --watch` or `csa message --watch` exits when the job finishes, fails, is cancelled or asks you something, and Claude Code tells you then. It also exits, once, when another model runs than you asked for (`WRONG MODEL`); the job runs on until you cancel it. Background commands have no time limit in an interactive session; in a `-p` run they stop after 30 minutes, so add `--max-wait 1700` there and watch again after STILL RUNNING. Claude Code stops background commands when it exits; the jobs keep running, so after a restart run `csa watch <JOB>` again (`csa jobs` lists them).
 
 For jobs started with `subagent_start`, a plugin hook wakes an idle session when the job finishes or asks a question, and `subagent_wait` may run up to an hour in the background. After a resume or compact, a hook lists finished jobs whose result nobody collected; read one with `csa result <JOB>` or `subagent_result`. Each result is delivered once.
 

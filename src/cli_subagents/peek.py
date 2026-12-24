@@ -20,7 +20,7 @@ from ntpath import basename
 from pathlib import Path
 from typing import Any
 
-from cli_subagents import jobs, messages
+from cli_subagents import jobs, messages, ran_model
 from cli_subagents.account_names import job_record
 from cli_subagents.accounts import account_text, paid_by
 from cli_subagents.config import RuntimeConfig, jobs_dir, load_config
@@ -656,6 +656,8 @@ def render(data: dict[str, Any]) -> str:
         if process:
             state += f" · {key} {process['pid']} {'alive' if process['alive'] else 'gone'}"
     lines.append("State: " + state)
+    if wrong := ran_model.problem(data.get("model"), data.get("worker_model")):
+        lines.append(wrong + ".")
     if data.get("effort_note"):
         lines.append("Note: " + data["effort_note"])
     if data.get("damaged"):

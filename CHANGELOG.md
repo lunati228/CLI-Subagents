@@ -3,6 +3,7 @@
 ## 0.2.98
 
 - csa now says when a Claude Code or Antigravity job runs on another model than the start named: `csa run --watch` and `csa watch` return at once with a `[csa] WRONG MODEL` line, `csa peek` shows it, and the job carries a warning. The job itself runs on until you cancel it. In 834 recorded jobs every reported model was the one asked for, so it would have said nothing there.
+- Fixed in `csa scratch` on macOS and Linux: landing a file renamed only in its case deleted it on macOS, `--link` refused a folder that is itself a symlink, and a linked folder that someone added to the index was treated as part of the copy.
 
 ## 0.2.97
 

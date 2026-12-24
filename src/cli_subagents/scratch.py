@@ -14,7 +14,7 @@ How to use it: docs/scratch.md.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 import contextlib
 from dataclasses import asdict, dataclass, field
 import hashlib
@@ -118,6 +118,9 @@ def _tree(checkout: Checkout, *, skip: Collection[str] = (), also: Collection[st
             shutil.copy2(checkout.gitdir / "index", index)
         else:
             checkout.git("read-tree", "HEAD", index=index)
+        # Someone may have added a linked folder to the index. Its files are never part of the tree.
+        if staged := checkout.git("ls-files", "-z", "--", *(f":(top,literal){path}" for path in skip), index=index) if skip else b"":
+            checkout.git("update-index", "--force-remove", "-z", "--stdin", index=index, stdin=staged)
         # git refuses to be told to leave out a path that it ignores already.
         named = [path for path in skip if not checkout.git("check-ignore", "--no-index", "--", path, check=False)]
         checkout.git("add", "--all", "--", ".", *_without([*named, *nested]), index=index)
@@ -354,11 +357,12 @@ def _links(source: Checkout, wanted: Iterable[str], known: Collection[str]) -> d
             raise ScratchError(f"--link {item}: there is no folder {source.root / text}")
         if _behind_link(source.root, text):
             raise ScratchError(f"--link {item}: a folder above it is a link itself; link that one")
-        if text not in known and not any(
+        # git takes a symlink for a file, so "node_modules/" doesn't ignore one. It has no files to copy either way.
+        if text not in known and not (source.root / text).is_symlink() and not any(
                 source.git("check-ignore", "--no-index", "--", form, check=False) for form in (text, text + "/")):
             raise ScratchError(f"--link {item}: git doesn't ignore this folder, so its files are copied already. "
                                "Only ignored folders can be linked.")
-        if source.git("ls-files", "-z", "--", f":(top,literal){text}"):
+        if text not in known and source.git("ls-files", "-z", "--", f":(top,literal){text}"):
             raise ScratchError(f"--link {item}: git tracks files in it, and the copy gets those as its own files")
         links[text] = (source.root / text).resolve()
     for path in links:
@@ -423,12 +427,18 @@ def diff(copy: Copy) -> bytes:
     return copy.checkout.git("diff-tree", "-r", "-p", "-M", "--no-ext-diff", "--no-textconv", copy.start, now)
 
 
-def _in_the_way(root: Path, path: str, deleted: set[str]) -> bool:
+def _fold(checkout: Checkout) -> Callable[[str], str]:
+    """Makes the names of one file equal: on Windows and mostly on macOS, names that differ only in case are the same file."""
+
+    return str.lower if (checkout.gitdir / "head").exists() else str  # git's own file is called HEAD
+
+
+def _in_the_way(root: Path, path: str, deleted: set[str], fold: Callable[[str], str]) -> bool:
     """Whether writing `path` would replace or go through something that landing doesn't delete itself."""
 
     for parent in _parents(path):
         place = root / parent
-        if os.path.lexists(place) and (is_link(place) or not place.is_dir()) and os.path.normcase(parent) not in deleted:
+        if os.path.lexists(place) and (is_link(place) or not place.is_dir()) and fold(parent) not in deleted:
             return True
     place = root / path
     if place.is_symlink() or not place.is_dir():
@@ -437,7 +447,7 @@ def _in_the_way(root: Path, path: str, deleted: set[str]) -> bool:
         return True
     top = _long(place)
     return any(link or not entry.is_dir(follow_symlinks=False) for entry, link in _walk(top)
-               if os.path.normcase(f"{path}/{os.path.relpath(entry.path, top)}".replace(os.sep, "/")) not in deleted)
+               if fold(f"{path}/{os.path.relpath(entry.path, top)}".replace(os.sep, "/")) not in deleted)
 
 
 def land(copy: Copy) -> tuple[list[str], list[str]]:
@@ -474,10 +484,11 @@ def _land(copy: Copy, origin: Checkout) -> tuple[list[str], list[str]]:
     if modules := {path for path in changed for tree in before if path in tree
                    and any(entry and entry[0] == SUBMODULE for entry in tree[path])}:
         raise ScratchError(f"nothing was landed: csa can't land a changed submodule:{_listed(modules)}")
-    deleted = {os.path.normcase(path) for path in changed if ours[path] is None}
+    fold = _fold(origin)
+    deleted = {fold(path) for path in changed if ours[path] is None}
     links = _known_links(origin)
-    # A file renamed only in its case is one file on Windows, so its new name isn't something in the way.
-    recased = {path for path in changed if ours[path] is not None and os.path.normcase(path) in deleted}
+    # A file renamed only in its case is one file there, so its new name isn't something in the way.
+    recased = {path for path in changed if ours[path] is not None and fold(path) in deleted}
 
     def theirs(paths: Iterable[str]) -> dict[str, tuple[Entry, Entry]]:
         return _diff(origin, now, _tree(origin, skip=links, also=set(paths) - recased)[0])
@@ -495,7 +506,7 @@ def _land(copy: Copy, origin: Checkout) -> tuple[list[str], list[str]]:
                 conflicts.add(path)
             else:  # landed before and the same in the copy since: the checkout went on from there
                 notes.append(f"{path} was landed before and has changed in the checkout since; it stays as it is there")
-        elif _in_the_way(origin.root, path, deleted):
+        elif _in_the_way(origin.root, path, deleted, fold):
             conflicts.add(path)
         else:
             todo.append(path)
@@ -519,8 +530,8 @@ def _land(copy: Copy, origin: Checkout) -> tuple[list[str], list[str]]:
                 origin.git("read-tree", now, index=index)
                 origin.git("checkout-index", "--force", "-z", "--stdin", index=index, stdin=_nul(written))
         left = theirs(todo) if todo else {}
-        again = {os.path.normcase(path) for path in recased}
-        left = {path for path in todo if path in left and os.path.normcase(path) not in again
+        again = {fold(path) for path in recased}
+        left = {path for path in todo if path in left and fold(path) not in again
                 and plain(left[path][1]) != plain(ours[path])}
         problem = f"these files are not as they are in the copy:{_listed(left)}" if left else ""
     except (OSError, ScratchError) as exc:

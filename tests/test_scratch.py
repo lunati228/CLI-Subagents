@@ -396,8 +396,24 @@ class LinkTests(ScratchHome):
         self.ok("land", copy)
         self.assertTrue(is_link(self.repo / "node_modules"))
 
+    def test_a_linked_folder_that_was_added_to_the_index_is_left_out(self):
+        self.outside("node_modules")
+        copy = self.make("try", "--link", "node_modules")
+        self.write(copy, {"b.txt": "x\n"})
+        blob = self.git("hash-object", "-w", "b.txt", cwd=copy).strip()
+        for path in ("node_modules", "node_modules/dep/index.js"):  # what a symlink and a junction become in the index
+            with self.subTest(path=path):
+                self.git("update-index", "--add", "--replace", "--cacheinfo", f"100644,{blob},{path}", cwd=copy)
+                self.assertNotIn("node_modules", self.ok("diff", copy))
+                self.assertEqual(self.make("next", "--link", "node_modules", cwd=copy).name, "shop-next")
+                self.ok("remove", copy.with_name("shop-next"))
+        self.ok("land", copy)
+        self.assertTrue(is_link(self.repo / "node_modules"))
+        self.assertEqual((self.repo / "b.txt").read_text(), "x\n")
+
     def test_landing_never_writes_through_a_link_in_the_checkout(self):
         target = self.outside("build")
+        self.write(self.repo, {".gitignore": (self.repo / ".gitignore").read_text() + "build\n"})  # also when it is a symlink
         copy = self.make()
         self.write(copy, {"build/top.txt": "from the copy\n", "build/new.txt": "from the copy\n"})
         self.git("add", "-f", "build", cwd=copy)

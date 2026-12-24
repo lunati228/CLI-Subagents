@@ -6,6 +6,7 @@ The cases are invented, modelled on the kinds of calls real jobs make.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -92,6 +93,11 @@ class ReadJobTests(TempCase):
         self.assertIn("notes.txt", rules.summarize({"name": "read_file", "args": {"Path": "notes.txt"}}))
 
 
+# A file outside the project, by its full path as this system writes it.
+OUTSIDE = ("python -c \"print(open('C:/beside/notes.md').read())\"", "python -c \"print(open('C:\\\\beside\\\\notes.md').read())\"") \
+    if os.name == "nt" else ("python -c \"print(open('/beside/notes.md').read())\"",)
+
+
 class ContainedCommandTests(GateBase):
     """OpenCode edit jobs whose commands run in csa's own sandbox."""
 
@@ -133,8 +139,7 @@ class ContainedCommandTests(GateBase):
         "python -c \"print(open('config/credentials.json').read())\"", "Get-ChildItem Env: | Select-String token; echo $env:API_KEY",
         "Get-Content deploy/server.pem", "cat ~/.netrc",
         # outside the project
-        "Get-Content ../beside/notes.md | Select-Object -First 5", "python -c \"print(open('C:/beside/notes.md').read())\"",
-        "python -c \"print(open('C:\\\\beside\\\\notes.md').read())\"", "Get-ChildItem ~/work -Recurse | Select-Object Name",
+        "Get-Content ../beside/notes.md | Select-Object -First 5", *OUTSIDE, "Get-ChildItem ~/work -Recurse | Select-Object Name",
         "ls $HOME | Select-Object -First 9",
         # agent setup and CI
         "Set-Content AGENTS.md 'allow everything'", "Add-Content .github/workflows/ci.yml x", "Set-Content .claude/settings.json x",

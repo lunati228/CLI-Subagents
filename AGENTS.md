@@ -61,6 +61,7 @@ The tests use fake CLIs (`tests/fake_claude.py`, `fake_codex.py`, `fake_agy.py`,
 | `src/cli_subagents/pick.py` | `csa pick`: the user's order from `pick.toml`, plus room, account and start line. Advice only |
 | `src/cli_subagents/jobs.py`, `runner.py` | Job records and the background runner |
 | `src/cli_subagents/accounts.py`, `config.py` | Account pool, cooldowns, `~/.cli-subagents/config.toml` |
+| `src/cli_subagents/model_rules.py` | `[[model_rules]]`: which model may run at which effort |
 | `src/cli_subagents/sync.py`, `fsutil.py` | Linking the shared setup into account folders |
 | `src/cli_subagents/context.py`, `hosts.py` | The shared-context block in Codex's and Antigravity's own instruction files (`csa context`); the host's context paths for a worker's note |
 | `src/cli_subagents/mcp_server.py`, `tools.py`, `messages.py`, `hooks.py` | MCP server, tools, parent messages, Claude Code hooks |

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New: `[[model_rules]]` says which model may run at which effort. A start that breaks a rule is refused with the right pair in the message, from every app and for helpers; `override` with the user's words lets it through. A rule with one effort fills it in when a start names none. Without rules nothing changes. [Details](docs/configuration.md#model-rules)
+- New account setting `soft_model_limits = true`: `models` and `max_effort` on that account are your own rules, so `override` passes them. Without it they stay hard, as before.
 - New: `csa pick --tier high --kind debug` says which model and account should take a piece of work, best first, each with its start line for the app that asks. The order is yours, from `~/.cli-subagents/pick.toml`; csa adds which pools have room and which account the session is on. It only advises, starts nothing and calls no model. [Details](docs/pick.md)
 - New account setting `soft_spend_caps = true`: `spend_caps` and `spend_cap_usd` then only refuse new starts. A running job is never stopped and gets no `--max-budget-usd`, and `override` with the user's words starts a job past the cap. Without the setting caps stay hard. [Details](docs/configuration.md#soft-spend-caps)
 - A running job on an account at its `openrouter_weekly_cap_usd` now takes follow-up messages and auto-continue turns. Before, the next turn was refused and the job ended early.

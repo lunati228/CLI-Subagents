@@ -307,7 +307,9 @@ Plan presets and extra caps are opt-in. By default, each account runs one worker
 | `max_jobs` | an account entry | Most jobs running on that account. Beats the preset. |
 | `max_effort` | an account entry | Highest effort. A higher request is lowered to it and the job gets a warning. |
 | `models` | an account entry | Models this account may run. A job asking for another model skips the account. |
-| `primary_max_jobs`, `primary_max_effort`, `primary_models` | `[<runtime>]` | The same three for the primary account. |
+| `soft_model_limits` | an account entry | `true`: `models` and `max_effort` on this account are your own rules, so `override` passes them. `false` by default: they say what the account offers, and nothing passes them. A plan preset is never passed. |
+| `primary_max_jobs`, `primary_max_effort`, `primary_models`, `primary_soft_model_limits` | `[<runtime>]` | The same four for the primary account. |
+| `model_rules` | `[[model_rules]]`, top level | Which model runs at which effort, on every runtime and account ([below](#model-rules)). |
 | `max_jobs` | `[<runtime>]` | Most jobs running on that runtime, over all accounts. |
 | `max_jobs_by_room` | `[<runtime>]` | Optional quota-scaled runtime cap; descending `[percent_left, jobs]` steps (below). |
 | `pools` | `[[<runtime>.pools]]` | Optional model globs, caps, rolling weekly budgets and separate cooldowns (below). |
@@ -346,19 +348,63 @@ The `Room:` line is also in the `subagent_start` and `subagent_accounts` results
 
 `csa accounts`, `subagent_accounts` and `csa doctor` list each account's cap, effort cap and model list, and where each one comes from. Where usage is known, they show each window's percentage used (`usage`) and when it resets (`usage_resets`), in local time with a countdown, for example `"five_hour": "2026-10-18 01:26 (in 4 h 15 min)"`. For Claude accounts they also suggest a plan (read from the account's non-secret `.claude.json` metadata, in this priority: team/enterprise organization markers (`organizationType`/`seatTier`), then a known `subscriptionType`, then `organizationRateLimitTier`, then `userRateLimitTier`). A suggestion is not applied until you set `plan`.
 
+### Model rules
+
+Agents sometimes start a model at an effort you wouldn't pick. `[[model_rules]]` says which pairs you want; csa refuses the others before the start and names the right one. The check is the same from every app and for helpers. Without rules nothing is checked.
+
+```toml
+[[model_rules]]
+models = ["sonnet"]
+efforts = ["medium"]            # one effort: also filled in when a start names none
+instead = "opus at high"        # what a refusal suggests besides the allowed efforts
+
+[[model_rules]]
+models = ["opus"]
+efforts = ["medium", "high"]    # several: a start must name one, or set default = "high"
+
+[[model_rules]]
+models = ["fable"]
+efforts = []                    # never, unless the user asks for it
+
+[[model_rules]]
+models = ["*"]                  # every model no other rule names
+efforts = ["low", "medium", "high"]
+```
+
+| Key | Meaning |
+|---|---|
+| `models` | Globs for model IDs, in any case. A plain word such as `"opus"` stands for the family: the alias and every ID with that word. `"*"` covers the models no other rule names, wherever it stands. Otherwise the first rule that names the model applies. |
+| `efforts` | The efforts it may run at. An empty list: only with the user's words. Left out: any. |
+| `default` | The effort of a start that names none. |
+| `instead` | Text for the refusal: what to use for work this model shouldn't do. |
+
+```text
+Your user's model rules don't run sonnet at high. Use effort medium. Or use opus at high. Only if the user asked for exactly this model and effort, start again with override=<their words>.
+```
+
+- With rules, a start must say its model, because csa can't see which one the CLI would choose. An account whose `models` holds one entry, or `default_model`, fills it in.
+- An alias such as `opus` also falls under a rule written for one ID (`claude-opus-5-6`), when no rule names the alias or the family.
+- Antigravity IDs carry their effort: `gemini-4-neon-high` runs at high, and the refusal names the ID to use. For an ID with no effort that `agy` takes none for (`claude-sonnet-4-6`), only a rule without `efforts` lets it start.
+- An account whose effort cap would turn an allowed pair into a refused one is passed over, at the start and on failover.
+- A continued job keeps its model and effort, also when a rule came later. A continuation that changes them is checked, and needs its own `override`: the one of the original job covers only the original pair.
+- `override=<the user's words>` lets any pair through, and the job's warnings say so. When no account offers the pair, the refusal says that an override wouldn't help.
+- `models` and `max_effort` on an account are something else: what that account offers. If yours are a preference, for example on a pay-per-token key that could run any model, set `soft_model_limits = true` there. With one entry in `models` and one effort in its rule, a start on that account needs neither `model` nor `effort`.
+
+[`csa pick`](pick.md) adds the same text to a pool whose pair a rule refuses. `pick.toml` says which model to prefer for a tier; the rules say what may start at all, also without `pick.toml`.
+
 ### A user-authorized override
 
-For one start, `override` holds the user's own words authorizing more parallel jobs, for example `"user asked for 6 Codex agents"`. Empty or whitespace-only values are rejected. Pass it as the `override` field of `subagent_start`, or `--override "..."` on `csa run` and `csa start`:
+For one start, `override` holds the user's own words authorizing more parallel jobs, for example `"user asked for 6 Codex agents"`, or a pair their [model rules](#model-rules) refuse. Empty or whitespace-only values are rejected. Pass it as the `override` field of `subagent_start`, or `--override "..."` on `csa run` and `csa start`:
 
 ```bash
 csa run --runtime codex --override "user asked for 6 Codex agents" "Review the parser"
 ```
 
-Never set override on your own judgment; use it only when the user asked for more jobs in this conversation, or confirmed after you warned them and told them how much of the 5-hour window is left. Otherwise follow the refusal's suggestion or use the home model. Use the reported usage and reset time; if the 5-hour window is unknown, say so.
+Never set override on your own judgment; use it only when the user asked for more jobs or for exactly that model and effort in this conversation, or confirmed after you warned them and told them how much of the 5-hour window is left. Otherwise follow the refusal's suggestion or use the home model. Use the reported usage and reset time; if the 5-hour window is unknown, say so.
 
-Override bypasses csa's global, runtime and per-account job caps (including plan presets and `max_jobs_per_account`), `max_jobs_by_room`, `usage_ceiling`, pool `per_account`, `total` and `weekly_jobs`, `when_full` queueing, `openrouter_weekly_cap_usd` and spend caps with `soft_spend_caps = true`. Other spend caps and explicit-only selection still apply, as do real quota or usage-limit cooldowns, including pool cooldowns. Account `models` and `max_effort`, login requirements, depth limits and access levels still apply too.
+Override bypasses csa's global, runtime and per-account job caps (including plan presets and `max_jobs_per_account`), `max_jobs_by_room`, `usage_ceiling`, pool `per_account`, `total` and `weekly_jobs`, `when_full` queueing, `openrouter_weekly_cap_usd`, spend caps with `soft_spend_caps = true`, `[[model_rules]]`, and `models` and `max_effort` of an account with `soft_model_limits = true`. Other spend caps and explicit-only selection still apply, as do real quota or usage-limit cooldowns, including pool cooldowns. `models` and `max_effort` of other accounts, plan presets, login requirements, depth limits and access levels still apply too.
 
-Override jobs count toward later starts and keep their normal quota records. The override text is stored in the job's spec and status, and shown by `csa jobs`, the `csa run --follow` header, `subagent_status` and `subagent_result`. A continuation of a stopped job (a follow-up to a finished job or `resume_job`) keeps the original job's override, since the user authorized that work. A follow-up can give a new one: `override` on `subagent_message` or `--override` on `csa message`. Without an override, a continuation is never refused by a job cap (global, runtime, account, pool or `max_jobs_by_room`): it waits in the runner for a free slot, for up to 45 minutes instead of 15. Cooldowns, the usage ceiling, budgets, spend caps and model rules still refuse it, and the refusal says to continue the job later rather than start a new one.
+Override jobs count toward later starts and keep their normal quota records. The override text is stored in the job's spec and status, and shown by `csa jobs`, the `csa run --follow` header, `subagent_status` and `subagent_result`. A continuation of a stopped job (a follow-up to a finished job or `resume_job`) keeps the original job's override, since the user authorized that work. A follow-up can give a new one: `override` on `subagent_message` or `--override` on `csa message`. Without an override, a continuation is never refused by a job cap (global, runtime, account, pool or `max_jobs_by_room`): it waits in the runner for a free slot, for up to 45 minutes instead of 15. Cooldowns, the usage ceiling, budgets, spend caps and an account's `models` still refuse it, and the refusal says to continue the job later rather than start a new one.
 
 ### Quota-scaled caps
 

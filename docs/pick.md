@@ -25,9 +25,9 @@ Next: start 1 with --access read (reviews, lookups) or edit (changes files). If 
 | `--group NAME` | The project group, when the folder isn't listed |
 | `--cwd FOLDER` | The project folder (default: the current one). It also goes into the start lines |
 | `--app NAME` | `claude`, `codex` or `antigravity`, when csa can't tell which app asks |
-| `--worker` | The caller is a subagent of the app. Pools marked `main_only` are left out. Workers csa started are recognized without it |
+| `--subagent` | The caller is the app's own subagent, not the main session ([who gets what](#who-asks)). Jobs csa started are recognized without it |
 | `--all` | Start lines for every pool, not only the first three |
-| `--json` | The whole answer as JSON: `status`, `notes`, `access`, `access_open`, `options`, `no_room`, `next` |
+| `--json` | The whole answer as JSON: `status`, `caller`, `notes`, `access`, `access_open`, `options`, `no_room`, `next` |
 | `--config FILE` | Another file instead of `pick.toml` |
 
 The exit code is 0 with an answer, also when nothing has room, and 2 when the file, the group or the tier is missing or wrong.
@@ -79,11 +79,12 @@ model = "gemini-4-hydrogen-{effort}"   # Antigravity model IDs carry the effort
 label = "Opus as a manager"
 runtime = "claude"
 model = "claude-opus-5-6"
-main_only = true                 # not offered to workers (a native subagent says --worker)
+reserved_for = "main"            # kept for the main session, see "Who asks"
 
 [pools.build-server]             # a pool outside csa: a fixed start line, {effort} and {model} filled in
 label = "Build server"
 start = "ssh build ./run-agent --effort {effort}"
+reserved_for = "app"             # the main session and its native subagents, not jobs csa started
 notes = ["no browser there"]
 
 [models."gemini-4-hydrogen-{effort}"]  # notes for every pool that runs this model
@@ -123,9 +124,21 @@ A linked git worktree belongs to the group of its repository's main checkout, wh
 
 ## Which account is the session's own
 
-A pool on the account the session is signed in to is offered as the app's native agent: the Agent tool in Claude Code, `spawn_agent` in Codex, `invoke_subagent` in Antigravity. It keeps its place in your order. This also holds for `explicit_only` accounts. Every other account gets a `csa run` line in Claude Code and `subagent_start` arguments elsewhere. A worker has no native agents here: it starts helpers through csa. csa recognizes only workers it started itself. A native subagent looks like the main session, so it passes `--worker`: that leaves out the `main_only` pools and changes nothing else.
+A pool on the account the session is signed in to is offered as the app's native agent: the Agent tool in Claude Code, `spawn_agent` in Codex, `invoke_subagent` in Antigravity. It keeps its place in your order. This also holds for `explicit_only` accounts. Every other account gets a `csa run` line for a main session in Claude Code and `subagent_start` arguments for every other caller.
 
 For Claude Code, csa compares the account and the organization (`CLAUDE_CODE_ACCOUNT_UUID` and `CLAUDE_CODE_ORGANIZATION_UUID`, which the desktop app sets), and without them the login in the Claude folder. The email isn't enough: one login can hold a team seat and a personal plan, each with its own quota. In a switch checked on 2026-12-24 (desktop app, Claude Code 2.1.354, Windows) the app restarted the session's process, and new commands got the new IDs. A process that started before a switch keeps the old ones, and csa can't notice that. The answer names the account it took for the session's own, so a wrong one is visible.
+
+## Who asks
+
+`reserved_for` keeps a pool for the main session (`"main"`), or for the main session and its native subagents (`"app"`). Without it every caller gets the pool.
+
+| Caller | Pool without `reserved_for` | `"app"` | `"main"` | Other starts as |
+|---|---|---|---|---|
+| Main session | yes | yes | yes | `csa run --watch` in Claude Code, else `subagent_start` |
+| Native subagent of the app (`--subagent`) | yes | yes | only the session's own account, as the app's native agent | `subagent_start` |
+| Job csa started | yes, never as a native agent | no | no | `subagent_start` |
+
+csa recognizes the jobs it started. A native subagent looks like the main session, so it has to pass `--subagent`. Put that into the instructions your subagents read.
 
 ## Room
 
@@ -137,6 +150,6 @@ The real start decides: if `csa run` or `subagent_start` refuses, take the next 
 
 ## Log
 
-Each answer adds a line to `~/.cli-subagents/state/pick-log.jsonl`: time, group, tier, kind, app, whether a worker asked, and what came first. No folder, prompt or file content. At 1 MB the file is moved to `pick-log.old.jsonl`, replacing the previous one.
+Each answer adds a line to `~/.cli-subagents/state/pick-log.jsonl`: time, group, tier, kind, app, who asked, and what came first. No folder, prompt or file content. At 1 MB the file is moved to `pick-log.old.jsonl`, replacing the previous one.
 
 Why it is built this way: [research note](research/2026-12-24-pick.md).

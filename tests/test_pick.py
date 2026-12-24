@@ -97,7 +97,7 @@ label = "Loop"
 runtime = "codex"
 accounts = ["primary"]
 model = "gpt-big"
-main_only = true
+reserved_for = "main"
 [models."gemini-deep-{{effort}}"]
 notes = ["short jobs only"]
 [order.shop]
@@ -285,17 +285,43 @@ class PickTests(TempHome):
         answer = self.answer("high", "orchestrate")
         self.assertEqual((answer["options"], answer["no_room"]), ([], []))
         self.assertIn("no pool is listed for this. Ask the user.", answer["next"])
+        self.assertIn("(Claude Code, csa worker)", pick.render(answer))
 
-    def test_a_native_subagent_says_so_and_gets_no_main_session_pools(self):
+    def test_the_three_callers_get_what_is_kept_for_them(self):
+        """Opus is kept for the main session, the farm for the app, the rest is for everybody."""
+
+        text = PICK.format(**self.quoted)
+        for pool, whom in (("farm", "app"), ("opus", "main"), ("small", "main"), ("big", "app")):
+            text = text.replace(f"[pools.{pool}]\n", f'[pools.{pool}]\nreserved_for = "{whom}"\n')
+        self.write_pick(text.replace('high = ["farm", "opus", "big", "small"]', 'high = ["farm", "opus", "big", "small", "deep"]'))
+
+        def got(*flags):
+            answer = self.answer("high", None, "shop", *flags)
+            self.assertEqual(answer["no_room"], [])
+            return [(item["pool"], item["account"], item["how"]) for item in answer["options"]]
+
+        self.assertEqual(got(), [
+            ("farm", None, "command"), ("opus", "primary", "native"), ("opus", "second", "csa run"),
+            ("big", "primary", "csa run"), ("small", "small", "csa run"), ("deep", None, "csa run")])
+        self.assertEqual(got("--subagent"), [
+            ("farm", None, "command"), ("opus", "primary", "native"),
+            ("big", "primary", "subagent_start"), ("deep", None, "subagent_start")])
+        self.sign_in("small")  # the session's own account counts, whichever pool it is in
+        self.assertIn(("small", "small", "native"), got("--subagent"))
+        self.assertNotIn("opus", [pool for pool, *_ in got("--subagent")])
+        os.environ.update(CLI_SUBAGENTS_DEPTH="1", CLI_SUBAGENTS_JOB_ID="job")
+        for flags in ((), ("--subagent",)):  # a csa worker stays one, whatever it says
+            self.assertEqual(got(*flags), [("deep", None, "subagent_start")])
+
+    def test_a_native_subagent_is_named_and_gets_no_other_main_session_pool(self):
         self.assertEqual(self.pools("high", "orchestrate"), ["loop"])
-        answer = self.answer("high", "orchestrate", "hobby", "--worker")
-        self.assertEqual((answer["options"], answer["no_room"], answer["worker"]), ([], [], True))
-        self.assertIn("(Claude Code, worker)", pick.render(answer))
-        # Everything else stays as for the session it belongs to: same account, native agent, csa run.
-        self.assertEqual([item["start"] for item in self.answer("high", None, "hobby", "--worker")["options"]],
-                         [item["start"] for item in self.answer()["options"]])
-        os.environ["CLI_SUBAGENTS_DEPTH"] = "1"
-        self.assertEqual({item["how"] for item in self.answer("high", None, "hobby", "--worker")["options"]}, {"subagent_start"})
+        answer = self.answer("high", "orchestrate", "hobby", "--subagent")
+        self.assertEqual((answer["options"], answer["no_room"], answer["caller"]), ([], [], "subagent"))
+        self.assertIn("(Claude Code, subagent)", pick.render(answer))
+        starts = [item["start"] for item in self.answer("high", None, "hobby", "--subagent", "--cwd", str(self.hobby))["options"]]
+        self.assertTrue(starts[0].startswith("Agent tool: "), starts)
+        self.assertIn(f"cwd={self.hobby}", starts[1])
+        self.assertFalse([start for start in starts if "csa run" in start])
 
     def test_a_worker_at_the_depth_limit_does_the_work_itself(self):
         os.environ.update(CLI_SUBAGENTS_DEPTH="2", CLI_SUBAGENTS_JOB_ID="job")
@@ -478,7 +504,7 @@ class PickTests(TempHome):
         self.run_csa("--tier", "high", "--cwd", str(self.shop), "--kind", "secret words")
         line = json.loads(pick.log_path().read_text(encoding="utf-8"))
         self.assertEqual(line.pop("time")[:2], "20")
-        self.assertEqual(line, {"group": "shop", "tier": "high", "kind": "unknown", "app": "claude", "worker": False,
+        self.assertEqual(line, {"group": "shop", "tier": "high", "kind": "unknown", "app": "claude", "caller": "main",
                                 "first": {"pool": "farm", "account": None, "how": "command"}})
 
     def test_it_asks_no_cli_and_no_network(self):

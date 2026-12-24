@@ -34,6 +34,8 @@ WINDOWS = {"five_hour": "5h", "seven_day": "week", "primary": "5h", "secondary":
 ACCESS = ("read", "edit", "full")
 OPEN_ACCESS = "<read|edit>"  # in a start line while nothing has said which; csa refuses it as it stands
 ACCOUNT_ORDERS = ("listed", "first_reset")
+# "main": the main session. "app": also its native subagents. A job csa started never gets a reserved pool.
+RESERVED_FOR = ("main", "app")
 TASK_FILE = "TASK_FILE"
 SETUP = """\
 csa pick isn't set up: {path} doesn't exist.
@@ -76,7 +78,7 @@ class Pool:
     model: str | None = None
     effort: str | None = None  # None: the tier's
     start: str | None = None
-    main_only: bool = False
+    reserved_for: str | None = None  # one of RESERVED_FOR; None: every caller gets the pool
     keep_below: float | None = None  # at or below this percentage only the kinds in keep_for get the pool
     keep_for: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
@@ -169,7 +171,7 @@ def _notes(value: Any, where: str) -> tuple[str, ...]:
 
 def _pool(name: str, data: dict[str, Any], model_notes: dict[str, tuple[str, ...]], kinds: Any) -> Pool:
     where = f"[pools.{name}]"
-    _known(data, where, {"label", "runtime", "accounts", "account_order", "model", "effort", "start", "main_only",
+    _known(data, where, {"label", "runtime", "accounts", "account_order", "model", "effort", "start", "reserved_for",
                          "keep_below", "keep_for", "notes"})
     runtime, start = data.get("runtime"), _text(data.get("start"), f"{where} start")
     if (runtime is None) == (start is None):
@@ -181,6 +183,9 @@ def _pool(name: str, data: dict[str, Any], model_notes: dict[str, tuple[str, ...
     account_order = data.get("account_order", "listed")
     if account_order not in ACCOUNT_ORDERS:
         raise ValueError(f"{where} account_order must be one of {', '.join(ACCOUNT_ORDERS)}")
+    reserved_for = data.get("reserved_for")
+    if reserved_for is not None and reserved_for not in RESERVED_FOR:
+        raise ValueError(f"{where} reserved_for must be one of {', '.join(RESERVED_FOR)}")
     model = _text(data.get("model"), f"{where} model")
     if runtime == "antigravity" and data.get("effort") is not None:
         raise ValueError(f"{where}: an Antigravity model ID carries its effort; write it there, or as {{effort}}")
@@ -191,7 +196,7 @@ def _pool(name: str, data: dict[str, Any], model_notes: dict[str, tuple[str, ...
         name=name, label=_text(data.get("label"), f"{where} label") or name, runtime=runtime,
         accounts=_names(data.get("accounts", []), f"{where} accounts"), account_order=account_order,
         model=model, effort=_text(data.get("effort"), f"{where} effort"), start=start,
-        main_only=_flag(data.get("main_only", False), f"{where} main_only"), keep_below=keep_below,
+        reserved_for=reserved_for, keep_below=keep_below,
         keep_for=_names(data.get("keep_for", []), f"{where} keep_for", kinds, "kind"),
         notes=_notes(data.get("notes", []), f"{where} notes") + model_notes.get(model or "", ()),
     )
@@ -303,7 +308,7 @@ def group_of(config: PickConfig, cwd: Path) -> str | None:
 
 
 def ordered(config: PickConfig, group: str, tier: str, kind: str | None = None, *,
-            worker: bool = False) -> tuple[list[Pool], Rule | None]:
+            who: str = "main") -> tuple[list[Pool], Rule | None]:
     """The user's order for this work, before anything is known about room."""
 
     rule = next((rule for rule in config.kinds.get(kind or "", ())
@@ -312,7 +317,12 @@ def ordered(config: PickConfig, group: str, tier: str, kind: str | None = None, 
     if rule is not None:
         row = rule.order if rule.order is not None else (
             *rule.first, *(name for name in row if name not in rule.first and name not in rule.without))
-    return [config.pools[name] for name in row if not (worker and config.pools[name].main_only)], rule
+    pools = [config.pools[name] for name in row]
+    if who == "worker":
+        pools = [pool for pool in pools if not pool.reserved_for]
+    elif who == "subagent":  # of a csa pool kept for the main session it still gets the session's own account
+        pools = [pool for pool in pools if pool.reserved_for != "main" or pool.runtime]
+    return pools, rule
 
 
 # Room ------------------------------------------------------------------------
@@ -468,11 +478,11 @@ class Caller:
     app: str = "unknown"  # "claude", "codex", "antigravity" or "unknown"
     worker: bool = False  # a job csa started
     depth: int = 0
-    subagent: bool = False  # said with --worker: the app's own subagent, which csa can't tell from the main session
+    subagent: bool = False  # said with --subagent: the app's own subagent, which csa can't tell from the main session
 
     @property
-    def main(self) -> bool:
-        return not (self.worker or self.subagent)
+    def who(self) -> str:
+        return "worker" if self.worker else "subagent" if self.subagent else "main"
 
 
 def caller(app: str | None = None, *, subagent: bool = False) -> Caller:
@@ -520,7 +530,7 @@ def _csa_start(caller: Caller, pool: Pool, account: str | None, model: str | Non
                  "effort": None if pool.runtime == "antigravity" else effort, "access": access,
                  "cwd": str(cwd) if cwd else None}
     arguments = {key: value for key, value in arguments.items() if value}
-    if caller.app in ("claude", "unknown") and not caller.worker:
+    if caller.app in ("claude", "unknown") and caller.who == "main":  # the others can't keep a background command
         flags = " ".join(f"--{key} {shlex.quote(value.replace(os.sep, '/') if key == 'cwd' else value)}"
                          for key, value in arguments.items())
         return "csa run", f"csa run --watch {flags} --prompt-file {TASK_FILE}", arguments
@@ -544,7 +554,7 @@ def _options(pool: Pool, tier: Tier, access: str, caller: Caller, cwd: Path | No
     pool = replace(pool, accounts=tuple(dict.fromkeys(account.name if account else name for name, account in found)))
     found = [(name, runtime.find(name)) for name in pool.accounts]
     candidates = [account for _, account in found if account] if pool.accounts else runtime.worker_accounts()
-    # Only a main session has its app's native agents; csa's workers start helpers through csa.
+    # A main session and its subagents have the app's native agents; csa's workers start helpers through csa.
     own = (accounts.caller_accounts(runtime, candidates)
            if caller.app == pool.runtime and not caller.worker else set())
     # The start line stays without an override_model, so a pasted one is refused until the user's words are in it.
@@ -559,6 +569,8 @@ def _options(pool: Pool, tier: Tier, access: str, caller: Caller, cwd: Path | No
             room = Room(f"it is this session's own account, and {tier.name} has no native agent")
         start, arguments = _native_start(caller.app, tier, model, effort)
         options.append(_Option(pool, effort, model, "native", start, room, mine.name, arguments, notes))
+    if caller.who == "subagent" and pool.reserved_for == "main":
+        return [option for option in options if option.how == "native"]
 
     def through_csa(account: str | None, room: Room) -> _Option:
         how, start, arguments = _csa_start(caller, pool, account, model, effort, access, cwd)
@@ -594,12 +606,12 @@ def choose(config: PickConfig, csa: Config, *, group: str, tier: str, kind: str 
 
     now = time.time() if now is None else now
     known_kind = kind is None or kind in config.kinds
-    pools, rule = ordered(config, group, tier, kind, worker=not caller.main)
+    pools, rule = ordered(config, group, tier, kind, who=caller.who)
     level = config.tiers[tier]
     access = access or (rule.access if rule else None)
     answer: dict[str, Any] = {
         "status": "ok", "tier": tier, "group": group, "kind": kind if known_kind else None, "app": caller.app,
-        "worker": not caller.main, "generated_at": int(now),
+        "caller": caller.who, "generated_at": int(now),
         "access": access, "access_open": access is None,
         "notes": [note for note in (level.note, rule.note if rule else None) if note], "options": [], "no_room": [],
     }
@@ -680,7 +692,7 @@ def _room_text(item: dict[str, Any], now: float) -> str:
 
 def render(answer: dict[str, Any], *, show_all: bool = False) -> str:
     now = answer["generated_at"]
-    app = HOST_LABELS.get(answer["app"], "unknown app") + (", worker" if answer["worker"] else "")
+    app = HOST_LABELS.get(answer["app"], "unknown app") + {"main": "", "subagent": ", subagent", "worker": ", csa worker"}[answer["caller"]]
     what = ", ".join(filter(None, (answer["tier"], answer["kind"], answer["group"])))
     lines = [f"csa pick: {what} ({app}). Advice only: a model or account your user named comes first."]
     lines += [f"Note: {note}" for note in answer["notes"]]
@@ -709,7 +721,7 @@ def record(answer: dict[str, Any], kind_given: bool) -> None:
     line = {
         "time": datetime.fromtimestamp(answer["generated_at"], timezone.utc).isoformat(), "group": answer["group"],
         "tier": answer["tier"], "kind": answer["kind"] or ("unknown" if kind_given else None), "app": answer["app"],
-        "worker": answer["worker"],
+        "caller": answer["caller"],
         "first": {key: first[key] for key in ("pool", "account", "how")} if first else None,
     }
     from cli_subagents.fsutil import make_private_dir, open_private
@@ -737,8 +749,9 @@ def add_parser(subparsers: Any) -> None:
     parser.add_argument("--group", help="The project group, when the folder doesn't tell.")
     parser.add_argument("--cwd", metavar="FOLDER", help="The project folder (default: the current one).")
     parser.add_argument("--app", choices=HOSTS, help="The calling app, when csa can't tell.")
-    parser.add_argument("--worker", action="store_true",
-                        help="The caller is a subagent, not the main session: leave out the pools kept for the main session.")
+    parser.add_argument("--subagent", action="store_true",
+                        help="The caller is the app's own subagent, not the main session: of the pools reserved for the main "
+                        "session it gets only the session's own account. Jobs csa started are recognized without this.")
     parser.add_argument("--all", action="store_true", help=f"Print the start line of every pool, not only the first {SHOWN}.")
     parser.add_argument("--json", action="store_true", help="Print the answer as JSON.")
     parser.add_argument("--config", metavar="FILE", help="Use this file instead of pick.toml in csa's folder.")
@@ -768,7 +781,7 @@ def command(args: argparse.Namespace) -> int:
         kinds = f" (optional: --kind with one of: {', '.join(config.kinds)})" if config.kinds else ""
         return _stop(args, "unknown_tier", f"csa pick: {what}: --tier with one of: {', '.join(config.order[group])}{kinds}")
     answer = choose(config, load_config(config_path()), group=group, tier=args.tier, kind=args.kind,
-                    caller=caller(args.app, subagent=args.worker), access=args.access,
+                    caller=caller(args.app, subagent=args.subagent), access=args.access,
                     cwd=cwd if args.cwd else None)
     record(answer, args.kind is not None)
     print(json.dumps(answer, indent=2, ensure_ascii=False) if args.json else render(answer, show_all=args.all))

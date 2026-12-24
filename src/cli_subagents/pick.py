@@ -692,7 +692,8 @@ def _room_text(item: dict[str, Any], now: float) -> str:
 
 def render(answer: dict[str, Any], *, show_all: bool = False) -> str:
     now = answer["generated_at"]
-    app = HOST_LABELS.get(answer["app"], "unknown app") + {"main": "", "subagent": ", subagent", "worker": ", csa worker"}[answer["caller"]]
+    app = HOST_LABELS.get(answer["app"], "unknown app")
+    app += {"main": "", "subagent": ", subagent", "worker": ", csa worker"}[answer["caller"]]
     what = ", ".join(filter(None, (answer["tier"], answer["kind"], answer["group"])))
     lines = [f"csa pick: {what} ({app}). Advice only: a model or account your user named comes first."]
     lines += [f"Note: {note}" for note in answer["notes"]]

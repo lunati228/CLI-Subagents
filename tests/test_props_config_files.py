@@ -156,7 +156,8 @@ def model_rule(g):
     efforts = maybe(g, lambda: sorted({g.choice(REVIEW_EFFORTS) for _ in range(g.integer(0, 3))}))
     default = maybe(g, lambda: g.choice(REVIEW_EFFORTS if efforts is None else efforts)) if efforts != [] else None
     line = lambda: ("".join(char for char in g.text() if ord(char) >= 32) + g.word()).strip()  # noqa: E731
-    return ModelRule(models=g.list(lambda: some_text(g), 1, 3), efforts=efforts, default=default, instead=maybe(g, line))
+    return ModelRule(models=g.list(lambda: some_text(g), 1, 3), efforts=efforts, default=default, instead=maybe(g, line),
+                     helpers=g.boolean())
 
 
 def any_config(g, root):
@@ -168,7 +169,7 @@ def any_config(g, root):
                               ClaudeSandboxSettings(g.choice(("off", "powershell", "block-bash")),
                                                     g.list(lambda: folder(g, root), 0, 2), g.integer(1, 86400)))
     return Config(runtimes, g.integer(1, 90), g.integer(0, 5), maybe(g, lambda: g.integer(1, 90)), sandbox, shared,
-                  [model_rule(g) for _ in range(g.integer(0, 3))])
+                  [model_rule(g) for _ in range(g.integer(0, 3))], maybe(g, lambda: folder(g, root)))
 
 
 class ConfigTomlProperties(TempHome):

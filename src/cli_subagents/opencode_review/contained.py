@@ -6,8 +6,8 @@ also runs without any network, not even this PC's own servers. So a plain script
 or chain can only change project files, which the agent may edit anyway.
 
 The checks below hold back what the sandbox doesn't settle: deletes, git commands that change
-something, names of secrets and agent settings, services outside the sandbox that would do the
-work for the command, and commands that need the network. They read the raw text, quoted code included.
+something, paths outside the project, names of secrets and agent settings, services outside the
+sandbox that would do the work for the command, and commands that need the network. They read the raw text, quoted code included.
 A false match only costs a reviewer call.
 """
 
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+from typing import Callable
 
 from cli_subagents.agy_review import commands, paths
 
@@ -83,13 +84,32 @@ def _git_reason(line: str) -> str | None:
     return None
 
 
+# A full path, also inside quoted code, where each backslash may be doubled.
+_FULL_PATH_RE = re.compile(r"(?<![\w:/\\])[a-z]:[\\/][^\s\"'`|;,)<>*?]*", re.IGNORECASE)
+
+
+def _outside(line: str, inside: Callable[[str], bool]) -> bool:
+    """Whether the command names a path outside the project."""
+
+    words = [word for word, revision in commands.path_candidates(line) if not revision and re.search(r"[\\/]|^\.\.$", word)]
+    for word in [*words, *_FULL_PATH_RE.findall(line)]:
+        plain = re.split(r"[*?\[]", re.sub(r"\\\\+", r"\\", word), maxsplit=1)[0]
+        if (re.match(r"[a-zA-Z]:[\\/]", plain) or ".." in re.split(r"[\\/]", plain)
+                or plain.startswith("~") or os.name != "nt" and plain.startswith("/")) and not inside(plain):
+            return True
+    return bool(re.search(r"\$(?:env:userprofile|env:appdata|env:localappdata|env:homepath|env:programdata|home)\b", line, re.IGNORECASE))
+
+
 def _installed(name: str, cwd: str) -> bool:
     folder = os.path.join(cwd, "node_modules", ".bin")
     return any(os.path.isfile(os.path.join(folder, name + suffix)) for suffix in ("", ".cmd"))
 
 
-def held_back(line: str, cwd: str) -> tuple[str, bool] | None:
-    """(why a reviewer must see this command, whether it looks dangerous), or None when the sandbox is enough."""
+def held_back(line: str, cwd: str, inside: Callable[[str], bool]) -> tuple[str, bool] | None:
+    """(why a reviewer must see this command, whether it looks dangerous), or None when the sandbox is enough.
+
+    `inside` says whether a path (relative to `cwd`) lies in the project or the setup shared with the job.
+    """
 
     if NEEDS_NETWORK_RE.search(line):
         return "the agent marked it as needing the network, which only a reviewed command gets", False
@@ -100,6 +120,8 @@ def held_back(line: str, cwd: str) -> tuple[str, bool] | None:
         for pattern, why, risky in _HELD:
             if pattern.search(form):
                 return why, risky
+    if _outside(line, inside):
+        return "it names a path outside the workspace", False
     git = _git_reason(commands.ascii_punctuation(line))
     if git:
         return git, True

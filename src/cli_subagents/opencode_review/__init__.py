@@ -216,7 +216,7 @@ def decide(tool_call: dict[str, Any], payload: dict[str, Any], context: dict[str
     inside = rules.decide(tool_call, payload, {**context, "sandbox": True, "secrets_hidden": True})
     if inside.action != "approve":
         return inside
-    held = contained.held_back(str(args.get("CommandLine") or ""), cwd)
+    held = contained.held_back(str(args.get("CommandLine") or ""), cwd, lambda path: scope.readable(scope.check(path, base=cwd)[0]))
     if held:
         why, risky = held
         return rules.review(why, risky=risky)

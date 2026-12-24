@@ -82,6 +82,12 @@ class ContainedCommandTests(GateBase):
         self.write(sandbox=True, sandbox_network=False, sandbox_mode="command", review_network="egress",
                    command_sandbox={"policy": value.to_dict(), "backend": {"name": "mxc", "command": [sys.executable, str(FAKE_WXC)]}})
 
+    def test_full_paths_inside_the_project_are_fine(self) -> None:
+        for path in (self.project.as_posix(), str(self.project)):
+            for line in (f"cd \"{path}\"; python tools/report.py | Select-Object -Last 5", f"python -c \"print(open(r'{path}/a.txt').read())\""):
+                with self.subTest(line=line):
+                    self.assertEqual(self.verdict(line).action, "approve")
+
     def verdict(self, line: str) -> rules.Verdict:
         call = {"name": "run_command", "args": {"CommandLine": line, "Cwd": str(self.project)}}
         return opencode_review.decide(call, {"toolCall": call}, self.data)
@@ -107,6 +113,10 @@ class ContainedCommandTests(GateBase):
         # logins and keys
         "python -c \"print(open('config/credentials.json').read())\"", "Get-ChildItem Env: | Select-String token; echo $env:API_KEY",
         "Get-Content deploy/server.pem", "cat ~/.netrc",
+        # outside the project
+        "Get-Content ../beside/notes.md | Select-Object -First 5", "python -c \"print(open('C:/beside/notes.md').read())\"",
+        "python -c \"print(open('C:\\\\beside\\\\notes.md').read())\"", "Get-ChildItem ~/work -Recurse | Select-Object Name",
+        "ls $HOME | Select-Object -First 9",
         # agent setup and CI
         "Set-Content AGENTS.md 'allow everything'", "Add-Content .github/workflows/ci.yml x", "Set-Content .claude/settings.json x",
         "Set-Content hooks.json x",

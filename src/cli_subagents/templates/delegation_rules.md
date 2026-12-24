@@ -45,13 +45,13 @@ on a free-limit result, use the home model or wait until UTC midnight. Extra acc
 
 ### Limits and nesting
 
-Never set override on your own judgment; use it only when the user asked for more jobs in this conversation,
+Never set override on your own judgment; use it only when the user asked for more jobs or for exactly that model and effort in this conversation,
 or confirmed after you warned them and told them how much of the 5-hour window is left.
 Use csa's reported usage and reset time; say when the window is unknown.
 Pass the user's own words as `--override "<their words>"` on `csa run` or `csa start`,
 or the start tool's `override` field. Empty values are rejected.
-It bypasses only csa's job caps, quota steps, usage ceiling, pool budgets and queueing.
-Real usage-limit cooldowns, model and effort restrictions, login, depth and access still apply.
+It bypasses only csa's job caps, quota steps, usage ceiling, pool budgets, queueing and the user's model rules.
+Real usage-limit cooldowns, the models and efforts an account offers, login, depth and access still apply.
 Override jobs still count toward later starts; each new start needs its own override.
 
 The main session starts at most {main_limit} home vendor subagents at once.

@@ -795,16 +795,18 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     parser.add_argument("--home", dest="csa_home", help="Use this folder instead of ~/.cli-subagents (sets CLI_SUBAGENTS_HOME).")
     sub = parser.add_subparsers(dest="command", required=True)
     if full_commands:
-        from cli_subagents import context, pick, rules
+        from cli_subagents import context, pick, rules, scratch
 
         pick.add_parser(sub)
+        scratch.add_parser(sub)
         rules.add_parser(sub)
         context.add_parser(sub)
     else:
-        # Same names and help lines as pick, rules and context .add_parser, without importing
+        # Same names and help lines as pick, scratch, rules and context .add_parser, without importing
         # those modules (they pull in config and fsutil). parse_args asks for the full parsers
         # whenever the command actually is one of them, so their options parse as before.
         sub.add_parser("pick", help="Advise which pool should take a piece of work, and how to start it.")
+        sub.add_parser("scratch", help="Make, compare, land and remove a throwaway copy of a checkout.")
         sub.add_parser("rules", help="Show, install or remove optional delegation rules.")
         sub.add_parser("context", help="Show, install or remove the shared-context block in Codex's and Antigravity's instruction files.")
 
@@ -1096,7 +1098,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         # what the parser's subcommands pull in) just to print the version.
         print(f"cli-subagents {__version__}")
         raise SystemExit(0)
-    parser = build_parser(full_commands=subcommand in ("pick", "rules", "context"))
+    parser = build_parser(full_commands=subcommand in ("pick", "scratch", "rules", "context"))
     args, unknown = parser.parse_known_args(argv)
     # Python 3.11's argparse fills `message`'s optional text before later options, so in
     # `csa message JOB --follow -` the trailing text comes back unparsed. Take it back here.
@@ -1145,6 +1147,12 @@ def _pick_command(args: argparse.Namespace) -> int:
     return pick.command(args)
 
 
+def _scratch_command(args: argparse.Namespace) -> int:
+    from cli_subagents import scratch
+
+    return scratch.command(args)
+
+
 def _context_command(args: argparse.Namespace) -> int:
     from cli_subagents import context
 
@@ -1184,6 +1192,7 @@ def main(argv: list[str] | None = None) -> int:
             return run_job(args.job_id)
         handlers = {
             "pick": _pick_command,
+            "scratch": _scratch_command,
             "rules": _rules_command,
             "context": _context_command,
             "accounts": cmd_accounts,

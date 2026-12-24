@@ -364,6 +364,7 @@ class Config:
     sandbox: SandboxSettings = field(default_factory=SandboxSettings)
     reviewers: list[ReviewerEntry] | None = None  # [review] reviewers: the shared review chain
     model_rules: list[ModelRule] = field(default_factory=list)
+    scratch_folder: Path | None = None  # [scratch] folder: where `csa scratch make` puts copies
     # Load-time warnings (M1): shared account homes warn here and on stderr in load_config
     # instead of raising, so repair commands (`csa accounts ...`) stay usable. Derived, not saved.
     warnings: list[str] = field(default_factory=list, compare=False)
@@ -428,6 +429,19 @@ def _opt_models(value: Any) -> list[str] | None:
         return None
     items = [value] if isinstance(value, str) else list(value)
     return [str(item).strip() for item in items if str(item).strip()] or None
+
+
+def _scratch_folder(value: Any) -> Path | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {"folder"}:
+        raise ValueError("[scratch] takes only folder")
+    folder = value.get("folder")
+    if folder is None:
+        return None
+    if not isinstance(folder, str) or not folder.strip() or not (path := _path(folder, Path())).is_absolute():
+        raise ValueError("[scratch] folder must be the full path of a folder")
+    return path
 
 
 def _model_rules(value: Any) -> list[ModelRule]:
@@ -928,6 +942,7 @@ def load_config(path: Path | None = None) -> Config:
         sandbox=_sandbox_from(data.get("sandbox")),
         reviewers=shared,
         model_rules=_model_rules(data.get("model_rules")),
+        scratch_folder=_scratch_folder(data.get("scratch")),
         warnings=warnings,
     )
 
@@ -1141,6 +1156,8 @@ def dump_config(config: Config) -> str:
                 lines.append(f"models = {_toml_strings(account.models)}")
             if account.soft_model_limits:
                 lines.append("soft_model_limits = true")
+    if config.scratch_folder is not None:
+        lines += ["", "[scratch]", f"folder = {_toml_value(_path_text(config.scratch_folder))}"]
     for rule in config.model_rules:
         lines += ["", "[[model_rules]]", f"models = {_toml_strings(rule.models)}"]
         if rule.efforts is not None:

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.99
+
+- The Usage panel leaves out accounts that are turned off, and `csa usage` no longer lists their spend. Before, an OpenRouter key shared with an account that is on was listed twice.
+- The Usage panel names every Claude seat by its account name; the plan stands beside it. Before, a seat was called just "Pro" or "Max" when no other had that plan.
+- After a change to `config.toml`, the Usage panel no longer shows the stored figures from before it, so a renamed account has its new name at once.
+
 ## 0.2.98
 
 - csa now says when a Claude Code or Antigravity job runs on another model than the start named: `csa run --watch` and `csa watch` return at once with a `[csa] WRONG MODEL` line, `csa peek` shows it, and the job carries a warning. The job itself runs on until you cancel it. In 834 recorded jobs every reported model was the one asked for, so it would have said nothing there.

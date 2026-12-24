@@ -166,11 +166,11 @@ test('usage shows extra subscription seats under the CLI seat with its refresh n
     seat('teamseat', 'team', { checked_at: now - 4000, updated_at: now - 4000 }),
   ], spend: [] }, [], now * 1000)
   const claude = view.sections.find(section => section.key === 'claude')!
-  // Right under the CLI seat (and its nested Fable row), named by plan unless another seat has the same one.
+  // Right under the CLI seat (and its nested Fable row), each under its own name.
   expect(claude.items.map(item => item.kind === 'row' ? item.name : item.label))
-    .toEqual(['This app', 'CLI seat', 'Fable', 'Pro', 'maxseat', 'Team'])
-  const pro = claude.items.find(item => item.kind === 'row' && item.name === 'Pro')!
-  expect(pro.kind === 'row' && pro.plan).toBe(null)
+    .toEqual(['This app', 'CLI seat', 'Fable', 'personal', 'maxseat', 'teamseat'])
+  const pro = claude.items.find(item => item.kind === 'row' && item.name === 'personal')!
+  expect(pro.kind === 'row' && pro.plan).toBe('Pro')
   expect(pro.kind === 'row' && pro.five).toEqual({ left: 80, reset: '2h' })
   expect(pro.kind === 'row' && pro.week?.left).toBe(40)
   expect(pro.kind === 'row' && pro.note).toContain('checked <1m ago')
@@ -179,11 +179,21 @@ test('usage shows extra subscription seats under the CLI seat with its refresh n
   expect(expired.kind === 'row' && expired.plan).toBe('Max')
   expect(expired.kind === 'row' && expired.note).toContain('refresh failed')
   expect(expired.kind === 'row' && expired.five).toBeNull()
-  const stale = claude.items.find(item => item.kind === 'row' && item.name === 'Team')!
+  const stale = claude.items.find(item => item.kind === 'row' && item.name === 'teamseat')!
   expect(stale.kind === 'row' && stale.note).toContain('figures expired')
   expect(stale.kind === 'row' && stale.five).toBeNull()
   // The extra seats are not filed under Other accounts.
   expect(view.sections.find(section => section.key === 'other')?.items ?? []).toEqual([])
+})
+
+test('usage leaves out an account that is turned off, but not a main login', () => {
+  const off = (account: string, extra: Record<string, unknown> = {}) => ({
+    runtime: 'claude', account, plan: null, state: 'disabled', cooldown_until: null, running_jobs: 0, max_jobs: 2,
+    source: null, label: account, updated_at: null, windows: [], ...extra,
+  })
+  const view = usageView({ accounts: [off('trial'), off('main', { primary: true, checked_at: null })], spend: [] }, [], now * 1000)
+  const names = view.sections.flatMap(section => section.items).map(item => item.kind === 'row' ? item.name : item.label)
+  expect(names).toEqual(['This app', 'main'])
 })
 
 test('spend over its cap stands out, and app windows convert percent used', () => {

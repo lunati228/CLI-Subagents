@@ -508,9 +508,8 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
   const add = (key: string, item: QuotaRow | SpendRow) =>
     sections.find(section => section.key === key)!.items.push(item)
   add('claude', appRow(limits, nowMs))
-  const plans = (usage?.accounts ?? []).filter(account => (account.provider ?? account.runtime) === 'claude'
-    && (isPrimary(account) || account.checked_at !== undefined)).map(account => planBadge(account.plan))
   for (const account of usage?.accounts ?? []) {
+    if (account.state === 'disabled' && !isPrimary(account)) continue
     const provider = account.provider ?? account.runtime
     // A seat csa read with /usage carries checked_at (possibly null); the primary is one even in
     // older feeds that predate the field.
@@ -533,11 +532,7 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
       const lastReading = fresh && account.check_failed ? `figures from ${ago((now - account.updated_at!) * 1000)} ago` : null
       const note = [checked, account.check_failed ? 'refresh failed' : observed && !fresh ? 'figures expired' : status.note, lastReading]
         .filter(Boolean).join(' · ') || null
-      // Seats after the CLI seat are named by their plan ("Pro", "Max") while no other seat has that plan.
-      const byPlan = !isPrimary(account) && plan !== null && plans.filter(other => other === plan).length === 1
-      const seatName = byPlan ? plan : name
-      add('claude', row(seatName, fresh ? account.windows.filter(w => w.group === null) : [],
-        { note, ...(byPlan ? { plan: null } : {}) }))
+      add('claude', row(name, fresh ? account.windows.filter(w => w.group === null) : [], { note }))
       const fable = fresh ? account.windows.filter(w => w.group === 'Fable') : []
       if (fable.length) add('claude', row('Fable', fable, { plan: null, nested: true, note: null, noteTone: undefined }))
     } else if (provider === 'codex' && isPrimary(account) && plan !== 'Free') {

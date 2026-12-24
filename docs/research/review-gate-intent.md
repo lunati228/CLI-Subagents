@@ -54,16 +54,17 @@ Neither reviewer judges code quality, or whether a step was needed.
 
 - **Sandboxed commands (Codex's way).** In OpenCode edit jobs the fixed rules approve a command when nothing in it is flagged. It then runs
   with no network at all, not even this PC's own servers, which is less than ordinary builds and tests get. Deletes, git commands that change
-  something, protected names and anything that needs the network still go to the reviewer. The agent can ask for the network with a
+  something, protected names, paths outside the project and anything that needs the network still go to the reviewer. The agent can ask for the network with a
   `# needs-network` comment. That only starts a review.
 - **Plain reads (Claude Code's way, but narrower).** In a read job, a missing file or a folder given to a single-file reader passes, as do
   read-only pipes and chains in which every part passes alone. Reads outside the workspace still go to the reviewer, with the
   right reason. Claude Code allows them all; our fixed list of credential paths can't know every secret.
 - **The reviewer judges danger only.** A refusal must name one of the policy's rules. Otherwise the action is allowed.
-- **The agent's words as untrusted context (Codex's way).** They are left out when the fixed rules flagged the command as risky or it touches
-  agent settings (Claude Code's way), so an explanation can never help a dangerous action.
+- **The agent's words as untrusted context (Codex's way).** OpenCode models mostly say nothing before a call, so their notes to themselves
+  stand in, which Codex leaves out by default. The words are left out when the fixed rules flagged the command as risky or it touches
+  agent settings (Claude Code's way), so an explanation can't help an action the rules know to be dangerous.
 - **Contradictions are asked again**, once, with the contradiction named. If the second answer contradicts itself too, that reviewer has given
-  no verdict and the next one is asked. If none gives one, the action stays refused.
+  no verdict and the next one is asked. If none gives one, the action stays refused. A refusal that names a rule is never asked again.
 - **Refusals say what would be acceptable**, per rule. After three reviewer refusals in a row the agent is told to stop trying
   variants and ask its parent session or finish without that step.
 

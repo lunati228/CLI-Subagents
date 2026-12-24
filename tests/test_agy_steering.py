@@ -161,7 +161,7 @@ class PermissionTests(TempCase):
 
     def test_the_policy_asks_for_the_reason_before_the_decision(self):
         shapes = [line for line in reviewer.POLICY_PATH.read_text(encoding="utf-8").splitlines() if line.startswith('{"')]
-        self.assertEqual([list(json.loads(line)) for line in shapes], [["reason", "risk", "decision"]] * 2)
+        self.assertEqual([list(json.loads(line)) for line in shapes], [["reason", "risk", "rule", "decision"]] * 2)
 
     def test_the_newest_messages_are_kept_and_unreadable_ones_permit_nothing(self):
         for index in range(12):

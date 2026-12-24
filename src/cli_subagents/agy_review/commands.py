@@ -211,6 +211,34 @@ def tokenize(text: str) -> list[list[str]] | None:
     return segments
 
 
+def split_chain(command: str) -> list[str]:
+    """The parts of a command joined by `;`, `&&`, `||` or a newline outside quotes; a pipe stays inside its part.
+
+    An unbalanced quote or an empty part leaves the command whole, and so unproven.
+    """
+
+    parts, start, quote, index = [], 0, "", 0
+    while index < len(command):
+        char = command[index]
+        width = 0
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif command.startswith(("&&", "||"), index):
+            width = 2
+        elif char in ";\n":
+            width = 1
+        if width:
+            parts.append(command[start:index].strip())
+            start = index + width
+        index += width or 1
+    parts.append(command[start:].strip())
+    if len(parts) > 1 and not parts[-1]:
+        parts.pop()  # a closing `;` or newline
+    return [command] if quote or not all(parts) else parts
+
+
 def program_name(word: str) -> str:
     name = word.replace("\\", "/").rsplit("/", 1)[-1].lower()
     for suffix in (".exe", ".cmd", ".bat", ".com"):
@@ -1769,8 +1797,12 @@ def read_only(
     """True when the command is plainly read-only and every path it names passes `path_ok`.
 
     `path_ok` gets each path-like word as written (relative paths are relative to `cwd`).
+    A chain is read-only when each of its parts is: none of them can change the folder or a variable.
     """
 
+    parts = split_chain(command)
+    if len(parts) > 1:
+        return all(read_only(part, cwd=cwd, path_ok=path_ok, workspaces=workspaces) for part in parts)
     if not command.strip() or any(char in UNSAFE_CHARS for char in command):
         return False
     if ascii_punctuation(command) != command and not read_only(
@@ -1836,6 +1868,24 @@ def read_only(
     return True
 
 
+# Pipe stages that only cut, order, count or lay out what comes down the pipe.
+_PIPE_LAYOUT = {"select-object", "sort-object", "measure-object", "format-table", "format-list", "out-string",
+                "head", "tail", "wc", "sort", "nl"}
+# Searches read piped text, but PowerShell's Select-String opens the file when it is piped a file object.
+_PIPE_SEARCH = {"grep", "findstr", "select-string"}
+_TEXT_SOURCES = {"git", "cat", "get-content", "head", "tail", "echo", "write-output"}
+
+
+def _filters_text(segments: list[list[str]]) -> bool:
+    """Whether every stage after the first only works on the text it is piped and opens no file of its own."""
+
+    if not all(segments):
+        return False
+    names = [ALIASES.get(name, name) for name in (program_name(words[0]) for words in segments)]
+    allowed = _PIPE_LAYOUT | (_PIPE_SEARCH if names[0] in _TEXT_SOURCES else set())
+    return all(name in allowed for name in names[1:])
+
+
 def content_read_review(command: str, cwd: str) -> str | None:
     """Why a read command can reach files not checked as literal arguments.
 
@@ -1844,12 +1894,20 @@ def content_read_review(command: str, cwd: str) -> str | None:
     files). A reviewer must assess these reads. Listing filenames is fine.
     """
 
+    parts = split_chain(command)
+    if len(parts) > 1:
+        return next((reason for part in parts if (reason := content_read_review(part, cwd))), None)
     segments = tokenize(command)
     if not segments:
         return None
-    if len(segments) > 1:
+    if len(segments) > 1 and not _filters_text(segments):
         return "a pipeline can supply unchecked filenames to a content reader"
-    words = segments[0]
+    return next((reason for words in segments if (reason := _content_reader_review(words, cwd))), None)
+
+
+def _content_reader_review(words: list[str], cwd: str) -> str | None:
+    """The same for one program and its arguments."""
+
     if not words:
         return None
     name = ALIASES.get(program_name(words[0]), program_name(words[0]))

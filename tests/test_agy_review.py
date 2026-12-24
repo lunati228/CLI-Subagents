@@ -507,7 +507,7 @@ class CommandsTests(TempCase):
 
     def test_read_only_rejects(self) -> None:
         for command in (
-            "echo hi > out.txt", "ls; ls", "ls && ls", "echo $(whoami)", "echo `whoami`", "echo %PATH%",
+            "echo hi > out.txt", "ls;; ls", "ls & ls", "echo $(whoami)", "echo `whoami`", "echo %PATH%",
             "echo $env:USERNAME", "gci env:", "git -c core.pager=sh log", "git branch -D x", "git push",
             "find . -exec ls", "rg --pre cat foo", "sort -o out.txt in.txt", "", "ls |", 'echo "oops',
         ):

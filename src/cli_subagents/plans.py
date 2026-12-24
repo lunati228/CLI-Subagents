@@ -81,7 +81,7 @@ class Limits:
     max_effort_source: str | None = None
     models: list[str] | None = None
     models_source: str | None = None
-    soft: bool = False  # the user's own models and max_effort, which an override passes
+    soft: bool = False  # the user's own models and max_effort, which override_model passes
 
     def describe(self) -> dict[str, object]:
         data: dict[str, object] = {"max_jobs": self.max_jobs, "max_jobs_from": self.max_jobs_source}
@@ -233,42 +233,8 @@ def effective_plan(runtime: RuntimeConfig, account: Account) -> tuple[str | None
     return plan, False
 
 
-# Parts of a model ID that don't tell one model from another.
-_COMMON_WORDS = {"claude", "gpt", "gemini", "opencode", "free", "latest", "preview",
-                 "minimal", "low", "medium", "high", "xhigh", "max"}
-
-
-# "cap", "limit" and "quota" aren't here: csa has job caps and usage limits too.
-_MONEY_RE = re.compile(r"\b(?:spend|spending|spent|costs?|money|budget|dollars?|usd|euros?|eur)\b|\$(?![a-z_{(])|€", re.IGNORECASE)
-MONEY_WORDS = ('which must name the money: spend, spending, cost, money, budget, or an amount such as $5 '
-               '("cap" or "limit" alone can mean the number of jobs)')
-
-
-def words_name_money(words: str | None) -> bool:
-    """Whether the user's words are about money. Words that ask for more jobs must not pass a spend cap."""
-
-    return bool(words and _MONEY_RE.search(words))
-
-
-def words_name(words: str | None, model: str | None, effort: str | None = None) -> bool:
-    """Whether the user's words name this model, and the effort when one is given.
-
-    Words that ask for more jobs must not pass a rule about models: "start 8 opus agents" says nothing about max.
-    """
-
-    if not words or not model:
-        return False
-    said, name = words.lower(), re.sub(r"\[[^\]]*\]$", "", model.strip().lower())
-
-    def has(word: str) -> bool:
-        return bool(re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", said))
-
-    parts = [word for word in re.findall(r"[a-z]{3,}", name) if word not in _COMMON_WORDS]
-    return (has(name) or any(has(word) for word in parts)) and (not effort or has(effort.strip().lower()))
-
-
 def account_limits(runtime: RuntimeConfig, account: Account, *, lifted: bool = False) -> Limits:
-    """`lifted`: the start carries the user's words, which pass an account's own `models` and `max_effort`
+    """`lifted`: the start has an `override_model`, which passes an account's own `models` and `max_effort`
     when it says they are the user's rules (`soft_model_limits`), and never what its plan offers."""
 
     plan, auto = effective_plan(runtime, account)

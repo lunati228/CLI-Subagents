@@ -14,7 +14,7 @@ from typing import Any, BinaryIO
 
 from cli_subagents.account_names import Records, own_name
 from cli_subagents.config import Account, QuotaPool, RuntimeConfig, account_kind, default_primary, state_dir
-from cli_subagents.plans import account_cap, account_limits, claude_account_id, claude_account_label, claude_caller_id, detect_claude_plan, effective_plan, model_allowed, words_name, words_name_money
+from cli_subagents.plans import account_cap, account_limits, claude_account_id, claude_account_label, claude_caller_id, detect_claude_plan, effective_plan, model_allowed
 from cli_subagents.fsutil import (
     ADMISSION_STALL_TIMEOUT_S,
     file_lock,
@@ -108,7 +108,7 @@ def same_account_refusal(runtime: RuntimeConfig, names: list[str], native_tool: 
     text = (f"Account {seats} is signed in to the same account as this session, so it is not a separate seat: "
             f"a job there would spend this session's own quota. Use {native_tool} instead, or sign that seat in "
             f"to another account (for the CLI seat: `claude auth login` in a terminal).")
-    text += " To continue an earlier csa job here, `csa message <job> --account <name>` keeps its conversation."
+    text += " To continue an earlier csa job here, `csa message <job> --account <name>` keeps its conversation. No override lifts this."
     if overridden:
         text += " --allow-same-account cannot change this: the same account is never a second seat."
     return text
@@ -832,6 +832,8 @@ def _acquire(
     model: str | None = None,
     job_id: str | None = None,
     override: str | None = None,
+    override_spend: str | None = None,
+    override_model: str | None = None,
     started_on: Collection[str] = (),
 ) -> tuple[Lease | None, float | None, bool]:
     """Lease the best free account.
@@ -849,7 +851,7 @@ def _acquire(
     state = quota.pool_state(runtime, limits.count_active(), time.time(), exclude_job=job_id) if pool else None
     accounts, earliest = ranked_accounts(
         runtime, pinned=pinned, exclude=exclude, prefer=prefer, model=model or runtime.default_model, pool=pool,
-        lifted=words_name(override, model or runtime.default_model),
+        lifted=bool(override_model),
     )
     if not override and pool and pool.total is not None and state.executing_totals.get(pool.name, 0) >= pool.total:
         return None, earliest, bool(accounts)
@@ -860,7 +862,7 @@ def _acquire(
     usage_records = load_usage(runtime.runtime)
     now = time.time()
     for account in accounts:
-        passes_soft = words_name_money(override) or account.name in started_on
+        passes_soft = bool(override_spend) or account.name in started_on
         if spend.applies(account, passes_soft=passes_soft):
             summary = spend.snapshot(runtime, account)
             if spend.blocked(account, summary):

@@ -1073,6 +1073,7 @@ class Runner:
         queued_since = time.time()
         last_wait: tuple[str, float] | None = None
         selection = dict(model=self.spec.model, job_id=self.job_id, override=self.spec.override,
+                         override_spend=self.spec.override_spend, override_model=self.spec.override_model,
                          started_on=self._started_on())
         while True:
             if self._stop_outcome():
@@ -1149,7 +1150,7 @@ class Runner:
         index = len(self.attempts)
         try:
             budget = spend.reserve(self.runtime_config, lease.account, self.job_id, index,
-                                   passes_soft=plans.words_name_money(self.spec.override) or lease.account.name in self._started_on())
+                                   passes_soft=bool(self.spec.override_spend) or lease.account.name in self._started_on())
         except spend.SpendLimitError as exc:
             return AttemptResult(BUDGET, message=str(exc), before_start=True)
         try:
@@ -1207,7 +1208,7 @@ class Runner:
                     self.warnings.append(f"could not move the session from {owner}; starting a new one")
                 session, prompt = None, fallback_prompt or prompt
         spec = dataclasses.replace(self.spec, resume_session=session, max_budget_usd=budget)
-        limits = plans.account_limits(self.runtime_config, account, lifted=plans.words_name(self.spec.override, self.spec.model))
+        limits = plans.account_limits(self.runtime_config, account, lifted=bool(self.spec.override_model))
         requested = spec.effort or (plans.effort_suffix(spec.model) if self.spec.runtime == "antigravity" else None)
         capped = plans.cap_effort(requested, limits)
         effort_notes = []
@@ -1222,7 +1223,7 @@ class Runner:
             if note:
                 effort_notes.append(note)
         self.warnings += [note for note in effort_notes if note not in self.warnings]
-        if not self.spec.override and not self.spec.resume_session:
+        if not self.spec.override_model and not self.spec.resume_session:
             # Admission judged one account; a queued or failover lease can lower the effort differently.
             message = model_rules.lowered_problem(self.config.model_rules, self.spec.runtime, spec.model, requested, capped,
                                                   f"{account.name}: {limits.max_effort_source or 'what it offers'}")

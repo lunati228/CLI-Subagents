@@ -3,8 +3,7 @@
 Two kinds of limits must not be mixed up. What an account offers (its plan preset, and `models` and
 `max_effort` unless the account sets `soft_model_limits`) stays hard: no words of the user change it.
 What the user prefers is a rule: a start that breaks one is refused with the right way to start, and
-`override=<the user's words>` lets it through when the words name the model, and the effort where that
-breaks the rule. Without rules nothing here changes a start.
+`override_model=<the user's words>` lets it through. Without rules nothing here changes a start.
 """
 
 from __future__ import annotations
@@ -151,8 +150,8 @@ def _offered(runtime: RuntimeConfig, candidates: Sequence[Account], model: str, 
 
 
 def check(rules: Sequence[ModelRule], runtime: RuntimeConfig, candidates: Sequence[Account],
-          model: str | None, effort: str | None, override: str | None) -> str | None:
-    """Refuse a start that breaks a rule. With an override: the note that says what it let through."""
+          model: str | None, effort: str | None, override_model: str | None) -> str | None:
+    """Refuse a start that breaks a rule. With an override_model: the note that says what it let through."""
 
     found = problem(rules, runtime.runtime, model, effort)
     if found is None:
@@ -162,15 +161,14 @@ def check(rules: Sequence[ModelRule], runtime: RuntimeConfig, candidates: Sequen
     hidden = named and _hidden_effort(runtime.runtime, model)
     by_effort = named and not hidden and bool(rule_for(rules, runtime.runtime, model).efforts)
     if not named or (actual is None and by_effort):
-        raise ModelRuleError(found)  # naming it is all that's missing
-    if plans.words_name(override, model, actual if by_effort else None):
-        return f"{model} at {actual or 'its own effort'} is outside the user's model rules; override let it through"
+        raise ModelRuleError(f"{found} No override replaces that.")
+    if override_model:
+        return f"{model} at {actual or 'its own effort'} is outside the user's model rules; override_model let it through"
     if _offered(runtime, candidates, model, actual):
         found += (" Only if the user asked for exactly this model and effort, start again with "
-                  "override=<their words>, which must name "
-                  f"{'both' if by_effort else 'the model'}.")
+                  "override_model=<their words> (flag --override-model).")
     else:
-        found += " An override wouldn't help: no account here offers that pair."
+        found += " No override lifts this: no account here offers that pair."
     raise ModelRuleError(found)
 
 
@@ -181,4 +179,5 @@ def lowered_problem(rules: Sequence[ModelRule], runtime: str, model: str | None,
     if not rules or not model or not wanted or capped == wanted or problem(rules, runtime, model, capped) is None:
         return None
     return (f"This account runs {model} at {capped} at most ({source}), and your user's model rules "
-            f"don't allow that. Use another account or model.")
+            f"don't allow that. Use another account or model. Only if the user asked for {model} at {capped}, start "
+            "again with override_model=<their words> (flag --override-model).")

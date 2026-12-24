@@ -112,7 +112,7 @@ class Account:
     max_jobs: int | None = None
     max_effort: str | None = None
     models: list[str] | None = None
-    # True: `models` and `max_effort` are the user's own rules, not what the account offers; override passes them.
+    # True: `models` and `max_effort` are the user's own rules, not what the account offers; override_model passes them.
     soft_model_limits: bool = False
     explicit_only: bool = False  # only a start that names this account may use it
     # How the account is paid for (see account_kind): "subscription", "api" or "openrouter".
@@ -125,10 +125,10 @@ class Account:
     spend_period: str = "month"
     spend_since: str | None = None  # UTC date or ISO datetime; starts a new accounting window
     spend_caps: list[SpendCap] = field(default_factory=list)
-    # The caps above only refuse new starts: no running job gets a budget from them, and override passes them.
+    # The caps above only refuse new starts: no running job gets a budget from them, and override_spend passes them.
     soft_spend_caps: bool = False
     # Soft weekly cap on the OpenRouter key in the account's own settings.json (see openrouter.py).
-    # It refuses new starts like a quota step; override lets one through.
+    # It refuses new starts like a quota step; override_spend lets one through.
     openrouter_weekly_cap_usd: float | None = None
     # Most one job may spend: its --max-budget-usd, so one job can't reserve the whole cap.
     job_budget_usd: float | None = None

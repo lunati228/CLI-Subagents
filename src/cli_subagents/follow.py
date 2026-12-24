@@ -35,7 +35,7 @@ from typing import Any, Callable, Iterator, TextIO
 from cli_subagents import identity, jobs, messages
 from cli_subagents.accounts import account_text
 from cli_subagents.config import load_config
-from cli_subagents.constants import DEFAULT_MAX_WAIT
+from cli_subagents.constants import DEFAULT_MAX_WAIT, OVERRIDES
 from cli_subagents.fsutil import read_json, write_json
 from cli_subagents.runtimes.base import PAUSED, SUCCESS
 
@@ -961,8 +961,7 @@ class Follower:
         if effort := status.get("assigned_effort") or spec.effort:
             parts.append(f"effort {effort}")
         parts.append(f"access {spec.access}")
-        if spec.override:
-            parts.append(f"override={json.dumps(spec.override, ensure_ascii=False)}")
+        parts += [f"{key}={json.dumps(words, ensure_ascii=False)}" for key in OVERRIDES if (words := getattr(spec, key))]
         if account:
             parts.append(account_text(spec.runtime, account))
             self.announced = account

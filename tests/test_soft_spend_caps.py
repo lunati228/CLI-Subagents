@@ -1,4 +1,4 @@
-"""soft_spend_caps: a cap refuses new starts, never ends a running job, and the user's override passes it."""
+"""soft_spend_caps: a cap refuses new starts, never ends a running job, and the user's override_spend passes it."""
 
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -8,13 +8,13 @@ import time
 from unittest.mock import patch
 
 from test_spend import SpendHome
-from cli_subagents import accounts, jobs, limits, messages, openrouter, plans, spend, tools, usage_view
+from cli_subagents import accounts, jobs, limits, messages, openrouter, spend, tools, usage_view
 from cli_subagents.config import Account, SpendCap, load_config, save_config
 from cli_subagents.runner import Runner
 from cli_subagents.runtimes.base import AttemptResult
 
 WORDS = "user said to go over the spend cap tonight"
-MORE_JOBS = "user asked for 6 agents, over the job cap"
+MORE_JOBS = "start 4 more but don't spend too much"
 
 
 class SoftCapHome(SpendHome):
@@ -68,7 +68,7 @@ class SoftCapStartTests(SoftCapHome):
             with self.subTest(when_full=when_full), self.assertRaises(ValueError) as raised:
                 self.create()
             for detail in ("'paid' is at its spend cap for month, so no new job starts there", "$10.00 / $10.00",
-                           "Running jobs finish", "override=<their words>, which must name the money"):
+                           "Running jobs finish", "override_spend=<their words> (flag --override-spend)"):
                 self.assertIn(detail, str(raised.exception))
         self.assertEqual(self.records(), [])
 
@@ -90,10 +90,10 @@ class SoftCapStartTests(SoftCapHome):
 
     def test_override_starts_past_the_cap_and_is_recorded(self):
         self.history(cost=10)
-        job = self.create(override=WORDS)
+        job = self.create(override_spend=WORDS)
         status = jobs.wait_for(job, 60)
         self.assertEqual(status["outcome"], "success", status)
-        self.assertEqual((jobs.read_spec(job).override, status["override"]), (WORDS, WORDS))
+        self.assertEqual((jobs.read_spec(job).override_spend, status["override_spend"]), (WORDS, WORDS))
         self.assertNotIn("--max-budget-usd", self.records()[0]["argv"])
         self.assertAlmostEqual(self.snapshot()["spent_usd"], 10.01)
         with self.assertRaises(ValueError):  # the words cover that job, not the next one
@@ -105,35 +105,54 @@ class SoftCapStartTests(SoftCapHome):
         self.assertEqual(limits.admit(self.config, "claude", account="paid", override=MORE_JOBS).account, "paid")
         waiting = self.create(start=False, override=MORE_JOBS)
         self.history(cost=10)
-        with self.assertRaisesRegex(ValueError, "at its spend cap.*must name the money: spend"):
+        with self.assertRaisesRegex(ValueError, "at its spend cap.*override_spend="):
             self.create(override=MORE_JOBS)
         self.assertEqual(Runner(waiting).run(), 1)  # the cap filled up while it waited: checked again, same rule
         self.assertEqual(jobs.read_status(waiting)["outcome"], "budget")
         self.assertEqual(self.records(), [])
 
-    def test_which_words_name_the_money(self):
-        for words in (WORDS, "Spending is fine", "whatever it costs", "money is no object", "ignore the budget",
-                      "up to $20 more", "20$ more", "another 5 dollars", "5 € more"):
-            self.assertTrue(plans.words_name_money(words), words)
-        for words in (None, "", MORE_JOBS, "go over the cap", "ignore the limit", "use the rest of the quota",
-                      "suspend it", "run it in $HOME", "opus at max"):
-            self.assertFalse(plans.words_name_money(words), words)
+    def test_only_override_spend_lifts_the_cap_and_it_lifts_no_job_cap(self):
+        self.account.max_jobs = 1
+        save_config(self.config)
+        self.history(cost=10)
+        with self.assertRaisesRegex(ValueError, "at its spend cap"):
+            self.create(override_model="spend whatever it costs")
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()):
+            self.create(override_spend="fine")
+            with self.assertRaisesRegex(ValueError, "1 of 1 subagents running.*start again with override=<their words>"):
+                self.create(override_spend="spend whatever it costs")
+
+    def test_a_job_stored_with_only_an_override_goes_on_with_its_job_cap_words(self):
+        """Jobs from before the options were split: their words lift the number of jobs, whatever they say."""
+
+        first = self.run_job(override=WORDS)["job_id"]
+        path = jobs.job_dir(first) / "spec.json"
+        old = {key: value for key, value in json.loads(path.read_text(encoding="utf-8")).items()
+               if key not in ("override_spend", "override_model")}
+        path.write_text(json.dumps(old), encoding="utf-8")
+        self.account.max_jobs = 1
+        save_config(self.config)
+        again = self.create(resume_job=first, start=False)
+        self.assertEqual((jobs.read_spec(again).override, jobs.read_spec(again).override_spend), (WORDS, None))
+        self.history(cost=10)
+        with self.assertRaisesRegex(ValueError, "at its spend cap"):
+            self.create(resume_job=again if jobs.read_status(again).get("session_id") else first)
 
     def test_a_continuation_needs_room_or_an_override_and_keeps_the_original_one(self):
         first = self.run_job()["job_id"]
         self.history(cost=10)
-        with self.assertRaisesRegex(ValueError, "at its spend cap.*override=<their words>.*continue it later"):
+        with self.assertRaisesRegex(ValueError, "at its spend cap.*override_spend=<their words>.*continue it later"):
             self.create(resume_job=first)
-        allowed = self.create(resume_job=first, override=WORDS)
+        allowed = self.create(resume_job=first, override_spend=WORDS)
         self.assertEqual(jobs.wait_for(allowed, 60)["outcome"], "success")
         again = self.create(resume_job=allowed)
         self.assertEqual(jobs.wait_for(again, 60)["outcome"], "success")
-        self.assertEqual(jobs.read_spec(again).override, WORDS)
+        self.assertEqual(jobs.read_spec(again).override_spend, WORDS)
 
     def test_a_helper_is_a_new_start(self):
         self.config.max_depth = 2
         save_config(self.config)
-        parent = self.run_job(override=WORDS)["job_id"]
+        parent = self.run_job(override_spend=WORDS)["job_id"]
         self.history(cost=10)
         with patch.dict(os.environ, {"CLI_SUBAGENTS_DEPTH": "1", "CLI_SUBAGENTS_JOB_ID": parent}):
             with self.assertRaisesRegex(ValueError, "at its spend cap"):
@@ -153,10 +172,10 @@ class SoftCapStartTests(SoftCapHome):
         save_config(self.config)
         self.history(cost=2.5)
         self.assertEqual(self.reserve("first", passes_soft=True), 7.5)
-        with self.assertRaisesRegex(spend.SpendLimitError, "Override cannot bypass"):
+        with self.assertRaisesRegex(spend.SpendLimitError, "No override lifts this cap"):
             self.reserve("second", passes_soft=True)
-        with self.assertRaisesRegex(ValueError, "Override cannot bypass"):
-            self.create(override=WORDS)
+        with self.assertRaisesRegex(ValueError, "No override lifts this cap"):
+            self.create(override_spend=WORDS)
 
 
 class SoftCapRunningJobTests(SoftCapHome):
@@ -220,7 +239,7 @@ class SoftCapRunningJobTests(SoftCapHome):
             self.assertEqual([attempt["account"] for attempt in status["attempts"]], ["first"])
             self.assertIn("at its spend cap", status["message"])
             accounts.clear_cooldown("claude", "first")
-            status = self.run_job(account=None, override=WORDS)
+            status = self.run_job(account=None, override_spend=WORDS)
         self.assertEqual(status["outcome"], "success", status)
         self.assertEqual(status["attempts"][-1]["account"], "paid")
 
@@ -230,7 +249,7 @@ class SoftCapRunningJobTests(SoftCapHome):
         path.write_text("{bad", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "repair it"):
             self.create()
-        status = self.run_job(override=WORDS)
+        status = self.run_job(override_spend=WORDS)
         self.assertEqual(status["outcome"], "success", status)
         self.assertEqual(path.read_text(encoding="utf-8"), "{bad")
 

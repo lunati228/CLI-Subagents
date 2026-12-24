@@ -11,6 +11,7 @@ import time
 import types
 from typing import Any
 
+from cli_subagents.constants import OVERRIDES
 from cli_subagents.errors import ToolError  # noqa: F401  (re-exported)
 
 
@@ -116,6 +117,22 @@ WAIT = {
     "maximum": MAX_WAIT_SECONDS,
     "description": "Wait up to this many seconds for the job to finish before returning.",
 }
+ON_START = ("Never set it on your own judgment: only when the user asked for it in this conversation, or confirmed after you "
+            "warned them and told them how much of the 5-hour window is left.")
+ON_CONTINUE = ("Only when continuing a stopped job; replaces the original job's. Same rules as on subagent_start; "
+               "never on your own judgment.")
+
+
+def _overrides(when: str) -> dict[str, Any]:
+    return {name: {"type": "string", "minLength": 1, "pattern": "\\S",
+                   "description": f"The user's own words {lifts}. Lifts no other limit. {when}"}
+            for name, lifts in OVERRIDES.items()}
+
+
+def _words(arguments: dict[str, Any]) -> dict[str, Any]:
+    return {name: arguments[name] for name in OVERRIDES if arguments.get(name) is not None}
+
+
 DEFINITIONS = [
     {
         "name": "subagent_start",
@@ -141,15 +158,7 @@ DEFINITIONS = [
                     "description": "No longer starts anything: a seat signed in to the calling session's own "
                     "account is always refused, because it is not a separate seat. Accepted for older callers.",
                 },
-                "override": {
-                    "type": "string", "minLength": 1, "pattern": "\\S",
-                    "description": "The user's own words authorizing more parallel jobs, e.g. 'user asked for 6 Codex agents', or a "
-                    "model and effort their model rules refuse, e.g. 'user said: use opus at max here', or a start past a soft spend cap, in words that name the money. "
-                    "Bypasses only csa's caps, queueing and the user's own model rules, never cooldowns, the models and efforts an "
-                    "account offers, login, depth or access. "
-                    "Never set this on your own judgment. Use it only when the user asked for that model and effort, for more jobs or for the spending in this conversation "
-                    "or confirmed after you warned them and told them how much of the 5-hour window is left.",
-                },
+                **_overrides(ON_START),
                 "access": {
                     "type": "string",
                     "default": "edit",
@@ -186,7 +195,7 @@ DEFINITIONS = [
             "(set reply_to to the question's id). After it stopped for any reason (finished, usage limit, cancel, "
             "timeout, error, or lost when the PC or its runner died): continues the same worker conversation as a "
             "new job and returns that job. Always continue a stopped job this way; never start a new job for the "
-            "same work. A continuation keeps the original job's override and waits for a free slot when a cap is full. "
+            "same work. A continuation keeps the original job's overrides and waits for a free slot when a cap is full. "
             "To switch the job's access, folder, extra folders or account, pass access, cwd, add_dirs or account: a stopped job "
             "continues with the new values; a running job first pauses (its worker stops, its conversation is kept), "
             "then continues with them. The worker is told what changed."
@@ -196,12 +205,7 @@ DEFINITIONS = [
                 "job_id": JOB_ID,
                 "text": {"type": "string"},
                 "reply_to": {"type": "string", "description": "Id of the question you are answering."},
-                "override": {
-                    "type": "string", "minLength": 1, "pattern": "\\S",
-                    "description": "Only when continuing a stopped job: the user's own words authorizing it beyond "
-                    "csa's caps, replacing the original job's override. Same rules as on subagent_start; "
-                    "never on your own judgment.",
-                },
+                **_overrides(ON_CONTINUE),
                 "access": {
                     "type": "string",
                     "description": "Continue with this access instead of the job's own (up or down). Same rules as "
@@ -277,11 +281,7 @@ DEFINITIONS = [
             "text": {"type": "string", "description": "Optional follow-up for the resumed worker."},
             "account": {"type": "string", "description": "Continue on this account instead of the job's own, "
                         "keeping the conversation where the runtime supports moving it (Claude/Antigravity)."},
-            "override": {
-                "type": "string", "minLength": 1, "pattern": "\\S",
-                "description": "Only when the user authorized this start beyond csa's caps, replacing the original "
-                "job's override. Same rules as on subagent_start; never on your own judgment.",
-            },
+            **_overrides(ON_CONTINUE),
         }, ["job_id"]),
     },
     {
@@ -437,7 +437,7 @@ def summarize(status: dict[str, Any], *, helper_root: str | None = None) -> dict
 
     keys = (
         "job_id", "runtime", "state", "outcome", "message", "account", "session_id",
-        "cwd", "progress", "cost_usd", "cost_note", "warnings", "override", "continues",
+        "cwd", "progress", "cost_usd", "cost_note", "warnings", *OVERRIDES, "continues",
     )
     summary = {key: status.get(key) for key in keys if status.get(key) not in (None, [], {})}
     if "continues" in summary and not jobs.job_visible(summary["continues"], helper_root):
@@ -625,7 +625,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
         add_dirs = arguments.get("add_dirs")
         return continue_job(
             _job_id(arguments), str(arguments.get("text") or ""), reply_to=arguments.get("reply_to") or None,
-            override=arguments.get("override"), host=detect_host(client), helper_root=helper_root,
+            host=detect_host(client), helper_root=helper_root, **_words(arguments),
             access=arguments.get("access") or None, cwd=arguments.get("cwd") or None,
             add_dirs=None if add_dirs is None else list(add_dirs), account=arguments.get("account") or None,
         )
@@ -640,7 +640,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
             account=arguments.get("account"),
             model=arguments.get("model"),
             effort=arguments.get("effort"),
-            override=arguments.get("override"),
+            **_words(arguments),
             allow_same_account=arguments.get("allow_same_account"),
             access=str(arguments.get("access") or "edit"),
             max_turns=arguments.get("max_turns"),
@@ -678,8 +678,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
         return summarize(jobs.pause(_job_id(arguments, helper_root)), helper_root=helper_root)
     if name == "subagent_resume":
         return resume_job(_job_id(arguments, helper_root), arguments.get("text") or None,
-                          override=arguments.get("override") or None, helper_root=helper_root,
-                          account=arguments.get("account") or None)
+                          helper_root=helper_root, account=arguments.get("account") or None, **_words(arguments))
     if name == "subagent_list":
         owner = None if helper_root is not None or arguments.get("all_sessions") else jobs.caller_owner()
         listed = jobs.list_jobs(int(arguments.get("limit") or 20), resumable_only=bool(arguments.get("resumable_only")),
@@ -699,6 +698,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
 
 
 def continue_job(job_id: str, text: str, *, reply_to: str | None = None, override: str | None = None,
+                 override_spend: str | None = None, override_model: str | None = None,
                  timeout_seconds: int | None = None, host: str | None = None,
                  model: str | None = None, helper_root: str | None = None, access: str | None = None,
                  cwd: str | None = None, add_dirs: list[str] | None = None,
@@ -706,7 +706,7 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
     """Deliver a message to a running job, or continue a stopped job's conversation as a new job.
 
     The continuation keeps everything the original job was started with (runtime, folder,
-    account pin, model, effort, access) and its override. A stopped Antigravity job can take an explicit model.
+    account pin, model, effort, access) and its overrides. A stopped Antigravity job can take an explicit model.
     `access`, `cwd`, `add_dirs` and `account` replace the job's own values, checked as for a new job; a job that
     still runs is paused first (its worker stops, its conversation is kept), then continued with them.
     Naming an account counts as a change even when it is the conversation's current owner.
@@ -761,7 +761,8 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
             runtime=spec.runtime, prompt=text, cwd=changed.get("cwd", spec.cwd),
             account=account if account is not None else spec.account,
             model=model if spec.runtime == "antigravity" else spec.model, effort=spec.effort,
-            override=override, access=changed.get("access", spec.access), max_turns=spec.max_turns,
+            override=override, override_spend=override_spend, override_model=override_model,
+            access=changed.get("access", spec.access), max_turns=spec.max_turns,
             timeout_seconds=int(timeout_seconds or spec.timeout_seconds),
             add_dirs=changed.get("add_dirs", spec.add_dirs), resume_job=target, host=host, helper_root=helper_root,
         )
@@ -788,6 +789,7 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
 
 
 def resume_job(job_id: str, text: str | None = None, *, override: str | None = None,
+               override_spend: str | None = None, override_model: str | None = None,
                host: str | None = None, helper_root: str | None = None,
                account: str | None = None) -> dict[str, Any]:
     """Continue a stopped job's conversation as a new job, with an optional follow-up text.
@@ -805,7 +807,8 @@ def resume_job(job_id: str, text: str | None = None, *, override: str | None = N
     if jobs.worker_alive(status):
         raise ValueError(jobs.still_running(target, f"its worker process {status.get('child_pid')} is still alive"))
     reply = continue_job(target, text or "Continue the task from where you stopped.",
-                         override=override, host=host, helper_root=helper_root, account=account)
+                         override=override, override_spend=override_spend, override_model=override_model,
+                         host=host, helper_root=helper_root, account=account)
     jobs.claim_delivery(target)  # the caller resumed it: no SessionStart pending listing for the old job
     return reply
 

@@ -3,7 +3,7 @@
 For a Claude account whose own settings.json points Claude Code at OpenRouter, csa asks
 OpenRouter what the key has spent this UTC week (Monday to Sunday) before a new start.
 The figure is the key's total, so spending outside csa counts too. At or above the cap,
-new starts are refused like a quota step and override lets one through; running jobs
+new starts are refused like a quota step and override_spend lets one through; running jobs
 are never touched. When OpenRouter can't be reached, the start goes ahead with a warning.
 
 Claude Code's own cost estimate is not used: it prices unknown models far too high.
@@ -25,7 +25,6 @@ import urllib.request
 from cli_subagents.account_names import Records, own_name
 from cli_subagents.config import Account, state_dir
 from cli_subagents.fsutil import file_lock, read_json, write_json
-from cli_subagents.plans import MONEY_WORDS
 
 KEY_URL = "https://openrouter.ai/api/v1/key"
 OPENROUTER_HOST = "openrouter.ai"
@@ -193,4 +192,4 @@ def refusal(account: Account, used: float) -> str:
     return (f"Account '{account.name}': its OpenRouter key has spent ${used:.2f} this week, at or over the "
             f"${account.openrouter_weekly_cap_usd:.2f} soft cap (openrouter_weekly_cap_usd; the week resets Monday "
             "00:00 UTC). Use another pool, or only if the user explicitly asks to go over it, start again with "
-            f"override=<their words>, {MONEY_WORDS}.")
+            "override_spend=<their words> (flag --override-spend).")

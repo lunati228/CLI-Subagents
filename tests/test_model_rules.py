@@ -107,7 +107,7 @@ class PairTests(RulesHome):
         ):
             with self.subTest(model=model, effort=effort):
                 message = self.refused(model, effort, runtime)
-                for text in (*expected, "override=<their words>"):
+                for text in (*expected, "override_model=<their words>"):
                     self.assertIn(text, message)
                 self.assertLess(len(message), 330)
 
@@ -123,7 +123,7 @@ class PairTests(RulesHome):
             with self.subTest(arguments=arguments):
                 message = self.refused(*arguments)
                 self.assertIn(expected, message)
-                self.assertNotIn("override", message)
+                self.assertIn("No override replaces that", message)
         self.configure(RULES, lambda config: setattr(config.runtime("claude"), "default_model", "sonnet"))
         self.assertEqual(self.start()[1], ("sonnet", "medium"))
         self.assertIn("don't run sonnet at high", self.refused(None, "high"))
@@ -165,33 +165,39 @@ class OverrideTests(RulesHome):
     def test_the_users_words_let_a_start_through_and_are_recorded(self):
         for model, effort in (("sonnet", "high"), ("fable", "max"), ("fable", None)):
             with self.subTest(model=model, effort=effort):
-                status, pair = self.start(model, effort, override=WORDS)
+                status, pair = self.start(model, effort, override_model=WORDS)
                 self.assertEqual(pair, (model, effort))
-                self.assertEqual(read_json(jobs.job_dir(status["job_id"]) / "spec.json")["override"], WORDS)
-                self.assertIn("outside the user's model rules; override let it through", status["limit_notes"][0])
-        with self.assertRaisesRegex(ValueError, "override must be"):
-            self.start("sonnet", "high", override="  ")
+                self.assertEqual(read_json(jobs.job_dir(status["job_id"]) / "spec.json")["override_model"], WORDS)
+                self.assertIn("outside the user's model rules; override_model let it through", status["limit_notes"][0])
+        with self.assertRaisesRegex(ValueError, "override_model must be"):
+            self.start("sonnet", "high", override_model="  ")
 
-    def test_words_that_name_something_else_dont_lift_a_rule(self):
-        for model, effort, words in (
-            ("opus", "max", "user asked for 8 opus agents"), ("opus", "max", "user said: run astra at max"),
-            ("opus", "xhigh", "user said: opus at high"), ("sonnet", "high", "user asked for 6 agents"),
-            ("fable", "high", "user asked for 6 agents at high"),
-        ):
-            with self.subTest(model=model, words=words):
-                self.assertIn("which must name", self.refused(model, effort, override=words))
+    def test_the_other_options_never_lift_a_rule_whatever_they_say(self):
+        for words in ({"override": "start 4 more, but never use Opus at max"}, {"override": "opus at max for this"},
+                      {"override_spend": "opus at max, whatever it costs"}):
+            with self.subTest(words=words):
+                self.assertIn("override_model=<their words> (flag --override-model)", self.refused("opus", "max", **words))
+        self.start("opus", "max", override_model="yes, that one")
+
+    def test_words_dont_replace_naming_the_model_and_effort(self):
         for model, effort in (("opus", None), (None, "max")):
-            self.assertIn("Name the", self.refused(model, effort, override=WORDS))
-        status, _ = self.start("claude-opus-5-6", "max", override="user said: 'take Opus on MAX for this'")
-        self.assertIn("override let it through", status["limit_notes"][0])
+            self.assertIn("Name the", self.refused(model, effort, override_model=WORDS))
 
-    def test_words_for_more_jobs_dont_lift_an_accounts_own_model_list(self):
+    def test_only_override_model_lifts_an_accounts_own_model_list(self):
         self.account(models=["vendor/one"], soft_model_limits=True)
-        message = self.refused("vendor/two", "high", account="other", override="user asked for 6 agents", error=limits.LimitError)
-        self.assertIn("which must name it", message)
+        for words in ({"override": "vendor/two at high"}, {"override_spend": "vendor/two at high"}):
+            message = self.refused("vendor/two", "high", account="other", error=limits.LimitError, **words)
+            self.assertIn("override_model=<their words>", message)
+
+    def test_override_model_lifts_no_job_cap(self):
+        self.configure(RULES, lambda config: setattr(config, "max_jobs", 1))
+        self.start("opus", "high")
+        message = self.refused("opus", "max", override_model="opus at max for this", error=limits.LimitError)
+        self.assertIn("start again with override=<their words>", message)
+        self.start("opus", "max", override_model="opus at max for this", override="and start one more")
 
     def test_an_override_for_a_right_pair_adds_no_note(self):
-        self.assertEqual(self.start("sonnet", "medium", override=WORDS)[0]["limit_notes"], [])
+        self.assertEqual(self.start("sonnet", "medium", override_model=WORDS)[0]["limit_notes"], [])
 
     def account(self, **values):
         def change(config):
@@ -202,27 +208,27 @@ class OverrideTests(RulesHome):
         self.account(models=["sonnet"], max_effort="medium")
         for model, effort in (("fable", "high"), ("sonnet", "high")):
             message = self.refused(model, effort, account="other")
-            self.assertIn("An override wouldn't help", message)
-            self.assertNotIn("override=<", message)
-        message = self.refused("fable", "high", account="other", override=WORDS, error=limits.LimitError)
+            self.assertIn("No override lifts this", message)
+            self.assertNotIn("=<their words>", message)
+        message = self.refused("fable", "high", account="other", override_model=WORDS, error=limits.LimitError)
         self.assertIn("allows model 'fable'", message)
-        self.assertNotIn("override", message.lower())
-        status, _ = self.start("sonnet", "high", account="other", override=WORDS)
+        self.assertIn("No override lifts this", message)
+        status, _ = self.start("sonnet", "high", account="other", override_model=WORDS)
         self.assertEqual(status["assigned_effort"], "medium")
 
     def test_a_plan_preset_stays_hard_also_on_a_soft_account(self):
         self.account(plan="free", max_effort="low", soft_model_limits=True)
         self.assertEqual(self.start("haiku", "max", account="other")[0]["assigned_effort"], "low")
-        self.assertEqual(self.start("haiku", "max", account="other", override=WORDS)[0]["assigned_effort"], "medium")
+        self.assertEqual(self.start("haiku", "max", account="other", override="one more", override_model=WORDS)[0]["assigned_effort"], "medium")
         self.account(plan="free", max_effort="high", soft_model_limits=True)
-        self.assertEqual(self.start("haiku", "max", account="other", override=WORDS)[0]["assigned_effort"], "high")
+        self.assertEqual(self.start("haiku", "max", account="other", override="one more", override_model=WORDS)[0]["assigned_effort"], "high")
 
     def test_the_users_own_account_limits_can_be_lifted(self):
         self.account(models=["vendor/one"], max_effort="high", soft_model_limits=True)
         message = self.refused("vendor/two", "high", account="other", error=limits.LimitError)
         self.assertIn("allowed: vendor/one", message)
         self.assertIn("your user's own rule", message)
-        status, pair = self.start("vendor/two", "max", account="other", override=WORDS)
+        status, pair = self.start("vendor/two", "max", account="other", override_model=WORDS)
         self.assertEqual((pair, status["assigned_effort"]), (("vendor/two", "max"), "max"))
         runner = Runner(status["job_id"])
         runner.run()
@@ -254,14 +260,14 @@ class ContinuationTests(RulesHome):
         unnamed, _ = self.start()
         self.configure(RULES)
         status, pair = self.continued(first["job_id"])
-        self.assertEqual((pair, status["override"]), (("sonnet", "high"), None))
+        self.assertEqual((pair, status["override_model"]), (("sonnet", "high"), None))
         self.assertEqual(self.continued(unnamed["job_id"])[1], (None, None))
         self.stop(status["job_id"])
         reply = tools.continue_job(status["job_id"], "go on")
         self.assertEqual(jobs.read_spec(reply["new_job"]["job_id"]).effort, "high")
 
     def test_a_changed_pair_needs_its_own_words(self):
-        first, _ = self.start("sonnet", "high", override=WORDS)
+        first, _ = self.start("sonnet", "high", override_model=WORDS)
         self.stop(first["job_id"])
         self.assertIn("at max", self.refused("sonnet", "max", resume_job=first["job_id"]))
         self.assertIn("ask for themselves", self.refused("fable", None, resume_job=first["job_id"]))
@@ -269,8 +275,21 @@ class ContinuationTests(RulesHome):
 
     def test_words_on_the_continuation_allow_the_change(self):
         first, _ = self.start("sonnet", "medium")
-        status, pair = self.continued(first["job_id"], effort="max", override=WORDS)
-        self.assertEqual((pair, status["override"]), (("sonnet", "max"), WORDS))
+        status, pair = self.continued(first["job_id"], effort="max", override_model=WORDS)
+        self.assertEqual((pair, status["override_model"]), (("sonnet", "max"), WORDS))
+
+    def test_inherited_words_cover_only_the_pair_the_user_asked_for(self):
+        def change(config):
+            config.runtime("claude").accounts.append(Account(
+                "other", self.root / "other", explicit_only=True, models=["vendor/one"], soft_model_limits=True))
+        self.configure("", change)  # no rules: only the account's own list decides
+        first, _ = self.start("vendor/two", "high", account="other", override_model=WORDS)
+        self.stop(first["job_id"], account="other")
+        options = {"account": "other", "resume_job": first["job_id"]}
+        self.assertIn("allows model 'vendor/three'",
+                      self.refused("vendor/three", "high", error=limits.LimitError, **options))
+        status, pair = self.start(**options)
+        self.assertEqual((pair, status["override_model"]), (("vendor/two", "high"), WORDS))
 
     def test_an_antigravity_job_continues_and_a_wrong_new_model_is_refused(self):
         first, _ = self.start("claude-opus-5-5-high", None, "antigravity")
@@ -313,7 +332,7 @@ class FailoverTests(RulesHome):
     def test_admission_passes_over_such_an_account_and_refuses_when_pinned(self):
         self.configure_two(max_effort="medium")
         self.assertIn("runs opus at medium at most", self.refused("opus", "high", account="a2", error=limits.LimitError))
-        status, _ = self.start("opus", "high", account="a2", override=WORDS)
+        status, _ = self.start("opus", "high", account="a2", override_model=WORDS)
         self.assertEqual(status["assigned_effort"], "medium")
 
     def test_codex_running_max_lower_is_checked_too(self):
@@ -326,7 +345,7 @@ class FailoverTests(RulesHome):
 class HelperTests(RulesHome):
     def test_a_helper_is_checked_and_does_not_inherit_the_words(self):
         self.configure("max_depth = 2\n" + RULES)
-        parent, _ = self.start("sonnet", "high", override=WORDS)
+        parent, _ = self.start("sonnet", "high", override_model=WORDS)
         jobs.update_status(parent["job_id"], state="running")
         with patch.dict(os.environ, {"CLI_SUBAGENTS_DEPTH": "1", "CLI_SUBAGENTS_JOB_ID": parent["job_id"]}):
             self.assertIn("at high", self.refused("sonnet", "high"))

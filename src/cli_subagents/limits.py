@@ -19,7 +19,7 @@ from cli_subagents.account_names import job_record, own_name
 from cli_subagents.config import Config, RUNTIMES, RuntimeConfig, jobs_dir, state_dir
 from cli_subagents.fsutil import read_json, recorded_process_alive, unlock
 from cli_subagents import plans
-from cli_subagents.plans import Limits, account_limits, cap_effort, model_allowed, words_name, words_name_money
+from cli_subagents.plans import Limits, account_limits, cap_effort, model_allowed
 
 ACTIVE_STATES = ("queued", "starting", "running")
 LIMIT = "limit"
@@ -43,8 +43,10 @@ CONTINUATION_WAITS = (
 )
 
 
-MODEL_RULE_HINT = (" That list is your user's own rule: only if they asked for exactly this model, start again with "
-                   "override=<their words>, which must name it.")
+MODEL_OVERRIDE = "override_model=<their words> (flag --override-model)"
+SOFT_LIMIT_HINT = (" That limit is your user's own rule: only if they asked for exactly this model and effort, "
+                   f"start again with {MODEL_OVERRIDE}.")
+NO_OVERRIDE = " No override lifts this."
 
 
 def continue_later(job: str) -> str:
@@ -60,9 +62,10 @@ def continuation_refusal(message: str, job: str) -> str:
     return f"{head} {continue_later(job)}" + (f"\n{room}" if room else "")
 
 
-def validate_override(override: str | None) -> None:
-    if override is not None and (not isinstance(override, str) or not override.strip()):
-        raise ValueError("override must be a non-empty string containing the user's own words")
+def validate_overrides(**words: str | None) -> None:
+    for name, value in words.items():
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"{name} must be a non-empty string containing the user's own words")
 
 
 class LimitError(ValueError):
@@ -201,7 +204,7 @@ class Room:
     spend_passing: int = 0  # accounts that passed the spend and soft-cap checks, busy ones included
     queue_accounts: list = field(default_factory=list)  # eligible accounts whose slots are all busy (best first)
     waitable: int = 0  # accounts passing spend, ceiling and pool checks (free or busy); can eventually serve
-    model_rule: bool = False  # the model list that blocks is the user's own rule; override passes it
+    soft_models: bool = False  # the model list that blocks is the user's own rule; override_model passes it
     soft_capped: list = field(default_factory=list)  # (account, usd) over openrouter_weekly_cap_usd
     notes: list[str] = field(default_factory=list)  # warnings for the admission
 
@@ -215,7 +218,8 @@ def _source(limits: Limits) -> str:
 
 
 def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | None, model: str | None,
-         now: float, override: str | None = None, exclude: set[str] | None = None) -> Room:
+         now: float, override: str | None = None, override_spend: str | None = None,
+         override_model: str | None = None, exclude: set[str] | None = None) -> Room:
     runtime = config.runtime(runtime_name)
     usage = accounts.load_usage(runtime_name)
     pool = quota.pool_for(runtime, model)
@@ -237,12 +241,12 @@ def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | Non
         result.pool_total_hit = True
     allowed = []
     for account in ranked:
-        limits = account_limits(runtime, account, lifted=words_name(override, model))
+        limits = account_limits(runtime, account, lifted=bool(override_model))
         if model_allowed(runtime, limits, model):
             allowed.append((account, limits))
         else:
             if model_allowed(runtime, account_limits(runtime, account, lifted=True), model):
-                result.model_rule = True
+                result.soft_models = True
             result.allowed_models = limits.models or []
             result.models_source = limits.models_source or ""
     if ranked and not allowed:
@@ -253,14 +257,13 @@ def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | Non
         result.pool_budget_hit = all(used >= pool.weekly_jobs for used in budget_counts)
         result.pool_budget_used = min(budget_counts)
     free_total = 0
-    over_soft_caps = words_name_money(override)
     for account, limits in allowed:
-        if spend.applies(account, passes_soft=over_soft_caps):
+        if spend.applies(account, passes_soft=bool(override_spend)):
             summary = spend.snapshot(runtime, account, now=now)
             if spend.blocked(account, summary):
                 result.spend_blocked.append((account, summary))
                 continue
-        if account.openrouter_weekly_cap_usd is not None and not over_soft_caps:
+        if account.openrouter_weekly_cap_usd is not None and not override_spend:
             from cli_subagents import openrouter
 
             used = openrouter.weekly_usage(account, now)
@@ -391,15 +394,16 @@ def _suffix_problem(runtime: RuntimeConfig, runtime_name: str, model: str | None
     if not suffix:
         return None
     capped = cap_effort(effort, limits)
+    hint = SOFT_LIMIT_HINT if limits.soft and limits.max_effort_source == "max_effort" else NO_OVERRIDE
     if plans.suffix_cap_problem(model, capped):
         return (f"Model '{model}' runs at fixed effort '{suffix}'; lowering it to '{capped}' "
                 f"would need a rewritten model id that may not exist "
-                f"(account effort cap from {limits.max_effort_source}). Use a lower-effort model variant.")
+                f"(account effort cap from {limits.max_effort_source}). Use a lower-effort model variant.{hint}")
     if capped in plans.REWRITABLE_EFFORTS and plans.EFFORTS.index(suffix) > plans.EFFORTS.index(capped):
         rewritten = plans.replace_effort_suffix(model, capped)
         if not model_allowed(runtime, limits, rewritten):
             return (f"Model '{model}' runs at fixed effort '{suffix}'; at this account's effort cap it would run "
-                    f"as '{rewritten}', which the account does not allow. Use a lower-effort model variant.")
+                    f"as '{rewritten}', which the account does not allow. Use a lower-effort model variant.{hint}")
     return None
 
 
@@ -456,6 +460,8 @@ def admit(
     model: str | None = None,
     effort: str | None = None,
     override: str | None = None,
+    override_spend: str | None = None,
+    override_model: str | None = None,
     now: float | None = None,
     continuation: str | None = None,
     exclude: set[str] | None = None,
@@ -469,7 +475,7 @@ def admit(
 
     from cli_subagents import usage_view
 
-    validate_override(override)
+    validate_overrides(override=override, override_spend=override_spend, override_model=override_model)
     now = now or time.time()
     runtime = config.runtime(runtime_name)
     model, effort = plans.normalize_model(runtime_name, model, effort)  # ACCT-6: suffix efforts count here too
@@ -516,12 +522,12 @@ def admit(
         raise _refusal(config, f"{name} {detail}, so {cap} jobs at a time (max_jobs_by_room); {running} are running. {tail}",
                        model=model, model_runtime=runtime_name)
     current = room(config, runtime_name, counts, pinned=account, model=model, now=now, override=override,
-                   exclude=exclude)
+                   override_spend=override_spend, override_model=override_model, exclude=exclude)
     admission = Admission(effort=effort)
 
     def problem_on(limits: Limits) -> str | None:
         return _account_problem(config, runtime, runtime_name, model, effort, limits,
-                                checked=bool(override or continuation))
+                                checked=bool(override_model or continuation))
 
     admission.warnings += counts.notes()
     if current.accounts and not waits:
@@ -548,21 +554,17 @@ def admit(
         raise _refusal(config,
             f"No {runtime_name} account allows model '{model or runtime.default_model}' "
             f"(allowed: {listed}; from {current.models_source}). {_tail(found, 'use one of those models')}"
-            + (MODEL_RULE_HINT if current.model_rule else ""),
+            + (SOFT_LIMIT_HINT if current.soft_models else NO_OVERRIDE),
             overridable=False, model=model, model_runtime=runtime_name,
         )
     # ACCT-9: a spend refusal only when no candidate passes the spend checks; a
     # spend-passing but busy account stays eligible to queue on.
-    if current.spend_blocked and not current.spend_passing:
-        raise _refusal(config, " ".join(spend.refusal(account, summary)
-                                       for account, summary in current.spend_blocked),
-                       overridable=False, model=model, model_runtime=runtime_name)
-    if current.soft_capped and not current.spend_passing:
+    if (current.spend_blocked or current.soft_capped) and not current.spend_passing:
         from cli_subagents import openrouter
 
-        # Overridable, but with its own wording: the generic hint is about parallel jobs.
-        raise _refusal(config, " ".join(openrouter.refusal(account, used)
-                                       for account, used in current.soft_capped),
+        # Each names its own way out: the generic hint is about parallel jobs.
+        raise _refusal(config, " ".join([*(spend.refusal(account, summary) for account, summary in current.spend_blocked),
+                                         *(openrouter.refusal(account, used) for account, used in current.soft_capped)]),
                        overridable=False, model=model, model_runtime=runtime_name)
     if current.pool_budget_hit:
         pool = current.pool
@@ -590,17 +592,17 @@ def admit(
         pool_sourced = (current.pool is not None and current.pool_cooldown_end is not None
                         and current.cooldown_end == current.pool_cooldown_end)
         pool_part = f" (pool {current.pool.name})" if pool_sourced else ""
-        raise _refusal(config, f"{where}{pool_part} is at its usage limit until {until}. {_tail(found, f'try again after {until}')}",
+        raise _refusal(config, f"{where}{pool_part} is at its usage limit until {until}. {_tail(found, f'try again after {until}')}{NO_OVERRIDE}",
                        overridable=False, model=model, model_runtime=runtime_name)
     if queue:
         # ACCT-8: assign the best pool-eligible account so the queued job's weekly
         # start is reserved on it (persisted as assigned_account by jobs.py).
         if current.pool is not None and current.pool.weekly_jobs is not None and current.queue_accounts:
             assigned = next((cand for cand in current.queue_accounts
-                             if problem_on(account_limits(runtime, cand)) is None), None)
+                             if problem_on(account_limits(runtime, cand, lifted=bool(override_model))) is None), None)
             if assigned is None:
                 first = current.queue_accounts[0]
-                raise _refusal(config, problem_on(account_limits(runtime, first)) or "",
+                raise _refusal(config, problem_on(account_limits(runtime, first, lifted=bool(override_model))) or "",
                                overridable=False, model=model, model_runtime=runtime_name)
             admission.account = assigned.name
         return admission  # the runner waits for a free slot

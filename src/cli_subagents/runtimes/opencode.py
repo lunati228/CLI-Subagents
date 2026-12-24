@@ -59,7 +59,8 @@ GATE_NOTE = (
     " CLI Subagents' review gate approves or denies your tool calls: fixed rules first, then reviewer "
     "models for commands and other actions the rules can't settle. If denied, don't repeat "
     "the action; find another way, ask the main session for permission if you need exactly that action "
-    "(its clear yes counts), or say what you couldn't do."
+    "(its clear yes counts), or say what you couldn't do. The reviewer sees your last message, so say in one "
+    "short sentence what an unusual command is for."
 )
 SANDBOX_GATE_NOTE = (
     " Your shell commands run in csa's OS sandbox; OpenCode's own file tools use the review gate. "

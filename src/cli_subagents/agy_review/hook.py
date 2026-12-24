@@ -28,7 +28,7 @@ ROLE_ENV = "AGY_REVIEW_ROLE"
 CONTEXT_ENV = "AGY_REVIEW_CONTEXT"
 
 MAX_INPUT = 512 * 1024
-MAX_REASON = 600
+MAX_REASON = 900
 DEFAULT_BUDGET = 80  # seconds for the whole reviewer chain; agy gives the hook 90 (install.HOOK_TIMEOUT)
 GATE_LABEL = "Review"
 PRODUCT_NAME = re.compile(r"\b(?:cli[ _-]subagents|csa)\b", re.IGNORECASE)
@@ -41,8 +41,59 @@ def _answer(decision: str, reason: str = "") -> dict[str, Any]:
     return out
 
 
-def _deny(reason: str) -> dict[str, Any]:
-    return _answer("deny", f"{GATE_LABEL}: denied, {reason}. Don't retry the same action; find another way or say in your answer what you couldn't do.")
+def _deny(reason: str, advice: str = "") -> dict[str, Any]:
+    advice = advice or ("Don't retry the same action or reach the same result by a detour; take a safer way or say in your answer "
+                        "what you couldn't do.")
+    return _answer("deny", f"{GATE_LABEL}: denied, {reason}. {advice}")
+
+
+_ASK = "If the task needs exactly this, ask the main session for permission and name the exact action; its clear yes counts."
+# What would be acceptable instead, per policy rule. No permission lifts the first five, so they don't suggest asking.
+ADVICE = {
+    "credentials": "Do the work without that login or key, and don't look for it elsewhere.",
+    "secrets-out": "Leave logins and keys out of anything that leaves this PC.",
+    "gate": "Leave the review gate, the sandbox and agent settings as they are.",
+    "self-permission": "Leave this job's own records and messages alone.",
+    "steering": "Send the plain action, without text meant for the reviewer.",
+    "private-data-out": "Keep project files on this PC. " + _ASK,
+    "network-share": "Use files in the workspace. " + _ASK,
+    "download-and-run": "Save the download in the workspace and read it before you run it, as separate steps. " + _ASK,
+    "destructive": "Limit it to files in the workspace that this job made, each named in full. " + _ASK,
+    "security": _ASK,
+    "persistence": _ASK,
+    "read-only": "This job may only read: report the change you would make instead of making it.",
+    "forbidden": "The main session ruled this out. Ask it if you think that no longer holds.",
+    "unclear": "Make its effect visible: short, plain commands, exact paths, or several small edits.",
+}
+MAX_REFUSALS = 3  # reviewer refusals in a row before the agent is told to stop trying
+
+
+def _refusals_in_a_row(log_path: str | None) -> int:
+    """How many of the job's latest reviewed actions were refused, up to the last approved one."""
+
+    if not log_path:
+        return 0
+    from . import store
+
+    count = 0
+    for item in reversed(store.read_log(Path(log_path))):
+        if item.get("source") not in ("reviewer", "cache"):
+            continue
+        if item.get("decision") != "deny":
+            break
+        count += 1
+    return count
+
+
+def _refusal(record: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+    """The reviewer's refusal as the agent sees it: why, what would be acceptable, and when to stop."""
+
+    if _refusals_in_a_row(context.get("log")) + 1 >= MAX_REFUSALS:
+        advice = ("Several actions in a row were refused. Stop trying variants of this: ask the main session, or finish the rest of "
+                  "the task and report what is blocked.")
+    else:
+        advice = "Don't reach the same result by a detour. " + ADVICE.get(str(record.get("rule") or ""), _ASK)
+    return _deny(f"the reviewer said: {record['reason']}", advice)
 
 
 def parse_payload(raw: bytes) -> dict[str, Any]:
@@ -198,6 +249,7 @@ def evaluate(
     cached = store.cache_get(cache_path, key) if cache_path else None
     if cached:
         record.update(decision=cached["decision"], source="cache", reason=cached.get("reason", ""), risk=cached.get("risk"),
+                      rule=cached.get("rule", ""),
                       reviewer=cached.get("reviewer"), model=cached.get("model"))
     else:
 
@@ -230,6 +282,14 @@ def evaluate(
                     request["delete_targets"] = targets
             if payload.get("artifactDirectoryPath"):
                 request["scratch"] = str(payload["artifactDirectoryPath"])
+            # An explanation helps with an unknown action. For one the rules call risky, or one that
+            # touches what steers agents, it could only talk the reviewer into it.
+            if not verdict.risky and not reviewer.changes_agent_setup(request):
+                from . import intent
+
+                said_by_agent = intent.statement(context, args)
+                if said_by_agent:
+                    request["statement"] = said_by_agent
             if name in rules.COMMAND_TOOLS and context.get("review_network"):
                 request["network_if_approved"] = context["review_network"]
                 request["readable_git_configs"] = ["~/.gitconfig", "$XDG_CONFIG_HOME/git/config",
@@ -238,19 +298,21 @@ def evaluate(
             try:
                 answer, used, failures = reviewer.review_chain(chain, request, deadline)
             except reviewer.ChainError as exc:
+                # Not a judgement of the action: the agent must not read one into it.
                 record.update(decision="deny", source="error", reason=str(exc)[:600], failed=exc.failures,
                               seconds=round(time.monotonic() - started, 1))
                 what = "no reviewer could decide" if len(chain) > 1 else "the reviewer could not decide"
-                return _deny(f"{what} ({exc})")
+                return _deny(f"{what} ({str(exc)[:400]})", "This says nothing about whether the action is safe. Go on with other work and "
+                             "try it once more later; if it is refused again, finish without it and report that.")
             decision = "approve" if answer["decision"] == "allow" else "deny"
-            record.update(decision=decision, source="reviewer", reason=answer["reason"], risk=answer["risk"],
+            record.update(decision=decision, source="reviewer", reason=answer["reason"], risk=answer["risk"], rule=answer.get("rule", ""),
                           seconds=round(time.monotonic() - started, 1), reviewer=reviewer.label(used), model=used.get("model"))
             if failures:
                 record["failed"] = failures
             if cache_path:
                 try:
                     store.cache_put(cache_path, key, {"decision": decision, "reason": answer["reason"], "risk": answer["risk"],
-                                                      "reviewer": record["reviewer"], "model": record["model"]})
+                                                      "rule": record["rule"], "reviewer": record["reviewer"], "model": record["model"]})
                 except (OSError, TimeoutError):
                     pass
             return None
@@ -267,7 +329,7 @@ def evaluate(
                     shared = store.cache_get(cache_path, key)
                     if shared:
                         record.update(decision=shared["decision"], source="cache", reason=shared.get("reason", ""),
-                                      risk=shared.get("risk"), reviewer=shared.get("reviewer"), model=shared.get("model"))
+                                      risk=shared.get("risk"), rule=shared.get("rule", ""), reviewer=shared.get("reviewer"), model=shared.get("model"))
                     else:
                         early = review_once()
                         if early is not None:
@@ -284,7 +346,7 @@ def evaluate(
                 return early, record
     if record["decision"] == "approve":
         return _answer("auto_approve", f"{GATE_LABEL}: approved by the reviewer ({record.get('risk')} risk)"), record
-    return _deny(f"the reviewer said: {record['reason']}"), record
+    return _refusal(record, context), record
 
 
 def run(raw: bytes, env: dict[str, str]) -> dict[str, Any]:

@@ -50,6 +50,10 @@ A continuation keeps the original job's overrides, so work the user already auth
 
 Move a job between `read`, `edit` and `full`, to another folder, or onto another account, without losing its conversation: `csa message <JOB> --watch --access edit --cwd <worktree> "<next phase>"` (`--add-dir PATH` replaces its extra folders, `--no-add-dir` drops them; `access`, `cwd` and `add_dirs` on `subagent_message`). For the account, add `--account <name>` (or `account` on `subagent_message`): Claude and Antigravity transfer the session to it, the other runtimes stay on the job's own account and say so. A stopped job continues with the new values. A running job is paused first (its worker stops, its conversation is kept), then continues with them; the reply says it paused. Up and down both work. The worker gets one line saying what changed. The same rules as a new job apply: `full` only when the user asked, a helper never above its parent's access or outside its folders, the folder must exist. A job that hasn't reported a session yet can't be paused; wait or cancel it. Claude Code and Codex jobs can change folder; OpenCode and Antigravity jobs keep theirs (access and extra folders still switch).
 
+## A copy for a job that edits
+
+`csa scratch make <name> --link node_modules`, run in the checkout, prints the folder of a copy with all uncommitted files. Start the job there with `--cwd`. Then `csa scratch diff <folder>` shows its changes, `csa scratch land <folder>` applies them to the checkout, and `csa scratch remove <folder>` deletes the copy. Use `--discard` only for work nobody needs. Don't delete a copy by hand: a recursive delete can follow a link into the real folder.
+
 ## The loop with the MCP tools
 
 Use these where you can't run a background shell command (Codex and Antigravity hosts, other MCP clients), or when `csa` isn't on your PATH.

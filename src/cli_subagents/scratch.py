@@ -283,13 +283,19 @@ def _delete(folder: Path) -> None:
         if link:  # made meanwhile, by something that still runs there
             remove_link(Path(entry.path))
             continue
-        drop = os.rmdir if entry.is_dir(follow_symlinks=False) else os.unlink
-        try:
-            drop(entry.path)
-        except PermissionError:  # read-only: on Windows the entry decides, elsewhere the folder it is in
-            os.chmod(entry.path if os.name == "nt" else os.path.dirname(entry.path), stat.S_IRWXU)
-            drop(entry.path)
+        _unlink(entry.path, folder=entry.is_dir(follow_symlinks=False))
     os.rmdir(top)
+
+
+def _unlink(path: str, *, folder: bool = False) -> None:
+    """Delete one file or empty folder, also a read-only one."""
+
+    drop = os.rmdir if folder else os.unlink
+    try:
+        drop(path)
+    except PermissionError:  # on Windows the entry itself is read-only, elsewhere the folder it is in
+        os.chmod(path if os.name == "nt" else os.path.dirname(path), stat.S_IRWXU)
+        drop(path)
 
 
 def _listed(paths: Collection[str]) -> str:
@@ -482,7 +488,10 @@ def _land(copy: Copy, origin: Checkout) -> tuple[list[str], list[str]]:
         if plain(entry) == plain(ours[path]):
             notes.append(f"the executable bit or link type of {path} wasn't landed: this checkout can't show it")
         elif plain(entry) not in [plain(tree[path][1]) for tree in before if path in tree]:
-            conflicts.add(path)
+            if path in before[-1]:
+                conflicts.add(path)
+            else:  # landed before and the same in the copy since: the checkout went on from there
+                notes.append(f"{path} was landed before and has changed in the checkout since; it stays as it is there")
         elif _in_the_way(origin.root, path, deleted):
             conflicts.add(path)
         else:
@@ -494,7 +503,7 @@ def _land(copy: Copy, origin: Checkout) -> tuple[list[str], list[str]]:
     try:
         for path in todo:
             if ours[path] is None:
-                os.unlink(origin.root / path)
+                _unlink(_long(origin.root / path))
                 for parent in reversed(_parents(path)):
                     try:
                         os.rmdir(origin.root / parent)

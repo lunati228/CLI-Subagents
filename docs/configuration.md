@@ -540,6 +540,15 @@ hook startup. `csa doctor` reports hook installation and any mismatch with the
 mode. See [Claude Code main sessions](sandbox.md#claude-code-main-sessions) for
 the modes, required Claude Code version and command boundary.
 
+## Scratch copies
+
+`folder` under `[scratch]` is the full path of the folder in which [`csa scratch make`](scratch.md) puts its copies. Without it they go to `.worktrees` beside the repository.
+
+```toml
+[scratch]
+folder = "~/copies"
+```
+
 ## Files
 
 | Path | Contents |
@@ -553,6 +562,7 @@ the modes, required Claude Code version and command boundary.
 | `state/<runtime>-usage.json` | Last known usage, cooldowns and last use per account |
 | `state/<runtime>-spend.json` | Durable per-attempt spend and running budget reservations; job retention does not remove this history |
 | `state/leases/` | Lock files for per-account job slots |
+| `state/scratch/` | What `csa scratch` knows about each copy it made |
 | `cache/claude/<account>/` | Generated `settings.json` overlay and MCP config passed to workers |
 
 Job records and generated files contain your prompts, results and MCP server settings. They stay on your machine and are created with owner-only permissions where the OS supports it.

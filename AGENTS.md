@@ -59,6 +59,7 @@ The tests use fake CLIs (`tests/fake_claude.py`, `fake_codex.py`, `fake_agy.py`,
 | `src/cli_subagents/cli.py` | The `csa` command |
 | `src/cli_subagents/setup.py` | `csa setup` and `csa update`: plugin install and update per host, account registration |
 | `src/cli_subagents/pick.py` | `csa pick`: the user's order from `pick.toml`, plus room, account and start line. Advice only |
+| `src/cli_subagents/scratch.py` | `csa scratch`: throwaway copies of a checkout as git worktrees; only its own record says what csa made |
 | `src/cli_subagents/jobs.py`, `runner.py` | Job records and the background runner |
 | `src/cli_subagents/accounts.py`, `config.py` | Account pool, cooldowns, `~/.cli-subagents/config.toml` |
 | `src/cli_subagents/model_rules.py` | `[[model_rules]]`: which model may run at which effort |

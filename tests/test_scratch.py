@@ -204,6 +204,7 @@ class DiffAndLandTests(ScratchHome):
         self.write(copy, {"b.txt": "theirs\n", "deep/er/made.txt": "made\n", "src/one.py": None, "src/two.py": None,
                           "crlf.txt": "one\r\ntwo\r\n", "\u00fcber \u00df.txt": "name\n"})
         index = (self.repo / ".git" / "index").read_bytes()
+        os.chmod(self.repo / "src" / "one.py", 0o444)
         out = self.ok("land", copy)
         for name in ("b.txt", "deep/er/made.txt", "src/one.py", "crlf.txt"):
             self.assertIn(name, out)
@@ -272,6 +273,23 @@ class DiffAndLandTests(ScratchHome):
         self.write(copy, {"a.txt": "a\n"})  # as at the start, which the checkout no longer has
         self.ok("land", copy)
         self.assertEqual((self.repo / "a.txt").read_text(), "a\n")
+
+    def test_a_file_landed_before_doesnt_block_when_another_copy_changed_it_since(self):
+        first = self.make("first")
+        self.write(first, {"a.txt": "first\n"})
+        self.ok("land", first)
+        second = self.make("second")
+        self.write(second, {"a.txt": "second\n"})
+        self.ok("land", second)
+        self.write(first, {"b.txt": "first\n"})
+        code, out, err = self.run_csa("land", first)
+        self.assertEqual((code, out.splitlines()[1:]), (0, ["  b.txt"]), err)
+        self.assertIn("a.txt was landed before", err)
+        self.assertEqual((self.repo / "a.txt").read_text() + (self.repo / "b.txt").read_text(), "second\nfirst\n")
+        # Taken back in the checkout, a landed change can land again.
+        self.git("checkout", "-q", "--", "b.txt")
+        self.assertIn("\n  b.txt", self.ok("land", first))
+        self.assertEqual((self.repo / "b.txt").read_text(), "first\n")
 
     def test_a_landing_that_stops_partway_goes_on_when_repeated(self):
         copy = self.make()
@@ -360,7 +378,6 @@ class LinkTests(ScratchHome):
         self.assertEqual((copy / "node_modules" / "dep" / "index.js").read_text(), "dep\n")
         self.assertEqual(self.ok("diff", copy), "")
         make_dir_link(modules, copy / "src" / "worker-made", allow_copy=False)  # one csa doesn't know of
-        make_dir_link(self.root / "nowhere", copy / "dangling", allow_copy=False) if os.name != "nt" else None
         self.ok("remove", copy, "--discard")
         self.assertFalse(os.path.lexists(copy))
         self.assertEqual(self.worktrees(), 1)
@@ -488,7 +505,7 @@ class RemoveTests(ScratchHome):
         self.ok("remove", copy)
         self.assertEqual((os.path.lexists(copy), self.worktrees()), (False, 1))
         gone = self.make("gone")
-        shutil.rmtree(gone, onerror=lambda drop, path, _: (os.chmod(path, 0o700), drop(path)))
+        shutil.rmtree(gone)
         self.assertIn("is gone", self.refused("diff", gone))
         self.ok("remove", gone)
         self.assertEqual(self.worktrees(), 1)

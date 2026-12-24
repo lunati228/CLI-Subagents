@@ -3,7 +3,7 @@
 For a Claude account whose own settings.json points Claude Code at OpenRouter, csa asks
 OpenRouter what the key has spent this UTC week (Monday to Sunday) before a new start.
 The figure is the key's total, so spending outside csa counts too. At or above the cap,
-new starts are refused like a quota step and override lets one through; running jobs
+new starts are refused like a quota step and override_spend lets one through; running jobs
 are never touched. When OpenRouter can't be reached, the start goes ahead with a warning.
 
 Claude Code's own cost estimate is not used: it prices unknown models far too high.
@@ -22,6 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from cli_subagents.account_names import Records, own_name
 from cli_subagents.config import Account, state_dir
 from cli_subagents.fsutil import file_lock, read_json, write_json
 
@@ -89,9 +90,17 @@ def _fingerprint(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
 
 
-def _entry(path: Path, account: Account) -> dict[str, Any]:
+def _cache(path: Path) -> dict[str, Any]:
     cache = read_json(path, {}) or {}
-    entry = cache.get(account.name) if isinstance(cache, dict) else None
+    return Records("claude", cache if isinstance(cache, dict) else {}, _newer)
+
+
+def _newer(one: Any, other: Any) -> Any:
+    return max((one, other), key=lambda entry: (_number(entry.get("at")) or 0) if isinstance(entry, dict) else -1)
+
+
+def _entry(path: Path, account: Account) -> dict[str, Any]:
+    entry = _cache(path).get(account.name)
     if not isinstance(entry, dict):
         return {}
     if "fingerprint" not in entry:
@@ -119,13 +128,12 @@ def _refresh(path: Path, account: Account, now: float) -> dict[str, Any]:
         return {}
     try:
         with file_lock(path.with_suffix(".lock"), timeout=1):
-            cache = read_json(path, {}) or {}
-            cache = cache if isinstance(cache, dict) else {}
+            cache = _cache(path)
             previous = cache.get(account.name)
             if (isinstance(previous, dict) and previous.get("fingerprint") == fingerprint
                     and (_number(previous.get("at")) or 0) > now):
                 return previous
-            cache[account.name] = entry
+            cache[own_name("claude", account.name)] = entry
             write_json(path, cache)
     except OSError:
         pass  # The live response is usable without a cache.
@@ -184,4 +192,4 @@ def refusal(account: Account, used: float) -> str:
     return (f"Account '{account.name}': its OpenRouter key has spent ${used:.2f} this week, at or over the "
             f"${account.openrouter_weekly_cap_usd:.2f} soft cap (openrouter_weekly_cap_usd; the week resets Monday "
             "00:00 UTC). Use another pool, or only if the user explicitly asks to go over it, start again with "
-            "override=<their words>.")
+            "override_spend=<their words> (flag --override-spend).")

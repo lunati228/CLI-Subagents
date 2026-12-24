@@ -134,7 +134,8 @@ WORKER_NOTE = (
 GATE_NOTE = (
     " An automatic reviewer approves or denies each of your tool calls. If one is denied, the reason "
     "comes back to you: don't repeat it, find another way, ask the main session for permission if you need "
-    "exactly that action (its clear yes counts), or say in your final message what you couldn't do."
+    "exactly that action (its clear yes counts), or say in your final message what you couldn't do. The reviewer "
+    "sees your last message, so say in one short sentence what an unusual command is for."
 )
 SANDBOX_NOTE = (
     " Shell commands run in a sandbox: no network, and writes only to the workspace and temp folders. "

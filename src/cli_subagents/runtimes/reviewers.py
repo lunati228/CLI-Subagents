@@ -17,6 +17,7 @@ from pathlib import Path
 import shutil
 from typing import Any, Callable, Iterable
 
+from cli_subagents.account_names import own_name
 from cli_subagents.config import DEFAULT_REVIEWERS, ReviewerEntry, RuntimeConfig, load_config
 from cli_subagents.fsutil import make_private_dir
 
@@ -78,9 +79,15 @@ def _find_account(config: Any, entry: ReviewerEntry, provider: str) -> Any:
     return account
 
 
+def _own_account(entry: ReviewerEntry) -> str | None:
+    """The entry's account under its own name; its runtime is the entry's CLI."""
+
+    return own_name(entry.provider, entry.account)
+
+
 def label(entry: ReviewerEntry) -> str:
     text = entry.provider + (f" {entry.model}" if entry.model else "")
-    return text + (f" (account {entry.account})" if entry.account else "")
+    return text + (f" (account {_own_account(entry)})" if entry.account else "")
 
 
 def _claude(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unset_env: Iterable[str],
@@ -140,8 +147,8 @@ def _agy(entry: ReviewerEntry, base: dict[str, Any], *, own: OwnAgy | None, dry:
 
 
 def _codex(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unset_env: Iterable[str],
-           dry: bool) -> dict[str, Any]:
-    from cli_subagents.runtimes.codex import CodexRuntime, codex_effort
+           dry: bool, warnings: list[str]) -> dict[str, Any]:
+    from cli_subagents.runtimes.codex import CodexRuntime
 
     codex_config = load_config().runtime("codex")
     account = _find_account(codex_config, entry, "Codex account")
@@ -160,7 +167,9 @@ def _codex(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unse
     if entry.model:
         result["model"] = entry.model
     if entry.effort:
-        result["effort"] = codex_effort(entry.effort)  # RT-31: Codex has no "max", only "xhigh"
+        result["effort"], note = runtime.fit_effort(codex_config, account, entry.effort, entry.model)  # RT-31
+        if note:
+            warnings.append(f"reviewer {label(entry)}: {note}")
     unset = [key for key in unset_env if key != "CODEX_HOME"]
     if unset:
         result["unset_env"] = unset
@@ -174,7 +183,7 @@ def _resolve(entry: ReviewerEntry, base: dict[str, Any], *, own_agy: OwnAgy | No
     if entry.kind == "agy":
         return _agy(entry, base, own=own_agy, dry=dry, warnings=warnings)
     if entry.kind == "codex":
-        return _codex(entry, base, home=home, unset_env=unset_env, dry=dry)
+        return _codex(entry, base, home=home, unset_env=unset_env, dry=dry, warnings=warnings)
     raise Unavailable(f"{entry.kind} can't be a reviewer")
 
 
@@ -193,7 +202,7 @@ def build_chain(config: RuntimeConfig, job: Path, warnings: list[str], *, own_ag
     for entry in entries:
         base = {"kind": entry.kind, "timeout": entry.timeout or REVIEW_TIMEOUT, "work_dir": str(work)}
         if entry.account:
-            base["account"] = entry.account
+            base["account"] = _own_account(entry)
         try:
             chain.append(_resolve(entry, base, own_agy=own_agy, home=home, unset_env=unset, dry=False, warnings=warnings))
         except (Unavailable, OSError) as exc:

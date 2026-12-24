@@ -17,7 +17,8 @@ import threading
 import time
 from typing import Any
 
-from cli_subagents import accounts, limits, messages, openrouter, plans, quota, sandbox, spend
+from cli_subagents import accounts, limits, messages, model_rules, openrouter, plans, quota, ran_model, sandbox, spend
+from cli_subagents.account_names import own_name
 from cli_subagents.config import OPT_IN_FAILOVER, Account, RuntimeConfig, load_config, state_dir
 from cli_subagents.fsutil import (
     file_lock, kill_tree, open_private, process_start_time, read_json, unlock,
@@ -699,7 +700,7 @@ class Runner:
             started_at = float(attempt.get("started_at") or attempt.get("attempted_at") or time.time())
         except (TypeError, ValueError):
             started_at = time.time()
-        stamp = state_dir() / f"on-limit-{self.spec.runtime}-{account.name}.json"
+        stamp = state_dir() / f"on-limit-{self.spec.runtime}-{own_name(self.spec.runtime, account.name)}.json"
         env = clean_environment()
         apply_proxy_env(env, effective_proxy(self.runtime_config, account))
         # The hook is not the worker: its last output line is recorded in the job log, so a
@@ -1062,11 +1063,18 @@ class Runner:
             return None, ("quota", reset), ""
         return None, None, f"{owner} resets after cache expires"
 
+    def _started_on(self) -> set[str]:
+        """Accounts this job's worker already ran on: soft spend caps no longer apply to it there."""
+
+        return {attempt["account"] for attempt in self.attempts if not attempt.get("before_start")}
+
     def _wait_for_account(self, excluded: set[str], prefer: str | None = None,
                           pinned: str | None = None, cache_owner: str | None = None) -> accounts.Lease | None:
         queued_since = time.time()
         last_wait: tuple[str, float] | None = None
-        selection = dict(model=self.spec.model, job_id=self.job_id, override=self.spec.override)
+        selection = dict(model=self.spec.model, job_id=self.job_id, override=self.spec.override,
+                         override_spend=self.spec.override_spend, override_model=self.spec.override_model,
+                         started_on=self._started_on())
         while True:
             if self._stop_outcome():
                 return None
@@ -1141,7 +1149,8 @@ class Runner:
     ) -> AttemptResult:
         index = len(self.attempts)
         try:
-            budget = spend.reserve(self.runtime_config, lease.account, self.job_id, index)
+            budget = spend.reserve(self.runtime_config, lease.account, self.job_id, index,
+                                   passes_soft=bool(self.spec.override_spend) or lease.account.name in self._started_on())
         except spend.SpendLimitError as exc:
             return AttemptResult(BUDGET, message=str(exc), before_start=True)
         try:
@@ -1199,14 +1208,28 @@ class Runner:
                     self.warnings.append(f"could not move the session from {owner}; starting a new one")
                 session, prompt = None, fallback_prompt or prompt
         spec = dataclasses.replace(self.spec, resume_session=session, max_budget_usd=budget)
-        limits = plans.account_limits(self.runtime_config, account)
+        limits = plans.account_limits(self.runtime_config, account, lifted=bool(self.spec.override_model))
         requested = spec.effort or (plans.effort_suffix(spec.model) if self.spec.runtime == "antigravity" else None)
         capped = plans.cap_effort(requested, limits)
+        effort_notes = []
         if capped != requested:
             # The account's effort cap holds on failover too, not only at admission.
             note = f"effort lowered from {requested} to {capped} ({account.name}: {limits.max_effort_source})"
-            if note not in self.warnings:
-                self.warnings.append(note)
+            effort_notes.append(note)
+        fit_effort = getattr(self.runtime, "fit_effort", None)
+        if fit_effort and capped:
+            capped, note = fit_effort(self.runtime_config, account, capped,
+                                      spec.model or self.runtime_config.default_model, spec.cwd)
+            if note:
+                effort_notes.append(note)
+        self.warnings += [note for note in effort_notes if note not in self.warnings]
+        if not self.spec.override_model and not self.spec.resume_session:
+            # Admission judged one account; a queued or failover lease can lower the effort differently.
+            message = model_rules.lowered_problem(self.config.model_rules, self.spec.runtime, spec.model, requested, capped,
+                                                  f"{account.name}: {limits.max_effort_source or 'what it offers'}")
+            if message:
+                attempt.update(ended_at=time.time(), outcome=NO_ACCOUNT, message=message)
+                return AttemptResult(NO_ACCOUNT, message=message, session_id=session, before_start=True)
         if spec.effort is not None and capped != spec.effort:
             spec = dataclasses.replace(spec, effort=capped)
         if self.spec.runtime == "antigravity" and capped:
@@ -1328,6 +1351,7 @@ class Runner:
                         self.warnings.append(f"could not record the worker in its account slot: {exc}")
                     self.status(
                         state="running", account=account.name, child_pid=process.pid, child_started=started,
+                        assigned_effort=spec.effort, effort_note="; ".join(effort_notes) or None,
                         session_id=launch.session_id, message=None,
                     )
                     pump_started = time.monotonic()
@@ -1555,6 +1579,10 @@ class Runner:
             usage = parser.feed(event)
             if usage:
                 accounts.record_rate_limit_event(self.spec.runtime, account.name, usage)
+            wrong = ran_model.problem(self.spec.model, ran_model.reported(event))
+            if wrong and wrong not in self.warnings:
+                self.warnings.append(wrong)
+                self.status()
         except Exception:
             # One malformed event must not end the job or orphan the worker.
             return

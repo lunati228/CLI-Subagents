@@ -15,7 +15,7 @@ from helpers import TempHome
 from prop import prop
 from cli_subagents import codex_context, config as config_module, context, setup
 from cli_subagents.config import (
-    REVIEW_EFFORTS, Account, ClaudeSandboxSettings, Config, QuotaPool, ReviewerEntry, RuntimeConfig, SandboxSettings,
+    REVIEW_EFFORTS, Account, ClaudeSandboxSettings, Config, ModelRule, QuotaPool, ReviewerEntry, RuntimeConfig, SandboxSettings,
     SpendCap, load_config, save_config,
 )
 
@@ -90,10 +90,12 @@ def account(g, runtime, name, root):
         "name": name, "home": folder(g, root), "enabled": g.boolean(), "fallback": g.boolean(),
         "plan": maybe(g, g.word), "max_jobs": maybe(g, lambda: g.integer(1, 9)), "max_effort": maybe(g, g.word),
         "models": maybe(g, lambda: g.list(lambda: some_text(g), 1, 3)), "explicit_only": g.boolean(),
+        "soft_model_limits": g.boolean(),
         "kind": maybe(g, lambda: g.choice(config_module.ACCOUNT_KINDS)), "label": maybe(g, lambda: some_text(g)),
         "section": maybe(g, lambda: some_text(g)), "proxy": maybe(g, lambda: some_text(g)),
         "on_limit": maybe(g, lambda: some_text(g)), "on_limit_timeout": maybe(g, lambda: g.integer(1, 900)),
         "on_limit_retries": maybe(g, lambda: g.integer(0, 9)),
+        "aliases": [f"{name}-old{index}" for index in range(g.integer(0, 2))],
     }
     if runtime == "claude":
         several = g.boolean()
@@ -102,6 +104,7 @@ def account(g, runtime, name, root):
             "spend_caps": g.list(lambda: SpendCap(money(), f"{g.integer(1, 90)}{g.choice('hd')}"), 0, 3) if several else [],
             "spend_period": g.choice(config_module.SPEND_PERIODS),
             "spend_since": maybe(g, lambda: g.choice(("2031-02-03", "2031-02-03T04:05:06Z"))),
+            "soft_spend_caps": g.choice((False, True)),
             "openrouter_weekly_cap_usd": maybe(g, money), "job_budget_usd": maybe(g, money),
         }
     return Account(**values)
@@ -132,6 +135,9 @@ def runtime_config(g, name, root):
         "sandbox": not agy or g.boolean(), "plan": maybe(g, g.word),
         "primary_max_jobs": maybe(g, lambda: g.integer(1, 9)), "primary_max_effort": maybe(g, g.word),
         "primary_models": maybe(g, lambda: g.list(lambda: some_text(g), 1, 3)), "max_jobs": maybe(g, lambda: g.integer(1, 9)),
+        "primary_soft_model_limits": g.boolean(),
+        "primary_name": g.choice(("primary", f"main.{g.word()}")),
+        "primary_aliases": [f"main-old{index}" for index in range(g.integer(0, 2))],
         "usage_ceiling": g.choice((0.95, 1.0, 1e-05, round(g.number(0.01, 1), 3))),
         "usage_ceiling_windows": maybe(g, lambda: tuple(g.list(lambda: some_text(g), 1, 3))),
         "when_full": g.choice(config_module.WHEN_FULL_MODES),
@@ -146,6 +152,14 @@ def runtime_config(g, name, root):
     return RuntimeConfig(**values)
 
 
+def model_rule(g):
+    efforts = maybe(g, lambda: sorted({g.choice(REVIEW_EFFORTS) for _ in range(g.integer(0, 3))}))
+    default = maybe(g, lambda: g.choice(REVIEW_EFFORTS if efforts is None else efforts)) if efforts != [] else None
+    line = lambda: ("".join(char for char in g.text() if ord(char) >= 32) + g.word()).strip()  # noqa: E731
+    return ModelRule(models=g.list(lambda: some_text(g), 1, 3), efforts=efforts, default=default, instead=maybe(g, line),
+                     helpers=g.boolean())
+
+
 def any_config(g, root):
     shared = maybe(g, lambda: reviewers(g))
     runtimes = {name: runtime_config(g, name, root) for name in config_module.RUNTIMES}
@@ -154,7 +168,8 @@ def any_config(g, root):
     sandbox = SandboxSettings(maybe(g, g.boolean), maybe(g, lambda: folder(g, root)),
                               ClaudeSandboxSettings(g.choice(("off", "powershell", "block-bash")),
                                                     g.list(lambda: folder(g, root), 0, 2), g.integer(1, 86400)))
-    return Config(runtimes, g.integer(1, 90), g.integer(0, 5), maybe(g, lambda: g.integer(1, 90)), sandbox, shared)
+    return Config(runtimes, g.integer(1, 90), g.integer(0, 5), maybe(g, lambda: g.integer(1, 90)), sandbox, shared,
+                  [model_rule(g) for _ in range(g.integer(0, 3))], maybe(g, lambda: folder(g, root)))
 
 
 class ConfigTomlProperties(TempHome):
@@ -188,7 +203,7 @@ class ConfigTomlProperties(TempHome):
 
         from prop import Gen
 
-        for kind, derived in ((RuntimeConfig, {"shared_reviewers"}), (Account, {"is_primary"})):
+        for kind, derived in ((RuntimeConfig, {"shared_reviewers"}), (Account, {"is_primary"}), (ModelRule, set())):
             recorder = Recorder(kind)
             with patch(f"{__name__}.{kind.__name__}", recorder):
                 for seed in range(20):

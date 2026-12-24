@@ -30,8 +30,8 @@ class OpenRouterCapTests(SpendHome):
             return {"usage_weekly": usage}
         return patch.object(openrouter, "_fetch", fetch)
 
-    def admit(self, override=None):
-        return limits.admit(self.config, "claude", account="paid", override=override)
+    def admit(self, **words):
+        return limits.admit(self.config, "claude", account="paid", **words)
 
     def test_config_round_trip_and_validation(self):
         self.assertEqual(load_config().runtime("claude").find("paid").openrouter_weekly_cap_usd, 20)
@@ -67,15 +67,20 @@ class OpenRouterCapTests(SpendHome):
         with self.fake(20):
             with self.assertRaisesRegex(limits.LimitError, "soft cap"):
                 accounts.acquire(self.runtime, pinned="paid")
-            lease, _, _ = accounts.acquire(self.runtime, pinned="paid", override="user approved")
+            with self.assertRaisesRegex(limits.LimitError, "soft cap"):
+                accounts.acquire(self.runtime, pinned="paid", override="user asked for 6 agents")
+            lease, _, _ = accounts.acquire(self.runtime, pinned="paid", override_spend="user approved the cost")
             self.assertIsNotNone(lease)
             lease.release()
 
     def test_at_the_cap_refuses_and_override_lets_one_through(self):
         with self.fake(20.0):
-            with self.assertRaisesRegex(limits.LimitError, r"spent \$20.00 this week.*override=<their words>"):
+            with self.assertRaisesRegex(limits.LimitError, r"spent \$20.00 this week.*override_spend=<their words>"):
                 self.admit()
-            self.assertEqual(self.admit(override="user said go over it this once").account, "paid")
+            for words in ({"override": "6 agents, whatever they cost"}, {"override_model": "spending is fine"}):
+                with self.subTest(words=words), self.assertRaisesRegex(limits.LimitError, "override_spend="):
+                    self.admit(**words)
+            self.assertEqual(self.admit(override_spend="user said it is fine this once").account, "paid")
 
     def test_unknown_spend_starts_with_a_warning(self):
         with self.fake(OSError("offline")):

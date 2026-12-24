@@ -20,7 +20,9 @@ from ntpath import basename
 from pathlib import Path
 from typing import Any
 
-from cli_subagents import jobs, messages
+from cli_subagents import jobs, messages, ran_model
+from cli_subagents.account_names import job_record
+from cli_subagents.accounts import account_text, paid_by
 from cli_subagents.config import RuntimeConfig, jobs_dir, load_config
 from cli_subagents.follow import (
     RUNTIME_LABELS, _SHELL_TOOLS, Activity, decode, describer_for, duration, first_line, model_name, plural, said,
@@ -305,7 +307,7 @@ def _stream_activity(path: Path, activity: Activity, cost: JobCost | None = None
 
 def _feed_spec(folder: Path) -> dict:
     spec = read_json(folder / "spec.json", {})
-    return spec if isinstance(spec, dict) else {}
+    return job_record(spec) if isinstance(spec, dict) else {}
 
 
 def _session_jobs(folders: list[Path], session_id: str) -> tuple[dict[str, tuple[dict, dict]], set[str]]:
@@ -475,8 +477,13 @@ def job_feed(limit: int | None, *, include_finished: bool = False, session_id: s
     for row in rows:  # newest first, like the plain jobs list
         if row["continues"]:
             continued_by.setdefault(row["continues"], row["job_id"])
+    plans: dict[tuple, str | None] = {}
     for row in rows:
         row["continued_by"] = continued_by.get(row["job_id"])
+        seat = (row["runtime"], row["account"])
+        if seat not in plans:
+            plans[seat] = paid_by(config.runtimes.get(row["runtime"]), row["account"])
+        row["account_plan"] = plans[seat]
     return {"generated_at": int(now), "jobs": rows}
 
 
@@ -507,7 +514,7 @@ def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | 
     events = folder / "events.jsonl"
     account = status.get("account") or status.get("assigned_account") or spec.get("account")
     model = spec.get("model") or (config.default_model if config else None)
-    effort = spec.get("effort")
+    effort = status.get("assigned_effort") or spec.get("effort")
     if runtime == "antigravity" and isinstance(model, str) and (suffix := EFFORT_SUFFIX_RE.search(model)):
         effort = suffix.group()[1:]
     init = status.get("init") if isinstance(status.get("init"), dict) else {}
@@ -559,8 +566,7 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
     folder = jobs.job_dir(job_id)
     if not folder.is_dir():
         raise ValueError(f"unknown job: {job_id}")
-    spec = read_json(folder / "spec.json", {})
-    spec = spec if isinstance(spec, dict) else {}
+    spec = _feed_spec(folder)
     status = jobs.load_status(folder, repair=False) or {}
     if not status and not spec:
         raise ValueError(f"unknown job: {job_id}")
@@ -587,7 +593,7 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
         "runtime": runtime,
         "model": model,
         "worker_model": record.model or clean(init.get("model")),
-        "effort": spec.get("effort"),
+        "effort": status.get("assigned_effort") or spec.get("effort"),
         "access": spec.get("access"),
         "account": status.get("account") or status.get("assigned_account") or spec.get("account"),
         "cwd": spec.get("cwd") or status.get("cwd"),
@@ -608,6 +614,8 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
         "open_questions": [{"id": item.get("id"), "text": item.get("text")} for item in messages.open_questions(job_id)],
         "paths": {"job": str(folder), "events": str(folder / "events.jsonl")},
     }
+    if status.get("effort_note"):
+        data["effort_note"] = status["effort_note"]
     if live["state"] == "queued" and status.get("message"):
         data["queued"] = status["message"]
     if len(log.files) > MAX_FILES:
@@ -636,7 +644,7 @@ def render(data: dict[str, Any]) -> str:
     model = data.get("worker_model") or data.get("model") or "default model"
     head = [f"Job {data['job_id']}", runtime, model + (f" (effort {data['effort']})" if data.get("effort") else "")]
     if data.get("account"):
-        head.append(f"account {data['account']}")
+        head.append(account_text(data["runtime"], data["account"]))
     if data.get("access"):
         head.append(f"access {data['access']}")
     lines = [" · ".join(head)]
@@ -648,6 +656,10 @@ def render(data: dict[str, Any]) -> str:
         if process:
             state += f" · {key} {process['pid']} {'alive' if process['alive'] else 'gone'}"
     lines.append("State: " + state)
+    if wrong := ran_model.problem(data.get("model"), data.get("worker_model")):
+        lines.append(wrong + ".")
+    if data.get("effort_note"):
+        lines.append("Note: " + data["effort_note"])
     if data.get("damaged"):
         lines.append("Damaged: " + data["damaged"])
     if data.get("message") and data["state"] != "running":

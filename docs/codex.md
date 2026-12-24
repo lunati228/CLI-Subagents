@@ -132,7 +132,13 @@ Pass `runtime: "codex"` to `subagent_start`, or `--runtime codex` to `csa run` a
 | `edit` | `--approve-for-me` (workspace-write sandbox, Codex's auto-review approves or denies escalations; the same settings as `-c` overrides when resuming) |
 | `full` | `--dangerously-bypass-approvals-and-sandbox` |
 
-`model` maps to `-m` and `effort` to `model_reasoning_effort` (`max` is sent as `xhigh`, Codex's highest level). `resume_job` continues a Codex thread with `codex exec resume` on the account that holds it. Codex has no way to move a thread between account folders, so a continuation that names another account (`csa message` / `csa resume --account`, or `account` on `subagent_message` / `subagent_resume`) stays on the owner account, and the continuation says so plainly.
+`model` maps to `-m` and `effort` to `model_reasoning_effort` (see [Effort `max`](#effort-max)). `resume_job` continues a Codex thread with `codex exec resume` on the account that holds it. Codex has no way to move a thread between account folders, so a continuation that names another account (`csa message` / `csa resume --account`, or `account` on `subagent_message` / `subagent_resume`) stays on the owner account, and the continuation says so plainly.
+
+### Effort `max`
+
+Codex offers `max` for some models only. csa looks the model up in Codex's own list, `models_cache.json` in the account's folder (or the primary's, when the account has none for that model), and sends `max` when the model offers it. That needs Codex 0.138.0 or newer; older versions refuse a config with `max` in it.
+
+Otherwise the job still starts, at the highest level below `max` that the model offers, or at `xhigh` when csa can't read the list or doesn't know the model. It never does that silently: the first `[csa]` line and `csa peek` show the effort that runs, and they and the job's warnings give the reason, for example `effort lowered from max to xhigh (<model> offers low, medium, high, xhigh)`. A continuation asks for `max` again. Reviewers with `effort = "max"` follow the same rule.
 
 ## Limits
 

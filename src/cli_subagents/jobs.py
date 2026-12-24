@@ -26,8 +26,10 @@ import subprocess
 import time
 from typing import Any
 
-from cli_subagents import accounts, limits, plans, quota
+from cli_subagents import accounts, limits, model_rules, plans, quota
+from cli_subagents.account_names import job_record
 from cli_subagents.config import RUNTIMES, jobs_dir, load_config, state_dir
+from cli_subagents.constants import OVERRIDES
 from cli_subagents.fsutil import (
     ADMISSION_STALL_TIMEOUT_S,
     file_lock,
@@ -396,6 +398,8 @@ def _create_job(
     model: str | None = None,
     effort: str | None = None,
     override: str | None = None,
+    override_spend: str | None = None,
+    override_model: str | None = None,
     allow_same_account: str | None = None,
     access: str = "edit",
     max_turns: int | None = None,
@@ -406,7 +410,7 @@ def _create_job(
     start: bool = True,
     helper_root: str | None = None,
 ) -> dict[str, Any]:
-    limits.validate_override(override)
+    limits.validate_overrides(override=override, override_spend=override_spend, override_model=override_model)
     if allow_same_account is not None and (not isinstance(allow_same_account, str) or not allow_same_account.strip()):
         raise ValueError("allow_same_account must be a non-empty string containing the user's own words")
     config = load_config()
@@ -418,7 +422,7 @@ def _create_job(
     if depth >= config.max_depth:
         raise ValueError(
             "this session is itself a CLI Subagents worker; nested delegation is disabled "
-            f"(max_depth = {config.max_depth})"
+            f"(max_depth = {config.max_depth}). No override lifts this."
         )
     if not prompt or not prompt.strip():
         raise ValueError("prompt is empty")
@@ -430,13 +434,18 @@ def _create_job(
     path, directories = _checked_access(access, cwd, add_dirs, depth, parent_job)
     resolved_cwd = path.resolve()
 
+    named = runtime_config.find(account) if account else None
+    account = named.name if named else account  # the job's records hold own names, whichever name the caller used
+
     resume_session = None
     resume_account = None
     resume_activity_at = None
     resume_from_model = None
     previous_host_session = None
     previous_owner = None
+    previous_pair = None
     transfer_notice = None
+    inherited_model_words = None
     title = _prompt_title(prompt)
     if resume_job:
         resume_job = latest_continuation(resume_job, helper_root=helper_root)
@@ -463,19 +472,24 @@ def _create_job(
                 "Start the task again as a new job."
             )
         resume_session, resume_account = point
-        previous_spec = _read_record(job_dir(resume_job) / "spec.json")
+        previous_spec = job_record(_read_record(job_dir(resume_job) / "spec.json"))
         # A pane-spawned `csa resume` may lack CLAUDE_CODE_SESSION_ID: the continuation
         # keeps the previous job's host session then, or the pane files it under another
         # session (chain_context) with no controls. The env var still wins when present.
         previous_host_session = previous_spec.get("host_session_id") or None
         previous_owner = previous_spec.get("owner_session") or None
         title = job_title(previous_spec, previous)
+        previous_pair = plans.normalize_model(runtime, previous_spec.get("model"), previous_spec.get("effort"))
+        # The user authorized this work when it started; continuing it is the same work.
         if override is None:
-            # The user authorized this work when it started; continuing it is the same work.
             override = previous_spec.get("override") or None
+        if override_spend is None:
+            override_spend = previous_spec.get("override_spend") or None
+        if override_model is None:
+            inherited_model_words = previous_spec.get("override_model") or None
+        if account is not None and named is None:
+            raise ValueError(f"no {runtime} account named '{account}'")
         requested_account = account
-        if requested_account is not None and runtime_config.find(requested_account) is None:
-            raise ValueError(f"no {runtime} account named '{requested_account}'")
         resume_config = runtime_config.find(resume_account) if resume_account else None
         if resume_config and resume_config.explicit_only and account != resume_account:
             # An explicit-only conversation may move to a named other account (the runner
@@ -507,6 +521,7 @@ def _create_job(
             if model and model != previous_model:
                 resume_from_model = previous_model or ""
             model = model or previous_model
+            previous_pair = plans.normalize_model(runtime, previous_model, previous_spec.get("effort"))
             if runtime_config.failover == "off" and not account:
                 account = resume_account
 
@@ -532,8 +547,23 @@ def _create_job(
         excluded_accounts.discard(account)
 
     model, effort = plans.normalize_model(runtime, model, effort)
+    if previous_pair and (config.model_rules or inherited_model_words):
+        # A conversation goes on with the model and effort it has, also when a rule came later.
+        model = model or previous_pair[0]
+        if model == previous_pair[0]:
+            effort = effort or previous_pair[1]
+    if inherited_model_words and (model, effort) == previous_pair:
+        override_model = inherited_model_words  # it covers the pair the user asked for and no other
+    rule_note = None
+    if not (config.model_rules and (model, effort) == previous_pair):
+        candidates = [runtime_config.find(account)] if account else runtime_config.worker_accounts()
+        candidates = [item for item in candidates if item is not None and item.name not in excluded_accounts]
+        model, effort = model_rules.fill(config.model_rules, runtime_config, candidates, model, effort)
+        rule_note = model_rules.check(config.model_rules, runtime_config, candidates, model, effort, override_model,
+                                      helper=depth > 0)
     try:
         admission = limits.admit(config, runtime, account=account, model=model, effort=effort, override=override,
+                                 override_spend=override_spend, override_model=override_model,
                                  continuation=resume_job, exclude=excluded_accounts) if start else None
     except limits.LimitError as exc:
         if not resume_job:
@@ -546,6 +576,21 @@ def _create_job(
     if not model and runtime_config.default_model:
         model, default_effort = plans.normalize_model(runtime, runtime_config.default_model, effort)
         effort = effort or default_effort
+    # What the job will run at on the account it is predicted to get, for the first line and for peek
+    # before the runner has settled both.
+    assigned_effort = (admission.effort if admission else None) or effort
+    effort_notes = [note for note in admission.warnings if note.startswith("effort lowered from")] if admission else []
+    fit_effort = getattr(get_runtime(runtime), "fit_effort", None)
+    if fit_effort and assigned_effort:
+        seat = runtime_config.find((admission.account if admission else None) or account or "primary")
+        assigned_effort, note = fit_effort(runtime_config, seat or runtime_config.primary_account(), assigned_effort,
+                                           model, str(path.resolve()))
+        if note:
+            effort_notes.append(note)
+            lowered = None if override_model or resume_job else model_rules.lowered_problem(
+                config.model_rules, runtime, model, effort, assigned_effort, "what it offers")
+            if lowered:
+                raise model_rules.ModelRuleError(lowered)
     pool = quota.pool_for(runtime_config, model)
     # Keep the shared-context block in Codex's and Antigravity's own files current before the
     # runner links them into the account folder (an existing block only; nothing is added).
@@ -560,6 +605,8 @@ def _create_job(
         model=model or None,
         effort=effort or None,
         override=override,
+        override_spend=override_spend,
+        override_model=override_model,
         access=access,
         max_turns=int(max_turns) if max_turns is not None else None,
         timeout_seconds=timeout_seconds,
@@ -585,12 +632,16 @@ def _create_job(
         "job_id": spec.job_id,
         "runtime": runtime,
         "override": override,
+        "override_spend": override_spend,
+        "override_model": override_model,
         "continues": resume_job or None,
         "state": "queued",
         "outcome": None,
         "cwd": spec.cwd,
         "account": None,
         "assigned_account": admission.account if admission else account,
+        "assigned_effort": assigned_effort or None,
+        "effort_note": "; ".join(effort_notes) or None,
         "pool": pool.name if pool else None,
         "created_at": spec.created,
         "updated_at": spec.created,
@@ -598,7 +649,8 @@ def _create_job(
         "warnings": [],
         # The runner rewrites "warnings"; this key survives, and summarize() shows it with them.
         "limit_notes": ([note for note in admission.warnings if not note.startswith("effort lowered from")]
-                        if admission else []) + ([transfer_notice] if transfer_notice else []),
+                        if admission else []) + ([transfer_notice] if transfer_notice else [])
+                       + ([rule_note] if rule_note else []),
     }
     if not start:
         # An unstarted stub (start=False) never had a runner to lose: mark it so the
@@ -798,9 +850,10 @@ def _resume_point(job_id: str, status: dict[str, Any] | None = None,
     folder = job_dir(job_id)
     if status is None:
         status = load_status(folder) or {}
-    closed = _read_record(folder / "inbox-closed.json")
+    closed = job_record(_read_record(folder / "inbox-closed.json"), status.get("runtime"))
     if spec is None:
         spec = _read_record(folder / "spec.json")
+    spec = job_record(spec, status.get("runtime"))
     inherited = spec.get("resume_session")
     attempts = [item for item in status.get("attempts") or [] if isinstance(item, dict)]
 
@@ -930,7 +983,7 @@ def read_spec(job_id: str) -> JobSpec:
     data = read_json(job_dir(job_id) / "spec.json")
     if not isinstance(data, dict):
         raise ValueError(f"unknown job: {job_id}")
-    return JobSpec.from_dict(data)
+    return JobSpec.from_dict(job_record(data))
 
 
 DAMAGED_NOTE = ("status.json was unreadable (torn by an unclean shutdown); csa rebuilt it from spec.json and the "
@@ -959,10 +1012,10 @@ def load_status(folder: Path, *, repair: bool = True) -> dict[str, Any] | None:
     except ValueError:
         status = None
     if isinstance(status, dict):
-        return status
+        return job_record(status)
     if not path.exists():
         return None
-    return _rebuilt_status(folder, repair)
+    return job_record(_rebuilt_status(folder, repair))
 
 
 def _rebuilt_status(folder: Path, repair: bool) -> dict[str, Any]:
@@ -971,7 +1024,7 @@ def _rebuilt_status(folder: Path, repair: bool) -> dict[str, Any]:
     runtime = str(spec.get("runtime") or "")
     now = time.time()
     status: dict[str, Any] = {
-        "job_id": folder.name, "runtime": runtime or None, "override": spec.get("override"), "continues": None,
+        "job_id": folder.name, "runtime": runtime or None, **{key: spec.get(key) for key in OVERRIDES}, "continues": None,
         "state": "done", "outcome": LOST, "cwd": spec.get("cwd"), "account": spec.get("account"),
         "assigned_account": spec.get("account"), "created_at": spec.get("created"), "updated_at": now,
         "attempts": [], "warnings": [DAMAGED_NOTE], "damaged": True,
@@ -1454,7 +1507,8 @@ def list_jobs(limit: int = 20, *, resumable_only: bool = False,
         if owned is not None and path.name not in owned:
             continue
         if path.is_dir() and visible(path.name):
-            statuses[path.name] = read_json(path / "status.json", missing)
+            status = read_json(path / "status.json", missing)
+            statuses[path.name] = job_record(status) if isinstance(status, dict) else status
             created[path.name] = created_of(path.name, statuses[path.name])
     # Newest first by the stored numeric created_at; jobs created within the same
     # second (1s timestamp plus a random suffix in the id) must not order by suffix.
@@ -1487,7 +1541,7 @@ def list_jobs(limit: int = 20, *, resumable_only: bool = False,
         except ValueError:
             continue
         entry = {key: status.get(key) for key in
-                 ("job_id", "runtime", "state", "outcome", "account", "created_at", "cwd", "override", "continues")}
+                 ("job_id", "runtime", "state", "outcome", "account", "created_at", "cwd", *OVERRIDES, "continues")}
         entry["model"] = spec.get("model")
         entry["task"] = " ".join(str(spec.get("prompt") or "").split())[:100]
         entry["resumable"] = point is not None

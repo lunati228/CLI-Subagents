@@ -32,9 +32,10 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Iterator, TextIO
 
-from cli_subagents import identity, jobs, messages
+from cli_subagents import identity, jobs, messages, ran_model
+from cli_subagents.accounts import account_text
 from cli_subagents.config import load_config
-from cli_subagents.constants import DEFAULT_MAX_WAIT
+from cli_subagents.constants import DEFAULT_MAX_WAIT, OVERRIDES
 from cli_subagents.fsutil import read_json, write_json
 from cli_subagents.runtimes.base import PAUSED, SUCCESS
 
@@ -902,6 +903,8 @@ def decode(raw: bytes) -> dict[str, Any] | None:
 
 
 class Follower:
+    wrong_model: str | None = None  # the line about another model than asked for, once it was shown
+
     def __init__(self, job_id: str, start: int | None, max_wait: float, out: TextIO | None = None) -> None:
         self.job_id = job_id
         self.spec = jobs.read_spec(job_id)
@@ -957,14 +960,15 @@ class Follower:
             except Exception:  # the header never fails over a config problem
                 model = None
         parts = ["CLI Subagents", RUNTIME_LABELS.get(spec.runtime, spec.runtime), f"model {model or 'default'}"]
-        if spec.effort:
-            parts.append(f"effort {spec.effort}")
+        if effort := status.get("assigned_effort") or spec.effort:
+            parts.append(f"effort {effort}")
         parts.append(f"access {spec.access}")
-        if spec.override:
-            parts.append(f"override={json.dumps(spec.override, ensure_ascii=False)}")
+        parts += [f"{key}={json.dumps(words, ensure_ascii=False)}" for key in OVERRIDES if (words := getattr(spec, key))]
         if account:
-            parts.append(f"account {account}")
+            parts.append(account_text(spec.runtime, account))
             self.announced = account
+        if status.get("effort_note"):
+            parts.append(status["effort_note"])
         self.control(" · ".join(parts))
         if not self.replay:
             return  # the room note belongs to a job's first call only
@@ -1070,6 +1074,10 @@ class Follower:
             output = self._feed(offset, raw)
             if output:
                 self.emit_worker(*output)
+            ran = ran_model.reported(event) if event else None
+            if ran and (wrong := ran_model.problem(self.spec.model, ran)) and wrong != self.wrong_model:
+                self.wrong_model = wrong
+                self.control(wrong)
 
     def resume_offset(self) -> int:
         pending = self.describer.pending_offset

@@ -362,6 +362,8 @@ def _spend_row(account: Account, period: str, used: float | None, cap: float | N
            "used_usd": used, "cap_usd": cap, "over_cap": used is not None and cap is not None and used >= cap}
     if source:
         row["source"] = source
+    elif account.soft_spend_caps:
+        row["soft"] = True
     if section:
         row["section"] = section
     return row
@@ -451,7 +453,7 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
                         row["reset_passed"] = True
                     windows.append(row)
             label = "OpenCode free" if name == "opencode" else account.label or account.name
-            if account.is_primary:
+            if account.is_primary and account.name == "primary":
                 label = PRIMARY_LABELS.get(name, label)
             row = {
                 "runtime": name, "account": account.name, "plan": plan, "state": state,
@@ -462,6 +464,8 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
                 "updated_at": observed_at if windows else None,
                 "windows": windows,
             }
+            if account.is_primary:
+                row["primary"] = True  # the main login, whatever it's called
             if plan_seat or (name == "claude" and account.is_primary) or name == "antigravity":
                 row.update(checked_at=checked_at, check_failed=bool(reading.get("check_failed")),
                            check_error=reading.get("check_error") or None,
@@ -566,7 +570,7 @@ def render(snapshot: dict[str, Any]) -> str:
     for cap in snapshot["spend"]:
         used = cap["used_usd"]
         detail = f"${used:.2f} used" if used is not None else "spend unknown"
-        limit = "" if cap["cap_usd"] is None else f" / ${cap['cap_usd']:.2f} cap"
+        limit = "" if cap["cap_usd"] is None else f" / ${cap['cap_usd']:.2f} {'soft ' if cap.get('soft') else ''}cap"
         lines.append(f"{cap['account']}  {cap['period']}  {detail}{limit}")
     return "\n".join(lines)
 

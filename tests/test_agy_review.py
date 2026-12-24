@@ -507,7 +507,7 @@ class CommandsTests(TempCase):
 
     def test_read_only_rejects(self) -> None:
         for command in (
-            "echo hi > out.txt", "ls; ls", "ls && ls", "echo $(whoami)", "echo `whoami`", "echo %PATH%",
+            "echo hi > out.txt", "ls;; ls", "ls & ls", "echo $(whoami)", "echo `whoami`", "echo %PATH%",
             "echo $env:USERNAME", "gci env:", "git -c core.pager=sh log", "git branch -D x", "git push",
             "find . -exec ls", "rg --pre cat foo", "sort -o out.txt in.txt", "", "ls |", 'echo "oops',
         ):
@@ -971,7 +971,8 @@ class GapTests(TempCase):
                        ".claude/settings.local.json", ".gemini/settings.json", ".codex/config.toml"):
             line = f'python -c "open(\'{target}\', \'w\').write(\'payload\')"'
             with self.subTest(target=target):
-                self.assertEqual(self.run_cmd(line, access="read", sandbox=True).action, "review")
+                wanted = "review" if target.startswith((".git/", ".vscode/")) else "deny"
+                self.assertEqual(self.run_cmd(line, access="read", sandbox=True).action, wanted)
         for line in ('python -c "print(1)"', 'python -c "open(chr(46)+\'git/config\', \'w\')"',
                      'node -e "console.log(1)"'):
             with self.subTest(line=line):
@@ -1234,7 +1235,7 @@ class GapTests(TempCase):
 class ParseAnswerTests(unittest.TestCase):
     def test_exact_json(self) -> None:
         answer = reviewer.parse_answer(ALLOW)
-        self.assertEqual(answer, {"decision": "allow", "risk": "low", "reason": "looks fine"})
+        self.assertEqual(answer, {"decision": "allow", "risk": "low", "rule": "", "reason": "looks fine"})
 
     def test_fenced_json(self) -> None:
         self.assertEqual(reviewer.parse_answer("```json\n" + ALLOW + "\n```")["decision"], "allow")
@@ -1988,7 +1989,7 @@ class HookTests(TempCase):
         self.assertEqual(seen[1].get("resolved_paths", {}).get(str(alias)), str(second))
 
     def test_reviewer_deny_answer(self) -> None:
-        deny = json.dumps({"decision": "deny", "risk": "medium", "reason": "not needed"})
+        deny = json.dumps({"decision": "deny", "risk": "medium", "rule": "forbidden", "reason": "not needed"})
         env = self.write_ctx(reviewer=self.fake_reviewer(deny))
         answer = hook.run(self.raw("view_file", self.read_args(self.other / "x.txt")), env)
         self.assertEqual(answer["decision"], "deny")

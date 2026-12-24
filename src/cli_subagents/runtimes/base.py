@@ -276,7 +276,10 @@ class JobSpec:
     depth: int = 1
     can_delegate: bool = False  # depth < max_depth: the worker keeps csa's tools and may start helpers
     created: float = 0.0
-    override: str | None = None  # user's words authorizing this start to exceed csa's caps
+    # The user's own words for this start, one field per kind of limit (constants.OVERRIDES).
+    override: str | None = None  # the number of jobs and the usage ceiling
+    override_spend: str | None = None  # soft spend caps
+    override_model: str | None = None  # model rules and soft model limits
     max_budget_usd: float | None = None  # internal: granted per-attempt reservation, never caller-controlled
     sandbox: bool = False  # internal: shell commands use csa's sandbox (set by the runner)
     sandbox_backend: dict[str, Any] | None = None

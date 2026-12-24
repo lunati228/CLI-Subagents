@@ -185,7 +185,7 @@ class JobsFeedTests(JobFiles):
         self.assertEqual(set(data), {"generated_at", "jobs"})
         self.assertEqual(len(data["jobs"]), 1)
         row = data["jobs"][0]
-        self.assertEqual(set(row), {"job_id", "runtime", "account", "model", "effort", "access", "state", "title",
+        self.assertEqual(set(row), {"job_id", "runtime", "account", "account_plan", "model", "effort", "access", "state", "title",
                                    "cwd", "parent_job", "session_id", "started_at", "updated_at", "heartbeat",
                                    "heartbeat_at", "outcome", "duration_seconds", "cost", "continues", "continued_by"})
         self.assertEqual(row["job_id"], active)

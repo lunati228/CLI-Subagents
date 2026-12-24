@@ -507,7 +507,7 @@ def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | 
     events = folder / "events.jsonl"
     account = status.get("account") or status.get("assigned_account") or spec.get("account")
     model = spec.get("model") or (config.default_model if config else None)
-    effort = spec.get("effort")
+    effort = status.get("assigned_effort") or spec.get("effort")
     if runtime == "antigravity" and isinstance(model, str) and (suffix := EFFORT_SUFFIX_RE.search(model)):
         effort = suffix.group()[1:]
     init = status.get("init") if isinstance(status.get("init"), dict) else {}
@@ -587,7 +587,7 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
         "runtime": runtime,
         "model": model,
         "worker_model": record.model or clean(init.get("model")),
-        "effort": spec.get("effort"),
+        "effort": status.get("assigned_effort") or spec.get("effort"),
         "access": spec.get("access"),
         "account": status.get("account") or status.get("assigned_account") or spec.get("account"),
         "cwd": spec.get("cwd") or status.get("cwd"),
@@ -608,6 +608,8 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
         "open_questions": [{"id": item.get("id"), "text": item.get("text")} for item in messages.open_questions(job_id)],
         "paths": {"job": str(folder), "events": str(folder / "events.jsonl")},
     }
+    if status.get("effort_note"):
+        data["effort_note"] = status["effort_note"]
     if live["state"] == "queued" and status.get("message"):
         data["queued"] = status["message"]
     if len(log.files) > MAX_FILES:
@@ -648,6 +650,8 @@ def render(data: dict[str, Any]) -> str:
         if process:
             state += f" · {key} {process['pid']} {'alive' if process['alive'] else 'gone'}"
     lines.append("State: " + state)
+    if data.get("effort_note"):
+        lines.append("Note: " + data["effort_note"])
     if data.get("damaged"):
         lines.append("Damaged: " + data["damaged"])
     if data.get("message") and data["state"] != "running":

@@ -27,6 +27,7 @@ from cli_subagents import accounts as pool, sync
 from cli_subagents.hosts import parent_note
 from cli_subagents.config import Account, RuntimeConfig, state_dir
 from cli_subagents import mcp_translate
+from cli_subagents.plans import EFFORTS
 from cli_subagents.fsutil import copy_exclusive, file_lock, find_program, is_link, locate_program, no_window_kwargs, same_path, write_text
 from cli_subagents.runtimes.base import (
     DELEGATE_NOTE,
@@ -50,10 +51,49 @@ SYNC_PLAN = sync.SyncPlan(folders=("skills", "plugins"), files=("AGENTS.md",))  
 FILE_AUTH = "cli_auth_credentials_store=file"
 
 
-def codex_effort(effort: str) -> str:
-    """Codex has no "max"; its highest level is "xhigh" (shared by workers and reviewers, RT-31)."""
+# Codex 0.138.0 was the first version to take an effort it has no name for, "max" included; older ones
+# refuse the config (openai/codex, ReasoningEffort in codex-rs/protocol/src/openai_models.rs).
+MAX_EFFORT_SINCE = (0, 138, 0)
 
-    return "xhigh" if effort == "max" else effort
+
+def configured_model(files: list[Path]) -> str | None:
+    """The `model` these config.toml files set, the last one winning; None when a profile may set another."""
+
+    model = None
+    for path in files:
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue
+        if "profile" in data:
+            return None
+        model = data.get("model", model)
+    return model if isinstance(model, str) else None
+
+
+def offered_efforts(homes: list[Path], model: str) -> list[str] | None:
+    """The efforts Codex's own model list offers for `model`, from the first home whose list has it.
+
+    Codex keeps the list it fetched in `models_cache.json`. None: no readable list names the model's efforts.
+    """
+
+    for home in homes:
+        try:
+            data = json.loads((home / "models_cache.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        models = data.get("models") if isinstance(data, dict) else None
+        for entry in models if isinstance(models, list) else []:
+            if not isinstance(entry, dict) or entry.get("slug") != model:
+                continue
+            levels = entry.get("supported_reasoning_levels")
+            efforts = [str(level["effort"]) for level in (levels if isinstance(levels, list) else [])
+                       if isinstance(level, dict) and level.get("effort")]
+            if efforts:
+                return efforts
+    return None
+
+
 # RT-17: native spawning features, as named in the reviewer's CODEX_OFF_FEATURES
 # (agy_review/reviewer.py). Only these two: the reviewer's full list also turns
 # off shell/tools, which a worker needs.
@@ -968,6 +1008,36 @@ class CodexRuntime:
             return ["-c", "sandbox_mode=workspace-write", "-c", "approval_policy=on-request", "-c", "approvals_reviewer=auto_review"]
         return ["--approve-for-me"]
 
+    def fit_effort(
+        self, config: RuntimeConfig, account: Account, effort: str, model: str | None, cwd: str | None = None
+    ) -> tuple[str, str | None]:
+        """The effort to send Codex, and a note when it is lower than the one asked for.
+
+        Only "max" depends on the model and the Codex version. Codex itself lowers an effort the model
+        doesn't offer without a word, so csa picks the level here and says so. When the model's efforts
+        can't be read, "max" runs as "xhigh". `cwd`: also look the model up in the job's Codex config.
+        """
+
+        if effort != "max":
+            return effort, None
+        if not model and cwd:
+            # The primary's config.toml, not the account's copy: that is only brought up to date at launch.
+            own = account.home / "config.toml"
+            files = [path for path in config_files(account.home, cwd, trusted_only=True) if path != own]
+            model = configured_model([config.primary / "config.toml", *files])
+        offered = offered_efforts([account.home, config.primary], model) if model else None
+        if offered is None:
+            return "xhigh", ("effort lowered from max to xhigh (could not read which efforts Codex offers for "
+                             f"{model or 'its default model'})")
+        reason = f"{model} offers {', '.join(offered)}"
+        if "max" in offered:
+            version = re.search(r"(\d+)\.(\d+)\.(\d+)", self.version(config) or "")
+            if version is None or tuple(map(int, version.groups())) >= MAX_EFFORT_SINCE:
+                return effort, None
+            reason = f"Codex {version.group()} is too old for max, update it to {'.'.join(map(str, MAX_EFFORT_SINCE))} or newer"
+        lowered = next((level for level in reversed(EFFORTS) if level != "max" and level in offered), "xhigh")
+        return lowered, f"effort lowered from max to {lowered} ({reason})"
+
     def launch(
         self, config: RuntimeConfig, account: Account, spec: JobSpec, prompt: str, setup: dict[str, Any]
     ) -> Launch:
@@ -1005,7 +1075,7 @@ class CodexRuntime:
         if model:
             argv += ["-m", model]
         if spec.effort:
-            argv += ["-c", f"model_reasoning_effort={codex_effort(spec.effort)}"]
+            argv += ["-c", f"model_reasoning_effort={spec.effort}"]
         if config.web_search is not None:
             argv += ["-c", f"web_search={_toml_value(config.web_search)}"]  # RT-33
         argv += reasoning_summary_args(config, files)

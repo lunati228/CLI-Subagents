@@ -140,8 +140,8 @@ def _agy(entry: ReviewerEntry, base: dict[str, Any], *, own: OwnAgy | None, dry:
 
 
 def _codex(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unset_env: Iterable[str],
-           dry: bool) -> dict[str, Any]:
-    from cli_subagents.runtimes.codex import CodexRuntime, codex_effort
+           dry: bool, warnings: list[str]) -> dict[str, Any]:
+    from cli_subagents.runtimes.codex import CodexRuntime
 
     codex_config = load_config().runtime("codex")
     account = _find_account(codex_config, entry, "Codex account")
@@ -160,7 +160,9 @@ def _codex(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unse
     if entry.model:
         result["model"] = entry.model
     if entry.effort:
-        result["effort"] = codex_effort(entry.effort)  # RT-31: Codex has no "max", only "xhigh"
+        result["effort"], note = runtime.fit_effort(codex_config, account, entry.effort, entry.model)  # RT-31
+        if note:
+            warnings.append(f"reviewer {label(entry)}: {note}")
     unset = [key for key in unset_env if key != "CODEX_HOME"]
     if unset:
         result["unset_env"] = unset
@@ -174,7 +176,7 @@ def _resolve(entry: ReviewerEntry, base: dict[str, Any], *, own_agy: OwnAgy | No
     if entry.kind == "agy":
         return _agy(entry, base, own=own_agy, dry=dry, warnings=warnings)
     if entry.kind == "codex":
-        return _codex(entry, base, home=home, unset_env=unset_env, dry=dry)
+        return _codex(entry, base, home=home, unset_env=unset_env, dry=dry, warnings=warnings)
     raise Unavailable(f"{entry.kind} can't be a reviewer")
 
 

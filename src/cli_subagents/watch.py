@@ -128,11 +128,13 @@ class Watcher:
     def start_line(self) -> None:
         runtime = RUNTIME_LABELS.get(self.spec.runtime, self.spec.runtime)
         parts = [f"[csa] watching job {self.job_id}", runtime, self.spec.model or "default model"]
-        if self.spec.effort:
-            parts.append(f"effort {self.spec.effort}")
+        if effort := self.status.get("assigned_effort") or self.spec.effort:
+            parts.append(f"effort {effort}")
         account = self.status.get("account") or self.status.get("assigned_account") or self.spec.account
         if account:
             parts.append(f"account {account}")
+        if self.status.get("effort_note"):
+            parts.append(self.status["effort_note"])
         self.emit(" · ".join(parts))
         if self.job_id != self.asked:
             self.emit(f"[csa] job {self.asked} was continued by {self.job_id}; watching that one")

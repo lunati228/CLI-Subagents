@@ -5,6 +5,7 @@
   FAKE_CODEX_SCENARIO  success (default) | recovered_errors | success_exit_1 | success_pause |
                       success_quota | success_auth | success_failed | capacity | capacity_no_session
   FAKE_CODEX_CAPACITY_FAILURES  number of capacity failures before success (default 100)
+  FAKE_CODEX_VERSION   what `codex --version` prints (default codex-cli 0.177.3)
   FAKE_CLAUDE_RECORD   file to append {"argv", "env", "stdin"} records to (shared with fake_claude)
 """
 
@@ -22,6 +23,9 @@ def emit(event):
 
 def main():
     argv = sys.argv[1:]
+    if argv == ["--version"]:
+        print(os.environ.get("FAKE_CODEX_VERSION", "codex-cli 0.177.3"))
+        return 0
     prompt = sys.stdin.read()
     record = os.environ.get("FAKE_CLAUDE_RECORD")
     if record:

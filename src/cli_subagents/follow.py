@@ -957,14 +957,16 @@ class Follower:
             except Exception:  # the header never fails over a config problem
                 model = None
         parts = ["CLI Subagents", RUNTIME_LABELS.get(spec.runtime, spec.runtime), f"model {model or 'default'}"]
-        if spec.effort:
-            parts.append(f"effort {spec.effort}")
+        if effort := status.get("assigned_effort") or spec.effort:
+            parts.append(f"effort {effort}")
         parts.append(f"access {spec.access}")
         if spec.override:
             parts.append(f"override={json.dumps(spec.override, ensure_ascii=False)}")
         if account:
             parts.append(f"account {account}")
             self.announced = account
+        if status.get("effort_note"):
+            parts.append(status["effort_note"])
         self.control(" · ".join(parts))
         if not self.replay:
             return  # the room note belongs to a job's first call only

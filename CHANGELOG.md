@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Effort `max` now reaches Codex as `max` when the model offers it; before, csa always ran it at `xhigh` without saying so. When the model or an older Codex (below 0.138.0) doesn't offer it, the job runs at the next level down and says why. The first `[csa]` line and `csa peek` now show the effort a job really runs at, also when an account's `max_effort` lowers it. [Details](docs/codex.md#effort-max)
+
 ## 0.2.96
 
 - A message now steers a running Antigravity job: the worker reads it before its next model call, so there is no need to pause the job first. In two live runs it arrived 2.3 s after sending; before, it waited for the whole turn to end. How: `docs/research/2026-12-22-agy-steering.md`.

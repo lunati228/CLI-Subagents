@@ -1202,11 +1202,18 @@ class Runner:
         limits = plans.account_limits(self.runtime_config, account)
         requested = spec.effort or (plans.effort_suffix(spec.model) if self.spec.runtime == "antigravity" else None)
         capped = plans.cap_effort(requested, limits)
+        effort_notes = []
         if capped != requested:
             # The account's effort cap holds on failover too, not only at admission.
             note = f"effort lowered from {requested} to {capped} ({account.name}: {limits.max_effort_source})"
-            if note not in self.warnings:
-                self.warnings.append(note)
+            effort_notes.append(note)
+        fit_effort = getattr(self.runtime, "fit_effort", None)
+        if fit_effort and capped:
+            capped, note = fit_effort(self.runtime_config, account, capped,
+                                      spec.model or self.runtime_config.default_model, spec.cwd)
+            if note:
+                effort_notes.append(note)
+        self.warnings += [note for note in effort_notes if note not in self.warnings]
         if spec.effort is not None and capped != spec.effort:
             spec = dataclasses.replace(spec, effort=capped)
         if self.spec.runtime == "antigravity" and capped:
@@ -1328,6 +1335,7 @@ class Runner:
                         self.warnings.append(f"could not record the worker in its account slot: {exc}")
                     self.status(
                         state="running", account=account.name, child_pid=process.pid, child_started=started,
+                        assigned_effort=spec.effort, effort_note="; ".join(effort_notes) or None,
                         session_id=launch.session_id, message=None,
                     )
                     pump_started = time.monotonic()

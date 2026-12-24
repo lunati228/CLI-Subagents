@@ -443,6 +443,8 @@ def summarize(status: dict[str, Any], *, helper_root: str | None = None) -> dict
     if hint := resume_hint(status):
         summary["resume"] = hint
     notes = [*(status.get("warnings") or []), *(status.get("limit_notes") or [])]
+    if status.get("effort_note") and not status.get("attempts"):  # the runner's warnings have it from then on
+        notes.append(status["effort_note"])
     if notes:
         summary["warnings"] = notes
     init = status.get("init") or {}

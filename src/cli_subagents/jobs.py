@@ -546,6 +546,17 @@ def _create_job(
     if not model and runtime_config.default_model:
         model, default_effort = plans.normalize_model(runtime, runtime_config.default_model, effort)
         effort = effort or default_effort
+    # What the job will run at on the account it is predicted to get, for the first line and for peek
+    # before the runner has settled both.
+    assigned_effort = (admission.effort if admission else None) or effort
+    effort_notes = [note for note in admission.warnings if note.startswith("effort lowered from")] if admission else []
+    fit_effort = getattr(get_runtime(runtime), "fit_effort", None)
+    if fit_effort and assigned_effort:
+        seat = runtime_config.find((admission.account if admission else None) or account or "primary")
+        assigned_effort, note = fit_effort(runtime_config, seat or runtime_config.primary_account(), assigned_effort,
+                                           model, str(path.resolve()))
+        if note:
+            effort_notes.append(note)
     pool = quota.pool_for(runtime_config, model)
     # Keep the shared-context block in Codex's and Antigravity's own files current before the
     # runner links them into the account folder (an existing block only; nothing is added).
@@ -591,6 +602,8 @@ def _create_job(
         "cwd": spec.cwd,
         "account": None,
         "assigned_account": admission.account if admission else account,
+        "assigned_effort": assigned_effort or None,
+        "effort_note": "; ".join(effort_notes) or None,
         "pool": pool.name if pool else None,
         "created_at": spec.created,
         "updated_at": spec.created,

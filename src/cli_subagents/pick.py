@@ -32,6 +32,7 @@ LOW_PERCENT = 10
 LOG_BYTES = 1_000_000
 WINDOWS = {"five_hour": "5h", "seven_day": "week", "primary": "5h", "secondary": "week"}
 ACCESS = ("read", "edit", "full")
+OPEN_ACCESS = "<read|edit>"  # in a start line while nothing has said which; csa refuses it as it stands
 ACCOUNT_ORDERS = ("listed", "first_reset")
 TASK_FILE = "TASK_FILE"
 SETUP = """\
@@ -585,16 +586,18 @@ def _account_key(pool: Pool, option: _Option) -> tuple:
 
 
 def choose(config: PickConfig, csa: Config, *, group: str, tier: str, kind: str | None, caller: Caller,
-           cwd: Path | None = None, now: float | None = None) -> dict[str, Any]:
+           access: str | None = None, cwd: Path | None = None, now: float | None = None) -> dict[str, Any]:
     """The answer as plain data; `render` prints it and `--json` dumps it."""
 
     now = time.time() if now is None else now
     known_kind = kind is None or kind in config.kinds
     pools, rule = ordered(config, group, tier, kind, worker=not caller.main)
     level = config.tiers[tier]
+    access = access or (rule.access if rule else None)
     answer: dict[str, Any] = {
         "status": "ok", "tier": tier, "group": group, "kind": kind if known_kind else None, "app": caller.app,
         "worker": not caller.main, "generated_at": int(now),
+        "access": access, "access_open": access is None,
         "notes": [note for note in (level.note, rule.note if rule else None) if note], "options": [], "no_room": [],
     }
     if not known_kind:
@@ -604,7 +607,7 @@ def choose(config: PickConfig, csa: Config, *, group: str, tier: str, kind: str 
         return answer
     rooms = _Rooms(csa, now)
     for pool in pools:
-        for option in _options(pool, level, (rule.access if rule else None) or "edit", caller, cwd, rooms):
+        for option in _options(pool, level, access or OPEN_ACCESS, caller, cwd, rooms):
             room = option.room
             if (room.ok and pool.keep_below is not None and room.left is not None and room.left <= pool.keep_below
                     and kind not in pool.keep_for):
@@ -622,7 +625,9 @@ def choose(config: PickConfig, csa: Config, *, group: str, tier: str, kind: str 
             else:
                 answer["no_room"].append({**entry, "reason": room.reason, "until": _whole(room.until)})
     if answer["options"]:
-        answer["next"] = "start 1. If its start is refused or it stops at a limit, take the next one."
+        choice = (" with --access read (reviews, lookups) or edit (changes files)"
+                  if OPEN_ACCESS in answer["options"][0]["start"] else "")
+        answer["next"] = f"start 1{choice}. If its start is refused or it stops at a limit, take the next one."
     else:
         fallback = (rule.fallback if rule else None) or level.fallback or config.fallback
         soonest = min((item for item in answer["no_room"] if item["until"]), key=lambda item: item["until"], default=None)
@@ -724,6 +729,8 @@ def add_parser(subparsers: Any) -> None:
     parser = subparsers.add_parser("pick", help="Advise which pool should take a piece of work, and how to start it.")
     parser.add_argument("--tier", help="How hard the work is: a tier from pick.toml, for example high.")
     parser.add_argument("--kind", help="What kind of work it is: a kind from pick.toml, for example debug.")
+    parser.add_argument("--access", choices=ACCESS,
+                        help="Access for the start lines. Without it, and when the kind sets none, they leave it open.")
     parser.add_argument("--group", help="The project group, when the folder doesn't tell.")
     parser.add_argument("--cwd", metavar="FOLDER", help="The project folder (default: the current one).")
     parser.add_argument("--app", choices=HOSTS, help="The calling app, when csa can't tell.")
@@ -758,7 +765,8 @@ def command(args: argparse.Namespace) -> int:
         kinds = f" (optional: --kind with one of: {', '.join(config.kinds)})" if config.kinds else ""
         return _stop(args, "unknown_tier", f"csa pick: {what}: --tier with one of: {', '.join(config.order[group])}{kinds}")
     answer = choose(config, load_config(config_path()), group=group, tier=args.tier, kind=args.kind,
-                    caller=caller(args.app, subagent=args.worker), cwd=cwd if args.cwd else None)
+                    caller=caller(args.app, subagent=args.worker), access=args.access,
+                    cwd=cwd if args.cwd else None)
     record(answer, args.kind is not None)
     print(json.dumps(answer, indent=2, ensure_ascii=False) if args.json else render(answer, show_all=args.all))
     return 0

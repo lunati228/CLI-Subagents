@@ -8,11 +8,11 @@ It advises and never blocks. It starts nothing, calls no model and refreshes no 
 $ csa pick --tier high --kind review
 csa pick: high, review, personal (Claude Code). Advice only: a model or account your user named comes first.
 1. GPT, high, primary [62% of the week left] - commit every step (2026-10-31)
-   csa run --watch --runtime codex --account primary --model gpt-6.3-astra --effort high --access edit --prompt-file TASK_FILE
+   csa run --watch --runtime codex --account primary --model gpt-6.3-astra --effort high --access '<read|edit>' --prompt-file TASK_FILE
 2. Opus, high, this session's account (primary) [40% of the 5h left]
    Agent tool: subagent_type=general-purpose, model=opus (it runs at this session's effort)
 No room: Opus, high, max-2: week limit used up, free 2026-11-03 14:00 (in 1 d 3 h)
-Next: start 1. If its start is refused or it stops at a limit, take the next one.
+Next: start 1 with --access read (reviews, lookups) or edit (changes files). If its start is refused or it stops at a limit, take the next one.
 ```
 
 ## Options
@@ -21,12 +21,13 @@ Next: start 1. If its start is refused or it stops at a limit, take the next one
 |---|---|
 | `--tier NAME` | How hard the work is. Required; without it csa lists your tiers |
 | `--kind NAME` | What kind of work it is. An unknown kind gives the plain order and says so |
+| `--access NAME` | `read`, `edit` or `full` for the start lines. It goes before the kind's `access` |
 | `--group NAME` | The project group, when the folder isn't listed |
 | `--cwd FOLDER` | The project folder (default: the current one). It also goes into the start lines |
 | `--app NAME` | `claude`, `codex` or `antigravity`, when csa can't tell which app asks |
 | `--worker` | The caller is a subagent of the app. Pools marked `main_only` are left out. Workers csa started are recognized without it |
 | `--all` | Start lines for every pool, not only the first three |
-| `--json` | The whole answer as JSON: `status`, `notes`, `options`, `no_room`, `next` |
+| `--json` | The whole answer as JSON: `status`, `notes`, `access`, `access_open`, `options`, `no_room`, `next` |
 | `--config FILE` | Another file instead of `pick.toml` |
 
 The exit code is 0 with an answer, also when nothing has room, and 2 when the file, the group or the tier is missing or wrong.
@@ -107,12 +108,14 @@ without = ["gemini", "build-server"]
 
 [[kinds.research]]
 order = ["gpt"]                  # replaces the row
-access = "read"
+access = "read"                  # without it the start lines leave the choice open
 fallback = "Search the web yourself"
 
 [[kinds.orchestrate]]
 order = ["manager"]
 ```
+
+When neither `--access` nor the kind's rule says which access the work needs, csa doesn't guess: the start lines carry `--access '<read|edit>'`, which csa refuses until you put in one of the two, and the JSON has `"access": null` and `"access_open": true`. A rule can name `tiers`, so a kind can be `read` in one tier and open in another.
 
 A rule can also carry a `note`. Unknown keys and names that don't exist are errors, so a typo shows up on the first call. csa never writes this file.
 

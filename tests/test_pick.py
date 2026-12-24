@@ -210,8 +210,23 @@ class PickTests(TempHome):
         self.assertIsNone(answer["kind"])
 
     def test_a_kind_sets_its_access(self):
-        self.assertIn("--access read", self.answer("high", "research")["options"][0]["start"])
-        self.assertIn("--access edit", self.answer("high", "debug")["options"][0]["start"])
+        answer = self.answer("high", "research")
+        self.assertIn("--access read", answer["options"][0]["start"])
+        self.assertEqual((answer["access"], answer["access_open"]), ("read", False))
+        self.assertNotIn("--access", answer["next"])
+
+    def test_access_is_a_choice_until_someone_says_it(self):
+        answer = self.answer("high", "debug")
+        self.assertIn(" --access '<read|edit>' ", answer["options"][0]["start"])
+        self.assertEqual((answer["access"], answer["access_open"]), (None, True))
+        self.assertIn("start 1 with --access read (reviews, lookups) or edit (changes files).", answer["next"])
+        for kind in ("debug", "research"):  # the caller's word goes before the kind's
+            answer = self.answer("high", kind, "hobby", "--access", "edit")
+            self.assertIn("--access edit", answer["options"][0]["start"])
+            self.assertEqual((answer["access"], answer["access_open"]), ("edit", False))
+        self.assertNotIn("--access", self.answer()["next"])  # a native agent takes no access
+        with self.assertRaisesRegex(ValueError, "access must be"):
+            jobs.create_job(prompt="task", cwd=str(self.project), start=False, runtime="codex", access=pick.OPEN_ACCESS)
 
     # Seats and account switches ----------------------------------------------
 
@@ -232,7 +247,7 @@ class PickTests(TempHome):
         starts = {item["account"]: item["start"] for item in self.answer()["options"] if item["pool"] == "opus"}
         self.assertEqual(starts["primary"], "Agent tool: subagent_type=helper-high, model=opus")
         self.assertEqual(starts["second"], "csa run --watch --runtime claude --account second --model claude-opus-5-6 "
-                                           "--effort high --access edit --prompt-file TASK_FILE")
+                                           "--effort high --access '<read|edit>' --prompt-file TASK_FILE")
 
     def test_the_week_that_resets_first_goes_first_unless_it_is_nearly_used_up(self):
         self.usage("claude", "primary", 0.5, hours=90)
@@ -254,7 +269,7 @@ class PickTests(TempHome):
         options = {(item["pool"], item["account"]): item for item in self.answer()["options"]}
         self.assertEqual(options["big", "primary"]["start"], "spawn_agent: model=gpt-big, reasoning_effort=high")
         self.assertEqual(options["opus", "primary"]["start"],
-                         "subagent_start: runtime=claude, account=primary, model=claude-opus-5-6, effort=high, access=edit")
+                         "subagent_start: runtime=claude, account=primary, model=claude-opus-5-6, effort=high, access=<read|edit>")
 
     def test_calls_from_antigravity(self):
         self.become("antigravity")

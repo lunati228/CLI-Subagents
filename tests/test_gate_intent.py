@@ -9,6 +9,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_agy_review import TempCase
 from test_opencode_reviewer import GateBase
@@ -93,12 +94,13 @@ class ContainedCommandTests(GateBase):
         "node build/check.js --verbose && git status --short",
         "git diff --stat | Select-String src; python -m pytest tests -q",
         "Copy-Item src/app.py src/app_copy.py",
+        "git branch --show-current; git worktree list; git log -1", "npx vitest run src/app.test.ts",
     )
     HELD = (
         # deletes and git changes
         "Remove-Item -Recurse src", "python -c \"import shutil; shutil.rmtree('src')\"", "cmd /c del src\\app.py",
         "node -e \"require('fs').rmSync('src',{recursive:true})\"", "git clean -fdx", "git checkout -- src", "git reset --hard",
-        "git stash", "git -C . push origin main", "git -c core.pager=x.sh log", "robocopy empty src /MIR", "find src -delete",
+        "git stash", "git branch -D old", "git branch new", "git worktree remove x", "git branch -a; git branch -D old", "git -C . push origin main", "git -c core.pager=x.sh log", "robocopy empty src /MIR", "find src -delete",
         "R''emove-Item src", "Re`move-Item src",
         # logins and keys
         "python -c \"print(open('config/credentials.json').read())\"", "Get-ChildItem Env: | Select-String token; echo $env:API_KEY",
@@ -114,7 +116,21 @@ class ContainedCommandTests(GateBase):
         "python fetch.py https://example.com", "npx cowsay hi", "python fetch.py # needs-network: reads the public docs",
     )
 
+    def test_a_wildcard_in_a_big_project_is_settled_by_the_sandbox_but_a_matched_secret_is_not(self) -> None:
+        with mock.patch.object(commands, "MAX_GLOB_VISITED", 0):
+            (self.project / "one.txt").write_text("x", encoding="utf-8")
+            line = "python -c \"p=[1,2]; print(p[0])\" ; Get-Content *.txt | Select-Object -First 3"
+            self.assertEqual(self.verdict(line).action, "approve")
+            self.data.pop("command_sandbox")
+            self.assertEqual(self.verdict(line).action, "review")
+        self.setUp()
+        (self.project / ".env").write_text("x", encoding="utf-8")
+        self.assertNotEqual(self.verdict("Get-Content .en* | Select-Object -First 3").action, "approve")
+
     def test_ordinary_scripts_pipes_and_chains_pass_without_a_network(self) -> None:
+        tools = self.project / "node_modules" / ".bin"
+        tools.mkdir(parents=True)
+        (tools / "vitest").write_text("", encoding="utf-8")
         for line in self.HARMLESS:
             with self.subTest(line=line):
                 verdict = self.verdict(line)

@@ -211,12 +211,12 @@ def decide(tool_call: dict[str, Any], payload: dict[str, Any], context: dict[str
                            sandbox_network=context.get("sandbox_network") is not False):
         return rules.approve("an ordinary build or test command inside the workspace, run in an OS sandbox")
     # Only csa's own command sandbox can take the network away from a single command.
-    if verdict.risky or not isinstance(context.get("command_sandbox"), dict):
+    if not isinstance(context.get("command_sandbox"), dict):
         return verdict
-    inside = rules.decide(tool_call, payload, {**context, "sandbox": True})
+    inside = rules.decide(tool_call, payload, {**context, "sandbox": True, "secrets_hidden": True})
     if inside.action != "approve":
         return inside
-    held = contained.held_back(str(args.get("CommandLine") or ""))
+    held = contained.held_back(str(args.get("CommandLine") or ""), cwd)
     if held:
         why, risky = held
         return rules.review(why, risky=risky)

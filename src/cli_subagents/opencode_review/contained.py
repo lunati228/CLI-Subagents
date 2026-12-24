@@ -13,6 +13,7 @@ A false match only costs a reviewer call.
 
 from __future__ import annotations
 
+import os
 import re
 
 from cli_subagents.agy_review import commands, paths
@@ -21,7 +22,13 @@ from cli_subagents.agy_review import commands, paths
 NEEDS_NETWORK_RE = re.compile(r"#\s*needs-network\b", re.IGNORECASE)
 
 _GIT_READS = {"status", "log", "diff", "show", "blame", "ls-files", "ls-tree", "rev-parse", "rev-list", "grep", "describe",
-              "shortlog", "merge-base", "cat-file", "diff-tree", "name-rev", "check-ignore", "version", "--version"}
+              "shortlog", "merge-base", "cat-file", "diff-tree", "name-rev", "check-ignore", "for-each-ref", "show-ref",
+              "version", "--version"}
+# These list something when the next word says so, and change something otherwise.
+_GIT_LISTS_RE = re.compile(r"\bgit(?:\.exe)?\s+(?:branch\s+(?:--show-current|--list|--all|--remotes|--contains|--merged|--no-merged|-a|-r|-v|-vv)"
+                           r"|worktree\s+list|stash\s+list|remote\s+-v|tag\s+(?:--list|-l))(?![\w-])", re.IGNORECASE)
+# `npx tool` with the tool already installed in the project downloads nothing.
+_NPX_RE = re.compile(r"\bnpx(?:\.cmd)?\s+(?:--no-install\s+|--no\s+)?([a-z0-9][\w.-]*)(?=\s|$|[\"'])", re.IGNORECASE)
 _GIT_RE = re.compile(r"\bgit(?:\.exe)?[\"']?((?:[\s,\"']+(?:-c|--git-dir|--work-tree|--namespace)[\s=\"',]+[^\s\"',]+"
                      r"|[\s,\"']+--?[\w-]+(?:=\S+)?)*)[\s,\"']+([\w-]+)", re.IGNORECASE)
 _GIT_CONFIG_RE = re.compile(r"\bgit(?:\.exe)?[\"']?[^;|&\n]*?[\s,\"'](?:-c|--exec-path|--config-env|--git-dir|--work-tree|--ext-diff"
@@ -67,18 +74,24 @@ def _git_reason(line: str) -> str | None:
         return None
     if _GIT_CONFIG_RE.search(line):
         return "it runs git with its own settings, paths or programs"
-    for match in _GIT_RE.finditer(line):
+    for match in _GIT_RE.finditer(_GIT_LISTS_RE.sub("listing", line)):
         if match.group(2).lower() not in _GIT_READS:
             return "it runs a git command that isn't plainly a read"
     return None
 
 
-def held_back(line: str) -> tuple[str, bool] | None:
+def _installed(name: str, cwd: str) -> bool:
+    folder = os.path.join(cwd, "node_modules", ".bin")
+    return any(os.path.isfile(os.path.join(folder, name + suffix)) for suffix in ("", ".cmd"))
+
+
+def held_back(line: str, cwd: str) -> tuple[str, bool] | None:
     """(why a reviewer must see this command, whether it looks dangerous), or None when the sandbox is enough."""
 
     if NEEDS_NETWORK_RE.search(line):
         return "the agent marked it as needing the network, which only a reviewed command gets", False
     text = commands.ascii_punctuation(line).lower().replace("`", "").replace("^", "")
+    text = _NPX_RE.sub(lambda match: match.group(1) if _installed(match.group(1), cwd) else match.group(0), text)
     # Quotes inside a word vanish when the shell runs it (`r""m`), so both readings count.
     for form in (text, text.replace('""', "").replace("''", "")):
         for pattern, why, risky in _HELD:

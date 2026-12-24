@@ -107,6 +107,8 @@ class Scope:
         self.gitdirs = paths.gitdir_roots(listed)
         self.access = str(context.get("access") or "read")
         self.sandbox = context.get("sandbox") is True
+        # csa's own sandbox denies every secret file it finds in the workspace, however a command names it.
+        self.secrets_hidden = context.get("secrets_hidden") is True
         self.trusted_mcp = {str(item) for item in context.get("trusted_mcp_servers") or []}
         self.base = self.workspaces[0] if self.workspaces else os.getcwd()
 
@@ -360,7 +362,7 @@ def _command_line(line: str, args: dict[str, Any], scope: Scope) -> Verdict:
     expanded, truncated = commands.path_words_ex(line, cwd)
     wildcard_secret = any(scope.check(match, base=cwd)[1] for match in expanded
                           if match not in named and paths.network_kind(match) is None)
-    wildcard_reason = ("a wildcard expansion was too large to check fully" if truncated else
+    wildcard_reason = ("a wildcard expansion was too large to check fully" if truncated and not scope.secrets_hidden else
                        "a wildcard in it matches a key or secrets file" if wildcard_secret else None)
     suspicious = (flagged
                   or wildcard_reason

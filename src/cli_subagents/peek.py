@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from cli_subagents import jobs, messages
+from cli_subagents.accounts import account_text, paid_by
 from cli_subagents.config import RuntimeConfig, jobs_dir, load_config
 from cli_subagents.follow import (
     RUNTIME_LABELS, _SHELL_TOOLS, Activity, decode, describer_for, duration, first_line, model_name, plural, said,
@@ -475,8 +476,13 @@ def job_feed(limit: int | None, *, include_finished: bool = False, session_id: s
     for row in rows:  # newest first, like the plain jobs list
         if row["continues"]:
             continued_by.setdefault(row["continues"], row["job_id"])
+    plans: dict[tuple, str | None] = {}
     for row in rows:
         row["continued_by"] = continued_by.get(row["job_id"])
+        seat = (row["runtime"], row["account"])
+        if seat not in plans:
+            plans[seat] = paid_by(config.runtimes.get(row["runtime"]), row["account"])
+        row["account_plan"] = plans[seat]
     return {"generated_at": int(now), "jobs": rows}
 
 
@@ -638,7 +644,7 @@ def render(data: dict[str, Any]) -> str:
     model = data.get("worker_model") or data.get("model") or "default model"
     head = [f"Job {data['job_id']}", runtime, model + (f" (effort {data['effort']})" if data.get("effort") else "")]
     if data.get("account"):
-        head.append(f"account {data['account']}")
+        head.append(account_text(data["runtime"], data["account"]))
     if data.get("access"):
         head.append(f"access {data['access']}")
     lines = [" · ".join(head)]

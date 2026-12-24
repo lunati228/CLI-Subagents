@@ -336,7 +336,7 @@ class FollowTests(TempHome):
         code, text = self.csa("run", "--follow", "--cwd", str(self.project), "--model", "haiku", "do the task")
         self.assertEqual(code, 0, text)
         lines = text.splitlines()
-        self.assertRegex(lines[0], r"^\[csa\] CLI Subagents · Claude Code · model haiku · access edit · (account a1 · )?job \S+ · token [0-9a-f]{32}$")
+        self.assertRegex(lines[0], r"^\[csa\] CLI Subagents · Claude Code · model haiku · access edit · (account a1 \(separate process, not part of this app\) · )?job \S+ · token [0-9a-f]{32}$")
         self.assertIn("| tool: Read", lines)
         self.assertIn("| says: done on a1", lines)
         self.assertTrue(any(line.startswith("| started: Claude Code 9.9.9 · claude-haiku-5-5 · 1 MCP server") for line in lines))
@@ -351,7 +351,7 @@ class FollowTests(TempHome):
         # A plain follow of the finished job prints the whole history again.
         code, again = self.csa("follow", job_id)
         # The replay names the account in its header instead of in a line of its own.
-        self.assertIn(" · account a1 · ", again.splitlines()[0])
+        self.assertIn(" · account a1 (separate process, not part of this app) · ", again.splitlines()[0])
         live = [line for line in self.body(text) if line != "running on account a1"]
         self.assertEqual((code, self.body(again)), (0, live))
         self.assertEqual(result_body(again), "done on a1")

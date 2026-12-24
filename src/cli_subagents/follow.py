@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, TextIO
 
 from cli_subagents import identity, jobs, messages
+from cli_subagents.accounts import account_text
 from cli_subagents.config import load_config
 from cli_subagents.constants import DEFAULT_MAX_WAIT
 from cli_subagents.fsutil import read_json, write_json
@@ -963,7 +964,7 @@ class Follower:
         if spec.override:
             parts.append(f"override={json.dumps(spec.override, ensure_ascii=False)}")
         if account:
-            parts.append(f"account {account}")
+            parts.append(account_text(spec.runtime, account))
             self.announced = account
         if status.get("effort_note"):
             parts.append(status["effort_note"])

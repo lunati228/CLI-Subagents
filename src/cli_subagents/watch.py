@@ -27,6 +27,7 @@ import time
 from typing import Any, TextIO
 
 from cli_subagents import jobs, messages
+from cli_subagents.accounts import account_text
 from cli_subagents.follow import (
     RUNTIME_LABELS, Activity, decode, describer_for, duration, first_line, model_name, read_lines, short,
 )
@@ -132,7 +133,7 @@ class Watcher:
             parts.append(f"effort {effort}")
         account = self.status.get("account") or self.status.get("assigned_account") or self.spec.account
         if account:
-            parts.append(f"account {account}")
+            parts.append(account_text(self.spec.runtime, account))
         if self.status.get("effort_note"):
             parts.append(self.status["effort_note"])
         self.emit(" · ".join(parts))

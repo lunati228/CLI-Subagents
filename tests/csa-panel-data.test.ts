@@ -90,6 +90,16 @@ test('continuations use the newest run and total the chain duration and cost', (
   })
 })
 
+test('a job card names the account, its plan and that the job is a separate process', () => {
+  const meta = (extra: Record<string, unknown>) => agentRows([], [{ ...job, ...extra }], now * 1000).running[0]!.meta
+  const parsed = parseJobs({ jobs: [{ ...job, account_plan: 'max-20x plan' }] })
+  expect(parsed).not.toBe(null)
+  expect(meta({ account: 'work', account_plan: 'max-20x plan' }))
+    .toBe('DeepSeek V4.1 Flash (free) max · OpenCode (work, max-20x plan), separate process')
+  expect(meta({ account: 'primary', account_plan: null })).toBe('DeepSeek V4.1 Flash (free) max · OpenCode (primary), separate process')
+  expect(meta({})).toBe('DeepSeek V4.1 Flash (free) max · OpenCode (free)')
+})
+
 test('usage hides key-only accounts and treats a passed timestamped reset as refreshing', () => {
   const feed = {
     accounts: [

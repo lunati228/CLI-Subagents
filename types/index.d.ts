@@ -17,6 +17,7 @@ export type Job = {
   started_at: number | null
   heartbeat: string | null
   account?: string | null
+  account_plan?: string | null
   effort?: string | null
   parent_job?: string | null
   continues?: string | null

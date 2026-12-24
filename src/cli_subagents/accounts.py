@@ -13,7 +13,7 @@ import time
 from typing import Any, BinaryIO
 
 from cli_subagents.config import Account, QuotaPool, RuntimeConfig, account_kind, default_primary, state_dir
-from cli_subagents.plans import account_cap, account_limits, claude_account_id, claude_account_label, claude_caller_id, model_allowed, words_name, words_name_money
+from cli_subagents.plans import account_cap, account_limits, claude_account_id, claude_account_label, claude_caller_id, detect_claude_plan, effective_plan, model_allowed, words_name, words_name_money
 from cli_subagents.fsutil import (
     ADMISSION_STALL_TIMEOUT_S,
     file_lock,
@@ -111,6 +111,33 @@ def same_account_refusal(runtime: RuntimeConfig, names: list[str], native_tool: 
     if overridden:
         text += " --allow-same-account cannot change this: the same account is never a second seat."
     return text
+
+
+def paid_by(runtime: RuntimeConfig | None, name: str | None) -> str | None:
+    """What pays for an account's jobs, in a word or two: "max-20x plan", "API key", "OpenRouter"; None when unknown."""
+
+    account = runtime.find(name) if runtime is not None and name else None
+    if account is None:
+        return None
+    kind = account_kind(account)
+    if kind != "subscription":
+        return "OpenRouter" if kind == "openrouter" else "API key"
+    plan = effective_plan(runtime, account)[0] or (load_usage(runtime.runtime).get(account.name) or {}).get("plan")
+    if not plan and runtime.runtime == "claude" and account.plan is None:
+        plan = detect_claude_plan(account.home)
+    return f"{plan} plan" if plan else None
+
+
+def account_text(runtime_name: str, name: str) -> str:
+    """The account in a job's first line and in peek: its name, its plan, and that the job runs outside this app."""
+
+    from cli_subagents.config import load_config
+
+    try:
+        plan = paid_by(load_config().runtimes.get(runtime_name), name)
+    except (OSError, ValueError):
+        plan = None
+    return f"account {name} ({plan + '; ' if plan else ''}separate process, not part of this app)"
 
 
 def _usage_path(runtime: str):

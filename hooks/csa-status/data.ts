@@ -32,7 +32,7 @@ const isJob = (row: unknown): row is Job =>
   text(row.runtime) && nullableText(row.model) &&
   text(row.state) && text(row.title) && text(row.cwd) && nullableText(row.session_id) &&
   nullableNumber(row.started_at) && nullableText(row.heartbeat) &&
-  optional(row.account, nullableText) && optional(row.effort, nullableText) &&
+  optional(row.account, nullableText) && optional(row.account_plan, nullableText) && optional(row.effort, nullableText) &&
   optional(row.continues, nullableText) && optional(row.continued_by, nullableText) &&
   optional(row.chain_context, v => typeof v === 'boolean') &&
   optional(row.parent_job, nullableText) && optional(row.outcome, nullableText) &&
@@ -331,7 +331,11 @@ export const jobRow = (job: Job, now: number, chain = [job]): AgentRow => {
   const id = job.runtime === 'antigravity' && job.effort && job.model?.endsWith(suffix)
     ? job.model.slice(0, -suffix.length) : job.model
   const model = `${modelName(id) ?? runtimeName(job.runtime)}${effortText(job.effort)}`
-  const where = job.account && job.account !== 'primary' ? `${runtimeName(job.runtime)} (${job.account})` : runtimeName(job.runtime)
+  // A feed with `account_plan` says whose quota the job uses and that, unlike the native agents
+  // beside it, it isn't part of this app. Older feeds only name an extra account.
+  const where = job.account && job.account_plan !== undefined
+    ? `${runtimeName(job.runtime)} (${[job.account, job.account_plan].filter(Boolean).join(', ')}), separate process`
+    : job.account && job.account !== 'primary' ? `${runtimeName(job.runtime)} (${job.account})` : runtimeName(job.runtime)
   const title = cleanTitle(job.title) ?? `${runtimeName(job.runtime)} job`
   const continuation = chain.length > 1 ? continuationNote(chain) : undefined
   const open: RowOpen = { kind: 'peek', jobId: job.job_id }

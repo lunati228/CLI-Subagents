@@ -12,6 +12,7 @@ import re
 import time
 from typing import Any, BinaryIO
 
+from cli_subagents.account_names import Records, own_name
 from cli_subagents.config import Account, QuotaPool, RuntimeConfig, account_kind, default_primary, state_dir
 from cli_subagents.plans import account_cap, account_limits, claude_account_id, claude_account_label, claude_caller_id, detect_claude_plan, effective_plan, model_allowed, words_name, words_name_money
 from cli_subagents.fsutil import (
@@ -145,8 +146,42 @@ def _usage_path(runtime: str):
 
 
 def _read_usage(runtime: str) -> dict[str, dict[str, Any]]:
+    """The stored records under the accounts' own names. A writer saves them that way."""
+
     data = read_json(_usage_path(runtime), {})
-    return data if isinstance(data, dict) else {}
+    return Records(runtime, data if isinstance(data, dict) else {}, _joined)
+
+
+def _joined(one: Any, other: Any) -> Any:
+    """One account's usage from two records under two of its names: the newest figures, the longest cooldowns."""
+
+    if not isinstance(one, dict) or not isinstance(other, dict):
+        return one if isinstance(one, dict) else other
+
+    def by(key: str) -> list[dict[str, Any]]:
+        return sorted((one, other), key=lambda record: _number(record.get(key)) or 0.0)
+
+    record = {**by("updated")[0], **by("updated")[1]}
+    before, after = by("observed_at")
+    for key in ("windows", "groups"):
+        if isinstance(before.get(key), dict) and isinstance(after.get(key), dict):
+            record[key] = {**before[key], **after[key]}
+    if after.get("observed_at") is not None:
+        record["observed_at"] = after["observed_at"]
+    pools = [record.get("pools") if isinstance(record.get("pools"), dict) else {} for record in (one, other)]
+    if any(pools):
+        record["pools"] = {name: _longer_cooldown({}, pools[0].get(name), pools[1].get(name)) for name in {**pools[0], **pools[1]}}
+    return _longer_cooldown(record, one, other)
+
+
+def _longer_cooldown(target: dict[str, Any], one: Any, other: Any) -> dict[str, Any]:
+    entry = max((item for item in (one, other) if isinstance(item, dict)),
+                key=lambda item: _number(item.get("cooldown_until")) or 0.0, default={})
+    for key in ("cooldown_until", "cooldown_reason", "cooldown_probe_at"):
+        target.pop(key, None)
+        if entry.get(key) is not None:
+            target[key] = entry[key]
+    return target
 
 
 def _backfill_observed_at(data: dict[str, Any]) -> bool:
@@ -207,6 +242,7 @@ def load_usage(runtime: str) -> dict[str, dict[str, Any]]:
 def update_usage(runtime: str, account: str, **fields: Any) -> dict[str, Any]:
     """Merge fields into one account's usage record under a lock."""
 
+    account = own_name(runtime, account)
     path = _usage_path(runtime)
     with file_lock(path.with_suffix(".lock")):
         data = _read_usage(runtime)  # writers judge the stored stamp as written; see load_usage
@@ -466,6 +502,7 @@ def _merge_cooldown(entry: dict[str, Any], until: float, reason: str, probe_at: 
 def set_cooldown(runtime: str, account: str, until: float, reason: str, probe_at: float | None = None) -> None:
     """Record a cooldown. With `probe_at`, starts may try again from then on, before `until`."""
 
+    account = own_name(runtime, account)
     path = _usage_path(runtime)
     with file_lock(path.with_suffix(".lock")):
         data = _read_usage(runtime)  # writers judge the stored stamp as written; see load_usage
@@ -482,6 +519,7 @@ def pool_cooldown_until(record: dict[str, Any] | None, pool: str, now: float | N
 
 def set_pool_cooldown(runtime: str, account: str, pool: str, until: float, reason: str,
                       probe_at: float | None = None) -> None:
+    account = own_name(runtime, account)
     path = _usage_path(runtime)
     with file_lock(path.with_suffix(".lock")):
         data = _read_usage(runtime)  # writers judge the stored stamp as written; see load_usage

@@ -11,7 +11,7 @@ Config format and examples: docs/pick.md.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 import json
 import os
@@ -539,6 +539,9 @@ def _options(pool: Pool, tier: Tier, access: str, caller: Caller, cwd: Path | No
         return [_Option(pool, effort, model, "command", start, Room())]
     model, effort = plans.normalize_model(pool.runtime, model, effort if pool.runtime != "antigravity" else None)
     runtime = rooms.config.runtime(pool.runtime)
+    found = [(name, runtime.find(name)) for name in pool.accounts]
+    # The list may use an account's other names, or two names of the same account.
+    pool = replace(pool, accounts=tuple(dict.fromkeys(account.name if account else name for name, account in found)))
     found = [(name, runtime.find(name)) for name in pool.accounts]
     candidates = [account for _, account in found if account] if pool.accounts else runtime.worker_accounts()
     # Only a main session has its app's native agents; csa's workers start helpers through csa.

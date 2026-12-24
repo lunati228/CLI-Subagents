@@ -141,6 +141,14 @@ test('usage puts important pools first and leaves muted pools out of the closest
   expect(untimestamped.tightest).toBe(null)
 })
 
+test('usage treats the main login as such under any name', () => {
+  const rename = (account: Record<string, unknown>) => account.account === 'primary'
+    ? { ...account, account: 'main-seat', primary: true } : account
+  const plain = usageView(parseUsage(fullUsage)!, [], now * 1000)
+  const renamed = usageView(parseUsage({ ...fullUsage, accounts: fullUsage.accounts.map(rename) })!, [], now * 1000)
+  expect(JSON.stringify(renamed).replaceAll('main-seat', 'primary')).toBe(JSON.stringify(plain))
+})
+
 test('usage shows extra subscription seats under the CLI seat with its refresh notes', () => {
   const seat = (account: string, plan: string, extra: Record<string, unknown>) => ({
     runtime: 'claude', account, plan, state: 'ok', cooldown_until: null, running_jobs: 0, max_jobs: 2,

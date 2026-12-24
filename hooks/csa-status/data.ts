@@ -49,7 +49,7 @@ const isAccount = (row: unknown): row is Account =>
   optional(row.checked_at, nullableNumber) && optional(row.check_failed, v => typeof v === 'boolean') &&
   optional(row.max_jobs, nullableNumber) &&
   arrayOf(row.windows, isWindow) && optional(row.label, nullableText) && optional(row.provider, nullableText) &&
-  optional(row.kind, nullableText)
+  optional(row.kind, nullableText) && optional(row.primary, v => typeof v === 'boolean')
 
 const isSpend = (row: unknown): row is Spend =>
   record(row) && text(row.account) && text(row.period) && nullableNumber(row.used_usd) && nullableNumber(row.cap_usd) &&
@@ -444,7 +444,8 @@ const planBadge = (plan: string | null | undefined) => {
   return plan.split(/[\s_-]+/).map(word => PLAN_WORDS[word.toLowerCase()] ?? word).join(' ')
 }
 
-const accountName = (account: Account) => present(account.label) ?? (account.account === 'primary'
+const isPrimary = (account: Account) => account.primary === true || account.account === 'primary'
+const accountName = (account: Account) => present(account.label) ?? (isPrimary(account)
   ? account.runtime === 'claude' ? 'CLI seat' : account.runtime === 'codex' ? 'Main' : 'primary'
   : account.account)
 
@@ -508,12 +509,12 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
     sections.find(section => section.key === key)!.items.push(item)
   add('claude', appRow(limits, nowMs))
   const plans = (usage?.accounts ?? []).filter(account => (account.provider ?? account.runtime) === 'claude'
-    && (account.account === 'primary' || account.checked_at !== undefined)).map(account => planBadge(account.plan))
+    && (isPrimary(account) || account.checked_at !== undefined)).map(account => planBadge(account.plan))
   for (const account of usage?.accounts ?? []) {
     const provider = account.provider ?? account.runtime
     // A seat csa read with /usage carries checked_at (possibly null); the primary is one even in
     // older feeds that predate the field.
-    const planSeat = provider === 'claude' && (account.account === 'primary' || account.checked_at !== undefined)
+    const planSeat = provider === 'claude' && (isPrimary(account) || account.checked_at !== undefined)
     const spendOnly = (account.kind != null && account.kind !== 'subscription') || account.windows.length === 0
     if (!planSeat && provider === 'claude' && spendOnly && spendAccounts.has(account.account)) continue
     if (provider === 'opencode') continue
@@ -533,13 +534,13 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
       const note = [checked, account.check_failed ? 'refresh failed' : observed && !fresh ? 'figures expired' : status.note, lastReading]
         .filter(Boolean).join(' · ') || null
       // Seats after the CLI seat are named by their plan ("Pro", "Max") while no other seat has that plan.
-      const byPlan = account.account !== 'primary' && plan !== null && plans.filter(other => other === plan).length === 1
+      const byPlan = !isPrimary(account) && plan !== null && plans.filter(other => other === plan).length === 1
       const seatName = byPlan ? plan : name
       add('claude', row(seatName, fresh ? account.windows.filter(w => w.group === null) : [],
         { note, ...(byPlan ? { plan: null } : {}) }))
       const fable = fresh ? account.windows.filter(w => w.group === 'Fable') : []
       if (fable.length) add('claude', row('Fable', fable, { plan: null, nested: true, note: null, noteTone: undefined }))
-    } else if (provider === 'codex' && account.account === 'primary' && plan !== 'Free') {
+    } else if (provider === 'codex' && isPrimary(account) && plan !== 'Free') {
       const capacity = account.max_jobs == null ? null : `up to ${account.max_jobs} jobs`
       add('codex', row(name, account.windows, {
         note: [capacity, status.note].filter(Boolean).join(' · ') || null, summaryName: `Codex ${name}`,

@@ -138,6 +138,8 @@ class Account:
     on_limit: str | None = None
     on_limit_timeout: int | None = None
     on_limit_retries: int | None = None
+    # Other names it answers to, for example the one it had before a rename (see account_names.py).
+    aliases: list[str] = field(default_factory=list)
 
 
 ACCOUNT_KINDS = ("subscription", "api", "openrouter")
@@ -268,6 +270,8 @@ class RuntimeConfig:
     primary_max_effort: str | None = None
     primary_models: list[str] | None = None
     primary_soft_model_limits: bool = False
+    primary_name: str = "primary"  # what the primary account is called; it answers to "primary" in any case
+    primary_aliases: list[str] = field(default_factory=list)
     max_jobs: int | None = None  # runtime-wide cap on running jobs
     usage_ceiling: float = 0.95  # accounts at or above this share of a usage window get no new jobs
     usage_ceiling_windows: tuple[str, ...] | None = None  # windows the ceiling counts; None counts every window
@@ -295,7 +299,7 @@ class RuntimeConfig:
 
     def primary_account(self) -> Account:
         return Account(
-            name="primary", home=self.primary, is_primary=True, plan=self.plan, max_jobs=self.primary_max_jobs,
+            name=self.primary_name, home=self.primary, aliases=self.primary_aliases, is_primary=True, plan=self.plan, max_jobs=self.primary_max_jobs,
             max_effort=self.primary_max_effort, models=self.primary_models,
             soft_model_limits=self.primary_soft_model_limits,
         )
@@ -327,9 +331,11 @@ class RuntimeConfig:
         return ([self.primary_account()] if show_primary else []) + self.accounts
 
     def find(self, name: str) -> Account | None:
-        if name == "primary":
+        """The account with this name or alias."""
+
+        if name in ("primary", self.primary_name, *self.primary_aliases):
             return self.primary_account()
-        return next((account for account in self.accounts if account.name == name), None)
+        return next((account for account in self.accounts if name == account.name or name in account.aliases), None)
 
 
 @dataclass
@@ -603,6 +609,51 @@ def _reviewer_entries(section: str, value: Any) -> list[ReviewerEntry]:
     return entries
 
 
+def _aliases(value: Any, where: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, str) and NAME_RE.fullmatch(item) for item in value):
+        raise ValueError(f"{where} must be a list of simple names")
+    return list(value)
+
+
+def _own_names(name: str, data: dict[str, Any]) -> dict[str, str]:
+    """{every name and alias of a runtime's accounts: the account's own name}; one used twice is an error."""
+
+    main = data.get("primary_name", "primary")
+    if not isinstance(main, str) or not NAME_RE.fullmatch(main):
+        raise ValueError(f"[{name}] primary_name must be a simple name")
+    # "primary" stays the main login's, whatever it's called, so its older records are never orphaned.
+    found = {"primary": main}
+    listed = [(main, [other for other in (main, *_aliases(data.get("primary_aliases"), f"[{name}] primary_aliases"))
+                      if other != "primary"])]
+    for item in data.get("accounts", []) or []:
+        own = str(item["name"])
+        listed.append((own, [own, *_aliases(item.get("aliases"), f"[{name}] account '{own}' aliases")]))
+    for own, names in listed:
+        for each in names:
+            if each in found:
+                raise ValueError(f"[{name}] '{each}' is used twice, by account '{found[each]}' and by account '{own}'; "
+                                 "a name or alias can belong to one account only")
+            found[each] = own
+    return found
+
+
+def read_aliases(path: Path) -> dict[str, dict[str, str]]:
+    """{runtime: {other name: own name}} from a config file. Raises like load_config, without its warnings."""
+
+    data = _read_toml(path)
+    return {name: {other: own for other, own in _own_names(name, data[name]).items() if other != own}
+            for name in RUNTIMES if isinstance(data.get(name), dict)}
+
+
+def _account_home(runtime: str, name: str, others: list[str]) -> Path:
+    """Where an account without `home` lives: under its name, or still under the one it had before."""
+
+    root = homes_dir() / runtime
+    return next((root / each for each in (name, *others) if (root / each).is_dir()), root / name)
+
+
 def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
     enabled = data.get("enabled", True)
     if not isinstance(enabled, bool):
@@ -616,6 +667,7 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
         account_name = str(item["name"])
         if account_name == "primary":
             raise ValueError("'primary' is reserved for the main setup")
+        others = _aliases(item.get("aliases"), f"[{name}] account '{account_name}' aliases")
         explicit_only = item.get("explicit_only", False)
         if not isinstance(explicit_only, bool):
             raise ValueError(f"[{name}] account '{account_name}' explicit_only must be true or false")
@@ -633,7 +685,8 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
         accounts.append(
             Account(
                 name=account_name,
-                home=_path(item.get("home"), homes_dir() / name / account_name),
+                home=_path(item.get("home"), _account_home(name, account_name, others)),
+                aliases=others,
                 enabled=_flag(item.get("enabled", True), f"[{name}] account '{account_name}' enabled"),
                 fallback=_flag(item.get("fallback", False), f"[{name}] account '{account_name}' fallback"),
                 plan=_opt_text(item.get("plan")),
@@ -653,6 +706,7 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
                 **_account_spend(name, account_name, item),
             )
         )
+    _own_names(name, data)
     opt_in = name in OPT_IN_FAILOVER
     # On by default everywhere; for Antigravity, "off" keeps unpinned jobs on the primary account.
     failover = str(data.get("failover", "off" if name == "opencode" else "on-limit"))
@@ -749,6 +803,9 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
         primary_max_effort=_opt_text(data.get("primary_max_effort")),
         primary_models=_opt_models(data.get("primary_models")),
         primary_soft_model_limits=_flag(data.get("primary_soft_model_limits", False), f"[{name}] primary_soft_model_limits"),
+        primary_name=data.get("primary_name", "primary"),
+        primary_aliases=[other for other in _aliases(data.get("primary_aliases"), f"[{name}] primary_aliases")
+                         if other != "primary"],
         max_jobs=_opt_int(data.get("max_jobs")),
         usage_ceiling=ceiling,
         usage_ceiling_windows=ceiling_windows,
@@ -839,12 +896,14 @@ def _check_account_homes(runtimes: dict[str, RuntimeConfig], explicit_primaries:
     return warnings
 
 
+def _read_toml(path: Path) -> dict[str, Any]:
+    # PowerShell 5.1 and some editors save UTF-8 with a byte order mark, which TOML doesn't allow.
+    return tomllib.loads(path.read_bytes().removeprefix(b"\xef\xbb\xbf").decode("utf-8"))
+
+
 def load_config(path: Path | None = None) -> Config:
     path = path or config_path()
-    data: dict[str, Any] = {}
-    if path.exists():
-        # PowerShell 5.1 and some editors save UTF-8 with a byte order mark, which TOML doesn't allow.
-        data = tomllib.loads(path.read_bytes().removeprefix(b"\xef\xbb\xbf").decode("utf-8"))
+    data = _read_toml(path) if path.exists() else {}
     runtimes = {name: _runtime_from(name, data.get(name, {}) or {}) for name in RUNTIMES}
     explicit_primaries = {name for name in RUNTIMES
                           if isinstance(data.get(name), dict) and "primary" in data[name]}
@@ -1003,6 +1062,10 @@ def dump_config(config: Config) -> str:
                 lines.append(f"{key} = {_toml_value(value)}")
         if runtime.primary_models:
             lines.append(f"primary_models = {_toml_strings(runtime.primary_models)}")
+        if runtime.primary_name != "primary":
+            lines.append(f"primary_name = {_toml_value(runtime.primary_name)}")
+        if runtime.primary_aliases:
+            lines.append(f"primary_aliases = {_toml_strings(runtime.primary_aliases)}")
         if runtime.primary_soft_model_limits:
             lines.append("primary_soft_model_limits = true")
         if runtime.usage_ceiling != 0.95:
@@ -1032,6 +1095,8 @@ def dump_config(config: Config) -> str:
                 f"home = {_toml_value(_path_text(account.home))}",
                 f"enabled = {_toml_value(account.enabled)}",
             ]
+            if account.aliases:
+                lines.append(f"aliases = {_toml_strings(account.aliases)}")
             if account.fallback:
                 lines.append("fallback = true")
             if account.explicit_only:

@@ -58,7 +58,7 @@ note = "Only when the user asked for it."
 [pools.opus]
 label = "Opus"
 runtime = "claude"
-accounts = ["primary", "max-2"]  # one entry per account; leave it out to let csa choose
+accounts = ["primary", "max-2"]  # one entry per account, by name or alias; leave it out to let csa choose
 account_order = "first_reset"    # the account whose week resets first, unless it's nearly used up; default "listed"
 model = "claude-opus-5-6"
 

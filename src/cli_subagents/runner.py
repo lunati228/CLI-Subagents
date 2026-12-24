@@ -18,6 +18,7 @@ import time
 from typing import Any
 
 from cli_subagents import accounts, limits, messages, model_rules, openrouter, plans, quota, sandbox, spend
+from cli_subagents.account_names import own_name
 from cli_subagents.config import OPT_IN_FAILOVER, Account, RuntimeConfig, load_config, state_dir
 from cli_subagents.fsutil import (
     file_lock, kill_tree, open_private, process_start_time, read_json, unlock,
@@ -699,7 +700,7 @@ class Runner:
             started_at = float(attempt.get("started_at") or attempt.get("attempted_at") or time.time())
         except (TypeError, ValueError):
             started_at = time.time()
-        stamp = state_dir() / f"on-limit-{self.spec.runtime}-{account.name}.json"
+        stamp = state_dir() / f"on-limit-{self.spec.runtime}-{own_name(self.spec.runtime, account.name)}.json"
         env = clean_environment()
         apply_proxy_env(env, effective_proxy(self.runtime_config, account))
         # The hook is not the worker: its last output line is recorded in the job log, so a

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from cli_subagents import jobs, messages
+from cli_subagents.account_names import job_record
 from cli_subagents.accounts import account_text, paid_by
 from cli_subagents.config import RuntimeConfig, jobs_dir, load_config
 from cli_subagents.follow import (
@@ -306,7 +307,7 @@ def _stream_activity(path: Path, activity: Activity, cost: JobCost | None = None
 
 def _feed_spec(folder: Path) -> dict:
     spec = read_json(folder / "spec.json", {})
-    return spec if isinstance(spec, dict) else {}
+    return job_record(spec) if isinstance(spec, dict) else {}
 
 
 def _session_jobs(folders: list[Path], session_id: str) -> tuple[dict[str, tuple[dict, dict]], set[str]]:
@@ -565,8 +566,7 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
     folder = jobs.job_dir(job_id)
     if not folder.is_dir():
         raise ValueError(f"unknown job: {job_id}")
-    spec = read_json(folder / "spec.json", {})
-    spec = spec if isinstance(spec, dict) else {}
+    spec = _feed_spec(folder)
     status = jobs.load_status(folder, repair=False) or {}
     if not status and not spec:
         raise ValueError(f"unknown job: {job_id}")

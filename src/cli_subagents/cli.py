@@ -140,16 +140,19 @@ def cmd_accounts(args: argparse.Namespace) -> int:
         if not args.name or runtime_config.find(args.name) is None:
             print(f"No {args.runtime} account named '{args.name or ''}'. See: csa accounts list")
             return 1
-        cleared = accounts.clear_cooldown(args.runtime, args.name)
-        print(f"{args.runtime} account '{args.name}': " + ("cooldown cleared" if cleared else "had no cooldown"))
+        name = runtime_config.find(args.name).name
+        cleared = accounts.clear_cooldown(args.runtime, name)
+        print(f"{args.runtime} account '{name}': " + ("cooldown cleared" if cleared else "had no cooldown"))
         return 0
 
     if args.runtime == "opencode":
         print("OpenCode uses your existing profile; manage login with opencode auth login. Extra csa accounts are not supported yet.")
         return 2
 
-    if not args.name or not NAME_RE.match(args.name) or args.name == "primary":
-        print("Give the account a short name: letters, digits, dot, dash or underscore ('primary' is reserved).")
+    named = runtime_config.find(args.name) if args.name else None
+    if not args.name or not NAME_RE.match(args.name) or args.name == "primary" or (named is not None and named.is_primary):
+        reserved = "'primary'" if named is None or named.name == "primary" else f"'primary', here '{named.name}',"
+        print(f"Give the account a short name: letters, digits, dot, dash or underscore ({reserved} is reserved).")
         return 2
 
     if action == "add":
@@ -189,13 +192,13 @@ def cmd_accounts(args: argparse.Namespace) -> int:
                 print(f"No {args.runtime} account named '{args.name}'. See: csa accounts list")
                 return 1
             if action == "remove":
-                runtime_config.accounts = [item for item in runtime_config.accounts if item.name != args.name]
+                runtime_config.accounts = [item for item in runtime_config.accounts if item is not account]
                 save_config(config)
-                print(f"Removed '{args.name}' from the config. Its folder was left as is: {account.home}")
+                print(f"Removed '{account.name}' from the config. Its folder was left as is: {account.home}")
                 return 0
             account.enabled = action == "enable"
             save_config(config)
-            print(f"{args.name}: {'enabled' if account.enabled else 'disabled'}")
+            print(f"{account.name}: {'enabled' if account.enabled else 'disabled'}")
             return 0
 
     account = runtime_config.find(args.name)
@@ -345,8 +348,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             problems += 1
             flag = "" if args.runtime == "claude" else f" --runtime {args.runtime}"
             how = f"run: csa accounts login {entry['name']}{flag}"
-            if entry["name"] == "primary" and args.runtime in ("claude", "codex", "antigravity", "opencode"):
-                # 'primary' is reserved, so `csa accounts login primary` would be refused;
+            if entry["name"] == runtime_config.primary_name and args.runtime in ("claude", "codex", "antigravity", "opencode"):
+                # The main login is reserved, so `csa accounts login primary` would be refused;
                 # sign in with the host CLI itself instead (the same hints setup uses).
                 how = setup.primary_login_hint(args.runtime)
             print(f"Problem: account '{entry['name']}' is not logged in. To fix it, {how}")

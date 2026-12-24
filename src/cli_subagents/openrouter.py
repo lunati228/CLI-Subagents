@@ -22,6 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from cli_subagents.account_names import Records, own_name
 from cli_subagents.config import Account, state_dir
 from cli_subagents.fsutil import file_lock, read_json, write_json
 from cli_subagents.plans import MONEY_WORDS
@@ -90,9 +91,17 @@ def _fingerprint(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
 
 
-def _entry(path: Path, account: Account) -> dict[str, Any]:
+def _cache(path: Path) -> dict[str, Any]:
     cache = read_json(path, {}) or {}
-    entry = cache.get(account.name) if isinstance(cache, dict) else None
+    return Records("claude", cache if isinstance(cache, dict) else {}, _newer)
+
+
+def _newer(one: Any, other: Any) -> Any:
+    return max((one, other), key=lambda entry: (_number(entry.get("at")) or 0) if isinstance(entry, dict) else -1)
+
+
+def _entry(path: Path, account: Account) -> dict[str, Any]:
+    entry = _cache(path).get(account.name)
     if not isinstance(entry, dict):
         return {}
     if "fingerprint" not in entry:
@@ -120,13 +129,12 @@ def _refresh(path: Path, account: Account, now: float) -> dict[str, Any]:
         return {}
     try:
         with file_lock(path.with_suffix(".lock"), timeout=1):
-            cache = read_json(path, {}) or {}
-            cache = cache if isinstance(cache, dict) else {}
+            cache = _cache(path)
             previous = cache.get(account.name)
             if (isinstance(previous, dict) and previous.get("fingerprint") == fingerprint
                     and (_number(previous.get("at")) or 0) > now):
                 return previous
-            cache[account.name] = entry
+            cache[own_name("claude", account.name)] = entry
             write_json(path, cache)
     except OSError:
         pass  # The live response is usable without a cache.

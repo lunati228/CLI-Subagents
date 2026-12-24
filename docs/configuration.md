@@ -123,6 +123,7 @@ max_depth = 1                # 1 = workers can't start their own subagents; 2 = 
 [claude]
 primary = "~/.claude"        # the shared setup (default: CLAUDE_CONFIG_DIR or ~/.claude)
 include_primary = false      # also run workers on the primary account
+# primary_name = "main-seat" # what the primary account is called (see "Renaming an account")
 failover = "on-limit"        # continue on the next account at a usage limit; "off" to stop
 max_jobs_per_account = 1     # parallel workers per account folder
 connectors = "account"       # "account" keeps each account's claude.ai connectors; "off" hides them
@@ -211,6 +212,30 @@ section = "DeepSeek (OpenRouter)"   # the pane shows this key's OpenRouter spend
 | `kind` | How the account is paid for. `subscription` is a plan login whose limits `/usage` reads. `api` is a pay-per-token key: no plan reading, and job costs count as billed. `openrouter` is a key used through OpenRouter: job costs use OpenRouter prices. Unset: csa reads the account folder's `settings.json`; an OpenRouter `ANTHROPIC_BASE_URL` means `openrouter`, any other base URL, API key, auth token or `apiKeyHelper` means `api`, and anything else `subscription`. |
 | `label` | Display name for the account's row. Unset: the account name. |
 | `section` | Heading for the account's OpenRouter key spend (this month, and this week against `openrouter_weekly_cap_usd`) in the pane, shown after the Antigravity rows. Unset: the spend goes under Other accounts. |
+
+## Renaming an account
+
+An account can answer to more than one name. To rename one, give it the new `name` and list the old one in `aliases`:
+
+```toml
+[claude]
+primary_name = "main-seat"         # the primary account; it still answers to "primary"
+# primary_aliases = ["older-name"] # its other earlier names
+
+[[claude.accounts]]
+name = "office"
+aliases = ["work"]
+```
+
+Every place that takes an account name takes an alias too: `--account`, `csa accounts`, `csa message`, the tools, `pick.toml` and `[review]`. csa stores and shows the account's own name. `csa accounts list` shows the aliases.
+
+- Nothing is rewritten and no folder moves. Job folders, usage, cooldowns, weekly starts and spend stored under an old name count for the account that has it as an alias, also when a job that was already running at the rename goes on writing the old one. If both names have a cooldown, the later end holds.
+- An account without a `home` line stays in the folder of its old name, unless a folder with the new name exists. Log in again only if you move the folder yourself.
+- Keep the old name as an alias for as long as you keep its jobs. Without it, csa no longer knows whose cooldowns and jobs those are. Spend is stored by folder and still counts.
+- To undo a rename, swap the two: the old name becomes `name` again and the new one goes into `aliases`, so what was stored in between still counts. For the primary account, remove `primary_name` and put its name into `primary_aliases`.
+- A name or alias used twice within a runtime is a config error. `primary` always means the primary account.
+- An older csa ignores these settings and shows the new name as a new account, so update csa first.
+- `CSA_LIMIT_ACCOUNT` in an `on_limit` command carries the new name.
 
 ## Account spend caps
 

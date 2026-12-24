@@ -8,6 +8,7 @@ from fnmatch import fnmatchcase
 import time
 from typing import Any
 
+from cli_subagents.account_names import job_record, own_name
 from cli_subagents.config import QuotaPool, RuntimeConfig, jobs_dir
 from cli_subagents.fsutil import read_json
 from cli_subagents.plans import account_limits, model_allowed, normalize_model
@@ -77,6 +78,7 @@ def room_cap(runtime: RuntimeConfig, now: float, model: str | None = None,
 
 @dataclass
 class PoolState:
+    runtime: str = ""
     running: dict[tuple[str, str], int] = field(default_factory=dict)
     totals: dict[str, int] = field(default_factory=dict)
     executing: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -85,7 +87,7 @@ class PoolState:
     reserved: dict[tuple[str, str], int] = field(default_factory=dict)
 
     def budget_used(self, account: str, pool: str) -> int:
-        key = (account, pool)
+        key = (own_name(self.runtime, account), pool)
         return self.weekly.get(key, 0) + self.reserved.get(key, 0)
 
 
@@ -96,7 +98,7 @@ def pool_state(runtime: RuntimeConfig, counts: Any, now: float, exclude_job: str
     count only if they started. Refused jobs never count.
     """
 
-    state = PoolState()
+    state = PoolState(runtime=runtime.runtime)
     if not runtime.pools:
         return state
     active = {status["job_id"]: (status, spec) for status, spec in counts.records
@@ -112,6 +114,8 @@ def pool_state(runtime: RuntimeConfig, counts: Any, now: float, exclude_job: str
         spec = read_json(path / "spec.json", {})
         if not isinstance(spec, dict):
             spec = {}
+        job_record(status)
+        job_record(spec, runtime.runtime)
         pool = job_pool(runtime, status, spec)
         entries = status.get("attempts") or []
         if not entries and status.get("account") and status.get("state") in ("running", "done") and status.get("started_at"):

@@ -25,6 +25,7 @@ import zlib
 from typing import Any
 
 from cli_subagents import jobs, messages
+from cli_subagents.account_names import job_record
 from cli_subagents.follow import MESSAGE_CHARS, decode, describer_for, display_text, model_name
 from cli_subagents.fsutil import read_json
 from cli_subagents.identity import clean
@@ -146,7 +147,7 @@ def feed(job_id: str, cursor: str | None, *, limit: int = DEFAULT_LIMIT) -> dict
         raise ValueError(f"unknown job: {job_id}")
     previous = decode_cursor(cursor)
     spec = read_json(folder / "spec.json", {})
-    spec = spec if isinstance(spec, dict) else {}
+    spec = job_record(spec) if isinstance(spec, dict) else {}
     status = jobs.load_status(folder, repair=False) or {}
     if not status and not spec:
         raise ValueError(f"unknown job: {job_id}")

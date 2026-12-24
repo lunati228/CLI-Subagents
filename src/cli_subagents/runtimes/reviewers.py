@@ -17,6 +17,7 @@ from pathlib import Path
 import shutil
 from typing import Any, Callable, Iterable
 
+from cli_subagents.account_names import own_name
 from cli_subagents.config import DEFAULT_REVIEWERS, ReviewerEntry, RuntimeConfig, load_config
 from cli_subagents.fsutil import make_private_dir
 
@@ -78,9 +79,15 @@ def _find_account(config: Any, entry: ReviewerEntry, provider: str) -> Any:
     return account
 
 
+def _own_account(entry: ReviewerEntry) -> str | None:
+    """The entry's account under its own name; its runtime is the entry's CLI."""
+
+    return own_name(entry.provider, entry.account)
+
+
 def label(entry: ReviewerEntry) -> str:
     text = entry.provider + (f" {entry.model}" if entry.model else "")
-    return text + (f" (account {entry.account})" if entry.account else "")
+    return text + (f" (account {_own_account(entry)})" if entry.account else "")
 
 
 def _claude(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unset_env: Iterable[str],
@@ -195,7 +202,7 @@ def build_chain(config: RuntimeConfig, job: Path, warnings: list[str], *, own_ag
     for entry in entries:
         base = {"kind": entry.kind, "timeout": entry.timeout or REVIEW_TIMEOUT, "work_dir": str(work)}
         if entry.account:
-            base["account"] = entry.account
+            base["account"] = _own_account(entry)
         try:
             chain.append(_resolve(entry, base, own_agy=own_agy, home=home, unset_env=unset, dry=False, warnings=warnings))
         except (Unavailable, OSError) as exc:

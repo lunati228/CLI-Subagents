@@ -39,6 +39,8 @@ export type QuotaWindow = {
 export type Account = {
   runtime: string
   account: string
+  // The runtime's main login, whatever it is called; older feeds leave it out and call it "primary".
+  primary?: boolean
   plan: string | null
   state: string
   cooldown_until: number | null

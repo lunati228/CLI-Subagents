@@ -428,6 +428,17 @@ class PickTests(TempHome):
         code, out = self.run_csa("--tier", "high", "--group", "personal")
         self.assertEqual(code, 0, out)
 
+    def test_a_pool_lists_an_account_by_any_of_its_names(self):
+        before = self.order("high")
+        path = self.home / "config.toml"
+        text = path.read_text(encoding="utf-8")
+        self.assertIn('name = "second"', text)
+        path.write_text(text.replace('name = "second"', 'name = "renamed"\naliases = ["second"]'), encoding="utf-8")
+        after = self.order("high")
+        self.assertEqual(after, [(pool, "renamed" if account == "second" else account) for pool, account in before])
+        self.write_pick((self.home / "pick.toml").read_text(encoding="utf-8").replace('"second"', '"second", "renamed"'))
+        self.assertEqual(self.order("high"), after, "two names of one account are one option")
+
     def test_the_documented_example_loads(self):
         text = (Path(__file__).resolve().parents[1] / "docs" / "pick.md").read_text(encoding="utf-8")
         self.write_pick(text.split("```toml\n", 1)[1].split("```", 1)[0])

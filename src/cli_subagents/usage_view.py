@@ -453,7 +453,7 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
                         row["reset_passed"] = True
                     windows.append(row)
             label = "OpenCode free" if name == "opencode" else account.label or account.name
-            if account.is_primary:
+            if account.is_primary and account.name == "primary":
                 label = PRIMARY_LABELS.get(name, label)
             row = {
                 "runtime": name, "account": account.name, "plan": plan, "state": state,
@@ -464,6 +464,8 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
                 "updated_at": observed_at if windows else None,
                 "windows": windows,
             }
+            if account.is_primary:
+                row["primary"] = True  # the main login, whatever it's called
             if plan_seat or (name == "claude" and account.is_primary) or name == "antigravity":
                 row.update(checked_at=checked_at, check_failed=bool(reading.get("check_failed")),
                            check_error=reading.get("check_error") or None,

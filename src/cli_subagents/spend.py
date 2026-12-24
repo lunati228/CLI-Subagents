@@ -85,7 +85,7 @@ def _entry_matches_account(entry: dict[str, Any], account: Account, account_id: 
     stored_id = entry.get("account_id")
     if isinstance(stored_id, str) and stored_id:
         return stored_id == account_id
-    return entry.get("account") == account.name
+    return entry.get("account") == account.name or entry.get("account") in account.aliases
 
 
 def _path(runtime: RuntimeConfig | str):

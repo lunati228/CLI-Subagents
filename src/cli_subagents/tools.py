@@ -717,8 +717,11 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
     if model is not None and (status.get("runtime") != "antigravity" or status.get("state") in jobs.ACTIVE_STATES):
         raise ValueError("a model change requires a stopped Antigravity job")
     spec = jobs.read_spec(target)
-    if account is not None and load_config().runtime(spec.runtime).find(account) is None:
-        raise ValueError(f"no {spec.runtime} account named '{account}'")
+    if account is not None:
+        named = load_config().runtime(spec.runtime).find(account)
+        if named is None:
+            raise ValueError(f"no {spec.runtime} account named '{account}'")
+        account = named.name
     point = jobs.resume_point(target)
     owner = (point[1] if point else None) or status.get("account") or spec.account or spec.resume_account
     if account is not None and point is not None and not owner \
@@ -994,6 +997,8 @@ def account_report(runtime_name: str) -> dict[str, Any]:
             "name": account.name, "home": str(account.home), "enabled": account.enabled,
             "explicit_only": account.explicit_only,
         }
+        if account.aliases:
+            entry["aliases"] = account.aliases
         if openrouter.api_key(account) and not spend.configured(account):
             # The ledger here would hold Claude Code's estimates, which are far off for OpenRouter models.
             entry["openrouter_key_week_usd"] = openrouter.weekly_usage(account, now)

@@ -95,6 +95,7 @@ def account(g, runtime, name, root):
         "section": maybe(g, lambda: some_text(g)), "proxy": maybe(g, lambda: some_text(g)),
         "on_limit": maybe(g, lambda: some_text(g)), "on_limit_timeout": maybe(g, lambda: g.integer(1, 900)),
         "on_limit_retries": maybe(g, lambda: g.integer(0, 9)),
+        "aliases": [f"{name}-old{index}" for index in range(g.integer(0, 2))],
     }
     if runtime == "claude":
         several = g.boolean()
@@ -135,6 +136,8 @@ def runtime_config(g, name, root):
         "primary_max_jobs": maybe(g, lambda: g.integer(1, 9)), "primary_max_effort": maybe(g, g.word),
         "primary_models": maybe(g, lambda: g.list(lambda: some_text(g), 1, 3)), "max_jobs": maybe(g, lambda: g.integer(1, 9)),
         "primary_soft_model_limits": g.boolean(),
+        "primary_name": g.choice(("primary", f"main.{g.word()}")),
+        "primary_aliases": [f"main-old{index}" for index in range(g.integer(0, 2))],
         "usage_ceiling": g.choice((0.95, 1.0, 1e-05, round(g.number(0.01, 1), 3))),
         "usage_ceiling_windows": maybe(g, lambda: tuple(g.list(lambda: some_text(g), 1, 3))),
         "when_full": g.choice(config_module.WHEN_FULL_MODES),

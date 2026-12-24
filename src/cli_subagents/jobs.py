@@ -27,6 +27,7 @@ import time
 from typing import Any
 
 from cli_subagents import accounts, limits, model_rules, plans, quota
+from cli_subagents.account_names import job_record
 from cli_subagents.config import RUNTIMES, jobs_dir, load_config, state_dir
 from cli_subagents.fsutil import (
     ADMISSION_STALL_TIMEOUT_S,
@@ -430,6 +431,9 @@ def _create_job(
     path, directories = _checked_access(access, cwd, add_dirs, depth, parent_job)
     resolved_cwd = path.resolve()
 
+    named = runtime_config.find(account) if account else None
+    account = named.name if named else account  # the job's records hold own names, whichever name the caller used
+
     resume_session = None
     resume_account = None
     resume_activity_at = None
@@ -465,7 +469,7 @@ def _create_job(
                 "Start the task again as a new job."
             )
         resume_session, resume_account = point
-        previous_spec = _read_record(job_dir(resume_job) / "spec.json")
+        previous_spec = job_record(_read_record(job_dir(resume_job) / "spec.json"))
         # A pane-spawned `csa resume` may lack CLAUDE_CODE_SESSION_ID: the continuation
         # keeps the previous job's host session then, or the pane files it under another
         # session (chain_context) with no controls. The env var still wins when present.
@@ -476,9 +480,9 @@ def _create_job(
         if override is None:
             # The user authorized this work when it started; continuing it is the same work.
             override = previous_spec.get("override") or None
+        if account is not None and named is None:
+            raise ValueError(f"no {runtime} account named '{account}'")
         requested_account = account
-        if requested_account is not None and runtime_config.find(requested_account) is None:
-            raise ValueError(f"no {runtime} account named '{requested_account}'")
         resume_config = runtime_config.find(resume_account) if resume_account else None
         if resume_config and resume_config.explicit_only and account != resume_account:
             # An explicit-only conversation may move to a named other account (the runner
@@ -831,9 +835,10 @@ def _resume_point(job_id: str, status: dict[str, Any] | None = None,
     folder = job_dir(job_id)
     if status is None:
         status = load_status(folder) or {}
-    closed = _read_record(folder / "inbox-closed.json")
+    closed = job_record(_read_record(folder / "inbox-closed.json"), status.get("runtime"))
     if spec is None:
         spec = _read_record(folder / "spec.json")
+    spec = job_record(spec, status.get("runtime"))
     inherited = spec.get("resume_session")
     attempts = [item for item in status.get("attempts") or [] if isinstance(item, dict)]
 
@@ -963,7 +968,7 @@ def read_spec(job_id: str) -> JobSpec:
     data = read_json(job_dir(job_id) / "spec.json")
     if not isinstance(data, dict):
         raise ValueError(f"unknown job: {job_id}")
-    return JobSpec.from_dict(data)
+    return JobSpec.from_dict(job_record(data))
 
 
 DAMAGED_NOTE = ("status.json was unreadable (torn by an unclean shutdown); csa rebuilt it from spec.json and the "
@@ -992,10 +997,10 @@ def load_status(folder: Path, *, repair: bool = True) -> dict[str, Any] | None:
     except ValueError:
         status = None
     if isinstance(status, dict):
-        return status
+        return job_record(status)
     if not path.exists():
         return None
-    return _rebuilt_status(folder, repair)
+    return job_record(_rebuilt_status(folder, repair))
 
 
 def _rebuilt_status(folder: Path, repair: bool) -> dict[str, Any]:
@@ -1487,7 +1492,8 @@ def list_jobs(limit: int = 20, *, resumable_only: bool = False,
         if owned is not None and path.name not in owned:
             continue
         if path.is_dir() and visible(path.name):
-            statuses[path.name] = read_json(path / "status.json", missing)
+            status = read_json(path / "status.json", missing)
+            statuses[path.name] = job_record(status) if isinstance(status, dict) else status
             created[path.name] = created_of(path.name, statuses[path.name])
     # Newest first by the stored numeric created_at; jobs created within the same
     # second (1s timestamp plus a random suffix in the id) must not order by suffix.

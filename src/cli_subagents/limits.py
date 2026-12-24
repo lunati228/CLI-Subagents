@@ -15,6 +15,7 @@ import time
 from typing import Any
 
 from cli_subagents import accounts, model_rules, quota, spend
+from cli_subagents.account_names import job_record, own_name
 from cli_subagents.config import Config, RUNTIMES, RuntimeConfig, jobs_dir, state_dir
 from cli_subagents.fsutil import read_json, recorded_process_alive, unlock
 from cli_subagents import plans
@@ -81,7 +82,7 @@ class Counts:
     damaged: list[str] = field(default_factory=list)  # jobs whose status.json could not be parsed
 
     def on_account(self, runtime: str, account: str) -> int:
-        return self.running.get((runtime, account), 0)
+        return self.running.get((runtime, own_name(runtime, account)), 0)
 
     def notes(self) -> list[str]:
         if not self.damaged:
@@ -142,7 +143,8 @@ def count_active(now: float | None = None) -> Counts:
         counts.total += 1
         counts.by_runtime[runtime] = counts.by_runtime.get(runtime, 0) + 1
         spec = read_json(path / "spec.json", {})
-        spec = spec if isinstance(spec, dict) else {}
+        spec = job_record(spec, runtime) if isinstance(spec, dict) else {}
+        job_record(status)
         status.setdefault("job_id", path.name)
         counts.records.append((status, spec))
         account = status.get("account") or status.get("assigned_account") or spec.get("account")

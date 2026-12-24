@@ -40,6 +40,9 @@ _HELD: list[tuple[re.Pattern[str], str, bool]] = [
                 r"|remove-itemproperty|clear-content|clear-item|clear-recyclebin|truncate)(?![\w-])|\bos\.remove\b|\bfs\.rm\b"
                 r"|\.delete\s*\(|(?<!\w)-delete\b|--delete\b|\bremove_file\b|\bremove_dir|/(?:mir|purge)\b"),
      "it deletes files", True),
+    # The sandbox's own temp folder is gone when the command ends.
+    (re.compile(r"(?<![\w-])(?:mv|mi|move|move-item|os\.rename|os\.replace|shutil\.move)(?![\w-]).*(?:te?mp|\.\.)"),
+     "it may move files to where they are lost", True),
     (re.compile(r"secret|credential|passw(?:or)?d|\bpwd\s*=|api[_-]?key|private[_-]?key|(?:access|auth|refresh|bearer|session|github|gh|npm|_)"
                 r"[_-]?token|id_rsa|id_ed25519|\.pem\b|\.pfx\b|\.p12\b|\.kdbx\b|\.netrc|\.npmrc|\.pypirc|\bdpapi|protecteddata|\bcookies?\b"),
      "it names something that can be a login or key", True),

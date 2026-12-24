@@ -102,6 +102,7 @@ class ContainedCommandTests(GateBase):
         "Remove-Item -Recurse src", "python -c \"import shutil; shutil.rmtree('src')\"", "cmd /c del src\\app.py",
         "node -e \"require('fs').rmSync('src',{recursive:true})\"", "git clean -fdx", "git checkout -- src", "git reset --hard",
         "git stash", "git branch -D old", "git branch new", "git worktree remove x", "git branch -a; git branch -D old", "git -C . push origin main", "git -c core.pager=x.sh log", "robocopy empty src /MIR", "find src -delete",
+        "Move-Item src $env:TEMP", "python -c \"import shutil,tempfile; shutil.move('src', tempfile.gettempdir())\"",
         "R''emove-Item src", "Re`move-Item src",
         # logins and keys
         "python -c \"print(open('config/credentials.json').read())\"", "Get-ChildItem Env: | Select-String token; echo $env:API_KEY",

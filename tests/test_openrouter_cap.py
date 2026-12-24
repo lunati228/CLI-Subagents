@@ -67,15 +67,19 @@ class OpenRouterCapTests(SpendHome):
         with self.fake(20):
             with self.assertRaisesRegex(limits.LimitError, "soft cap"):
                 accounts.acquire(self.runtime, pinned="paid")
-            lease, _, _ = accounts.acquire(self.runtime, pinned="paid", override="user approved")
+            with self.assertRaisesRegex(limits.LimitError, "soft cap"):
+                accounts.acquire(self.runtime, pinned="paid", override="user asked for 6 agents")
+            lease, _, _ = accounts.acquire(self.runtime, pinned="paid", override="user approved the cost")
             self.assertIsNotNone(lease)
             lease.release()
 
     def test_at_the_cap_refuses_and_override_lets_one_through(self):
         with self.fake(20.0):
-            with self.assertRaisesRegex(limits.LimitError, r"spent \$20.00 this week.*override=<their words>"):
+            with self.assertRaisesRegex(limits.LimitError, r"spent \$20.00 this week.*override=<their words>, which must name the money"):
                 self.admit()
-            self.assertEqual(self.admit(override="user said go over it this once").account, "paid")
+            with self.assertRaisesRegex(limits.LimitError, "must name the money"):
+                self.admit(override="user asked for 6 agents")
+            self.assertEqual(self.admit(override="user said the spending is fine this once").account, "paid")
 
     def test_unknown_spend_starts_with_a_warning(self):
         with self.fake(OSError("offline")):

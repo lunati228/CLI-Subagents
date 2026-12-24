@@ -1148,7 +1148,7 @@ class Runner:
         index = len(self.attempts)
         try:
             budget = spend.reserve(self.runtime_config, lease.account, self.job_id, index,
-                                   passes_soft=bool(self.spec.override) or lease.account.name in self._started_on())
+                                   passes_soft=plans.words_name_money(self.spec.override) or lease.account.name in self._started_on())
         except spend.SpendLimitError as exc:
             return AttemptResult(BUDGET, message=str(exc), before_start=True)
         try:

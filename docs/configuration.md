@@ -257,7 +257,7 @@ spend_caps = [{ amount_usd = 50, window = "7d" }]
 soft_spend_caps = true
 ```
 
-At or over any of its caps, the account takes no new job, and the refusal says so. Below them a job starts even with a few cents left, and csa passes it no `--max-budget-usd`. It finishes whatever it costs, including its retries, follow-up messages and auto-continue turns on that account. `override=<the user's words>` lets a job start past the cap; the words are recorded as [for any override](#a-user-authorized-override). An override given for more parallel jobs passes a soft cap too.
+At or over any of its caps, the account takes no new job, and the refusal says so. Below them a job starts even with a few cents left, and csa passes it no `--max-budget-usd`. It finishes whatever it costs, including its retries, follow-up messages and auto-continue turns on that account. `override=<the user's words>` lets a job start past the cap; the words are recorded as [for any override](#a-user-authorized-override). They must name the money: "spend", "spending", "spent", "cost", "money", "budget", "dollars", "euros", or a sign or amount such as "$5". An override given for more parallel jobs doesn't pass a soft cap, and "cap", "limit" or "quota" alone isn't enough, because csa has job caps and usage limits too. csa only looks for the words. It can't tell "go over the budget" from "stay within the budget", so an agent must pass only words that allow the spending.
 
 **How far over it can go.** csa learns a job's cost when an attempt ends, so running jobs don't count until then. Every job started below the cap runs to its end, and the account can go over by the full cost of all jobs running at that moment. `max_jobs` limits how many that is. For a tighter bound, also set `job_budget_usd`: running jobs then count with that budget, so jobs started together go over by less than one budget. Overrides, further turns of a running job and Claude's own overshoot come on top. `job_budget_usd` still stops a job that reaches it. It is never set for you.
 
@@ -265,7 +265,7 @@ At or over any of its caps, the account takes no new job, and the refusal says s
 
 - Continuing a stopped or paused job. It keeps the original job's override; without one it is refused at the cap and can continue later. Changing a running job's access, folder or account pauses it first, so at the cap it stays paused.
 - A helper started by a job. The job's own override doesn't cover it.
-- Failover. An account at its soft cap is skipped unless the job has an override. If no other account is left, the job ends and can be continued.
+- Failover. An account at its soft cap is skipped unless the job has an override that names the money. If no other account is left, the job ends and can be continued.
 - `when_full = "queue"`. A start at the cap is refused at once. If the cap is reached while a job waits for a slot, the job ends with outcome `budget` before its worker starts.
 
 **Attempts without a cost** (cancelled, timed out, crashed) count as the average of the account's attempts with a known cost, at least $1, and never more than the attempt's own budget. Under hard caps they use up their whole budget. The figure can be too low for a long job you cancelled.
@@ -285,7 +285,7 @@ openrouter_weekly_cap_usd = 20
 section = "DeepSeek (OpenRouter)"   # optional: its own heading in the status pane
 ```
 
-Before a start on that account, csa asks OpenRouter (`GET /api/v1/key`) how much the key has spent in the current UTC week, Monday to Sunday, and caches the answer for a minute. The figure is the key's total, so use outside csa counts too. At or above the cap, csa refuses the start; `override=<the user's words>` lets one through, as with `max_jobs_by_room`. Running jobs are never stopped, and their follow-up turns go on at the cap. If OpenRouter can't be reached, the job starts with a warning. The `Room:` line shows the spend, for example `deepseek explicit-only [OpenRouter key $7.25 / $20.00 this week, soft cap]`. This setting is for Claude accounts only and never changes the key's own limit on OpenRouter.
+Before a start on that account, csa asks OpenRouter (`GET /api/v1/key`) how much the key has spent in the current UTC week, Monday to Sunday, and caches the answer for a minute. The figure is the key's total, so use outside csa counts too. At or above the cap, csa refuses the start; `override=<the user's words>` lets one through when the words name the money, as for [soft spend caps](#soft-spend-caps). Running jobs are never stopped, and their follow-up turns go on at the cap. If OpenRouter can't be reached, the job starts with a warning. The `Room:` line shows the spend, for example `deepseek explicit-only [OpenRouter key $7.25 / $20.00 this week, soft cap]`. This setting is for Claude accounts only and never changes the key's own limit on OpenRouter.
 
 Jobs on an account whose settings point at OpenRouter record no `cost_usd`. Claude Code's estimate is kept as `claude_code_estimate_usd` on each attempt, and the job summary's `cost_note` gives the key's spend this week from OpenRouter instead. `subagent_accounts` shows that weekly figure as `openrouter_key_week_usd` in place of the estimate-based `spent_usd`.
 
@@ -394,7 +394,7 @@ Your user's model rules don't run sonnet at high. Use effort medium. Or use opus
 
 ### A user-authorized override
 
-For one start, `override` holds the user's own words authorizing more parallel jobs, for example `"user asked for 6 Codex agents"`, or a pair their [model rules](#model-rules) refuse. Empty or whitespace-only values are rejected. Pass it as the `override` field of `subagent_start`, or `--override "..."` on `csa run` and `csa start`:
+For one start, `override` holds the user's own words authorizing more parallel jobs, for example `"user asked for 6 Codex agents"`, a pair their [model rules](#model-rules) refuse, or a start past a [soft spend cap](#soft-spend-caps). Empty or whitespace-only values are rejected. Pass it as the `override` field of `subagent_start`, or `--override "..."` on `csa run` and `csa start`:
 
 ```bash
 csa run --runtime codex --override "user asked for 6 Codex agents" "Review the parser"
@@ -402,7 +402,7 @@ csa run --runtime codex --override "user asked for 6 Codex agents" "Review the p
 
 Never set override on your own judgment; use it only when the user asked for more jobs or for exactly that model and effort in this conversation, or confirmed after you warned them and told them how much of the 5-hour window is left. Otherwise follow the refusal's suggestion or use the home model. Use the reported usage and reset time; if the 5-hour window is unknown, say so.
 
-Override bypasses csa's global, runtime and per-account job caps (including plan presets and `max_jobs_per_account`), `max_jobs_by_room`, `usage_ceiling`, pool `per_account`, `total` and `weekly_jobs`, `when_full` queueing, `openrouter_weekly_cap_usd`, spend caps with `soft_spend_caps = true`, and, when the words name the model, `[[model_rules]]` and `models` and `max_effort` of an account with `soft_model_limits = true`. Other spend caps and explicit-only selection still apply, as do real quota or usage-limit cooldowns, including pool cooldowns. `models` and `max_effort` of other accounts, plan presets, login requirements, depth limits and access levels still apply too.
+Override bypasses csa's global, runtime and per-account job caps (including plan presets and `max_jobs_per_account`), `max_jobs_by_room`, `usage_ceiling`, pool `per_account`, `total` and `weekly_jobs`, and `when_full` queueing. When the words name the money, it also bypasses `openrouter_weekly_cap_usd` and spend caps with `soft_spend_caps = true`; when they name the model, `[[model_rules]]` and `models` and `max_effort` of an account with `soft_model_limits = true`. Other spend caps and explicit-only selection still apply, as do real quota or usage-limit cooldowns, including pool cooldowns. `models` and `max_effort` of other accounts, plan presets, login requirements, depth limits and access levels still apply too.
 
 Override jobs count toward later starts and keep their normal quota records. The override text is stored in the job's spec and status, and shown by `csa jobs`, the `csa run --follow` header, `subagent_status` and `subagent_result`. A continuation of a stopped job (a follow-up to a finished job or `resume_job`) keeps the original job's override, since the user authorized that work. A follow-up can give a new one: `override` on `subagent_message` or `--override` on `csa message`. Without an override, a continuation is never refused by a job cap (global, runtime, account, pool or `max_jobs_by_room`): it waits in the runner for a free slot, for up to 45 minutes instead of 15. Cooldowns, the usage ceiling, budgets, spend caps and an account's `models` still refuse it, and the refusal says to continue the job later rather than start a new one.
 

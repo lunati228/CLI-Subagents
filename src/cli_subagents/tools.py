@@ -144,10 +144,10 @@ DEFINITIONS = [
                 "override": {
                     "type": "string", "minLength": 1, "pattern": "\\S",
                     "description": "The user's own words authorizing more parallel jobs, e.g. 'user asked for 6 Codex agents', or a "
-                    "model and effort their model rules refuse, e.g. 'user said: use opus at max here'. "
+                    "model and effort their model rules refuse, e.g. 'user said: use opus at max here', or a start past a soft spend cap, in words that name the money. "
                     "Bypasses only csa's caps, queueing and the user's own model rules, never cooldowns, the models and efforts an "
                     "account offers, login, depth or access. "
-                    "Never set this on your own judgment. Use it only when the user asked for that model and effort or for more jobs in this conversation "
+                    "Never set this on your own judgment. Use it only when the user asked for that model and effort, for more jobs or for the spending in this conversation "
                     "or confirmed after you warned them and told them how much of the 5-hour window is left.",
                 },
                 "access": {

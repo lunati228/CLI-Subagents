@@ -18,7 +18,7 @@ from cli_subagents import accounts, model_rules, quota, spend
 from cli_subagents.config import Config, RUNTIMES, RuntimeConfig, jobs_dir, state_dir
 from cli_subagents.fsutil import read_json, recorded_process_alive, unlock
 from cli_subagents import plans
-from cli_subagents.plans import Limits, account_limits, cap_effort, model_allowed, words_name
+from cli_subagents.plans import Limits, account_limits, cap_effort, model_allowed, words_name, words_name_money
 
 ACTIVE_STATES = ("queued", "starting", "running")
 LIMIT = "limit"
@@ -251,13 +251,14 @@ def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | Non
         result.pool_budget_hit = all(used >= pool.weekly_jobs for used in budget_counts)
         result.pool_budget_used = min(budget_counts)
     free_total = 0
+    over_soft_caps = words_name_money(override)
     for account, limits in allowed:
-        if spend.applies(account, passes_soft=bool(override)):
+        if spend.applies(account, passes_soft=over_soft_caps):
             summary = spend.snapshot(runtime, account, now=now)
             if spend.blocked(account, summary):
                 result.spend_blocked.append((account, summary))
                 continue
-        if account.openrouter_weekly_cap_usd is not None and not override:
+        if account.openrouter_weekly_cap_usd is not None and not over_soft_caps:
             from cli_subagents import openrouter
 
             used = openrouter.weekly_usage(account, now)

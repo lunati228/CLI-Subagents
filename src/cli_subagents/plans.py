@@ -238,6 +238,18 @@ _COMMON_WORDS = {"claude", "gpt", "gemini", "opencode", "free", "latest", "previ
                  "minimal", "low", "medium", "high", "xhigh", "max"}
 
 
+# "cap", "limit" and "quota" aren't here: csa has job caps and usage limits too.
+_MONEY_RE = re.compile(r"\b(?:spend|spending|spent|costs?|money|budget|dollars?|usd|euros?|eur)\b|\$(?![a-z_{(])|€", re.IGNORECASE)
+MONEY_WORDS = ('which must name the money: spend, spending, cost, money, budget, or an amount such as $5 '
+               '("cap" or "limit" alone can mean the number of jobs)')
+
+
+def words_name_money(words: str | None) -> bool:
+    """Whether the user's words are about money. Words that ask for more jobs must not pass a spend cap."""
+
+    return bool(words and _MONEY_RE.search(words))
+
+
 def words_name(words: str | None, model: str | None, effort: str | None = None) -> bool:
     """Whether the user's words name this model, and the effort when one is given.
 

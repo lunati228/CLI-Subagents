@@ -74,7 +74,8 @@ def _job_arguments(parser: argparse.ArgumentParser, *, optional_prompt: bool = F
     )
     parser.add_argument(
         "--override", metavar="USER_WORDS",
-        help="The user's own words authorizing more parallel jobs, or a model and effort their model rules refuse. "
+        help="The user's own words authorizing more parallel jobs, a model and effort their model rules refuse, "
+        "or a start past a soft spend cap (the words must name the money). "
         "Bypass csa's caps, queueing and those rules only; "
         "never set this on your own judgment. Use only when the user asked for it in this conversation "
         "or confirmed after a warning explaining how much of the 5-hour window is left.",

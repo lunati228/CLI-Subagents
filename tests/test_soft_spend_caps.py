@@ -8,12 +8,13 @@ import time
 from unittest.mock import patch
 
 from test_spend import SpendHome
-from cli_subagents import accounts, jobs, limits, messages, openrouter, spend, tools, usage_view
+from cli_subagents import accounts, jobs, limits, messages, openrouter, plans, spend, tools, usage_view
 from cli_subagents.config import Account, SpendCap, load_config, save_config
 from cli_subagents.runner import Runner
 from cli_subagents.runtimes.base import AttemptResult
 
-WORDS = "user said to go over the cap tonight"
+WORDS = "user said to go over the spend cap tonight"
+MORE_JOBS = "user asked for 6 agents, over the job cap"
 
 
 class SoftCapHome(SpendHome):
@@ -67,7 +68,7 @@ class SoftCapStartTests(SoftCapHome):
             with self.subTest(when_full=when_full), self.assertRaises(ValueError) as raised:
                 self.create()
             for detail in ("'paid' is at its spend cap for month, so no new job starts there", "$10.00 / $10.00",
-                           "Running jobs finish", "override=<their words>"):
+                           "Running jobs finish", "override=<their words>, which must name the money"):
                 self.assertIn(detail, str(raised.exception))
         self.assertEqual(self.records(), [])
 
@@ -97,6 +98,26 @@ class SoftCapStartTests(SoftCapHome):
         self.assertAlmostEqual(self.snapshot()["spent_usd"], 10.01)
         with self.assertRaises(ValueError):  # the words cover that job, not the next one
             self.create()
+
+    def test_words_about_more_jobs_pass_the_job_cap_and_not_the_spend_cap(self):
+        self.account.max_jobs = 1
+        save_config(self.config)
+        self.assertEqual(limits.admit(self.config, "claude", account="paid", override=MORE_JOBS).account, "paid")
+        waiting = self.create(start=False, override=MORE_JOBS)
+        self.history(cost=10)
+        with self.assertRaisesRegex(ValueError, "at its spend cap.*must name the money: spend"):
+            self.create(override=MORE_JOBS)
+        self.assertEqual(Runner(waiting).run(), 1)  # the cap filled up while it waited: checked again, same rule
+        self.assertEqual(jobs.read_status(waiting)["outcome"], "budget")
+        self.assertEqual(self.records(), [])
+
+    def test_which_words_name_the_money(self):
+        for words in (WORDS, "Spending is fine", "whatever it costs", "money is no object", "ignore the budget",
+                      "up to $20 more", "20$ more", "another 5 dollars", "5 € more"):
+            self.assertTrue(plans.words_name_money(words), words)
+        for words in (None, "", MORE_JOBS, "go over the cap", "ignore the limit", "use the rest of the quota",
+                      "suspend it", "run it in $HOME", "opus at max"):
+            self.assertFalse(plans.words_name_money(words), words)
 
     def test_a_continuation_needs_room_or_an_override_and_keeps_the_original_one(self):
         first = self.run_job()["job_id"]

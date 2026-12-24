@@ -21,6 +21,7 @@ from typing import Any
 
 from cli_subagents.config import NAME_RE, Account, RuntimeConfig, jobs_dir, load_config, state_dir
 from cli_subagents.fsutil import file_lock, process_start_time, read_text, same_process, write_json
+from cli_subagents.plans import MONEY_WORDS
 from cli_subagents.runtimes.base import AttemptResult
 
 MIN_BUDGET_USD = 1.0
@@ -43,7 +44,7 @@ class SpendLimitError(ValueError):
 def applies(account: Account, *, passes_soft: bool) -> bool:
     """Whether the account's caps can refuse this attempt.
 
-    `passes_soft`: the start has the user's override, or its job already runs on the account.
+    `passes_soft`: the user's override names the money (plans.words_name_money), or the job already runs on the account.
     """
 
     return configured(account) and not (account.soft_spend_caps and passes_soft)
@@ -407,7 +408,7 @@ def refusal(account: Account, summary: dict[str, Any]) -> str:
         return (f"Account '{account.name}' is at its spend cap for {summary['spend_period']}, so no new job starts there: "
                 f"{describe(summary)} (UTC period from {start}). Running jobs finish. Use another account, wait for the "
                 "window to replenish, or only if the user explicitly asks to go over the cap, send this again with "
-                "override=<their words>.")
+                f"override=<their words>, {MONEY_WORDS}.")
     return (f"Account '{account.name}' spend cap for {summary['spend_period']}: {describe(summary)} (UTC period from {start}); "
             f"at least ${MIN_BUDGET_USD:.2f} is needed for a new attempt. "
             "Wait for running reservations to settle or the window to replenish, or change spend_caps, spend_cap_usd, "

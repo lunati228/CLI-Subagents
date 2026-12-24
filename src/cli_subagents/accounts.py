@@ -13,7 +13,7 @@ import time
 from typing import Any, BinaryIO
 
 from cli_subagents.config import Account, QuotaPool, RuntimeConfig, account_kind, default_primary, state_dir
-from cli_subagents.plans import account_cap, account_limits, claude_account_id, claude_account_label, claude_caller_id, model_allowed, words_name
+from cli_subagents.plans import account_cap, account_limits, claude_account_id, claude_account_label, claude_caller_id, model_allowed, words_name, words_name_money
 from cli_subagents.fsutil import (
     ADMISSION_STALL_TIMEOUT_S,
     file_lock,
@@ -795,7 +795,7 @@ def _acquire(
     usage_records = load_usage(runtime.runtime)
     now = time.time()
     for account in accounts:
-        passes_soft = bool(override) or account.name in started_on
+        passes_soft = words_name_money(override) or account.name in started_on
         if spend.applies(account, passes_soft=passes_soft):
             summary = spend.snapshot(runtime, account)
             if spend.blocked(account, summary):

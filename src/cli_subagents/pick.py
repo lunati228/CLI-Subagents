@@ -428,7 +428,7 @@ class _Rooms:
     def _spent(self, runtime: RuntimeConfig, account: Account) -> str | None:
         if spend.configured(account):
             summary = spend.snapshot(runtime, account, now=self.now, wait_for_ledger=False)
-            if summary["remaining_usd"] < spend.MIN_BUDGET_USD:
+            if spend.blocked(account, summary):
                 return "its spend cap is reached"
         if account.openrouter_weekly_cap_usd is not None:
             from cli_subagents import openrouter

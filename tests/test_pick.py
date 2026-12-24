@@ -321,6 +321,16 @@ class PickTests(TempHome):
         self.assertEqual(self.reasons(), {("opus", "primary"): "2 of 2 job slots taken", ("big", "primary"): "2 of 2 Codex jobs taken",
                                           ("deep", None): "1 of 1 deep jobs taken"})
 
+    def test_a_soft_cap_with_little_left_still_has_room(self):
+        path = self.home / "config.toml"
+        config = path.read_text(encoding="utf-8")
+        for soft, left, blocked in (("true", 0.5, False), ("true", 0.0, True), ("false", 0.5, True)):
+            with self.subTest(soft=soft, left=left), \
+                    patch.object(pick.spend, "snapshot", return_value={"remaining_usd": left}):
+                path.write_text(config.replace(
+                    'name = "second"', f'name = "second"\nspend_cap_usd = 5\nsoft_spend_caps = {soft}'), encoding="utf-8")
+                self.assertEqual(self.reasons().get(("opus", "second")), "its spend cap is reached" if blocked else None)
+
     def test_a_native_agent_ignores_csa_slots_but_not_the_limit(self):
         for _ in range(2):
             self.busy(runtime="claude", account="primary")

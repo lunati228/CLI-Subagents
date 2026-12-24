@@ -125,7 +125,7 @@ For Claude Code, csa compares the account and the organization (`CLAUDE_CODE_ACC
 
 ## Room
 
-The figures are the ones csa already has: usage readings, cooldowns, running jobs, spend caps. Pools at a limit, cooling down, turned off or with all slots taken are listed at the end with the reason and, when known, the reset time. Unknown figures and readings older than 30 minutes count as "may have room". A reading that said "used up" counts until its window resets, however old it is. csa's own caps don't apply to native agents.
+The figures are the ones csa already has: usage readings, cooldowns, running jobs, spend caps. Pools at a limit, cooling down, turned off or with all slots taken are listed at the end with the reason and, when known, the reset time. Unknown figures and readings older than 30 minutes count as "may have room". A reading that said "used up" counts until its window resets, however old it is. A spend cap counts as reached exactly when a start would be refused for it. csa's own caps don't apply to native agents.
 
 A pool whose model and effort your [model rules](configuration.md#model-rules) refuse stays in the answer, with the rule's text as a note. Its start line has no `override`; that takes the user's own words.
 

@@ -119,7 +119,7 @@ A linked git worktree belongs to the group of its repository's main checkout, wh
 
 ## Which account is the session's own
 
-A pool on the account the session is signed in to is offered as the app's native agent: the Agent tool in Claude Code, `spawn_agent` in Codex, `invoke_subagent` in Antigravity. It keeps its place in your order. This also holds for `explicit_only` accounts. Every other account gets a `csa run` line in Claude Code and `subagent_start` arguments elsewhere. A worker has no native agents here: it starts helpers through csa.
+A pool on the account the session is signed in to is offered as the app's native agent: the Agent tool in Claude Code, `spawn_agent` in Codex, `invoke_subagent` in Antigravity. It keeps its place in your order. This also holds for `explicit_only` accounts. Every other account gets a `csa run` line in Claude Code and `subagent_start` arguments elsewhere. A worker has no native agents here: it starts helpers through csa. csa recognizes only workers it started itself; to csa, a native subagent that runs `csa pick` looks like the main session.
 
 For Claude Code, csa compares the account and the organization (`CLAUDE_CODE_ACCOUNT_UUID` and `CLAUDE_CODE_ORGANIZATION_UUID`, which the desktop app sets), and without them the login in the Claude folder. The email isn't enough: one login can hold a team seat and a personal plan, each with its own quota. In a switch checked on 2026-12-24 (desktop app, Claude Code 2.1.354, Windows) the app restarted the session's process, and new commands got the new IDs. A process that started before a switch keeps the old ones, and csa can't notice that. The answer names the account it took for the session's own, so a wrong one is visible.
 

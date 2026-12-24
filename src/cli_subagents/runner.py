@@ -1062,11 +1062,17 @@ class Runner:
             return None, ("quota", reset), ""
         return None, None, f"{owner} resets after cache expires"
 
+    def _started_on(self) -> set[str]:
+        """Accounts this job's worker already ran on: soft spend caps no longer apply to it there."""
+
+        return {attempt["account"] for attempt in self.attempts if not attempt.get("before_start")}
+
     def _wait_for_account(self, excluded: set[str], prefer: str | None = None,
                           pinned: str | None = None, cache_owner: str | None = None) -> accounts.Lease | None:
         queued_since = time.time()
         last_wait: tuple[str, float] | None = None
-        selection = dict(model=self.spec.model, job_id=self.job_id, override=self.spec.override)
+        selection = dict(model=self.spec.model, job_id=self.job_id, override=self.spec.override,
+                         started_on=self._started_on())
         while True:
             if self._stop_outcome():
                 return None
@@ -1141,7 +1147,8 @@ class Runner:
     ) -> AttemptResult:
         index = len(self.attempts)
         try:
-            budget = spend.reserve(self.runtime_config, lease.account, self.job_id, index)
+            budget = spend.reserve(self.runtime_config, lease.account, self.job_id, index,
+                                   passes_soft=bool(self.spec.override) or lease.account.name in self._started_on())
         except spend.SpendLimitError as exc:
             return AttemptResult(BUDGET, message=str(exc), before_start=True)
         try:

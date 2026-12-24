@@ -123,6 +123,8 @@ class Account:
     spend_period: str = "month"
     spend_since: str | None = None  # UTC date or ISO datetime; starts a new accounting window
     spend_caps: list[SpendCap] = field(default_factory=list)
+    # The caps above only refuse new starts: no running job gets a budget from them, and override passes them.
+    soft_spend_caps: bool = False
     # Soft weekly cap on the OpenRouter key in the account's own settings.json (see openrouter.py).
     # It refuses new starts like a quota step; override lets one through.
     openrouter_weekly_cap_usd: float | None = None
@@ -461,7 +463,7 @@ def _account_spend(runtime: str, account: str, item: dict[str, Any]) -> dict[str
     """Validate spend settings before any account can be selected or run."""
 
     label = f"[{runtime}] account '{account}'"
-    keys = ("spend_cap_usd", "spend_period", "spend_since", "spend_caps", "job_budget_usd")
+    keys = ("spend_cap_usd", "spend_period", "spend_since", "spend_caps", "soft_spend_caps", "job_budget_usd")
     if runtime != "claude" and any(key in item for key in keys):
         raise ValueError(f"{label}: spend caps are supported for Claude accounts only")
     cap = item.get("spend_cap_usd")
@@ -485,6 +487,9 @@ def _account_spend(runtime: str, account: str, item: dict[str, Any]) -> dict[str
             if len(matched[1]) > 6 or int(matched[1]) * (24 if matched[2] == "d" else 1) > 36500 * 24:
                 raise ValueError(f"{label} spend_caps window must be at most 36500 days")
             caps.append(SpendCap(amount, window))
+    soft_caps = item.get("soft_spend_caps", False)
+    if type(soft_caps) is not bool:
+        raise ValueError(f"{label} soft_spend_caps must be true or false")
     period = item.get("spend_period", "month")
     if period not in SPEND_PERIODS:
         raise ValueError(f"{label} spend_period must be one of {SPEND_PERIODS}")
@@ -510,7 +515,7 @@ def _account_spend(runtime: str, account: str, item: dict[str, Any]) -> dict[str
     if job is not None:
         job = _spend_amount(label, "job_budget_usd", job)
     return {"spend_cap_usd": cap, "spend_period": period, "spend_since": since, "spend_caps": caps,
-            "openrouter_weekly_cap_usd": soft, "job_budget_usd": job}
+            "soft_spend_caps": soft_caps, "openrouter_weekly_cap_usd": soft, "job_budget_usd": job}
 
 
 def _reviewer_entries(section: str, value: Any) -> list[ReviewerEntry]:
@@ -987,6 +992,8 @@ def dump_config(config: Config) -> str:
                     for cap in account.spend_caps
                 )
                 lines.append(f"spend_caps = [{entries}]")
+            if account.soft_spend_caps:
+                lines.append("soft_spend_caps = true")
             if account.openrouter_weekly_cap_usd is not None:
                 lines.append(f"openrouter_weekly_cap_usd = {_toml_value(account.openrouter_weekly_cap_usd)}")
             if account.job_budget_usd is not None:

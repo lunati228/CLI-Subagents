@@ -245,9 +245,9 @@ def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | Non
         result.pool_budget_used = min(budget_counts)
     free_total = 0
     for account, limits in allowed:
-        if spend.configured(account):
+        if spend.applies(account, passes_soft=bool(override)):
             summary = spend.snapshot(runtime, account, now=now)
-            if summary["remaining_usd"] < spend.MIN_BUDGET_USD:
+            if spend.blocked(account, summary):
                 result.spend_blocked.append((account, summary))
                 continue
         if account.openrouter_weekly_cap_usd is not None and not override:

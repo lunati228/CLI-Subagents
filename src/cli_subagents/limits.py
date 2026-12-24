@@ -18,7 +18,7 @@ from cli_subagents import accounts, model_rules, quota, spend
 from cli_subagents.config import Config, RUNTIMES, RuntimeConfig, jobs_dir, state_dir
 from cli_subagents.fsutil import read_json, recorded_process_alive, unlock
 from cli_subagents import plans
-from cli_subagents.plans import Limits, account_limits, cap_effort, model_allowed
+from cli_subagents.plans import Limits, account_limits, cap_effort, model_allowed, words_name
 
 ACTIVE_STATES = ("queued", "starting", "running")
 LIMIT = "limit"
@@ -43,7 +43,7 @@ CONTINUATION_WAITS = (
 
 
 MODEL_RULE_HINT = (" That list is your user's own rule: only if they asked for exactly this model, start again with "
-                   "override=<their words>.")
+                   "override=<their words>, which must name it.")
 
 
 def continue_later(job: str) -> str:
@@ -235,11 +235,11 @@ def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | Non
         result.pool_total_hit = True
     allowed = []
     for account in ranked:
-        limits = account_limits(runtime, account, lifted=bool(override))
+        limits = account_limits(runtime, account, lifted=words_name(override, model))
         if model_allowed(runtime, limits, model):
             allowed.append((account, limits))
         else:
-            if not override and model_allowed(runtime, account_limits(runtime, account, lifted=True), model):
+            if model_allowed(runtime, account_limits(runtime, account, lifted=True), model):
                 result.model_rule = True
             result.allowed_models = limits.models or []
             result.models_source = limits.models_source or ""

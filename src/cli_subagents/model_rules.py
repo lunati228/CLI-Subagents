@@ -3,7 +3,8 @@
 Two kinds of limits must not be mixed up. What an account offers (its plan preset, and `models` and
 `max_effort` unless the account sets `soft_model_limits`) stays hard: no words of the user change it.
 What the user prefers is a rule: a start that breaks one is refused with the right way to start, and
-`override=<the user's words>` lets it through. Without rules nothing here changes a start.
+`override=<the user's words>` lets it through when the words name the model, and the effort where that
+breaks the rule. Without rules nothing here changes a start.
 """
 
 from __future__ import annotations
@@ -157,16 +158,17 @@ def check(rules: Sequence[ModelRule], runtime: RuntimeConfig, candidates: Sequen
     if found is None:
         return None
     named = _known(runtime.runtime, model)
-    actual = _effective(runtime.runtime, model, effort) if model else effort
-    if override:
-        what = f"{model} at {actual or 'an unnamed effort'}" if named else "a start without a model"
-        return f"{what} is outside the user's model rules; override let it through"
-    if not named or (actual is None and rule_for(rules, runtime.runtime, model).efforts
-                     and not _hidden_effort(runtime.runtime, model)):
+    actual = _effective(runtime.runtime, model, effort) if named else None
+    hidden = named and _hidden_effort(runtime.runtime, model)
+    by_effort = named and not hidden and bool(rule_for(rules, runtime.runtime, model).efforts)
+    if not named or (actual is None and by_effort):
         raise ModelRuleError(found)  # naming it is all that's missing
+    if plans.words_name(override, model, actual if by_effort else None):
+        return f"{model} at {actual or 'its own effort'} is outside the user's model rules; override let it through"
     if _offered(runtime, candidates, model, actual):
         found += (" Only if the user asked for exactly this model and effort, start again with "
-                  "override=<their words>.")
+                  "override=<their words>, which must name "
+                  f"{'both' if by_effort else 'the model'}.")
     else:
         found += " An override wouldn't help: no account here offers that pair."
     raise ModelRuleError(found)

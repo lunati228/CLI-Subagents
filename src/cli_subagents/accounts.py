@@ -13,7 +13,7 @@ import time
 from typing import Any, BinaryIO
 
 from cli_subagents.config import Account, QuotaPool, RuntimeConfig, account_kind, default_primary, state_dir
-from cli_subagents.plans import account_cap, account_limits, claude_account_id, claude_account_label, claude_caller_id, model_allowed
+from cli_subagents.plans import account_cap, account_limits, claude_account_id, claude_account_label, claude_caller_id, model_allowed, words_name
 from cli_subagents.fsutil import (
     ADMISSION_STALL_TIMEOUT_S,
     file_lock,
@@ -784,7 +784,7 @@ def _acquire(
     state = quota.pool_state(runtime, limits.count_active(), time.time(), exclude_job=job_id) if pool else None
     accounts, earliest = ranked_accounts(
         runtime, pinned=pinned, exclude=exclude, prefer=prefer, model=model or runtime.default_model, pool=pool,
-        lifted=bool(override),
+        lifted=words_name(override, model or runtime.default_model),
     )
     if not override and pool and pool.total is not None and state.executing_totals.get(pool.name, 0) >= pool.total:
         return None, earliest, bool(accounts)

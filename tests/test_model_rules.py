@@ -10,7 +10,7 @@ from cli_subagents.config import Account, load_config, save_config
 from cli_subagents.fsutil import read_json
 from cli_subagents.runner import Runner
 
-WORDS = "user said: run exactly this pair"
+WORDS = "user said: sonnet, fable, opus, haiku and vendor/two may run at high and max"
 RULES = """
 [[model_rules]]
 models = ["sonnet"]
@@ -163,7 +163,7 @@ class PairTests(RulesHome):
 
 class OverrideTests(RulesHome):
     def test_the_users_words_let_a_start_through_and_are_recorded(self):
-        for model, effort in (("sonnet", "high"), ("fable", "max"), ("opus", None), (None, "max")):
+        for model, effort in (("sonnet", "high"), ("fable", "max"), ("fable", None)):
             with self.subTest(model=model, effort=effort):
                 status, pair = self.start(model, effort, override=WORDS)
                 self.assertEqual(pair, (model, effort))
@@ -171,6 +171,24 @@ class OverrideTests(RulesHome):
                 self.assertIn("outside the user's model rules; override let it through", status["limit_notes"][0])
         with self.assertRaisesRegex(ValueError, "override must be"):
             self.start("sonnet", "high", override="  ")
+
+    def test_words_that_name_something_else_dont_lift_a_rule(self):
+        for model, effort, words in (
+            ("opus", "max", "user asked for 8 opus agents"), ("opus", "max", "user said: run astra at max"),
+            ("opus", "xhigh", "user said: opus at high"), ("sonnet", "high", "user asked for 6 agents"),
+            ("fable", "high", "user asked for 6 agents at high"),
+        ):
+            with self.subTest(model=model, words=words):
+                self.assertIn("which must name", self.refused(model, effort, override=words))
+        for model, effort in (("opus", None), (None, "max")):
+            self.assertIn("Name the", self.refused(model, effort, override=WORDS))
+        status, _ = self.start("claude-opus-5-6", "max", override="user said: 'take Opus on MAX for this'")
+        self.assertIn("override let it through", status["limit_notes"][0])
+
+    def test_words_for_more_jobs_dont_lift_an_accounts_own_model_list(self):
+        self.account(models=["vendor/one"], soft_model_limits=True)
+        message = self.refused("vendor/two", "high", account="other", override="user asked for 6 agents", error=limits.LimitError)
+        self.assertIn("which must name it", message)
 
     def test_an_override_for_a_right_pair_adds_no_note(self):
         self.assertEqual(self.start("sonnet", "medium", override=WORDS)[0]["limit_notes"], [])

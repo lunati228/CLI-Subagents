@@ -1206,7 +1206,7 @@ class Runner:
                     self.warnings.append(f"could not move the session from {owner}; starting a new one")
                 session, prompt = None, fallback_prompt or prompt
         spec = dataclasses.replace(self.spec, resume_session=session, max_budget_usd=budget)
-        limits = plans.account_limits(self.runtime_config, account, lifted=bool(self.spec.override))
+        limits = plans.account_limits(self.runtime_config, account, lifted=plans.words_name(self.spec.override, self.spec.model))
         requested = spec.effort or (plans.effort_suffix(spec.model) if self.spec.runtime == "antigravity" else None)
         capped = plans.cap_effort(requested, limits)
         effort_notes = []

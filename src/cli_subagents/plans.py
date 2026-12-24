@@ -233,6 +233,28 @@ def effective_plan(runtime: RuntimeConfig, account: Account) -> tuple[str | None
     return plan, False
 
 
+# Parts of a model ID that don't tell one model from another.
+_COMMON_WORDS = {"claude", "gpt", "gemini", "opencode", "free", "latest", "preview",
+                 "minimal", "low", "medium", "high", "xhigh", "max"}
+
+
+def words_name(words: str | None, model: str | None, effort: str | None = None) -> bool:
+    """Whether the user's words name this model, and the effort when one is given.
+
+    Words that ask for more jobs must not pass a rule about models: "start 8 opus agents" says nothing about max.
+    """
+
+    if not words or not model:
+        return False
+    said, name = words.lower(), re.sub(r"\[[^\]]*\]$", "", model.strip().lower())
+
+    def has(word: str) -> bool:
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", said))
+
+    parts = [word for word in re.findall(r"[a-z]{3,}", name) if word not in _COMMON_WORDS]
+    return (has(name) or any(has(word) for word in parts)) and (not effort or has(effort.strip().lower()))
+
+
 def account_limits(runtime: RuntimeConfig, account: Account, *, lifted: bool = False) -> Limits:
     """`lifted`: the start carries the user's words, which pass an account's own `models` and `max_effort`
     when it says they are the user's rules (`soft_model_limits`), and never what its plan offers."""

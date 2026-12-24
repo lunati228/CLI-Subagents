@@ -112,6 +112,8 @@ class Account:
     max_jobs: int | None = None
     max_effort: str | None = None
     models: list[str] | None = None
+    # True: `models` and `max_effort` are the user's own rules, not what the account offers; override passes them.
+    soft_model_limits: bool = False
     explicit_only: bool = False  # only a start that names this account may use it
     # How the account is paid for (see account_kind): "subscription", "api" or "openrouter".
     # None: detected from the account's settings.json.
@@ -186,6 +188,20 @@ class QuotaPool:
 
 
 @dataclass
+class ModelRule:
+    """One [[model_rules]] entry: the efforts the user lets some models run at (see model_rules.py)."""
+
+    models: list[str]  # globs, or a plain family name such as "opus"; "*" for every model no other rule names
+    efforts: list[str] | None = None  # None: any; empty: never without the user's words
+    default: str | None = None  # the effort of a start that names none
+    instead: str | None = None  # what a refusal suggests besides the allowed efforts
+
+    @property
+    def default_effort(self) -> str | None:
+        return self.default or (self.efforts[0] if self.efforts and len(self.efforts) == 1 else None)
+
+
+@dataclass
 class ReviewerEntry:
     """One reviewer in the review gate's chain."""
 
@@ -251,6 +267,7 @@ class RuntimeConfig:
     primary_max_jobs: int | None = None
     primary_max_effort: str | None = None
     primary_models: list[str] | None = None
+    primary_soft_model_limits: bool = False
     max_jobs: int | None = None  # runtime-wide cap on running jobs
     usage_ceiling: float = 0.95  # accounts at or above this share of a usage window get no new jobs
     usage_ceiling_windows: tuple[str, ...] | None = None  # windows the ceiling counts; None counts every window
@@ -280,6 +297,7 @@ class RuntimeConfig:
         return Account(
             name="primary", home=self.primary, is_primary=True, plan=self.plan, max_jobs=self.primary_max_jobs,
             max_effort=self.primary_max_effort, models=self.primary_models,
+            soft_model_limits=self.primary_soft_model_limits,
         )
 
     def worker_accounts(self) -> list[Account]:
@@ -338,6 +356,7 @@ class Config:
     max_jobs: int | None = None  # cap on running jobs across all runtimes
     sandbox: SandboxSettings = field(default_factory=SandboxSettings)
     reviewers: list[ReviewerEntry] | None = None  # [review] reviewers: the shared review chain
+    model_rules: list[ModelRule] = field(default_factory=list)
     # Load-time warnings (M1): shared account homes warn here and on stderr in load_config
     # instead of raising, so repair commands (`csa accounts ...`) stay usable. Derived, not saved.
     warnings: list[str] = field(default_factory=list, compare=False)
@@ -402,6 +421,40 @@ def _opt_models(value: Any) -> list[str] | None:
         return None
     items = [value] if isinstance(value, str) else list(value)
     return [str(item).strip() for item in items if str(item).strip()] or None
+
+
+def _model_rules(value: Any) -> list[ModelRule]:
+    """[[model_rules]] tables. A typo must not leave a rule without effect, so everything is checked."""
+
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ValueError("model_rules must be a list of tables ([[model_rules]])")
+    rules = []
+    for index, item in enumerate(value, 1):
+        where = f"[[model_rules]] {index}"
+        unknown = sorted(set(item) - {"models", "efforts", "default", "instead"})
+        if unknown:
+            raise ValueError(f"{where}: unknown keys {', '.join(unknown)} (known: models, efforts, default, instead)")
+        for key in ("models", "efforts"):
+            if key in item and (not isinstance(item[key], list)
+                                or not all(isinstance(entry, str) and entry.strip() for entry in item[key])):
+                raise ValueError(f"{where}: {key} must be a list of names")
+        models = [entry.strip() for entry in item.get("models", [])]
+        if not models:
+            raise ValueError(f"{where} needs models")
+        efforts = [entry.strip().lower() for entry in item["efforts"]] if "efforts" in item else None
+        default, instead = _opt_text(item.get("default")), item.get("instead")
+        for effort in [*(efforts or []), *([default] if default else [])]:
+            if effort not in REVIEW_EFFORTS:
+                raise ValueError(f"{where}: no effort named '{effort}' (known: {', '.join(REVIEW_EFFORTS)})")
+        if default and efforts is not None and default not in efforts:
+            raise ValueError(f"{where}: default '{default}' isn't one of its efforts")
+        if instead is not None and (not isinstance(instead, str) or not instead.strip()
+                                    or any(ord(char) < 32 for char in instead)):
+            raise ValueError(f"{where}: instead must be text on one line")
+        rules.append(ModelRule(models, efforts, default, instead.strip() if instead else None))
+    return rules
 
 
 def _room_steps(name: str, value: Any) -> list[list[float | int]]:
@@ -587,6 +640,8 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
                 max_jobs=_opt_int(item.get("max_jobs")),
                 max_effort=_opt_text(item.get("max_effort")),
                 models=_opt_models(item.get("models")),
+                soft_model_limits=_flag(item.get("soft_model_limits", False),
+                                        f"[{name}] account '{account_name}' soft_model_limits"),
                 explicit_only=explicit_only,
                 kind=kind,
                 label=_opt_trimmed(item.get("label")),
@@ -693,6 +748,7 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
         primary_max_jobs=_opt_int(data.get("primary_max_jobs")),
         primary_max_effort=_opt_text(data.get("primary_max_effort")),
         primary_models=_opt_models(data.get("primary_models")),
+        primary_soft_model_limits=_flag(data.get("primary_soft_model_limits", False), f"[{name}] primary_soft_model_limits"),
         max_jobs=_opt_int(data.get("max_jobs")),
         usage_ceiling=ceiling,
         usage_ceiling_windows=ceiling_windows,
@@ -808,6 +864,7 @@ def load_config(path: Path | None = None) -> Config:
         max_jobs=_opt_int(data.get("max_jobs")),
         sandbox=_sandbox_from(data.get("sandbox")),
         reviewers=shared,
+        model_rules=_model_rules(data.get("model_rules")),
         warnings=warnings,
     )
 
@@ -946,6 +1003,8 @@ def dump_config(config: Config) -> str:
                 lines.append(f"{key} = {_toml_value(value)}")
         if runtime.primary_models:
             lines.append(f"primary_models = {_toml_strings(runtime.primary_models)}")
+        if runtime.primary_soft_model_limits:
+            lines.append("primary_soft_model_limits = true")
         if runtime.usage_ceiling != 0.95:
             lines.append(f"usage_ceiling = {runtime.usage_ceiling}")
         if runtime.usage_ceiling_windows:
@@ -1011,6 +1070,15 @@ def dump_config(config: Config) -> str:
                     lines.append(f"{key} = {_toml_value(value)}")
             if account.models:
                 lines.append(f"models = {_toml_strings(account.models)}")
+            if account.soft_model_limits:
+                lines.append("soft_model_limits = true")
+    for rule in config.model_rules:
+        lines += ["", "[[model_rules]]", f"models = {_toml_strings(rule.models)}"]
+        if rule.efforts is not None:
+            lines.append(f"efforts = {_toml_strings(rule.efforts)}")
+        for key, value in (("default", rule.default), ("instead", rule.instead)):
+            if value is not None:
+                lines.append(f"{key} = {_toml_value(value)}")
     return "\n".join(lines) + "\n"
 
 

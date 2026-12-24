@@ -74,8 +74,9 @@ def _job_arguments(parser: argparse.ArgumentParser, *, optional_prompt: bool = F
     )
     parser.add_argument(
         "--override", metavar="USER_WORDS",
-        help="The user's own words authorizing more parallel jobs. Bypass csa's caps and queueing only; "
-        "never set this on your own judgment. Use only when the user asked for more jobs in this conversation "
+        help="The user's own words authorizing more parallel jobs, or a model and effort their model rules refuse. "
+        "Bypass csa's caps, queueing and those rules only; "
+        "never set this on your own judgment. Use only when the user asked for it in this conversation "
         "or confirmed after a warning explaining how much of the 5-hour window is left.",
     )
     parser.add_argument("--access", choices=ACCESS_LEVELS)
@@ -321,6 +322,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             text += f", effort up to {shown['max_effort']} ({shown.get('max_effort_from')})"
         if shown.get("models"):
             text += f", models {', '.join(shown['models'])} ({shown.get('models_from')})"
+        if shown.get("soft_model_limits"):
+            text += ", your own model rules (override passes them)"
         if shown.get("suggested_plan"):
             text += f"; suggested plan {shown['suggested_plan']}"
         if entry.get("explicit_only"):

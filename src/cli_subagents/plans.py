@@ -81,6 +81,7 @@ class Limits:
     max_effort_source: str | None = None
     models: list[str] | None = None
     models_source: str | None = None
+    soft: bool = False  # the user's own models and max_effort, which an override passes
 
     def describe(self) -> dict[str, object]:
         data: dict[str, object] = {"max_jobs": self.max_jobs, "max_jobs_from": self.max_jobs_source}
@@ -88,6 +89,8 @@ class Limits:
             data.update(max_effort=self.max_effort, max_effort_from=self.max_effort_source)
         if self.models:
             data.update(models=self.models, models_from=self.models_source)
+        if self.soft:
+            data["soft_model_limits"] = True
         return data
 
 
@@ -230,7 +233,10 @@ def effective_plan(runtime: RuntimeConfig, account: Account) -> tuple[str | None
     return plan, False
 
 
-def account_limits(runtime: RuntimeConfig, account: Account) -> Limits:
+def account_limits(runtime: RuntimeConfig, account: Account, *, lifted: bool = False) -> Limits:
+    """`lifted`: the start carries the user's words, which pass an account's own `models` and `max_effort`
+    when it says they are the user's rules (`soft_model_limits`), and never what its plan offers."""
+
     plan, auto = effective_plan(runtime, account)
     preset = preset_for(runtime.runtime, plan)
     label = f"plan preset {plan}" + (" (auto-detected)" if auto else "")
@@ -240,12 +246,16 @@ def account_limits(runtime: RuntimeConfig, account: Account) -> Limits:
         jobs, jobs_source = preset.max_jobs, label
     else:
         jobs, jobs_source = runtime.max_jobs_per_account, "max_jobs_per_account"
-    limits = Limits(jobs, jobs_source)
-    if account.max_effort:
+    limits = Limits(jobs, jobs_source, soft=account.soft_model_limits)
+    own = not (lifted and account.soft_model_limits)
+    if account.max_effort and own:
         limits.max_effort, limits.max_effort_source = account.max_effort, "max_effort"
     elif preset and preset.max_effort:
         limits.max_effort, limits.max_effort_source = preset.max_effort, label
-    if account.models:
+        if account.max_effort and cap_effort(account.max_effort, limits) != account.max_effort:
+            # The user set a higher cap than the preset's: lifting their rule must not lower it.
+            limits.max_effort, limits.max_effort_source = account.max_effort, "max_effort"
+    if account.models and own:
         limits.models, limits.models_source = list(account.models), "models"
     elif preset and preset.models:
         limits.models, limits.models_source = list(preset.models), label

@@ -26,7 +26,7 @@ import subprocess
 import time
 from typing import Any
 
-from cli_subagents import accounts, limits, plans, quota
+from cli_subagents import accounts, limits, model_rules, plans, quota
 from cli_subagents.config import RUNTIMES, jobs_dir, load_config, state_dir
 from cli_subagents.fsutil import (
     ADMISSION_STALL_TIMEOUT_S,
@@ -436,7 +436,9 @@ def _create_job(
     resume_from_model = None
     previous_host_session = None
     previous_owner = None
+    previous_pair = None
     transfer_notice = None
+    words = override  # what this call itself says: an inherited override covers the job's own model and effort only
     title = _prompt_title(prompt)
     if resume_job:
         resume_job = latest_continuation(resume_job, helper_root=helper_root)
@@ -470,6 +472,7 @@ def _create_job(
         previous_host_session = previous_spec.get("host_session_id") or None
         previous_owner = previous_spec.get("owner_session") or None
         title = job_title(previous_spec, previous)
+        previous_pair = plans.normalize_model(runtime, previous_spec.get("model"), previous_spec.get("effort"))
         if override is None:
             # The user authorized this work when it started; continuing it is the same work.
             override = previous_spec.get("override") or None
@@ -507,6 +510,7 @@ def _create_job(
             if model and model != previous_model:
                 resume_from_model = previous_model or ""
             model = model or previous_model
+            previous_pair = plans.normalize_model(runtime, previous_model, previous_spec.get("effort"))
             if runtime_config.failover == "off" and not account:
                 account = resume_account
 
@@ -532,6 +536,17 @@ def _create_job(
         excluded_accounts.discard(account)
 
     model, effort = plans.normalize_model(runtime, model, effort)
+    if previous_pair and config.model_rules:
+        # A conversation goes on with the model and effort it has, also when a rule came later.
+        model = model or previous_pair[0]
+        if model == previous_pair[0]:
+            effort = effort or previous_pair[1]
+    rule_note = None
+    if not (config.model_rules and (model, effort) == previous_pair):
+        candidates = [runtime_config.find(account)] if account else runtime_config.worker_accounts()
+        candidates = [item for item in candidates if item is not None and item.name not in excluded_accounts]
+        model, effort = model_rules.fill(config.model_rules, runtime_config, candidates, model, effort)
+        rule_note = model_rules.check(config.model_rules, runtime_config, candidates, model, effort, words)
     try:
         admission = limits.admit(config, runtime, account=account, model=model, effort=effort, override=override,
                                  continuation=resume_job, exclude=excluded_accounts) if start else None
@@ -557,6 +572,10 @@ def _create_job(
                                            model, str(path.resolve()))
         if note:
             effort_notes.append(note)
+            lowered = None if override or resume_job else model_rules.lowered_problem(
+                config.model_rules, runtime, model, effort, assigned_effort, "what it offers")
+            if lowered:
+                raise model_rules.ModelRuleError(lowered)
     pool = quota.pool_for(runtime_config, model)
     # Keep the shared-context block in Codex's and Antigravity's own files current before the
     # runner links them into the account folder (an existing block only; nothing is added).
@@ -611,7 +630,8 @@ def _create_job(
         "warnings": [],
         # The runner rewrites "warnings"; this key survives, and summarize() shows it with them.
         "limit_notes": ([note for note in admission.warnings if not note.startswith("effort lowered from")]
-                        if admission else []) + ([transfer_notice] if transfer_notice else []),
+                        if admission else []) + ([transfer_notice] if transfer_notice else [])
+                       + ([rule_note] if rule_note else []),
     }
     if not start:
         # An unstarted stub (start=False) never had a runner to lose: mark it so the

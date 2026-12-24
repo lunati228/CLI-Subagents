@@ -143,9 +143,11 @@ DEFINITIONS = [
                 },
                 "override": {
                     "type": "string", "minLength": 1, "pattern": "\\S",
-                    "description": "The user's own words authorizing more parallel jobs, e.g. 'user asked for 6 Codex agents'. "
-                    "Bypasses only csa's caps and queueing, never cooldowns, model or effort restrictions, login, depth or access. "
-                    "Never set this on your own judgment. Use it only when the user asked for more jobs in this conversation "
+                    "description": "The user's own words authorizing more parallel jobs, e.g. 'user asked for 6 Codex agents', or a "
+                    "model and effort their model rules refuse, e.g. 'user said: use opus at max here'. "
+                    "Bypasses only csa's caps, queueing and the user's own model rules, never cooldowns, the models and efforts an "
+                    "account offers, login, depth or access. "
+                    "Never set this on your own judgment. Use it only when the user asked for that model and effort or for more jobs in this conversation "
                     "or confirmed after you warned them and told them how much of the 5-hour window is left.",
                 },
                 "access": {

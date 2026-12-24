@@ -703,6 +703,7 @@ def ranked_accounts(
     pool: QuotaPool | None = None,
     now: float | None = None,
     check_model: bool = True,
+    lifted: bool = False,
 ) -> tuple[list[Account], float | None]:
     """Usable accounts best-first, plus the earliest cooldown end if none are usable."""
 
@@ -722,7 +723,7 @@ def ranked_accounts(
             continue
         if not account.enabled:
             continue
-        if check_model and model and not model_allowed(runtime, account_limits(runtime, account), model):
+        if check_model and model and not model_allowed(runtime, account_limits(runtime, account, lifted=lifted), model):
             continue  # the account's model list does not include it
         record = usage.get(account.name)
         ends = [cooldown_until(record, now), pool_cooldown_until(record, pool.name, now) if pool else None]
@@ -782,7 +783,8 @@ def _acquire(
     pool = quota.pool_for(runtime, model)
     state = quota.pool_state(runtime, limits.count_active(), time.time(), exclude_job=job_id) if pool else None
     accounts, earliest = ranked_accounts(
-        runtime, pinned=pinned, exclude=exclude, prefer=prefer, model=model or runtime.default_model, pool=pool
+        runtime, pinned=pinned, exclude=exclude, prefer=prefer, model=model or runtime.default_model, pool=pool,
+        lifted=bool(override),
     )
     if not override and pool and pool.total is not None and state.executing_totals.get(pool.name, 0) >= pool.total:
         return None, earliest, bool(accounts)

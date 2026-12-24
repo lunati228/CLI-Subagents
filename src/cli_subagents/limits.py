@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 import time
 from typing import Any
 
-from cli_subagents import accounts, quota, spend
+from cli_subagents import accounts, model_rules, quota, spend
 from cli_subagents.config import Config, RUNTIMES, RuntimeConfig, jobs_dir, state_dir
 from cli_subagents.fsutil import read_json, recorded_process_alive, unlock
 from cli_subagents import plans
@@ -40,6 +40,10 @@ CONTINUATION_WAITS = (
     "This continues job {job}, so it waits for a free slot instead of being refused ({reason}). "
     "It needs nothing else: never start a new job for the same work."
 )
+
+
+MODEL_RULE_HINT = (" That list is your user's own rule: only if they asked for exactly this model, start again with "
+                   "override=<their words>.")
 
 
 def continue_later(job: str) -> str:
@@ -195,6 +199,7 @@ class Room:
     spend_passing: int = 0  # accounts that passed the spend and soft-cap checks, busy ones included
     queue_accounts: list = field(default_factory=list)  # eligible accounts whose slots are all busy (best first)
     waitable: int = 0  # accounts passing spend, ceiling and pool checks (free or busy); can eventually serve
+    model_rule: bool = False  # the model list that blocks is the user's own rule; override passes it
     soft_capped: list = field(default_factory=list)  # (account, usd) over openrouter_weekly_cap_usd
     notes: list[str] = field(default_factory=list)  # warnings for the admission
 
@@ -230,10 +235,12 @@ def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | Non
         result.pool_total_hit = True
     allowed = []
     for account in ranked:
-        limits = account_limits(runtime, account)
+        limits = account_limits(runtime, account, lifted=bool(override))
         if model_allowed(runtime, limits, model):
             allowed.append((account, limits))
         else:
+            if not override and model_allowed(runtime, account_limits(runtime, account, lifted=True), model):
+                result.model_rule = True
             result.allowed_models = limits.models or []
             result.models_source = limits.models_source or ""
     if ranked and not allowed:
@@ -393,6 +400,20 @@ def _suffix_problem(runtime: RuntimeConfig, runtime_name: str, model: str | None
     return None
 
 
+def _account_problem(config: Config, runtime: RuntimeConfig, runtime_name: str, model: str | None,
+                     effort: str | None, limits: Limits, *, checked: bool) -> str | None:
+    """Why this account can't run the pair: its effort cap would need another model ID, or break a rule.
+
+    `checked`: skip the user's model rules (they let this start through already).
+    """
+
+    found = _suffix_problem(runtime, runtime_name, model, effort, limits)
+    if found or checked:
+        return found
+    return model_rules.lowered_problem(config.model_rules, runtime_name, model, effort, cap_effort(effort, limits),
+                                       limits.max_effort_source)
+
+
 def acquire_execution_slots(config: Config, runtime_name: str, model: str | None = None,
                             *, override: str | None = None, pinned: str | None = None,
                             exclude: Collection[str] = ()) -> list | None:
@@ -494,14 +515,19 @@ def admit(
     current = room(config, runtime_name, counts, pinned=account, model=model, now=now, override=override,
                    exclude=exclude)
     admission = Admission(effort=effort)
+
+    def problem_on(limits: Limits) -> str | None:
+        return _account_problem(config, runtime, runtime_name, model, effort, limits,
+                                checked=bool(override or continuation))
+
     admission.warnings += counts.notes()
     if current.accounts and not waits:
         # ACCT-6 follow-up: skip accounts whose effort cap cannot serve a suffixed model.
         compatible = [(cand, cand_limits) for cand, cand_limits in current.accounts
-                      if _suffix_problem(runtime, runtime_name, model, effort, cand_limits) is None]
+                      if problem_on(cand_limits) is None]
         if not compatible:
             first, first_limits = current.accounts[0]
-            raise _refusal(config, _suffix_problem(runtime, runtime_name, model, effort, first_limits) or "",
+            raise _refusal(config, problem_on(first_limits) or "",
                            overridable=False, model=model, model_runtime=runtime_name)
         chosen, limits = compatible[0]
         admission.account = chosen.name
@@ -518,7 +544,8 @@ def admit(
         listed = ", ".join(current.allowed_models)
         raise _refusal(config,
             f"No {runtime_name} account allows model '{model or runtime.default_model}' "
-            f"(allowed: {listed}; from {current.models_source}). {_tail(found, 'use one of those models')}",
+            f"(allowed: {listed}; from {current.models_source}). {_tail(found, 'use one of those models')}"
+            + (MODEL_RULE_HINT if current.model_rule else ""),
             overridable=False, model=model, model_runtime=runtime_name,
         )
     # ACCT-9: a spend refusal only when no candidate passes the spend checks; a
@@ -567,12 +594,10 @@ def admit(
         # start is reserved on it (persisted as assigned_account by jobs.py).
         if current.pool is not None and current.pool.weekly_jobs is not None and current.queue_accounts:
             assigned = next((cand for cand in current.queue_accounts
-                             if _suffix_problem(runtime, runtime_name, model, effort,
-                                                account_limits(runtime, cand)) is None), None)
+                             if problem_on(account_limits(runtime, cand)) is None), None)
             if assigned is None:
                 first = current.queue_accounts[0]
-                raise _refusal(config, _suffix_problem(runtime, runtime_name, model, effort,
-                                                         account_limits(runtime, first)) or "",
+                raise _refusal(config, problem_on(account_limits(runtime, first)) or "",
                                overridable=False, model=model, model_runtime=runtime_name)
             admission.account = assigned.name
         return admission  # the runner waits for a free slot

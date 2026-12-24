@@ -22,7 +22,7 @@ import time
 import tomllib
 from typing import Any
 
-from cli_subagents import accounts, limits, plans, quota, spend
+from cli_subagents import accounts, limits, model_rules, plans, quota, spend
 from cli_subagents.config import Account, Config, RUNTIMES, RuntimeConfig, config_path, home, load_config, state_dir
 from cli_subagents.hosts import HOST_LABELS, HOSTS, _checkout_root, detect_host
 
@@ -488,6 +488,7 @@ class _Option:
     room: Room
     account: str | None = None
     arguments: dict[str, str] | None = None
+    notes: tuple[str, ...] = ()
 
 
 def _native_start(app: str, tier: Tier, model: str | None, effort: str | None) -> tuple[str, dict[str, str]]:
@@ -537,6 +538,9 @@ def _options(pool: Pool, tier: Tier, access: str, caller: Caller, cwd: Path | No
     # Only a main session has its app's native agents; csa's workers start helpers through csa.
     own = (accounts.caller_accounts(runtime, candidates)
            if caller.app == pool.runtime and not caller.worker else set())
+    # The start line stays without an override, so a pasted one is refused until the user's words are in it.
+    broken = model_rules.problem(rooms.config.model_rules, pool.runtime, model, effort)
+    notes = (broken,) if broken else ()
     options = [_Option(pool, effort, model, "csa run", "", Room(f"csa has no {pool.runtime} account named '{name}'"), name)
                for name, account in found if account is None]
     mine = next((account for account in candidates if account.name in own), None)
@@ -545,11 +549,11 @@ def _options(pool: Pool, tier: Tier, access: str, caller: Caller, cwd: Path | No
         if not tier.native:
             room = Room(f"it is this session's own account, and {tier.name} has no native agent")
         start, arguments = _native_start(caller.app, tier, model, effort)
-        options.append(_Option(pool, effort, model, "native", start, room, mine.name, arguments))
+        options.append(_Option(pool, effort, model, "native", start, room, mine.name, arguments, notes))
 
     def through_csa(account: str | None, room: Room) -> _Option:
         how, start, arguments = _csa_start(caller, pool, account, model, effort, access, cwd)
-        return _Option(pool, effort, model, how, start, room, account, arguments)
+        return _Option(pool, effort, model, how, start, room, account, arguments, notes)
 
     others = [account for account in candidates if account.name not in own]
     if pool.accounts:
@@ -606,7 +610,7 @@ def choose(config: PickConfig, csa: Config, *, group: str, tier: str, kind: str 
                 "account": option.account, "how": option.how,
                 "room": {"window": room.window, "left_percent": room.left, "resets_at": _whole(room.resets_at),
                          "observed_at": _whole(room.observed_at), "stale": room.stale(now)},
-                "notes": list(pool.notes),
+                "notes": [*pool.notes, *option.notes],
             }
             if room.ok:
                 answer["options"].append({**entry, "start": option.start, "arguments": option.arguments})

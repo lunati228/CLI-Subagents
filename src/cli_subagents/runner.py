@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Any
 
-from cli_subagents import accounts, limits, messages, openrouter, plans, quota, sandbox, spend
+from cli_subagents import accounts, limits, messages, model_rules, openrouter, plans, quota, sandbox, spend
 from cli_subagents.config import OPT_IN_FAILOVER, Account, RuntimeConfig, load_config, state_dir
 from cli_subagents.fsutil import (
     file_lock, kill_tree, open_private, process_start_time, read_json, unlock,
@@ -1206,7 +1206,7 @@ class Runner:
                     self.warnings.append(f"could not move the session from {owner}; starting a new one")
                 session, prompt = None, fallback_prompt or prompt
         spec = dataclasses.replace(self.spec, resume_session=session, max_budget_usd=budget)
-        limits = plans.account_limits(self.runtime_config, account)
+        limits = plans.account_limits(self.runtime_config, account, lifted=bool(self.spec.override))
         requested = spec.effort or (plans.effort_suffix(spec.model) if self.spec.runtime == "antigravity" else None)
         capped = plans.cap_effort(requested, limits)
         effort_notes = []
@@ -1221,6 +1221,13 @@ class Runner:
             if note:
                 effort_notes.append(note)
         self.warnings += [note for note in effort_notes if note not in self.warnings]
+        if not self.spec.override and not self.spec.resume_session:
+            # Admission judged one account; a queued or failover lease can lower the effort differently.
+            message = model_rules.lowered_problem(self.config.model_rules, self.spec.runtime, spec.model, requested, capped,
+                                                  f"{account.name}: {limits.max_effort_source or 'what it offers'}")
+            if message:
+                attempt.update(ended_at=time.time(), outcome=NO_ACCOUNT, message=message)
+                return AttemptResult(NO_ACCOUNT, message=message, session_id=session, before_start=True)
         if spec.effort is not None and capped != spec.effort:
             spec = dataclasses.replace(spec, effort=capped)
         if self.spec.runtime == "antigravity" and capped:

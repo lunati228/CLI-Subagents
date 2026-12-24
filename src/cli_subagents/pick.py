@@ -558,7 +558,7 @@ def _options(pool: Pool, tier: Tier, access: str, caller: Caller, cwd: Path | No
     own = (accounts.caller_accounts(runtime, candidates)
            if caller.app == pool.runtime and not caller.worker else set())
     # The start line stays without an override_model, so a pasted one is refused until the user's words are in it.
-    broken = model_rules.problem(rooms.config.model_rules, pool.runtime, model, effort)
+    broken = model_rules.problem(rooms.config.model_rules, pool.runtime, model, effort, helper=caller.worker)
     notes = (broken,) if broken else ()
     options = [_Option(pool, effort, model, "csa run", "", Room(f"csa has no {pool.runtime} account named '{name}'"), name)
                for name, account in found if account is None]

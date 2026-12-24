@@ -375,7 +375,7 @@ The `Room:` line is also in the `subagent_start` and `subagent_accounts` results
 
 ### Model rules
 
-Agents sometimes start a model at an effort you wouldn't pick. `[[model_rules]]` says which pairs you want; csa refuses the others before the start and names the right one. The check is the same from every app and for helpers. Without rules nothing is checked.
+Agents sometimes start a model at an effort you wouldn't pick. `[[model_rules]]` says which pairs you want; csa refuses the others before the start and names the right one. The check is the same from every app, and helpers can get a stricter one. Without rules nothing is checked.
 
 ```toml
 [[model_rules]]
@@ -402,6 +402,7 @@ efforts = ["low", "medium", "high"]
 | `efforts` | The efforts it may run at. An empty list: only with the user's words. Left out: any. |
 | `default` | The effort of a start that names none. |
 | `instead` | Text for the refusal: what to use for work this model shouldn't do. |
+| `helpers` | `false`: a job csa started may not start these models itself; the main session and its native subagents may. `true` by default. |
 
 ```text
 Your user's model rules don't run sonnet at high. Use effort medium. Or use opus at high. Only if the user asked for exactly this model and effort, start again with override_model=<their words> (flag --override-model).
@@ -412,6 +413,7 @@ Your user's model rules don't run sonnet at high. Use effort medium. Or use opus
 - Antigravity IDs carry their effort: `gemini-4-neon-high` runs at high, and the refusal names the ID to use. For an ID with no effort that `agy` takes none for (`claude-sonnet-4-6`), only a rule without `efforts` lets it start.
 - An account whose effort cap would turn an allowed pair into a refused one is passed over, at the start and on failover.
 - A continued job keeps its model and effort, also when a rule came later. A continuation that changes them is checked, and needs its own `override_model`: the one of the original job covers only the original pair.
+- A job that asks for a model kept from helpers is told to take another one, do the work itself or report that it needs that model. With `models = ["*"]` and `helpers = false`, jobs may start only the models that other rules name.
 - `override_model=<the user's words>` lets the pair of that start through, for example `"user said: opus at max for this"`. `override` and `override_spend` never do. The job's warnings say what was let through. When no account offers the pair, the refusal says that no override lifts it.
 - `models` and `max_effort` on an account are something else: what that account offers. If yours are a preference, for example on a pay-per-token key that could run any model, set `soft_model_limits = true` there. With one entry in `models` and one effort in its rule, a start on that account needs neither `model` nor `effort`.
 

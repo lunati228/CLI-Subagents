@@ -113,8 +113,12 @@ def _ways(rule: ModelRule, runtime: str, model: str) -> str:
     return f"effort {_listed(rule.efforts or ())}"
 
 
-def problem(rules: Sequence[ModelRule], runtime: str, model: str | None, effort: str | None) -> str | None:
-    """What is wrong with this model and effort and what to use instead, or None when they fit."""
+def problem(rules: Sequence[ModelRule], runtime: str, model: str | None, effort: str | None, *,
+            helper: bool = False) -> str | None:
+    """What is wrong with this model and effort and what to use instead, or None when they fit.
+
+    `helper`: a job csa started asks, which may not start the models of a rule with `helpers = false`.
+    """
 
     if not rules:
         return None
@@ -122,6 +126,10 @@ def problem(rules: Sequence[ModelRule], runtime: str, model: str | None, effort:
         return ("Name the model and its effort: your user's model rules decide which pairs run, and this start "
                 f"{f'says only {model}' if model else 'names no model'}.")
     rule = rule_for(rules, runtime, model)
+    if helper and rule is not None and not rule.helpers:
+        # Not rule.instead: it may well name another model that is kept from helpers.
+        return (f"Your user's model rules don't let a job that csa started start {model} itself. Start another model, do the "
+                f"work yourself, or report that it needs {model}, so that the session that started you can run it.")
     if rule is None or rule.efforts is None:
         return None
     instead = f" Or use {rule.instead}." if rule.instead else ""
@@ -150,18 +158,19 @@ def _offered(runtime: RuntimeConfig, candidates: Sequence[Account], model: str, 
 
 
 def check(rules: Sequence[ModelRule], runtime: RuntimeConfig, candidates: Sequence[Account],
-          model: str | None, effort: str | None, override_model: str | None) -> str | None:
+          model: str | None, effort: str | None, override_model: str | None, *, helper: bool = False) -> str | None:
     """Refuse a start that breaks a rule. With an override_model: the note that says what it let through."""
 
-    found = problem(rules, runtime.runtime, model, effort)
+    found = problem(rules, runtime.runtime, model, effort, helper=helper)
     if found is None:
         return None
+    pair = problem(rules, runtime.runtime, model, effort)
     named = _known(runtime.runtime, model)
     actual = _effective(runtime.runtime, model, effort) if named else None
     hidden = named and _hidden_effort(runtime.runtime, model)
     by_effort = named and not hidden and bool(rule_for(rules, runtime.runtime, model).efforts)
-    if not named or (actual is None and by_effort):
-        raise ModelRuleError(f"{found} No override replaces that.")
+    if (not named or (actual is None and by_effort)) and (override_model or found == pair):
+        raise ModelRuleError(f"{pair} No override replaces that.")
     if override_model:
         return f"{model} at {actual or 'its own effort'} is outside the user's model rules; override_model let it through"
     if _offered(runtime, candidates, model, actual):

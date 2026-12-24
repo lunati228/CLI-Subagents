@@ -352,6 +352,39 @@ class HelperTests(RulesHome):
             self.assertEqual(self.start("sonnet")[1], ("sonnet", "medium"))
 
 
+    def as_helper(self):
+        parent, _ = self.start("haiku", "high")
+        jobs.update_status(parent["job_id"], state="running")
+        return patch.dict(os.environ, {"CLI_SUBAGENTS_DEPTH": "1", "CLI_SUBAGENTS_JOB_ID": parent["job_id"]})
+
+    def test_a_job_may_not_start_a_model_kept_from_helpers(self):
+        rules = RULES.replace('models = ["opus"]\n', 'models = ["opus"]\nhelpers = false\n')
+        self.configure("max_depth = 2\n" + rules)
+        self.assertEqual([rule.helpers for rule in load_config().model_rules], [True, False, True, True, True])
+        self.start("opus", "high")  # the main session may
+        with self.as_helper():
+            for effort in ("high", "max", None):
+                message = self.refused("opus", effort)
+                for text in ("don't let a job that csa started start opus itself", "Start another model, do the work yourself, "
+                             "or report that it needs opus", "override_model=<their words> (flag --override-model)"):
+                    self.assertIn(text, message)
+            self.refused("opus", "high", override="opus at high", override_spend="opus at high")
+            self.assertIn("Name the effort", self.refused("opus", override_model="user said: Opus may help here"))
+            status, pair = self.start("opus", "high", override_model="user said: Opus may help here")
+            self.assertIn("override_model let it through", status["limit_notes"][0])
+            self.start("sonnet", "medium")
+            # Its own helper, once allowed, goes on.
+            self.stop(status["job_id"])
+            self.assertEqual(self.start(resume_job=status["job_id"])[1], pair)
+
+    def test_a_rule_for_everything_else_can_keep_all_other_models_from_helpers(self):
+        self.configure('max_depth = 2\n[[model_rules]]\nmodels = ["haiku"]\n[[model_rules]]\nmodels = ["*"]\nhelpers = false\n')
+        self.start("opus", "max")
+        with self.as_helper():
+            self.start("haiku", "low")
+            self.assertIn("start vendor/one itself", self.refused("vendor/one", "low"))
+
+
 class ConfigTests(RulesHome):
     def test_typos_are_errors(self):
         for text, message in (
@@ -362,6 +395,7 @@ class ConfigTests(RulesHome):
             ('[[model_rules]]\nmodels = ["opus"]\nefforts = ["hihg"]\n', "no effort named 'hihg'"),
             ('[[model_rules]]\nmodels = ["opus"]\nefforts = ["high"]\ndefault = "low"\n', "isn't one of its efforts"),
             ('[[model_rules]]\nmodels = ["opus"]\ninstead = 3\n', "instead must be text"),
+            ('[[model_rules]]\nmodels = ["opus"]\nhelpers = "no"\n', "helpers must be true or false"),
             ('[model_rules]\nmodels = ["opus"]\n', "must be a list of tables"),
             ('[[claude.accounts]]\nname = "x"\nsoft_model_limits = "yes"\n', "soft_model_limits must be true or false"),
         ):
@@ -382,6 +416,12 @@ class PickTests(RulesHome):
         option = chosen["max"]["options"][0]
         self.assertIn("don't run opus at max", option["notes"][0])
         self.assertNotIn("override", option["start"])
+        self.configure('max_depth = 2\n[[model_rules]]\nmodels = ["opus"]\nhelpers = false\n')
+        notes = {who: pick.choose(pick.load(path), load_config(), group="all", tier="high", kind=None,
+                                  caller=pick.Caller("codex", **given))["options"][0]["notes"]
+                 for who, given in {"main": {}, "subagent": {"subagent": True}, "worker": {"worker": True, "depth": 1}}.items()}
+        self.assertEqual((notes["main"], notes["subagent"]), ([], []))
+        self.assertIn("don't let a job that csa started start opus", notes["worker"][0])
 
 
 if __name__ == "__main__":

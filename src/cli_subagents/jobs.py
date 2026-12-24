@@ -559,7 +559,8 @@ def _create_job(
         candidates = [runtime_config.find(account)] if account else runtime_config.worker_accounts()
         candidates = [item for item in candidates if item is not None and item.name not in excluded_accounts]
         model, effort = model_rules.fill(config.model_rules, runtime_config, candidates, model, effort)
-        rule_note = model_rules.check(config.model_rules, runtime_config, candidates, model, effort, override_model)
+        rule_note = model_rules.check(config.model_rules, runtime_config, candidates, model, effort, override_model,
+                                      helper=depth > 0)
     try:
         admission = limits.admit(config, runtime, account=account, model=model, effort=effort, override=override,
                                  override_spend=override_spend, override_model=override_model,

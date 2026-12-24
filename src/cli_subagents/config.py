@@ -197,6 +197,7 @@ class ModelRule:
     efforts: list[str] | None = None  # None: any; empty: never without the user's words
     default: str | None = None  # the effort of a start that names none
     instead: str | None = None  # what a refusal suggests besides the allowed efforts
+    helpers: bool = True  # False: a job csa started may not start these models itself
 
     @property
     def default_effort(self) -> str | None:
@@ -439,9 +440,9 @@ def _model_rules(value: Any) -> list[ModelRule]:
     rules = []
     for index, item in enumerate(value, 1):
         where = f"[[model_rules]] {index}"
-        unknown = sorted(set(item) - {"models", "efforts", "default", "instead"})
+        unknown = sorted(set(item) - {"models", "efforts", "default", "instead", "helpers"})
         if unknown:
-            raise ValueError(f"{where}: unknown keys {', '.join(unknown)} (known: models, efforts, default, instead)")
+            raise ValueError(f"{where}: unknown keys {', '.join(unknown)} (known: models, efforts, default, instead, helpers)")
         for key in ("models", "efforts"):
             if key in item and (not isinstance(item[key], list)
                                 or not all(isinstance(entry, str) and entry.strip() for entry in item[key])):
@@ -459,7 +460,10 @@ def _model_rules(value: Any) -> list[ModelRule]:
         if instead is not None and (not isinstance(instead, str) or not instead.strip()
                                     or any(ord(char) < 32 for char in instead)):
             raise ValueError(f"{where}: instead must be text on one line")
-        rules.append(ModelRule(models, efforts, default, instead.strip() if instead else None))
+        helpers = item.get("helpers", True)
+        if not isinstance(helpers, bool):
+            raise ValueError(f"{where}: helpers must be true or false")
+        rules.append(ModelRule(models, efforts, default, instead.strip() if instead else None, helpers))
     return rules
 
 
@@ -1144,6 +1148,8 @@ def dump_config(config: Config) -> str:
         for key, value in (("default", rule.default), ("instead", rule.instead)):
             if value is not None:
                 lines.append(f"{key} = {_toml_value(value)}")
+        if not rule.helpers:
+            lines.append("helpers = false")
     return "\n".join(lines) + "\n"
 
 

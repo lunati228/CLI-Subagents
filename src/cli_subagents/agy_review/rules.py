@@ -351,7 +351,7 @@ def _command_line(line: str, args: dict[str, Any], scope: Scope) -> Verdict:
     hard_del = commands.hard_delete_denial(line, cwd=cwd, homes=scope.homes)
     if hard_del:
         return deny(f"this command is not allowed: {hard_del}")
-    setup = commands.agent_setup_write(line)
+    setup = commands.agent_setup_write(_without_folders(line, scope.artifacts))
     if setup:
         return deny(f"this command is not allowed: {setup}")
     flagged = (commands.review_reason(line)

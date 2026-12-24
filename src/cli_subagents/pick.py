@@ -467,15 +467,20 @@ class Caller:
     app: str = "unknown"  # "claude", "codex", "antigravity" or "unknown"
     worker: bool = False  # a job csa started
     depth: int = 0
+    subagent: bool = False  # said with --worker: the app's own subagent, which csa can't tell from the main session
+
+    @property
+    def main(self) -> bool:
+        return not (self.worker or self.subagent)
 
 
-def caller(app: str | None = None) -> Caller:
+def caller(app: str | None = None, *, subagent: bool = False) -> Caller:
     try:
         depth = int(os.environ.get("CLI_SUBAGENTS_DEPTH") or 0)
     except ValueError:
         depth = 1
     depth = depth or int(bool(os.environ.get("CLI_SUBAGENTS_JOB_ID")))
-    return Caller(app or detect_host(), depth > 0, depth)
+    return Caller(app or detect_host(), depth > 0, depth, subagent)
 
 
 @dataclass
@@ -585,11 +590,11 @@ def choose(config: PickConfig, csa: Config, *, group: str, tier: str, kind: str 
 
     now = time.time() if now is None else now
     known_kind = kind is None or kind in config.kinds
-    pools, rule = ordered(config, group, tier, kind, worker=caller.worker)
+    pools, rule = ordered(config, group, tier, kind, worker=not caller.main)
     level = config.tiers[tier]
     answer: dict[str, Any] = {
         "status": "ok", "tier": tier, "group": group, "kind": kind if known_kind else None, "app": caller.app,
-        "worker": caller.worker, "generated_at": int(now),
+        "worker": not caller.main, "generated_at": int(now),
         "notes": [note for note in (level.note, rule.note if rule else None) if note], "options": [], "no_room": [],
     }
     if not known_kind:
@@ -667,7 +672,7 @@ def _room_text(item: dict[str, Any], now: float) -> str:
 
 def render(answer: dict[str, Any], *, show_all: bool = False) -> str:
     now = answer["generated_at"]
-    app = HOST_LABELS.get(answer["app"], "unknown app") + (", csa worker" if answer["worker"] else "")
+    app = HOST_LABELS.get(answer["app"], "unknown app") + (", worker" if answer["worker"] else "")
     what = ", ".join(filter(None, (answer["tier"], answer["kind"], answer["group"])))
     lines = [f"csa pick: {what} ({app}). Advice only: a model or account your user named comes first."]
     lines += [f"Note: {note}" for note in answer["notes"]]
@@ -722,6 +727,8 @@ def add_parser(subparsers: Any) -> None:
     parser.add_argument("--group", help="The project group, when the folder doesn't tell.")
     parser.add_argument("--cwd", metavar="FOLDER", help="The project folder (default: the current one).")
     parser.add_argument("--app", choices=HOSTS, help="The calling app, when csa can't tell.")
+    parser.add_argument("--worker", action="store_true",
+                        help="The caller is a subagent, not the main session: leave out the pools kept for the main session.")
     parser.add_argument("--all", action="store_true", help=f"Print the start line of every pool, not only the first {SHOWN}.")
     parser.add_argument("--json", action="store_true", help="Print the answer as JSON.")
     parser.add_argument("--config", metavar="FILE", help="Use this file instead of pick.toml in csa's folder.")
@@ -751,7 +758,7 @@ def command(args: argparse.Namespace) -> int:
         kinds = f" (optional: --kind with one of: {', '.join(config.kinds)})" if config.kinds else ""
         return _stop(args, "unknown_tier", f"csa pick: {what}: --tier with one of: {', '.join(config.order[group])}{kinds}")
     answer = choose(config, load_config(config_path()), group=group, tier=args.tier, kind=args.kind,
-                    caller=caller(args.app), cwd=cwd if args.cwd else None)
+                    caller=caller(args.app, subagent=args.worker), cwd=cwd if args.cwd else None)
     record(answer, args.kind is not None)
     print(json.dumps(answer, indent=2, ensure_ascii=False) if args.json else render(answer, show_all=args.all))
     return 0

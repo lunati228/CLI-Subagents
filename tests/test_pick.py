@@ -271,6 +271,17 @@ class PickTests(TempHome):
         self.assertEqual((answer["options"], answer["no_room"]), ([], []))
         self.assertIn("no pool is listed for this. Ask the user.", answer["next"])
 
+    def test_a_native_subagent_says_so_and_gets_no_main_session_pools(self):
+        self.assertEqual(self.pools("high", "orchestrate"), ["loop"])
+        answer = self.answer("high", "orchestrate", "hobby", "--worker")
+        self.assertEqual((answer["options"], answer["no_room"], answer["worker"]), ([], [], True))
+        self.assertIn("(Claude Code, worker)", pick.render(answer))
+        # Everything else stays as for the session it belongs to: same account, native agent, csa run.
+        self.assertEqual([item["start"] for item in self.answer("high", None, "hobby", "--worker")["options"]],
+                         [item["start"] for item in self.answer()["options"]])
+        os.environ["CLI_SUBAGENTS_DEPTH"] = "1"
+        self.assertEqual({item["how"] for item in self.answer("high", None, "hobby", "--worker")["options"]}, {"subagent_start"})
+
     def test_a_worker_at_the_depth_limit_does_the_work_itself(self):
         os.environ.update(CLI_SUBAGENTS_DEPTH="2", CLI_SUBAGENTS_JOB_ID="job")
         answer = self.answer()

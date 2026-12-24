@@ -24,6 +24,7 @@ Next: start 1. If its start is refused or it stops at a limit, take the next one
 | `--group NAME` | The project group, when the folder isn't listed |
 | `--cwd FOLDER` | The project folder (default: the current one). It also goes into the start lines |
 | `--app NAME` | `claude`, `codex` or `antigravity`, when csa can't tell which app asks |
+| `--worker` | The caller is a subagent of the app. Pools marked `main_only` are left out. Workers csa started are recognized without it |
 | `--all` | Start lines for every pool, not only the first three |
 | `--json` | The whole answer as JSON: `status`, `notes`, `options`, `no_room`, `next` |
 | `--config FILE` | Another file instead of `pick.toml` |
@@ -77,7 +78,7 @@ model = "gemini-4-hydrogen-{effort}"   # Antigravity model IDs carry the effort
 label = "Opus as a manager"
 runtime = "claude"
 model = "claude-opus-5-6"
-main_only = true                 # not offered to workers
+main_only = true                 # not offered to workers (a native subagent says --worker)
 
 [pools.build-server]             # a pool outside csa: a fixed start line, {effort} and {model} filled in
 label = "Build server"
@@ -119,7 +120,7 @@ A linked git worktree belongs to the group of its repository's main checkout, wh
 
 ## Which account is the session's own
 
-A pool on the account the session is signed in to is offered as the app's native agent: the Agent tool in Claude Code, `spawn_agent` in Codex, `invoke_subagent` in Antigravity. It keeps its place in your order. This also holds for `explicit_only` accounts. Every other account gets a `csa run` line in Claude Code and `subagent_start` arguments elsewhere. A worker has no native agents here: it starts helpers through csa. csa recognizes only workers it started itself; to csa, a native subagent that runs `csa pick` looks like the main session.
+A pool on the account the session is signed in to is offered as the app's native agent: the Agent tool in Claude Code, `spawn_agent` in Codex, `invoke_subagent` in Antigravity. It keeps its place in your order. This also holds for `explicit_only` accounts. Every other account gets a `csa run` line in Claude Code and `subagent_start` arguments elsewhere. A worker has no native agents here: it starts helpers through csa. csa recognizes only workers it started itself. A native subagent looks like the main session, so it passes `--worker`: that leaves out the `main_only` pools and changes nothing else.
 
 For Claude Code, csa compares the account and the organization (`CLAUDE_CODE_ACCOUNT_UUID` and `CLAUDE_CODE_ORGANIZATION_UUID`, which the desktop app sets), and without them the login in the Claude folder. The email isn't enough: one login can hold a team seat and a personal plan, each with its own quota. In a switch checked on 2026-12-24 (desktop app, Claude Code 2.1.354, Windows) the app restarted the session's process, and new commands got the new IDs. A process that started before a switch keeps the old ones, and csa can't notice that. The answer names the account it took for the session's own, so a wrong one is visible.
 

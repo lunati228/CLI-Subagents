@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 import hashlib
 import math
@@ -765,8 +766,12 @@ def _acquire(
     model: str | None = None,
     job_id: str | None = None,
     override: str | None = None,
+    started_on: Collection[str] = (),
 ) -> tuple[Lease | None, float | None, bool]:
     """Lease the best free account.
+
+    `started_on`: accounts this job already ran on. Their soft spend caps refuse new
+    starts only, so they don't apply to the job's further turns.
 
     Returns (lease, earliest_cooldown_end, all_busy). A None lease with
     all_busy=True means accounts exist but every slot is taken right now.
@@ -788,13 +793,14 @@ def _acquire(
     usage_records = load_usage(runtime.runtime)
     now = time.time()
     for account in accounts:
-        if spend.configured(account):
+        passes_soft = bool(override) or account.name in started_on
+        if spend.applies(account, passes_soft=passes_soft):
             summary = spend.snapshot(runtime, account)
-            if summary["remaining_usd"] < spend.MIN_BUDGET_USD:
+            if spend.blocked(account, summary):
                 budget_blocked += 1
                 spend_blocked.append(spend.refusal(account, summary))
                 continue
-        if not override and account.openrouter_weekly_cap_usd is not None:
+        if not passes_soft and account.openrouter_weekly_cap_usd is not None:
             used = openrouter.weekly_usage(account)
             if used is not None and used >= account.openrouter_weekly_cap_usd:
                 budget_blocked += 1

@@ -3,6 +3,9 @@
 The ledger lives outside job folders so retention cannot replenish an allowance.
 Unknown costs consume the granted budget; we deliberately do not guess prices
 from stream tokens (models, caching and provider billing can differ).
+
+An account with soft_spend_caps only has its starts refused: its jobs get no
+budget from the caps, so an unknown cost counts as the account's average attempt.
 """
 
 from __future__ import annotations
@@ -34,7 +37,23 @@ def _caps(account: Account) -> list[tuple[float, str]]:
 
 
 class SpendLimitError(ValueError):
-    """A spend limit is binding; override never bypasses it."""
+    """A spend limit is binding; override passes it only on an account with soft_spend_caps."""
+
+
+def applies(account: Account, *, passes_soft: bool) -> bool:
+    """Whether the account's caps can refuse this attempt.
+
+    `passes_soft`: the start has the user's override, or its job already runs on the account.
+    """
+
+    return configured(account) and not (account.soft_spend_caps and passes_soft)
+
+
+def blocked(account: Account, summary: dict[str, Any]) -> bool:
+    """Whether the caps leave no room for a new attempt."""
+
+    remaining = round(summary["remaining_usd"], 6)
+    return remaining <= 0 if account.soft_spend_caps else remaining < MIN_BUDGET_USD
 
 
 def _name(runtime: RuntimeConfig | str) -> str:
@@ -263,13 +282,29 @@ def _recover(ledger: dict[str, Any], now: float) -> bool:
     return changed
 
 
-def _amount(entry: dict[str, Any], account: Account) -> float:
+def _typical_cost(ledger: dict[str, Any], account: Account, account_id: str) -> float:
+    """What an attempt without a cost counts as under soft caps: the account's average, at least $1."""
+
+    costs = [cost for entry in ledger["attempts"].values()
+             if _entry_matches_account(entry, account, account_id)
+             and not entry.get("before_start") and (cost := _cost(entry.get("cost_usd"))) is not None]
+    return max(MIN_BUDGET_USD, sum(costs) / len(costs) if costs else 0.0)
+
+
+def _amount(entry: dict[str, Any], account: Account, typical: float | None = None) -> float:
+    """USD an attempt counts for. `typical` is set for soft caps only (see _typical_cost)."""
+
     cost = _cost(entry.get("cost_usd"))
     if cost is not None:
         return cost
     if entry.get("before_start"):
         return 0.0
     budget = _cost(entry.get("budget_usd"))
+    if typical is not None:
+        if entry.get("state") == "reserved":
+            # Only job_budget_usd bounds a running job here. Any other grant is a leftover from hard caps.
+            return budget if budget is not None and account.job_budget_usd is not None else 0.0
+        return typical if budget is None else min(typical, budget)
     # Old costless attempts have no saved grant. A newly added cap must fail
     # closed for that unknown spend instead of claiming it was free.
     return budget if budget is not None else max((cap for cap, _ in _caps(account)), default=0.0)
@@ -282,17 +317,18 @@ def _window_snapshot(ledger: dict[str, Any], account: Account, cap: float | None
     rolling_begin = now - int(window[:-1]) * (3600 if window[-1] == "h" else 86400) if rolling else None
     spent, reserved = 0.0, 0.0
     account_id = _account_key(account)
+    typical = _typical_cost(ledger, account, account_id) if account.soft_spend_caps else None
     for entry in ledger["attempts"].values():
         if not _entry_matches_account(entry, account, account_id):
             continue
         if entry.get("state") == "reserved":
             # Carry running commitments across calendar boundaries and manual resets.
-            reserved += _amount(entry, account)
+            reserved += _amount(entry, account, typical)
         else:
             when = entry.get("ended_at") or entry.get("started_at") or 0
             if (begin <= when <= now and (end is None or when < end)
                     and (rolling_begin is None or when > rolling_begin)):
-                spent += _amount(entry, account)
+                spent += _amount(entry, account, typical)
     remaining = max(0.0, round(cap - spent - reserved, 6)) if cap is not None else None
     if remaining is not None and begin > now:
         remaining = 0.0  # a future reset must not make today's attempts unaccounted and unlimited
@@ -300,7 +336,7 @@ def _window_snapshot(ledger: dict[str, Any], account: Account, cap: float | None
         "spent_usd": spent, "reserved_usd": reserved, "spend_cap_usd": cap,
         "remaining_usd": remaining,
         "spend_period": window, "window": window, "spend_since": account.spend_since,
-        "period_start": begin, "period_end": end,
+        "period_start": begin, "period_end": end, "soft": account.soft_spend_caps,
     }
 
 
@@ -360,12 +396,18 @@ def describe(summary: dict[str, Any]) -> str:
     if summary["spend_cap_usd"] is None:
         return ""
     reserved = f", ${summary['reserved_usd']:.2f} reserved" if summary["reserved_usd"] else ""
+    soft = ", soft cap" if summary.get("soft") else ""
     return (f"${summary['spent_usd']:.2f} / ${summary['spend_cap_usd']:.2f} {summary['spend_period']}"
-            f"{reserved}, ${summary['remaining_usd']:.2f} remaining")
+            f"{reserved}, ${summary['remaining_usd']:.2f} remaining{soft}")
 
 
 def refusal(account: Account, summary: dict[str, Any]) -> str:
     start = datetime.fromtimestamp(summary["period_start"], timezone.utc).isoformat()
+    if account.soft_spend_caps:
+        return (f"Account '{account.name}' is at its spend cap for {summary['spend_period']}, so no new job starts there: "
+                f"{describe(summary)} (UTC period from {start}). Running jobs finish. Use another account, wait for the "
+                "window to replenish, or only if the user explicitly asks to go over the cap, send this again with "
+                "override=<their words>.")
     return (f"Account '{account.name}' spend cap for {summary['spend_period']}: {describe(summary)} (UTC period from {start}); "
             f"at least ${MIN_BUDGET_USD:.2f} is needed for a new attempt. "
             "Wait for running reservations to settle or the window to replenish, or change spend_caps, spend_cap_usd, "
@@ -373,7 +415,7 @@ def refusal(account: Account, summary: dict[str, Any]) -> str:
 
 
 def reserve(runtime: RuntimeConfig | str, account: Account, job_id: str, attempt_index: int,
-            now: float | None = None) -> float | None:
+            now: float | None = None, *, passes_soft: bool = False) -> float | None:
     import time
 
     if configured(account) and _name(runtime) != "claude":
@@ -382,8 +424,8 @@ def reserve(runtime: RuntimeConfig | str, account: Account, job_id: str, attempt
     with file_lock(path.with_suffix(".lock"), timeout=30):
         explicit_time = now is not None
         now = time.time() if now is None else now
-        if not configured(account):
-            # ACCT-13: with no dollar cap, a corrupt ledger must not block the job.
+        if not applies(account, passes_soft=passes_soft):
+            # ACCT-13: with no dollar cap to check, a corrupt ledger must not block the job.
             # A lone job_budget_usd still applies; recording the attempt row is
             # best-effort here — skip it rather than raise. Capped accounts below
             # still fail closed on a corrupt ledger.
@@ -415,9 +457,9 @@ def reserve(runtime: RuntimeConfig | str, account: Account, job_id: str, attempt
         key = f"{job_id}:{attempt_index}"
         if key in ledger["attempts"]:
             raise SpendLimitError(f"Attempt {key} already has a spend record")
-        budget = summary["remaining_usd"]
-        if budget is not None and round(budget, 6) < MIN_BUDGET_USD:
+        if blocked(account, summary):
             raise SpendLimitError(refusal(account, summary))
+        budget = None if account.soft_spend_caps else summary["remaining_usd"]
         if account.job_budget_usd is not None:
             budget = account.job_budget_usd if budget is None else min(budget, account.job_budget_usd)
         if budget is not None:
@@ -459,8 +501,8 @@ def settle(runtime: RuntimeConfig | str, account: Account, job_id: str, attempt_
         try:
             ledger = _load(runtime)
         except SpendLimitError:
-            if not configured(account):
-                return  # ACCT-13: uncapped execution proceeds; skip recording
+            if not applies(account, passes_soft=True):
+                return  # ACCT-13: uncapped execution proceeds, a soft cap never ends a job; skip recording
             raise
         key = f"{job_id}:{attempt_index}"
         entry = ledger["attempts"].get(key)

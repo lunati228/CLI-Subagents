@@ -3,6 +3,8 @@
 ## Unreleased
 
 - New: `csa pick --tier high --kind debug` says which model and account should take a piece of work, best first, each with its start line for the app that asks. The order is yours, from `~/.cli-subagents/pick.toml`; csa adds which pools have room and which account the session is on. It only advises, starts nothing and calls no model. [Details](docs/pick.md)
+- New account setting `soft_spend_caps = true`: `spend_caps` and `spend_cap_usd` then only refuse new starts. A running job is never stopped and gets no `--max-budget-usd`, and `override` with the user's words starts a job past the cap. Without the setting caps stay hard. [Details](docs/configuration.md#soft-spend-caps)
+- A running job on an account at its `openrouter_weekly_cap_usd` now takes follow-up messages and auto-continue turns. Before, the next turn was refused and the job ended early.
 - Effort `max` now reaches Codex as `max` when the model offers it; before, csa always ran it at `xhigh` without saying so. When the model or an older Codex (below 0.138.0) doesn't offer it, the job runs at the next level down and says why. The first `[csa]` line and `csa peek` now show the effort a job really runs at, also when an account's `max_effort` lowers it. [Details](docs/codex.md#effort-max)
 
 ## 0.2.96

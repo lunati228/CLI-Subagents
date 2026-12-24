@@ -362,6 +362,8 @@ def _spend_row(account: Account, period: str, used: float | None, cap: float | N
            "used_usd": used, "cap_usd": cap, "over_cap": used is not None and cap is not None and used >= cap}
     if source:
         row["source"] = source
+    elif account.soft_spend_caps:
+        row["soft"] = True
     if section:
         row["section"] = section
     return row
@@ -566,7 +568,7 @@ def render(snapshot: dict[str, Any]) -> str:
     for cap in snapshot["spend"]:
         used = cap["used_usd"]
         detail = f"${used:.2f} used" if used is not None else "spend unknown"
-        limit = "" if cap["cap_usd"] is None else f" / ${cap['cap_usd']:.2f} cap"
+        limit = "" if cap["cap_usd"] is None else f" / ${cap['cap_usd']:.2f} {'soft ' if cap.get('soft') else ''}cap"
         lines.append(f"{cap['account']}  {cap['period']}  {detail}{limit}")
     return "\n".join(lines)
 

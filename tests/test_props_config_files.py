@@ -102,6 +102,7 @@ def account(g, runtime, name, root):
             "spend_caps": g.list(lambda: SpendCap(money(), f"{g.integer(1, 90)}{g.choice('hd')}"), 0, 3) if several else [],
             "spend_period": g.choice(config_module.SPEND_PERIODS),
             "spend_since": maybe(g, lambda: g.choice(("2031-02-03", "2031-02-03T04:05:06Z"))),
+            "soft_spend_caps": g.choice((False, True)),
             "openrouter_weekly_cap_usd": maybe(g, money), "job_budget_usd": maybe(g, money),
         }
     return Account(**values)

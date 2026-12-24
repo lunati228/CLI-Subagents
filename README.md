@@ -218,6 +218,7 @@ docs/                   Guides, design and research
 | [Codex](docs/codex.md), [Gemini](docs/gemini.md) and [OpenCode](docs/opencode.md) | The other subagent CLIs |
 | [Configuration](docs/configuration.md) | `config.toml`, files, environment |
 | [Sandbox](docs/sandbox.md) | The Windows sandbox for workers: what it allows, setup, limits |
+| [Picking a pool](docs/pick.md) | `csa pick`: your order of models and accounts per tier and kind of work, with room and start lines |
 | [Delegation rules](docs/delegation.md) | Optional model tiers, work folders and helper limits |
 | [Design](docs/design.md) | Architecture, decisions and what was verified |
 | [Research](docs/research/) | CLI comparison, prior art, multi-account tools, provider terms |

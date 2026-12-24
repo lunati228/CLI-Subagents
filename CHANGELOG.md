@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New: `csa pick --tier high --kind debug` says which model and account should take a piece of work, best first, each with its start line for the app that asks. The order is yours, from `~/.cli-subagents/pick.toml`; csa adds which pools have room and which account the session is on. It only advises, starts nothing and calls no model. [Details](docs/pick.md)
 - Effort `max` now reaches Codex as `max` when the model offers it; before, csa always ran it at `xhigh` without saying so. When the model or an older Codex (below 0.138.0) doesn't offer it, the job runs at the next level down and says why. The first `[csa]` line and `csa peek` now show the effort a job really runs at, also when an account's `max_effort` lowers it. [Details](docs/codex.md#effort-max)
 
 ## 0.2.96

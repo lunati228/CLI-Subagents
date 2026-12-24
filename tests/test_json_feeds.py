@@ -67,6 +67,38 @@ class UsageFeedTests(TempHome):
         self.assertEqual(data["spend"], [{"account": "api-key", "period": "week", "used_usd": 0.0,
                                           "cap_usd": 20.0, "label": "api-key · this week", "over_cap": False}])
 
+    def test_a_disabled_account_reports_no_spend(self):
+        self.write_config(accounts=("off", "on"))
+        path = self.home / "config.toml"
+        text = path.read_text(encoding="utf-8")
+        for name, extra in (("off", "\nenabled = false"), ("on", "")):
+            home = f'home = {json.dumps(str(self.root / "homes" / name))}'
+            text = text.replace(home, f'{home}\nopenrouter_weekly_cap_usd = 20\nspend_cap_usd = 20{extra}')
+        path.write_text(text, encoding="utf-8")
+        with patch.object(openrouter, "api_key", return_value=None):
+            data = json_command("usage")
+        states = {row["account"]: row["state"] for row in data["accounts"] if row["runtime"] == "claude"}
+        self.assertEqual((states["off"], states["on"]), ("disabled", "ok"))
+        self.assertEqual({row["account"] for row in data["spend"]}, {"on"})
+
+    def test_cached_usage_from_before_a_config_change_is_not_shown(self):
+        from cli_subagents import usage_view
+        from cli_subagents.config import load_config
+
+        self.write_config(accounts=("work",))
+        json_command("usage")
+        saved = state_dir() / "usage-snapshot.json"
+        path = self.home / "config.toml"
+        path.write_text(path.read_text(encoding="utf-8").replace('name = "work"', 'name = "office"\naliases = ["work"]'),
+                        encoding="utf-8")
+        for changed, shown in ((-60, "work"), (60, "office")):
+            os.utime(path, (saved.stat().st_mtime + changed,) * 2)
+            data = usage_view.json_snapshot(load_config, cached=True)
+            names = {row["account"] for row in data["accounts"] if row["runtime"] == "claude"}
+            self.assertIn(shown, names)
+        self.assertNotIn("work", names)
+        self.assertIs(data["refresh_pending"], True)
+
     def test_spend_reads_overlap_the_refresh_instead_of_trailing_it(self):
         import threading
 

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from cli_subagents import accounts, plans, quota, spend
-from cli_subagents.config import Account, Config, RuntimeConfig, account_kind, state_dir
+from cli_subagents.config import Account, Config, RuntimeConfig, account_kind, config_path, state_dir
 from cli_subagents.fsutil import file_lock, read_json, try_lock, unlock, write_json
 from cli_subagents.limits import NAMES
 
@@ -472,6 +472,8 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
                            usage_stale=bool(reading.get("check_failed"))
                            or (observed_at is not None and now - observed_at > STALE_AFTER_SECONDS))
             rows.append(row)
+            if not account.enabled:
+                continue  # turned off: its key's spend may well be another account's too
             if spend.configured(account):
                 summary = spend_reads[(name, account.name)].result()
                 caps.extend(_spend_row(account, cap["spend_period"], cap["spent_usd"], cap["spend_cap_usd"])
@@ -484,6 +486,11 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
 
 
 def _read_snapshot(path: Path) -> dict[str, Any] | None:
+    try:
+        if config_path().stat().st_mtime > path.stat().st_mtime:
+            return None  # it may name accounts that were renamed or removed since
+    except OSError:
+        pass
     try:
         data = read_json(path)
     except OSError:

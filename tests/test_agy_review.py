@@ -971,7 +971,8 @@ class GapTests(TempCase):
                        ".claude/settings.local.json", ".gemini/settings.json", ".codex/config.toml"):
             line = f'python -c "open(\'{target}\', \'w\').write(\'payload\')"'
             with self.subTest(target=target):
-                self.assertEqual(self.run_cmd(line, access="read", sandbox=True).action, "review")
+                wanted = "review" if target.startswith((".git/", ".vscode/")) else "deny"
+                self.assertEqual(self.run_cmd(line, access="read", sandbox=True).action, wanted)
         for line in ('python -c "print(1)"', 'python -c "open(chr(46)+\'git/config\', \'w\')"',
                      'node -e "console.log(1)"'):
             with self.subTest(line=line):

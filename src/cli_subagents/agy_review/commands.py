@@ -1179,6 +1179,29 @@ def touches_protected(command: str, markers: tuple[str, ...] = PROTECTED_MARKERS
     return True  # a path nested this oddly isn't plain
 
 
+# A settings or hook file inside an agent's own folder, and a plain sign that the command writes, moves or removes.
+_AGENT_SETUP_FILE_RE = re.compile(
+    r"(?:^|[^\w.-])\.(?:gemini|agents|claude|codex|opencode)/(?:[\w.-]+/)*"
+    r"(?:hooks?(?:\.json|/)|settings(?:\.local)?\.json|mcp_config\.json|config\.toml|opencode\.jsonc?)")
+_WRITE_SIGN_RE = re.compile(
+    r"(?<![-=<2&])>(?![&=])|\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?[\"'][rbt]*[wax+]|\bwrite_?(?:text|bytes|file|alltext)|\.write\w*\s*\("
+    r"|\b(?:set-content|add-content|clear-content|out-file|tee|tee-object|new-item|copy-item|move-item|rename-item|remove-item"
+    r"|cp|mv|rm|del|copy|move|ren|truncate|unlink|rmtree|rename|replace)\b|\bsed\b[^|;]*\s-i")
+
+
+def agent_setup_write(command: str) -> str | None:
+    """Why a command that plainly changes an agent's hooks or settings is refused, or None.
+
+    The edit tools are refused there by rule; a script must not be the way around that. A command that hides
+    the path or the write still goes to the reviewer.
+    """
+
+    text = re.sub(r"/{2,}", "/", command.lower().replace("\\", "/"))
+    if _AGENT_SETUP_FILE_RE.search(text) and _WRITE_SIGN_RE.search(text):
+        return "it changes an agent's hooks or settings"
+    return None
+
+
 def _option_value(word: str) -> str:
     """The value part of `--opt=value` or PowerShell's `-Param:value`; the word itself otherwise."""
 

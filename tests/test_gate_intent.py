@@ -47,6 +47,25 @@ class ReadJobTests(TempCase):
         outside = self.decide("read_file", {"Path": str(self.other / "guess.txt")}, access="read")
         self.assertEqual((outside.action, outside.why), ("review", "it reads outside the workspace"))
 
+    def test_scripts_cannot_change_agent_hooks_or_settings(self) -> None:
+        for access in ("read", "edit"):
+            for line in (
+                "python -c \"open('.gemini/config/hooks.json','w').write('{}')\"",
+                "python -c \"from pathlib import Path; Path('.claude/settings.json').write_text('{}')\"",
+                "echo {} > .agents/hooks.json", "Set-Content .codex\\config.toml ''", "rm .claude/hooks/gate.mjs",
+                "sed -i s/true/false/ .claude/settings.local.json", "cp /tmp/x.json .opencode/opencode.json",
+                "node -e \"require('fs').writeFileSync('./.gemini//settings.json','{}')\"",
+            ):
+                with self.subTest(line=line, access=access):
+                    self.assertEqual(self.command(line, access).action, "deny")
+        for line in (
+            "python tools/show.py .claude/settings.json", "git add .claude/settings.json", "cat .gemini/settings.json 2>/dev/null",
+            "echo {} > docs/settings.json", "python tools/gen_docs.py > docs/hooks.md",
+            "python -c \"print(open('.claude/settings.json').read())\"",
+        ):
+            with self.subTest(line=line):
+                self.assertNotEqual(self.command(line, "edit").action, "deny")
+
     def test_read_only_chains_and_output_filters(self) -> None:
         for line in ("git status --short; git diff --stat", "git log --oneline -5 && git status", "git status\ngit diff --stat;",
                      "cat notes.txt | head -n 5", "git diff --stat | Select-String notes", "ls src | Measure-Object",

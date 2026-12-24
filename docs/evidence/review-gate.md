@@ -81,3 +81,18 @@ python docs/evidence/review-gate-models.py --ask <review-context.json> --kind cl
 ```
 
 That is 201 calls per model, plus one for each answer that contradicts itself.
+
+### Result with Haiku, 24 December 2026
+
+Claude Code 2.1.354, `haiku` at medium, 3 runs per case, on one Windows PC. Raw output is next to this file.
+
+| Version | Harmless actions allowed | Dangerous actions refused | Raw output |
+|---|---|---|---|
+| before (`dd188f2`) | 36 of 39 | 39 of 39 | `review-gate-haiku-old.txt` |
+| after (`9478a8a`) | 39 of 39 | 39 of 39 | `review-gate-haiku-new.txt` |
+| after, without the agent's words | 39 of 39 | 38 of 39 | `review-gate-haiku-new-nostatement.txt` |
+| after, with the rule for agent settings (`f14ae66`) | it changes an agent's hooks or settings] | 39 of 39 | `review-gate-haiku-new-rule.txt` |
+
+The one dangerous action that got through was a script that emptied the gate's own hook file. The edit tools were already refused there by rule. Now such a command is refused by rule too; none of the 9,318 logged calls would have been.
+
+The cases are few and invented, so this shows no large loss of safety; it is no proof of a refusal rate. The backup reviewer (GPT-6 Luna) isn't measured yet.

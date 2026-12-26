@@ -29,7 +29,7 @@ NAMES = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity", "op
 WAIT = "wait for one to finish"
 OVERRIDE_HINT = (
     "Only if the user explicitly asked for more parallel jobs, start again with override=<their words>; "
-    "otherwise ask the user (say how much of the 5-hour window is left) or use the home model."
+    "otherwise ask the user (say how much of the 5-hour window is left) or use the home model if allowed."
 )
 
 
@@ -39,7 +39,7 @@ CONTINUATION_OVERRIDE_HINT = (
 )
 CONTINUATION_WAITS = (
     "This continues job {job}, so it waits for a free slot instead of being refused ({reason}). "
-    "It needs nothing else: never start a new job for the same work."
+    "Do not duplicate a queued continuation."
 )
 
 
@@ -51,7 +51,7 @@ NO_OVERRIDE = " No override lifts this."
 
 def continue_later(job: str) -> str:
     return (f"This continues job {job}: continue it later (`csa message {job} --watch`, or subagent_message); "
-            "never start a new job for the same work, which would redo everything the worker already read.")
+            "if local rules require a fresh worker, follow those instead.")
 
 
 def continuation_refusal(message: str, job: str) -> str:

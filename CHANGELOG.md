@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.100
+
+- `csa pick --pool NAME` limits the suggestions to the named pool. When it cannot take the job, the caller should ask before switching. Local delegation rules also decide when to resume a conversation or start fresh.
+- `csa context --install` leaves manual-only Claude skills out of automatic discovery in Codex and Antigravity. It keeps the original files available for explicit requests and preserves links it does not own.
+- Job summaries distinguish a requested model from the model the worker reported. A confirmed mismatch wakes a waiting caller. The caller still decides whether to cancel the running job. A missing model report leaves the check unverified.
+
 ## 0.2.99
 
 - The Usage panel leaves out accounts that are turned off, and `csa usage` no longer lists their spend. Before, an OpenRouter key shared with an account that is on was listed twice.

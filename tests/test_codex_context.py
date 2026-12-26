@@ -145,9 +145,9 @@ class CodexContextTests(TempHome):
         self.assertIn("hooks.json", " ".join(lines))
         self.assertFalse(any(self.codex.iterdir()))
         block = context.render_block(self.claude)
-        for part in ("version 3;", "after every compaction", "parent folder", "SessionStart"):
+        for part in (f"version {context.CONTEXT_VERSION};", "after every compaction", "parent folder", "SessionStart"):
             self.assertIn(part, block)
-        self.write(self.agents, block.replace("version 3;", "version 2;"))
+        self.write(self.agents, block.replace(f"version {context.CONTEXT_VERSION};", "version 2;"))
         context.refresh_quietly(self.config)
         self.assertTrue(self.hooks.exists())
         for invalid in ("{", '{"hooks":{"SessionStart":{}}}'):

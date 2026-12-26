@@ -209,6 +209,42 @@ class PickTests(TempHome):
         self.assertIn("no kind named 'poetry' (known: debug, ui, research, orchestrate)", answer["notes"][-1])
         self.assertIsNone(answer["kind"])
 
+    def test_a_second_kind_cannot_silently_discard_the_first(self):
+        code, out = self.run_csa("--tier", "high", "--group", "shop", "--kind", "ui", "--kind", "debug", "--json")
+        self.assertEqual(code, 2)
+        self.assertIn("only one --kind", json.loads(out)["message"])
+
+    def test_exact_pool_only_even_when_it_has_no_room(self):
+        args = ("high", "debug", "hobby", "--pool", "big")
+        answer = self.answer(*args)
+        self.assertEqual([item["pool"] for item in answer["options"]], ["big"])
+        self.assertIn("ask the user before switching pools", answer["next"])
+        accounts.set_cooldown("codex", "primary", time.time() + 7200, "limit")
+        answer = self.answer(*args)
+        self.assertEqual(answer["options"], [])
+        self.assertEqual([item["pool"] for item in answer["no_room"]], ["big"])
+        self.assertIn("Ask the user before switching pools", answer["next"])
+        self.assertNotIn("take the next", pick.render(answer))
+        ordinary = self.answer("high", "debug")
+        self.assertEqual(ordinary["options"][0]["pool"], "deep")
+        self.assertIn("ask before switching", ordinary["next"])
+        self.assertIn("Otherwise start 1", ordinary["next"])
+
+    def test_named_pool_cannot_bypass_the_order_or_caller_reservations(self):
+        for kind, pool in (("ui", "farm"), ("research", "opus")):
+            answer = self.answer("high", kind, "shop", "--pool", pool)
+            self.assertEqual((answer["options"], answer["no_room"]), ([], []))
+            self.assertIn("isn't offered", answer["next"])
+            self.assertNotIn("Search yourself", answer["next"])
+        os.environ["CLI_SUBAGENTS_DEPTH"] = "1"
+        self.assertEqual(self.pools("high", "orchestrate", "hobby", "--pool", "loop"), [])
+
+    def test_unknown_or_repeated_pool_never_falls_back(self):
+        for args in (("--pool", "bigger"), ("--pool", "big", "--pool", "small")):
+            code, out = self.run_csa("--tier", "high", "--group", "hobby", "--json", *args)
+            self.assertEqual(code, 2)
+            self.assertNotIn("options", json.loads(out))
+
     def test_a_kind_sets_its_access(self):
         answer = self.answer("high", "research")
         self.assertIn("--access read", answer["options"][0]["start"])
@@ -219,7 +255,7 @@ class PickTests(TempHome):
         answer = self.answer("high", "debug")
         self.assertIn(" --access '<read|edit>' ", answer["options"][0]["start"])
         self.assertEqual((answer["access"], answer["access_open"]), (None, True))
-        self.assertIn("start 1 with --access read (reviews, lookups) or edit (changes files).", answer["next"])
+        self.assertIn("start 1 with --access read (only reading) or edit (changes files).", answer["next"])
         for kind in ("debug", "research"):  # the caller's word goes before the kind's
             answer = self.answer("high", kind, "hobby", "--access", "edit")
             self.assertIn("--access edit", answer["options"][0]["start"])
@@ -248,6 +284,36 @@ class PickTests(TempHome):
         self.assertEqual(starts["primary"], "Agent tool: subagent_type=helper-high, model=opus")
         self.assertEqual(starts["second"], "csa run --watch --runtime claude --account second --model claude-opus-5-6 "
                                            "--effort high --access '<read|edit>' --prompt-file TASK_FILE")
+
+    def test_kind_borrowing_a_claude_pool_keeps_its_unique_same_effort_agent(self):
+        config = PICK.format(**self.quoted).replace('low = ["spare"]', 'low = ["light", "external"]') + """
+[pools.light]
+runtime = "claude"
+accounts = ["primary"]
+model = "claude-haiku-5-5"
+[pools.external]
+runtime = "claude"
+accounts = ["second"]
+model = "provider/model"
+[[kinds.visual]]
+order = ["opus"]
+"""
+        self.write_pick(config)
+        normal = self.answer("low")["options"][0]
+        self.assertEqual(normal["arguments"], {"subagent_type": "helper-low", "model": "haiku"})
+        first, second = self.answer("low", "visual")["options"]
+        self.assertEqual(first["arguments"], {"subagent_type": "helper-high", "model": "opus"})
+        self.assertEqual(first["effort"], "high")
+        self.assertEqual(second["arguments"]["model"], "claude-opus-5-6")
+        self.assertNotIn("subagent_type", second["arguments"])
+        for variant in (
+            config.replace('effort = "high"', 'effort = "medium"', 1),
+            config.replace('low = ["light", "external"]', 'low = ["light", "opus"]'),
+            config.replace("claude-haiku-5-5", "claude-opus-5-5"),
+            config.replace('[order.hobby]', '[tiers.extra]\neffort = "high"\nagent = "other"\n[order.hobby]\nextra = ["opus"]'),
+        ):
+            self.write_pick(variant)
+            self.assertEqual(self.answer("low", "visual")["options"][0]["arguments"]["subagent_type"], "helper-low")
 
     def test_the_week_that_resets_first_goes_first_unless_it_is_nearly_used_up(self):
         self.usage("claude", "primary", 0.5, hours=90)
@@ -284,7 +350,8 @@ class PickTests(TempHome):
         self.assertEqual({item["how"] for item in self.answer()["options"]}, {"subagent_start"})
         answer = self.answer("high", "orchestrate")
         self.assertEqual((answer["options"], answer["no_room"]), ([], []))
-        self.assertIn("no pool is listed for this. Ask the user.", answer["next"])
+        self.assertIn("no pool is listed for this.", answer["next"])
+        self.assertIn("Ask the user.", answer["next"])
         self.assertIn("(Claude Code, csa worker)", pick.render(answer))
 
     def test_the_three_callers_get_what_is_kept_for_them(self):
@@ -347,7 +414,8 @@ class PickTests(TempHome):
         accounts.set_cooldown("codex", "primary", time.time() + 7200, "limit")
         answer = self.answer("high", "research")
         self.assertEqual(answer["options"], [])
-        self.assertTrue(answer["next"].startswith("nothing has room. Search yourself. First to free up: Big GPT, high, primary, "))
+        self.assertIn("ask before switching", answer["next"])
+        self.assertIn("Search yourself. First to free up: Big GPT, high, primary, ", answer["next"])
         self.assertIn("Next: nothing has room.", pick.render(answer))
 
     def test_disabled_missing_model_and_unknown_account(self):

@@ -207,7 +207,9 @@ def parent_note(parent: dict[str, Any] | None, runtime: str, global_file: Path |
         )
     if skills:
         lines.append(
-            "Skill folders (each skill is a folder with a SKILL.md; use one when its description fits your task): "
+            "Skill folders (each skill is a folder with a SKILL.md). Skip skills marked `disable-model-invocation: true` "
+            "when listing or matching skills. Read and use one only when the user or a plan they approved explicitly "
+            "names it. Use other skills when their descriptions fit your task: "
             + ", ".join(skills)
         )
     if memory:

@@ -2,11 +2,12 @@
 
 Claude Code and Antigravity name the model in their events. When it is another one than the start named, csa says so
 in the watcher's lines, in peek and in the job's warnings. It never stops the job: that is the caller's decision.
-Codex and OpenCode don't report a model, so nothing is said there.
+Codex and OpenCode don't report a model in their event streams. A request alone is unverified.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
 from typing import Any
 
@@ -16,10 +17,18 @@ from cli_subagents.runtimes.base import EFFORT_SUFFIX_RE
 def reported(event: dict[str, Any]) -> str | None:
     """The model the worker itself runs on, as this event names it. A subagent of the worker may use another one."""
 
+    if event.get("parent_tool_use_id"):
+        return None
     if event.get("type") == "system" and event.get("subtype") == "init":
         model = event.get("model")
-    elif event.get("type") == "assistant" and not event.get("parent_tool_use_id"):
+    elif event.get("type") == "assistant":
         message = event.get("message")
+        model = message.get("model") if isinstance(message, dict) else None
+    elif event.get("type") == "stream_event":
+        part = event.get("event")
+        if not isinstance(part, dict) or part.get("type") != "message_start":
+            return None
+        message = part.get("message")
         model = message.get("model") if isinstance(message, dict) else None
     elif event.get("event") == "init":
         init = event.get("init")
@@ -27,18 +36,53 @@ def reported(event: dict[str, Any]) -> str | None:
     else:
         return None
     # Claude Code writes its own notices, such as a usage limit, as messages of the model "<synthetic>".
-    return model if isinstance(model, str) and model.strip() and not model.startswith("<") else None
+    return model_id(model)
 
 
-def problem(asked: str | None, ran: str | None) -> str | None:
+def model_id(value: Any) -> str | None:
+    """Ignore notices and malformed IDs. Don't turn arbitrary text into a match by deleting characters."""
+
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9._:/@+-]+(?:\[[a-zA-Z0-9]+\])?", value.strip()):
+        return value.strip()
+    return None
+
+
+def problem(asked: str | None, ran: str | None, *, stopped: bool = False) -> str | None:
     """The line to show when another model runs than the start named. An alias such as `opus` names no version: no line."""
 
     def plain(model: str) -> str:
         name = re.sub(r"\[[^\]]*\]$", "", model.strip().lower())  # "[1m]"
         return EFFORT_SUFFIX_RE.sub("", name)  # part of Antigravity's IDs; csa itself may lower the effort and says so
 
-    if not asked or not ran or not re.search(r"\d", asked):
+    if not asked or not ran or not re.search(r"\d", plain(asked)):
         return None
     if re.fullmatch(re.escape(plain(asked)) + r"(-\d{8})?", plain(ran)):  # a dated ID is the same model
         return None
-    return f"WRONG MODEL: {ran} runs, but the start asked for {asked}. Cancel this job, don't use its result, and tell your user"
+    action = "Don't use its result. Tell your user" if stopped else "Cancel this job, don't use its result, and tell your user"
+    return f"WRONG MODEL: {ran} runs, but the start asked for {asked}. {action}"
+
+
+@dataclass
+class ModelReport:
+    """Keep the latest worker ID and the first mismatch, even if a later answer switches back."""
+
+    requested: str | None
+    worker: str | None = None
+    mismatch: str | None = None
+
+    def observe(self, event: dict[str, Any]) -> bool:
+        model = reported(event)
+        if not model or model == self.worker:
+            return False
+        self.worker = model
+        if not self.mismatch and problem(self.requested, model):
+            self.mismatch = model
+        return True
+
+    def fields(self) -> dict[str, Any]:
+        check = "unverified"
+        if self.mismatch or problem(self.requested, self.worker):
+            check = "mismatch"
+        elif self.requested and self.worker and re.search(r"\d", self.requested.partition("[")[0]):
+            check = "match"
+        return {"worker_model": self.worker, "mismatched_model": self.mismatch, "model_check": check}

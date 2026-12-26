@@ -81,6 +81,7 @@ limits = _LazyModule("cli_subagents.limits")
 messages = _LazyModule("cli_subagents.messages")
 plans = _LazyModule("cli_subagents.plans")
 quota = _LazyModule("cli_subagents.quota")
+ran_model = _LazyModule("cli_subagents.ran_model")
 spend = _LazyModule("cli_subagents.spend")
 usage_view = _LazyModule("cli_subagents.usage_view")
 
@@ -176,7 +177,7 @@ DEFINITIONS = [
     {
         "name": "subagent_wait",
         "description": (
-            "Wait until one of the given jobs finishes, or a subagent sends a message or question, then "
+            "Wait until a job finishes, reports a wrong model, or sends a message or question, then "
             "return what happened. In Claude Code a long wait moves to the background on its own and you "
             "get a notification when it returns, so call this after starting jobs instead of polling."
         ),
@@ -194,8 +195,8 @@ DEFINITIONS = [
             "Send a message to a subagent. While it runs: a follow-up or an answer to its question "
             "(set reply_to to the question's id). After it stopped for any reason (finished, usage limit, cancel, "
             "timeout, error, or lost when the PC or its runner died): continues the same worker conversation as a "
-            "new job and returns that job. Always continue a stopped job this way; never start a new job for the "
-            "same work. A continuation keeps the original job's overrides and waits for a free slot when a cap is full. "
+            "new job and returns that job. Use a fresh worker instead when local rules require one. "
+            "A continuation keeps the original job's overrides and waits for a free slot when a cap is full. "
             "To switch the job's access, folder, extra folders or account, pass access, cwd, add_dirs or account: a stopped job "
             "continues with the new values; a running job first pauses (its worker stops, its conversation is kept), "
             "then continues with them. The worker is told what changed."
@@ -225,7 +226,8 @@ DEFINITIONS = [
     {
         "name": "subagent_status",
         "description": (
-            "State and progress of a job; it also hands you the job's new messages once. Use wait_seconds instead "
+            "State and progress, requested_model, worker.model when reported, and model_check (match, mismatch "
+            "or unverified). Also hands you the job's new messages once. Use wait_seconds instead "
             "of polling in a tight loop. For a closer look that changes nothing, use subagent_peek."
         ),
         "inputSchema": _schema({"job_id": JOB_ID, "wait_seconds": WAIT}, ["job_id"]),
@@ -438,11 +440,14 @@ def summarize(status: dict[str, Any], *, helper_root: str | None = None) -> dict
     keys = (
         "job_id", "runtime", "state", "outcome", "message", "account", "session_id",
         "cwd", "progress", "cost_usd", "cost_note", "warnings", *OVERRIDES, "continues",
+        "requested_model", "mismatched_model",
     )
     summary = {key: status.get(key) for key in keys if status.get(key) not in (None, [], {})}
     if "continues" in summary and not jobs.job_visible(summary["continues"], helper_root):
         del summary["continues"]
-    if hint := resume_hint(status):
+    if status.get("model_check") == "mismatch":
+        summary["note"] = "Wrong model. Don't use this result. Tell your user."
+    elif hint := resume_hint(status):
         summary["resume"] = hint
     notes = [*(status.get("warnings") or []), *(status.get("limit_notes") or [])]
     if status.get("effort_note") and not status.get("attempts"):  # the runner's warnings have it from then on
@@ -450,9 +455,11 @@ def summarize(status: dict[str, Any], *, helper_root: str | None = None) -> dict
     if notes:
         summary["warnings"] = notes
     init = status.get("init") or {}
-    if init:
+    model = ran_model.model_id(status.get("worker_model", init.get("model")))
+    summary["model_check"] = status.get("model_check", "unverified")
+    if init or model:
         summary["worker"] = {
-            "model": init.get("model"),
+            "model": model,
             "permission_mode": init.get("permission_mode"),
             "mcp_servers": len(init.get("mcp_servers") or []),
             "plugins": len(init.get("plugins") or []),
@@ -572,7 +579,10 @@ def wait_any(job_ids: list[str], timeout: float, progress=None, *,
             break
         statuses = {job_id: jobs.read_status(job_id) for job_id in ids}
         done = [job_id for job_id in ids if statuses[job_id].get("state") in ("done", "paused")]
-        talking = [job_id for job_id in ids if messages.has_new_for_host(job_id)]
+        # Wake once per job independently of the CLI watcher's own notification.
+        wrong = {job_id for job_id in ids if statuses[job_id].get("model_check") == "mismatch"
+                 and job_id not in done and not (jobs.job_dir(job_id) / "wrong-model-wait-shown").exists()}
+        talking = [job_id for job_id in ids if job_id in wrong or messages.has_new_for_host(job_id)]
         if done or talking or time.monotonic() >= deadline:
             break
         signature = (
@@ -606,6 +616,11 @@ def wait_any(job_ids: list[str], timeout: float, progress=None, *,
             report["finished"].append(_result(job_id, 20000, helper_root=helper_root, **extra))
         elif job_id in talking:
             report["updates"].append(summarize(jobs.read_status(job_id), helper_root=helper_root))
+            if job_id in wrong:
+                try:
+                    (jobs.job_dir(job_id) / "wrong-model-wait-shown").touch(exist_ok=False)
+                except OSError:
+                    pass  # a warning may repeat if the folder became unwritable
         else:
             report["still_running"].append(job_id)
     if not done and not talking:
@@ -880,7 +895,7 @@ def resume_hint(status: dict[str, Any]) -> str | None:
     return (f"Continue job {job_id} (it keeps its conversation): `csa resume {job_id}`, or "
             f"`csa message {job_id} --watch \"<follow-up>\"` in the background, or subagent_message. "
             f"Peek first (`csa peek {job_id}`, subagent_peek): a job that still runs "
-            "is watched or messaged, never resumed. Never start a new job for the same work.")
+            "is watched or messaged, never resumed. If local rules require a fresh worker, follow them instead.")
 
 
 def _call_worker(job_id: str, name: str, arguments: dict[str, Any], progress=None, *, cancelled=None) -> Any:
@@ -933,7 +948,7 @@ def _result(job_id: str, max_chars: int, *, helper_root: str | None = None, canc
     data = jobs.read_result(job_id, max(500, min(MAX_RESULT_CHARS, max_chars)))
     summary = summarize(data, helper_root=helper_root)
     if data.get("state") not in ("done", "paused"):
-        summary["note"] = "The job is still running; this is not a final result."
+        summary.setdefault("note", "The job is still running; this is not a final result.")
     elif not _was_cancelled(cancelled):
         jobs.claim_delivery(job_id)  # the model has the result now: the wake-up hook stays silent
     summary["result"] = data.get("result")

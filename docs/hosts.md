@@ -100,6 +100,8 @@ The block tells the agent where to find your global and project instructions, sk
 
 **Antigravity:** setup adds one entry for your Claude skills folder to `~/.gemini/config/skills.json`. It excludes names that Antigravity's own skill folders already have. Antigravity relies on the block for instructions and notes.
 
+For skills marked `disable-model-invocation: true` in the top level of `SKILL.md` frontmatter, csa skips the Codex link and adds the name to Antigravity's exclusions. The shared block and cross-host notes tell agents to use these skills only when you or a plan you approved explicitly name them. You can still ask the agent to read the original `SKILL.md`.
+
 Text outside the markers stays in place. The first change to an existing file keeps a copy beside it (`*.csa-context-backup`). Each job start and `csa update` refresh existing installations, including adding the Codex hook and links to older block-only setups. They never add a block you removed.
 
 ```bash

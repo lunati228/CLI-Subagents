@@ -236,18 +236,20 @@ def verdict(job_id: str, live: dict[str, Any], status: dict[str, Any], chain: di
     outcome = status.get("outcome")
     if live["state"] == "lost" or (outcome and outcome != "success"):
         return (f"Stopped ({outcome or 'lost'}): continue it with csa message {job_id} --watch \"<follow-up>\"; "
-                "it keeps its conversation. Never start a new job for the same work.")
+                "it keeps its conversation. Follow local rules if they require a fresh worker.")
     if outcome == "success":
-        return f"Finished: read the result with csa result {job_id}; csa message {job_id} --watch continues it."
+        return f"Finished: read the result with csa result {job_id}. If local rules allow a follow-up in the same conversation, use csa message {job_id} --watch."
     return f"State {live['state']}."
 
 
 def _read_activity(path: Path, log: Activity, *, include_text: bool = True,
-                   cost: JobCost | None = None) -> tuple[WorkerRecord, str]:
+                   cost: JobCost | None = None, models: ran_model.ModelReport | None = None) -> tuple[WorkerRecord, str]:
     describer = describer_for(log.runtime)
     record = WorkerRecord(log.runtime)
     last_text = ""
     for offset, event in event_rows(path, log.runtime, activity=True):
+        if models:
+            models.observe(event)
         if cost:
             cost.observe(event)
         try:
@@ -571,28 +573,28 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
     if not status and not spec:
         raise ValueError(f"unknown job: {job_id}")
     runtime = str(spec.get("runtime") or status.get("runtime") or "")
-    model = spec.get("model")
-    if not model:
-        try:
-            model = load_config().runtime(runtime).default_model
-        except Exception:
-            model = None
+    # A default in today's config is not evidence of what an earlier job requested.
+    model = spec.get("model") or status.get("requested_model")
     live = _liveness(job_id, status)
     chain = _chain(job_id, helper_root, status)
 
     log = ToolLog(runtime, str(spec.get("cwd") or ""))
-    record, last_text = _read_activity(folder / "events.jsonl", log)
-
     init = status.get("init") if isinstance(status.get("init"), dict) else {}
+    models = ran_model.ModelReport(model, ran_model.model_id(status.get("worker_model", init.get("model"))),
+                                   status.get("mismatched_model"))
+    _, last_text = _read_activity(folder / "events.jsonl", log, models=models)
+    if "worker_model" in status and len(status.get("attempts") or []) > 1:
+        # A retry may not have reported anything yet. Don't reuse the previous attempt's ID.
+        models.worker = status["worker_model"]
     started = status.get("started_at") or status.get("created_at") or spec.get("created")
     end = (status.get("paused_at") or status.get("finished_at")) if live["state"] not in jobs.ACTIVE_STATES else None
     count = max(1, min(MAX_TOOL_CALLS, int(tool_calls or DEFAULT_TOOL_CALLS)))
-    name = model_name(record.model or clean(init.get("model")) or model, runtime)
+    name = model_name(models.worker or model, runtime)
     data: dict[str, Any] = {
         "job_id": job_id,
         "runtime": runtime,
         "model": model,
-        "worker_model": record.model or clean(init.get("model")),
+        **models.fields(),
         "effort": status.get("assigned_effort") or spec.get("effort"),
         "access": spec.get("access"),
         "account": status.get("account") or status.get("assigned_account") or spec.get("account"),
@@ -614,6 +616,9 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
         "open_questions": [{"id": item.get("id"), "text": item.get("text")} for item in messages.open_questions(job_id)],
         "paths": {"job": str(folder), "events": str(folder / "events.jsonl")},
     }
+    if data["model_check"] == "mismatch":
+        data["verdict"] = (f"Cancel it with csa cancel {job_id}." if live["running"] else
+                           "This job has stopped. Don't use its result.")
     if status.get("effort_note"):
         data["effort_note"] = status["effort_note"]
     if live["state"] == "queued" and status.get("message"):
@@ -641,7 +646,10 @@ def render(data: dict[str, Any]) -> str:
     """The snapshot as a few plain lines for `csa peek`."""
 
     runtime = RUNTIME_LABELS.get(data["runtime"], data["runtime"])
-    model = data.get("worker_model") or data.get("model") or "default model"
+    model = "reported " + data["worker_model"] if data.get("worker_model") else (
+        "requested " + (data.get("model") or "default model"))
+    if data.get("model_check") == "unverified":
+        model += " (unverified)"
     head = [f"Job {data['job_id']}", runtime, model + (f" (effort {data['effort']})" if data.get("effort") else "")]
     if data.get("account"):
         head.append(account_text(data["runtime"], data["account"]))
@@ -656,7 +664,8 @@ def render(data: dict[str, Any]) -> str:
         if process:
             state += f" · {key} {process['pid']} {'alive' if process['alive'] else 'gone'}"
     lines.append("State: " + state)
-    if wrong := ran_model.problem(data.get("model"), data.get("worker_model")):
+    if wrong := ran_model.problem(data.get("model"), data.get("mismatched_model") or data.get("worker_model"),
+                                  stopped=not data.get("running")):
         lines.append(wrong + ".")
     if data.get("effort_note"):
         lines.append("Note: " + data["effort_note"])

@@ -22,7 +22,7 @@ csa starts the worker detached, so it survives a restart of Claude Code. Stoppin
 
 ## Continuing a job after a restart
 
-A worker runs detached, so it keeps running when Claude Code restarts; when the PC is switched off, it stops and `csa jobs` shows the job as `lost`. Either way the job keeps its conversation. Find it with `csa jobs --resumable`, then `csa peek <JOB>`: if it, or the newest job of its chain, still runs, run `csa watch <JOB>` in the background; if it stopped, continue it with `csa message <JOB> --watch "<follow-up>"`. Never start a new job for the same work.
+A worker runs detached, so it keeps running when Claude Code restarts; when the PC is switched off, it stops and `csa jobs` shows the job as `lost`. Either way the job keeps its conversation. Find it with `csa jobs --resumable`, then `csa peek <JOB>`: if it, or the newest job of its chain, still runs, run `csa watch <JOB>` in the background; if it stopped and local rules allow continuing, use `csa message <JOB> --watch "<follow-up>"`. Follow local handoff rules if a fresh worker is required.
 
 ## Where the shared setup lives
 

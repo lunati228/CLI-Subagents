@@ -507,11 +507,15 @@ class _Option:
     notes: tuple[str, ...] = ()
 
 
+def _claude_family(model: str | None) -> str | None:
+    family = re.match(r"claude-([a-z]+)", model or "")
+    return family[1] if family else None
+
+
 def _native_start(app: str, tier: Tier, model: str | None, effort: str | None) -> tuple[str, dict[str, str]]:
     if app == "claude":
         # The Agent tool takes a family name, not a full model ID.
-        family = re.match(r"claude-([a-z]+)", model or "")
-        arguments = {"subagent_type": tier.agent or "general-purpose", "model": family[1] if family else model}
+        arguments = {"subagent_type": tier.agent or "general-purpose", "model": _claude_family(model) or model}
         hint = "" if tier.agent else " (it runs at this session's effort)"
         tool = "Agent tool"
     elif app == "codex":
@@ -600,13 +604,35 @@ def _account_key(pool: Pool, option: _Option) -> tuple:
     return nearly_used, option.room.week_resets_at or float("inf"), listed
 
 
+def _native_tier(config: PickConfig, group: str, level: Tier, pool: Pool) -> Tier:
+    """A kind can borrow a Claude pool that normally runs with a different agent at the same effort."""
+    row = config.order[group][level.name]
+    if (pool.runtime != "claude" or not level.native or not level.agent or not level.effort
+            or pool.effort or not pool.model or pool.name in row):
+        return level
+    family = _claude_family(pool.model)
+    # A provider routed through the Claude CLI need not be a native Claude family.
+    regular = {_claude_family(config.pools[name].model) for name in row if config.pools[name].runtime == "claude"}
+    regular.discard(None)
+    if not family or not regular or family in regular:
+        return level
+    agents = {config.tiers[name].agent for name, names in config.order[group].items()
+              if pool.name in names and config.tiers[name].native and config.tiers[name].effort == level.effort}
+    if len(agents) == 1 and None not in agents:
+        return replace(level, agent=agents.pop())
+    return level
+
+
 def choose(config: PickConfig, csa: Config, *, group: str, tier: str, kind: str | None, caller: Caller,
-           access: str | None = None, cwd: Path | None = None, now: float | None = None) -> dict[str, Any]:
+           access: str | None = None, cwd: Path | None = None, now: float | None = None,
+           named_pool: str | None = None) -> dict[str, Any]:
     """The answer as plain data; `render` prints it and `--json` dumps it."""
 
     now = time.time() if now is None else now
     known_kind = kind is None or kind in config.kinds
     pools, rule = ordered(config, group, tier, kind, who=caller.who)
+    if named_pool is not None:
+        pools = [pool for pool in pools if pool.name == named_pool]
     level = config.tiers[tier]
     access = access or (rule.access if rule else None)
     answer: dict[str, Any] = {
@@ -622,7 +648,8 @@ def choose(config: PickConfig, csa: Config, *, group: str, tier: str, kind: str 
         return answer
     rooms = _Rooms(csa, now)
     for pool in pools:
-        for option in _options(pool, level, access or OPEN_ACCESS, caller, cwd, rooms):
+        native_level = _native_tier(config, group, level, pool) if rule and caller.app == "claude" else level
+        for option in _options(pool, native_level, access or OPEN_ACCESS, caller, cwd, rooms):
             room = option.room
             if (room.ok and pool.keep_below is not None and room.left is not None and room.left <= pool.keep_below
                     and kind not in pool.keep_for):
@@ -639,14 +666,22 @@ def choose(config: PickConfig, csa: Config, *, group: str, tier: str, kind: str 
                 answer["options"].append({**entry, "start": option.start, "arguments": option.arguments})
             else:
                 answer["no_room"].append({**entry, "reason": room.reason, "until": _whole(room.until)})
-    if answer["options"]:
-        choice = (" with --access read (reviews, lookups) or edit (changes files)"
+    if named_pool is not None and not answer["options"]:
+        reason = "has no room" if answer["no_room"] else "isn't offered for this request"
+        answer["next"] = f"Pool '{named_pool}' {reason}. Ask the user before switching pools."
+    elif answer["options"]:
+        choice = (" with --access read (only reading) or edit (changes files)"
                   if OPEN_ACCESS in answer["options"][0]["start"] else "")
-        answer["next"] = f"start 1{choice}. If its start is refused or it stops at a limit, take the next one."
+        if named_pool is not None:
+            answer["next"] = f"start 1{choice}. If refused or limited, ask the user before switching pools."
+        else:
+            answer["next"] = ("If the user named a pool, model or account, use that exact choice and ask before switching. "
+                              f"Otherwise start 1{choice}. If refused or limited, take the next option.")
     else:
         fallback = (rule.fallback if rule else None) or level.fallback or config.fallback
         soonest = min((item for item in answer["no_room"] if item["until"]), key=lambda item: item["until"], default=None)
         answer["next"] = "nothing has room. " if answer["no_room"] else "no pool is listed for this. "
+        answer["next"] += "If the user named a pool, model or account, ask before switching. Otherwise follow the fallback. "
         answer["next"] += (fallback or "Do the work yourself, or tell your user and wait").rstrip(".") + "."
         if soonest:
             answer["next"] += f" First to free up: {_title(soonest)}, {_when(soonest['until'], now)}."
@@ -744,7 +779,8 @@ def record(answer: dict[str, Any], kind_given: bool) -> None:
 def add_parser(subparsers: Any) -> None:
     parser = subparsers.add_parser("pick", help="Advise which pool should take a piece of work, and how to start it.")
     parser.add_argument("--tier", help="How hard the work is: a tier from pick.toml, for example high.")
-    parser.add_argument("--kind", help="What kind of work it is: a kind from pick.toml, for example debug.")
+    parser.add_argument("--kind", action="append", help="One kind of work from pick.toml, for example debug.")
+    parser.add_argument("--pool", action="append", help="Only show this named pool from the applicable order.")
     parser.add_argument("--access", choices=ACCESS,
                         help="Access for the start lines. Without it, and when the kind sets none, they leave it open.")
     parser.add_argument("--group", help="The project group, when the folder doesn't tell.")
@@ -781,7 +817,15 @@ def command(args: argparse.Namespace) -> int:
         what = f"no tier '{args.tier}' for {group}" if args.tier else "say how hard the work is"
         kinds = f" (optional: --kind with one of: {', '.join(config.kinds)})" if config.kinds else ""
         return _stop(args, "unknown_tier", f"csa pick: {what}: --tier with one of: {', '.join(config.order[group])}{kinds}")
-    answer = choose(config, load_config(config_path()), group=group, tier=args.tier, kind=args.kind,
+    if args.kind and len(args.kind) > 1:
+        return _stop(args, "multiple_kinds", "csa pick: pass only one --kind. Choose the most restrictive kind.")
+    if args.pool and len(args.pool) > 1:
+        return _stop(args, "multiple_pools", "csa pick: pass only one --pool.")
+    named_pool = args.pool[0] if args.pool else None
+    if named_pool is not None and named_pool not in config.pools:
+        return _stop(args, "unknown_pool", f"csa pick: no pool named '{named_pool}' in {path.name}. Check the exact name.")
+    answer = choose(config, load_config(config_path()), group=group, tier=args.tier,
+                    kind=args.kind[0] if args.kind else None, named_pool=named_pool,
                     caller=caller(args.app, subagent=args.subagent), access=args.access,
                     cwd=cwd if args.cwd else None)
     record(answer, args.kind is not None)

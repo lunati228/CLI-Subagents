@@ -439,6 +439,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"Started {status['job_id']}", file=sys.stderr)
     status = jobs.wait_for(status["job_id"], _sync_wait_seconds(status["job_id"]))
     result = jobs.read_result(status["job_id"], 1_000_000)
+    if result.get("model_check") == "mismatch":
+        print(json.dumps(tools.summarize(result), indent=2, default=str), file=sys.stderr)
+        if result.get("state") == "done":
+            jobs.claim_delivery(status["job_id"])
+        return 1
     if result.get("result_truncated"):
         print(f"[csa] result truncated (result_truncated=true): showing the first "
               f"{len(result.get('result') or '')} characters; the full result is at {result.get('result_path')}")
@@ -740,7 +745,7 @@ def cmd_jobs(args: argparse.Namespace) -> int:
               f"{job.get('account') or '-'}{override}{chain}{task}")
     if getattr(args, "resumable", False) and listed:
         print("Continue one with `csa message <job> --watch <text>` (in the background) after `csa peek <job>` "
-              "shows it stopped. Never start a new job for the same work.")
+              "shows it stopped, unless local rules require a fresh worker.")
     return 0
 
 
@@ -879,6 +884,8 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     for name, help_text in (("run", "Run a task and print the result."), ("start", "Start a task in the background.")):
         _job_arguments(sub.add_parser(name, help=help_text), optional_prompt=True)  # or --prompt-file
     run_parser = sub.choices["run"]
+    run_parser.description = ("A completed run with a confirmed model mismatch exits 1 and withholds the final "
+                              "answer. This also applies to watch and follow. A warning does not cancel a running job.")
     run_parser.add_argument(
         "--follow", action="store_true",
         help="Print the worker's steps as they happen, then the result (see csa follow).",
@@ -963,7 +970,8 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
         "watch", help="Wait quietly for a job; exit when it ends or asks something (run it in the background).",
         description="The heartbeat for a manager: no model calls, one short neutral line every --every seconds, "
         "and an exit with a short summary and the next command when the job finishes, fails, is cancelled or "
-        "asks the manager a question. Run it as a background task; it never exits early while the job runs.",
+        "asks the manager a question. A model mismatch returns a warning while the job runs. "
+        "After completion it rejects the answer and exits 1.",
     )
     watch_parser.add_argument("job_id")
     watch_parser.add_argument("--max-wait", type=float,

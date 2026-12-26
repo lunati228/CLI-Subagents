@@ -25,7 +25,7 @@ from cli_subagents.config import Config, load_config
 from cli_subagents.fsutil import write_private
 
 # Raise when the block's wording or layout changes, so csa rewrites stale blocks.
-CONTEXT_VERSION = 3
+CONTEXT_VERSION = 4
 START = "<!-- cli-subagents:context:start -->"
 END = "<!-- cli-subagents:context:end -->"
 VERSION_LINE = ("<!-- cli-subagents:context:version {version}; Claude Code folder: {claude}; "
@@ -190,10 +190,29 @@ def _skill_names(folder: Path) -> set[str]:
         return set()
 
 
+def discoverable_skill(folder: Path) -> bool:
+    """Share readable skills unless the top-level frontmatter reserves them for explicit use."""
+
+    skill = folder / "SKILL.md"
+    if not skill.is_file():
+        return False
+    try:
+        with skill.open(encoding="utf-8-sig", errors="replace") as stream:
+            if stream.readline().rstrip() == "---":
+                for line in stream:
+                    if line.rstrip() in ("---", "..."):
+                        break
+                    if re.fullmatch(r"disable-model-invocation\s*:\s*(?i:true)(?:\s+#.*)?", line.rstrip()):
+                        return False
+    except OSError:
+        return False
+    return True
+
+
 def manifest_entry(config: Config) -> dict[str, Any]:
     """The skills.json entry for the Claude skills folder.
 
-    It leaves out folders that aren't skills and names that Antigravity's own skill folders
+    It leaves out non-skills, manual skills and names that Antigravity's own skill folders
     already have, so the user's portable skills there keep winning.
     """
 
@@ -203,7 +222,7 @@ def manifest_entry(config: Config) -> dict[str, Any]:
         | _skill_names(gemini / "skills")
     exclude = set()
     for name in _skill_names(skills):
-        if name in own or not (skills / name / "SKILL.md").is_file():
+        if name in own or not discoverable_skill(skills / name):
             exclude.add(name)
     entry: dict[str, Any] = {"path": str(skills)}
     if exclude:

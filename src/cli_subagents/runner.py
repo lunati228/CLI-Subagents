@@ -170,6 +170,7 @@ class Runner:
         self.started = process_start_time(os.getpid())
         self.folder = job_dir(job_id)
         self.spec: JobSpec = read_spec(job_id)
+        self.models = ran_model.ModelReport(self.spec.model)
         self.config = load_config()
         self.runtime_config: RuntimeConfig = self.config.runtime(self.spec.runtime)
         self.runtime = get_runtime(self.spec.runtime)
@@ -239,7 +240,7 @@ class Runner:
         if getattr(self, "on_limit_retries_used", 0):
             fields.setdefault("on_limit_retries_used", self.on_limit_retries_used)
         update_status(self.job_id, runner_pid=os.getpid(), runner_started=self.started, attempts=self.attempts,
-                      warnings=self.warnings, **fields)
+                      warnings=self.warnings, **self.models.fields(), **fields)
 
     def status(self, **fields: Any) -> bool:
         """Best-effort heartbeat or progress write: a locked or busy status file must not end the job."""
@@ -1181,6 +1182,7 @@ class Runner:
         if self.pool:
             attempt["pool"] = self.pool.name
         self.attempts.append(attempt)
+        self.models.worker = None  # a previous attempt can't confirm the model of its replacement
         if self.pool:
             self.status(account=account.name, assigned_account=account.name, pool=self.pool.name)
         if session and owner and owner != account.name:
@@ -1579,9 +1581,10 @@ class Runner:
             usage = parser.feed(event)
             if usage:
                 accounts.record_rate_limit_event(self.spec.runtime, account.name, usage)
-            wrong = ran_model.problem(self.spec.model, ran_model.reported(event))
-            if wrong and wrong not in self.warnings:
-                self.warnings.append(wrong)
+            if self.models.observe(event):
+                wrong = ran_model.problem(self.spec.model, self.models.mismatch)
+                if wrong and wrong not in self.warnings:
+                    self.warnings.append(wrong)
                 self.status()
         except Exception:
             # One malformed event must not end the job or orphan the worker.

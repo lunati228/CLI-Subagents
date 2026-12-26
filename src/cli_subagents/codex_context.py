@@ -177,7 +177,7 @@ def _update_links(codex: Path, claude: Path, install: bool, dry_run: bool) -> st
         return f"No Claude skills folder at {source}; left {dest} alone."
     if install:
         for skill in source.iterdir():
-            if not skill.name.startswith(".") and (skill / "SKILL.md").is_file():
+            if not skill.name.startswith(".") and context.discoverable_skill(skill):
                 if skill.name in owned or not os.path.lexists(dest / skill.name):
                     wanted[skill.name] = str(skill.absolute())
     if owned == wanted and (install or not record.exists()):

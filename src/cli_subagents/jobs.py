@@ -631,6 +631,7 @@ def _create_job(
     status = {
         "job_id": spec.job_id,
         "runtime": runtime,
+        "requested_model": spec.model,
         "override": override,
         "override_spend": override_spend,
         "override_model": override_model,

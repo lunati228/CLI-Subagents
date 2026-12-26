@@ -81,6 +81,7 @@ class Watcher:
     # Reading
 
     def read_events(self, final: bool = False) -> None:
+        self.wrong_model = self.wrong_model or ran_model.problem(self.spec.model, self.status.get("mismatched_model"))
         lines, self.position = read_lines(self.spec_folder / "events.jsonl", self.position, final)
         for offset, raw in lines:
             event = decode(raw)
@@ -91,7 +92,7 @@ class Watcher:
             except Exception:
                 output = []
             self.activity.observe(event, output)
-            self.wrong_model = ran_model.problem(self.spec.model, ran_model.reported(event)) or self.wrong_model
+            self.wrong_model = self.wrong_model or ran_model.problem(self.spec.model, ran_model.reported(event))
         self.activity.steps.clear()  # only the step count and the latest step are used here
 
     @property
@@ -131,7 +132,7 @@ class Watcher:
 
     def start_line(self) -> None:
         runtime = RUNTIME_LABELS.get(self.spec.runtime, self.spec.runtime)
-        parts = [f"[csa] watching job {self.job_id}", runtime, self.spec.model or "default model"]
+        parts = [f"[csa] watching job {self.job_id}", runtime, "requested " + (self.spec.model or "default model")]
         if effort := self.status.get("assigned_effort") or self.spec.effort:
             parts.append(f"effort {effort}")
         account = self.status.get("account") or self.status.get("assigned_account") or self.spec.account
@@ -159,6 +160,14 @@ class Watcher:
     def finished(self) -> int:
         job = self.job_id
         self.read_events(final=True)
+        if self.wrong_model:
+            wrong = ran_model.problem(self.spec.model, self.status.get("mismatched_model"), stopped=True)
+            outcome = self.status.get("outcome")
+            label = "DONE" if outcome == SUCCESS else (outcome or "stopped").upper()
+            self.emit(f"[csa] {label} · result rejected · job {job} · {self.elapsed()}",
+                      f"[csa] {wrong or self.wrong_model}.")
+            jobs.claim_delivery(job)
+            return 1
         open_ids = {item["id"] for item in messages.open_questions(job)}
         unseen = messages.take_for_host(job)
         notes = [item for item in unseen if item.get("kind") != "question"]
@@ -181,8 +190,8 @@ class Watcher:
             message = first_line(self.status.get("message") or "", 300)
             head = f"[csa] FAILED · {outcome} · job {job} · {self.elapsed()}" + (f" · {message}" if message else "")
         lines = [head]
-        if self.wrong_model:
-            lines.append(f"[csa] {self.wrong_model}.")
+        if self.spec.model and self.status.get("model_check") == "unverified":
+            lines.append("[csa] Model unverified. The request and worker report could not be compared.")
         if text:
             label = f" (first {self.result_chars} of {total} characters)" if result.get("result_truncated") else ""
             lines += [f"===== RESULT{label} =====", text, "===== END RESULT ====="]
@@ -192,12 +201,12 @@ class Watcher:
         if outcome == SUCCESS:
             if result.get("result_truncated"):
                 lines.append(f"Read it all: csa result {job} --max-chars 80000")
-            lines.append(f"Follow up in the same conversation: csa message {job} --watch \"<text>\" (in the background)")
+            lines.append(f"If local rules allow the same conversation: csa message {job} --watch \"<text>\" (in the background)")
         elif outcome == PAUSED:
-            lines.append(f"Resume it (it keeps its conversation): csa resume {job} --watch (in the background). "
+            lines.append(f"If local rules allow resuming: csa resume {job} --watch (in the background). "
                          f"Afterwards csa watch {job} re-attaches to the newest job of its chain.")
         elif jobs.resume_point(job) is not None:
-            lines.append(f"Continue it (it keeps its conversation; never start a new job for the same work): "
+            lines.append(f"Unless local rules require a fresh worker, continue it (it keeps its conversation): "
                          f"csa message {job} --watch \"<follow-up>\" (in the background). Peek first: csa peek {job}")
         elif jobs._never_ran(self.status):
             lines.append("Its worker never started a conversation, so nothing ran: start the task again as a new job.")
@@ -272,11 +281,11 @@ class Watcher:
                 previous = current
                 self.read_events()
                 changed = changed or self.position != position_before
+                if self.wrong_model and not self.model_shown():
+                    return self.other_model()
                 questions = self.new_questions()
                 if questions:
                     return self.question(questions)
-                if self.wrong_model and not self.model_shown():
-                    return self.other_model()
             except OSError:
                 pass  # a file being replaced or locked for a moment; the next poll reads it
             now = time.monotonic()

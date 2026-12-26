@@ -992,13 +992,15 @@ class Follower:
         for offset, raw in iter_lines(self.events, 0):
             if offset >= self.position:
                 break
-            self._feed(offset, raw)
+            event = decode(raw)
+            self._feed(offset, event)
+            if not self.wrong_model and event:
+                self.wrong_model = ran_model.problem(self.spec.model, ran_model.reported(event))
         self.describer.drop_pending()  # everything before the offset was printed already
         attempts = self.status.get("attempts") or []
         self.reported = min(self.inits, len(attempts))
 
-    def _feed(self, offset: int, raw: bytes) -> list[str]:
-        event = decode(raw)
+    def _feed(self, offset: int, event: dict[str, Any] | None) -> list[str]:
         if event is None:
             return []
         try:
@@ -1071,13 +1073,14 @@ class Follower:
                 if decision:
                     self.control(decision["message"])
                     continue
-            output = self._feed(offset, raw)
+            output = self._feed(offset, event)
             if output:
                 self.emit_worker(*output)
             ran = ran_model.reported(event) if event else None
-            if ran and (wrong := ran_model.problem(self.spec.model, ran)) and wrong != self.wrong_model:
+            if not self.wrong_model and ran and (wrong := ran_model.problem(self.spec.model, ran)):
                 self.wrong_model = wrong
-                self.control(wrong)
+                if not final:
+                    self.control(wrong)
 
     def resume_offset(self) -> int:
         pending = self.describer.pending_offset
@@ -1158,6 +1161,14 @@ class Follower:
         self.review_lines()
         self.worker_messages(done=True)
         status = self.status
+        wrong = ran_model.problem(self.spec.model, status.get("mismatched_model"), stopped=True) or self.wrong_model
+        if wrong:
+            self.emit(RESULT_RULE)
+            self.emit_worker("Result rejected. Don't use this worker's output.")
+            self.emit(RESULT_END_RULE)
+            self.control(f"FAILED · {wrong}")
+            jobs.claim_delivery(self.job_id)
+            return 1
         result = jobs.read_result(self.job_id, 10_000_000)
         text = str(result.get("result") or "")
         outcome = status.get("outcome") or "error"

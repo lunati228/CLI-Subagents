@@ -2,7 +2,7 @@
 
 `csa pick` answers one question for an agent that wants to hand off work: which model and account should take it, and how is it started? You write the order once, in `~/.cli-subagents/pick.toml`. csa adds what it knows locally: which pools have room, which account the session is on, and the start line for the app that asks.
 
-It advises and never blocks. It starts nothing, calls no model and refreshes no usage figures, so it answers in about half a second. If you name a model or an account yourself, that comes first.
+It starts nothing, calls no model and refreshes no usage figures, so it answers in about half a second. Use the exact pool, model or account the user named. If it has no room, refuses a start or reaches a limit, ask before switching. Without a named choice, take the next option.
 
 ```text
 $ csa pick --tier high --kind review
@@ -12,7 +12,7 @@ csa pick: high, review, personal (Claude Code). Advice only: a model or account 
 2. Opus, high, this session's account (primary) [40% of the 5h left]
    Agent tool: subagent_type=general-purpose, model=opus (it runs at this session's effort)
 No room: Opus, high, max-2: week limit used up, free 2026-11-03 14:00 (in 1 d 3 h)
-Next: start 1 with --access read (reviews, lookups) or edit (changes files). If its start is refused or it stops at a limit, take the next one.
+Next: If the user named a pool, model or account, use that exact choice and ask before switching. Otherwise start 1 with --access read (only reading) or edit (changes files). If refused or limited, take the next option.
 ```
 
 ## Options
@@ -20,7 +20,8 @@ Next: start 1 with --access read (reviews, lookups) or edit (changes files). If 
 | Option | Meaning |
 |---|---|
 | `--tier NAME` | How hard the work is. Required; without it csa lists your tiers |
-| `--kind NAME` | What kind of work it is. An unknown kind gives the plain order and says so |
+| `--kind NAME` | One kind of work. Repeating the option is an error. An unknown kind gives the plain order and says so |
+| `--pool NAME` | Only show that exact pool from the applicable order. If unavailable, show no alternatives |
 | `--access NAME` | `read`, `edit` or `full` for the start lines. It goes before the kind's `access` |
 | `--group NAME` | The project group, when the folder isn't listed |
 | `--cwd FOLDER` | The project folder (default: the current one). It also goes into the start lines |
@@ -30,7 +31,9 @@ Next: start 1 with --access read (reviews, lookups) or edit (changes files). If 
 | `--json` | The whole answer as JSON: `status`, `caller`, `notes`, `access`, `access_open`, `options`, `no_room`, `next` |
 | `--config FILE` | Another file instead of `pick.toml` |
 
-The exit code is 0 with an answer, also when nothing has room, and 2 when the file, the group or the tier is missing or wrong.
+The exit code is 0 with an answer, even when nothing has room. Invalid arguments, an unknown pool or a missing or invalid file, group or tier give 2.
+
+For example, `csa pick --tier high --kind review --pool gpt` limits the advice to `[pools.gpt]`. The pool must still fit the group, tier, kind and caller. A pool can include several accounts. If the user specified one, use only that account. The filter applies to this answer alone. It doesn't change job settings or pin a later start.
 
 ## pick.toml
 
@@ -126,6 +129,8 @@ A linked git worktree belongs to the group of its repository's main checkout, wh
 
 A pool on the account the session is signed in to is offered as the app's native agent: the Agent tool in Claude Code, `spawn_agent` in Codex, `invoke_subagent` in Antigravity. It keeps its place in your order. This also holds for `explicit_only` accounts. Every other account gets a `csa run` line for a main session in Claude Code and `subagent_start` arguments for every other caller.
 
+Some Claude Code agents accept only one model family. When a kind adds a different family to a tier that has a Claude agent and a regular Claude pool, csa checks which agent normally runs the added pool in that group. It uses that agent only if the matching native tiers agree on one agent at the requested effort and the pool inherits its effort. The requested tier, effort and pool order stay the same.
+
 For Claude Code, csa compares the account and the organization (`CLAUDE_CODE_ACCOUNT_UUID` and `CLAUDE_CODE_ORGANIZATION_UUID`, which the desktop app sets), and without them the login in the Claude folder. The email isn't enough: one login can hold a team seat and a personal plan, each with its own quota. In a switch checked on 2026-12-24 (desktop app, Claude Code 2.1.354, Windows) the app restarted the session's process, and new commands got the new IDs. A process that started before a switch keeps the old ones, and csa can't notice that. The answer names the account it took for the session's own, so a wrong one is visible.
 
 ## Who asks
@@ -146,7 +151,7 @@ The figures are the ones csa already has: usage readings, cooldowns, running job
 
 A pool whose model and effort your [model rules](configuration.md#model-rules) refuse stays in the answer, with the rule's text as a note. Its start line has no `override_model`; that takes the user's own words.
 
-The real start decides: if `csa run` or `subagent_start` refuses, take the next pool.
+If `csa run` or `subagent_start` refuses a choice the user named, ask before switching. Otherwise take the next pool.
 
 ## Log
 

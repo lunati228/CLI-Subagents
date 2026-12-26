@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 from unittest.mock import patch
@@ -75,6 +76,8 @@ class ModelReporting(TempHome):
             self.assertNotIn("Follow up in the same conversation", text)
 
     def test_no_model_reported(self):
+        fake = [sys.executable, str(Path(__file__).with_name("fake_opencode.py"))]
+        self.enterContext(patch.dict(os.environ, {"CLI_SUBAGENTS_OPENCODE_COMMAND": json.dumps(fake)}))
         for runtime, asked in (("codex", "gpt-6.3-astra"), ("opencode", "opencode/example-1")):
             with self.subTest(runtime=runtime):
                 job = jobs.create_job(runtime=runtime, prompt="x", cwd=str(self.project), model=asked,

@@ -28,7 +28,7 @@ class HostTests(unittest.TestCase):
             (project / ".claude" / "skills").mkdir(parents=True)
             context = host_context("claude", str(project), {"CLAUDE_CONFIG_DIR": str(config)})
             self.assertEqual(context["instructions"], [str(config / "CLAUDE.md")])
-            self.assertEqual(context["skills"], [str(config / "skills"), str(project / ".claude" / "skills")])
+            self.assertEqual(context["skills"], [str(config / "skills"), str(project.resolve() / ".claude" / "skills")])
             note = parent_note(context, "codex")
             self.assertIn("Claude Code session", note)
             self.assertIn(str(config / "CLAUDE.md"), note)

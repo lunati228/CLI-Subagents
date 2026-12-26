@@ -397,11 +397,13 @@ def _create_job(
     account: str | None = None,
     model: str | None = None,
     effort: str | None = None,
+    strict_pins: bool = False,
+    read_first: list[str] | None = None,
     override: str | None = None,
     override_spend: str | None = None,
     override_model: str | None = None,
     allow_same_account: str | None = None,
-    access: str = "edit",
+    access: str | None = None,
     max_turns: int | None = None,
     timeout_seconds: int = 1800,
     add_dirs: list[str] | None = None,
@@ -431,8 +433,10 @@ def _create_job(
         raise ValueError("timeout_seconds must be between 30 and 21600")
     if max_turns is not None and (type(max_turns) is not int or max_turns < 1):
         raise ValueError("max_turns must be a positive integer")
-    path, directories = _checked_access(access, cwd, add_dirs, depth, parent_job)
-    resolved_cwd = path.resolve()
+    if type(strict_pins) is not bool:
+        raise ValueError("strict_pins must be a boolean")
+    if parent_job:
+        strict_pins = strict_pins or bool(_read_record(job_dir(parent_job) / "spec.json").get("strict_pins"))
 
     named = runtime_config.find(account) if account else None
     account = named.name if named else account  # the job's records hold own names, whichever name the caller used
@@ -473,6 +477,19 @@ def _create_job(
             )
         resume_session, resume_account = point
         previous_spec = job_record(_read_record(job_dir(resume_job) / "spec.json"))
+        if access is None:
+            access = previous_spec.get("access") or "read"
+        strict_pins = strict_pins or bool(previous_spec.get("strict_pins"))
+        if strict_pins:
+            model, effort = plans.normalize_model(runtime, model, effort)
+            for key, value in (("account", account), ("model", model), ("effort", effort)):
+                pinned = previous_spec.get(key)
+                if value and pinned and value != pinned:
+                    raise ValueError(f"{key} is pinned to {pinned}")
+            account = account or previous_spec.get("account")
+            model = model or previous_spec.get("model")
+            effort = effort or previous_spec.get("effort")
+            named = runtime_config.find(account) if account else None
         # A pane-spawned `csa resume` may lack CLAUDE_CODE_SESSION_ID: the continuation
         # keeps the previous job's host session then, or the pane files it under another
         # session (chain_context) with no controls. The env var still wins when present.
@@ -510,6 +527,8 @@ def _create_job(
                     f"job {resume_job} has a conversation but no record of which account holds it, "
                     f"so it cannot be continued on '{requested_account}'")
             transfer_notice = transfer_session_notice(runtime, requested_account, resume_account)
+            if transfer_notice and strict_pins:
+                raise ValueError(f"cannot honor the pinned account: {transfer_notice}")
             account = resume_account or account
         if runtime == "antigravity":
             if "resume_model" in closed:
@@ -525,6 +544,20 @@ def _create_job(
             if runtime_config.failover == "off" and not account:
                 account = resume_account
 
+    if access is None:
+        access = "edit"
+    path, directories = _checked_access(access, cwd, add_dirs, depth, parent_job)
+    resolved_cwd = path.resolve()
+    if read_first is None:
+        read_first = []
+    if not isinstance(read_first, list) or not all(isinstance(item, str) and item for item in read_first):
+        raise ValueError("read_first must be a list of relative Markdown filenames")
+    if resume_job:
+        read_first = list(dict.fromkeys([*(previous_spec.get("read_first") or []), *read_first]))
+    if read_first:
+        if runtime not in ("claude", "codex", "antigravity"):
+            raise ValueError("read_first is supported for Claude, Codex and Antigravity only")
+        shared_context.required_context(str(resolved_cwd), read_first)
     caller_host = host or detect_host()
     excluded_accounts: set[str] = set()
     native_tool = NATIVE_SUBAGENTS.get(caller_host) if caller_host == runtime else None
@@ -591,6 +624,14 @@ def _create_job(
                 config.model_rules, runtime, model, effort, assigned_effort, "what it offers")
             if lowered:
                 raise model_rules.ModelRuleError(lowered)
+    if strict_pins and effort:
+        if assigned_effort != effort:
+            raise ValueError(f"effort is pinned to {effort}, but only {assigned_effort} is available")
+        if runtime == "antigravity":
+            from cli_subagents.runtimes.antigravity import takes_effort
+
+            if not takes_effort(model) and plans.effort_suffix(model) != effort:
+                raise ValueError(f"model {model} cannot accept the pinned effort {effort}")
     pool = quota.pool_for(runtime_config, model)
     # Keep the shared-context block in Codex's and Antigravity's own files current before the
     # runner links them into the account folder (an existing block only; nothing is added).
@@ -604,6 +645,8 @@ def _create_job(
         account=account or None,
         model=model or None,
         effort=effort or None,
+        strict_pins=strict_pins,
+        read_first=read_first,
         override=override,
         override_spend=override_spend,
         override_model=override_model,
@@ -632,6 +675,8 @@ def _create_job(
         "job_id": spec.job_id,
         "runtime": runtime,
         "requested_model": spec.model,
+        "requested_effort": spec.effort,
+        "strict_pins": strict_pins,
         "override": override,
         "override_spend": override_spend,
         "override_model": override_model,

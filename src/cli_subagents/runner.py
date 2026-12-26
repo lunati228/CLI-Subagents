@@ -170,7 +170,7 @@ class Runner:
         self.started = process_start_time(os.getpid())
         self.folder = job_dir(job_id)
         self.spec: JobSpec = read_spec(job_id)
-        self.models = ran_model.ModelReport(self.spec.model)
+        self.models = ran_model.ModelReport(self.spec.model, requested_effort=self.spec.effort)
         self.config = load_config()
         self.runtime_config: RuntimeConfig = self.config.runtime(self.spec.runtime)
         self.runtime = get_runtime(self.spec.runtime)
@@ -438,13 +438,8 @@ class Runner:
         # The conversation to continue and the account folder that holds it.
         session = self.spec.resume_session
         owner = self.spec.resume_account
-        # A pin from naming the account on a fresh start stands. A pin a resume
-        # carries (onto the origin account, an explicit-only one, or the caller's
-        # own) leases first, then may fail over to a worker account on a limit;
-        # targets come only from worker_accounts(), never an explicit-only one.
-        resume_pinned = bool(session and self.spec.account)
         failover = self.runtime_config.failover == "on-limit" and (
-            not self.spec.account or resume_pinned)
+            not self.spec.account or (session is not None and not self.spec.strict_pins))
         pin = self.spec.account
         # Fresh caller check, here as well as at creation: the caller's own account
         # is never a failover target. The first attempt's pinned target is exempt
@@ -1182,6 +1177,7 @@ class Runner:
         if self.pool:
             attempt["pool"] = self.pool.name
         self.attempts.append(attempt)
+        self.models.worker_effort = None
         self.models.worker = None  # a previous attempt can't confirm the model of its replacement
         if self.pool:
             self.status(account=account.name, assigned_account=account.name, pool=self.pool.name)
@@ -1225,6 +1221,10 @@ class Runner:
             if note:
                 effort_notes.append(note)
         self.warnings += [note for note in effort_notes if note not in self.warnings]
+        if spec.strict_pins and capped != requested:
+            message = f"effort is pinned to {requested}, but {account.name} offers only {capped}"
+            attempt.update(ended_at=time.time(), outcome=NO_ACCOUNT, message=message)
+            return AttemptResult(NO_ACCOUNT, message=message, session_id=session, before_start=True)
         if not self.spec.override_model and not self.spec.resume_session:
             # Admission judged one account; a queued or failover lease can lower the effort differently.
             message = model_rules.lowered_problem(self.config.model_rules, self.spec.runtime, spec.model, requested, capped,
@@ -1309,6 +1309,9 @@ class Runner:
                 if message not in self.warnings:
                     self.warnings.append(message)
         try:
+            if spec.read_first and spec.runtime != "antigravity":
+                from cli_subagents.context import required_context
+                prompt = required_context(spec.cwd, spec.read_first) + prompt
             launch = self.runtime.launch(self.runtime_config, account, spec, prompt, setup)
         except Exception as exc:
             result = AttemptResult(ERROR, message=f"could not start the worker: {exc}", session_id=session, before_start=True)
@@ -1424,6 +1427,8 @@ class Runner:
                 result.cost_usd, result.usage = reported.cost_usd, reported.usage
             except Exception:
                 pass
+        if self.spec.strict_pins and (error := self.models.pin_error()):
+            result = dataclasses.replace(result, outcome=ERROR, message=error, text="", at_capacity=False, interruption="")
         if result.outcome == CANCELLED and self._stop_outcome() == PAUSED:
             result = dataclasses.replace(result, outcome=PAUSED, message="paused")
         attempt.update(
@@ -1520,6 +1525,9 @@ class Runner:
                 events.write(raw if raw.endswith(b"\n") else raw + b"\n")
                 events.flush()
                 self._handle_line(raw, parser, account)
+            if self.spec.strict_pins and self.models.pin_error() and process.poll() is None:
+                kill_tree(process.pid)
+                return ERROR
             if process.poll() is not None:
                 # The worker exited, whatever stdout is doing (a descendant can inherit
                 # the pipe and keep it busy). Polling is independent of stdout traffic:

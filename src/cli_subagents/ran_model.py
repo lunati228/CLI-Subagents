@@ -1,7 +1,7 @@
 """Whether a job really runs on the model it was started with.
 
 Claude Code and Antigravity name the model in their events. When it is another one than the start named, csa says so
-in the watcher's lines, in peek and in the job's warnings. It never stops the job: that is the caller's decision.
+in the watcher's lines, in peek and in the job's warnings. Only strict pins stop the job on a mismatch.
 Codex and OpenCode don't report a model in their event streams. A request alone is unverified.
 """
 
@@ -69,12 +69,27 @@ class ModelReport:
     requested: str | None
     worker: str | None = None
     mismatch: str | None = None
+    requested_effort: str | None = None
+    worker_effort: str | None = None
+    effort_mismatch: str | None = None
+
+    def pin_error(self) -> str | None:
+        if self.mismatch:
+            return problem(self.requested, self.mismatch, stopped=True)
+        if self.effort_mismatch:
+            return f"Worker reported effort {self.effort_mismatch}, but pinned effort is {self.requested_effort}"
+        return None
 
     def observe(self, event: dict[str, Any]) -> bool:
         model = reported(event)
         if not model or model == self.worker:
             return False
         self.worker = model
+        if event.get("event") == "init":
+            match = EFFORT_SUFFIX_RE.search(model)
+            self.worker_effort = match.group(1) if match else None
+            if self.requested_effort and self.worker_effort and self.worker_effort != self.requested_effort:
+                self.effort_mismatch = self.effort_mismatch or self.worker_effort
         if not self.mismatch and problem(self.requested, model):
             self.mismatch = model
         return True
@@ -85,4 +100,10 @@ class ModelReport:
             check = "mismatch"
         elif self.requested and self.worker and re.search(r"\d", self.requested.partition("[")[0]):
             check = "match"
-        return {"worker_model": self.worker, "mismatched_model": self.mismatch, "model_check": check}
+        effort_check = "unverified"
+        if self.effort_mismatch:
+            effort_check = "mismatch"
+        elif self.requested_effort and self.worker_effort:
+            effort_check = "match"
+        return {"worker_model": self.worker, "mismatched_model": self.mismatch, "model_check": check,
+                "worker_effort": self.worker_effort, "effort_check": effort_check}

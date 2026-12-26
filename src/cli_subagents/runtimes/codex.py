@@ -1103,7 +1103,22 @@ class CodexRuntime:
         env["CLI_SUBAGENTS_DEPTH"] = str(spec.depth)
         env["CLI_SUBAGENTS_JOB_ID"] = spec.job_id
         note = WORKER_NOTE.rstrip("]\n") + WORKER_TOOLS_NOTE + (DELEGATE_NOTE if spec.can_delegate else "") + "]\n\n"
-        return Launch(argv=argv, env=env, stdin=note + ("" if spec.resume_session else parent_note(spec.parent, "codex", account.home / "AGENTS.md")) + prompt, session_id=spec.resume_session, warnings=warnings)
+        if spec.read_first:
+            env["CLI_SUBAGENTS_READ_FIRST"] = "1"
+        instructions = account.home / "AGENTS.md"
+        if config.worker_context and (account.home / "AGENTS.override.md").is_file():
+            warnings.append("Worker context skipped: AGENTS.override.md takes precedence in this Codex home.")
+        elif config.worker_context:
+            from cli_subagents import codex_context, context
+
+            cwd = Path(spec.cwd)
+            body = context.worker_context(cwd, config.primary / "AGENTS.md", instructions,
+                                          codex_context._native_agents(cwd, account.home), warnings)
+            if body:
+                env["CLI_SUBAGENTS_WORKER_CONTEXT"] = "1"
+                note += body + "\n\nEnd of shared context.\n\n"
+        note += parent_note(spec.parent, "codex", instructions)
+        return Launch(argv=argv, env=env, stdin=note + prompt, session_id=spec.resume_session, warnings=warnings)
 
     def interactive(self, config: RuntimeConfig, account: Account, setup: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
         command = self.find_binary(config)

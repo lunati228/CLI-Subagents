@@ -270,6 +270,33 @@ def gemini_root(config: RuntimeConfig) -> Path:
     return primary.parent if primary.name == "antigravity-cli" else primary
 
 
+def _shared_skill_entry(root: Path) -> dict[str, Any] | None:
+    """Project only the installed Claude entry. The worker's home differs from the manifest owner's."""
+    from cli_subagents import context
+
+    block = context.block_version(root / "GEMINI.md")
+    if not block or not block[1].is_absolute():
+        return None
+    skills = block[1] / "skills"
+    manifest = context._read_manifest(root / "config" / "skills.json")
+    for item in (manifest or {}).get("entries", []):
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            continue
+        path = item["path"]
+        source = root.parent / path[2:] if path.startswith(("~/", "~\\")) else Path(path)
+        if not source.is_absolute() or not same_path(source, skills):
+            continue
+        excluded = item.get("exclude", [])
+        if (item.keys() - {"path", "exclude"} or not isinstance(excluded, list)
+                or not all(isinstance(name, str) for name in excluded) or not skills.is_dir()):
+            return None
+        entry = context.skill_entry(skills, root)
+        if excluded:
+            entry["exclude"] = sorted(set(excluded).union(entry.get("exclude", [])))
+        return entry
+    return None
+
+
 def _is_self_server(name: str, server: Any) -> bool:
     """True for this tool's own MCP server: a worker must not start subagents of its own."""
 
@@ -1189,9 +1216,38 @@ class AntigravityRuntime:
                 report["parent_channel"] = self._write_mcp_config(config, root, gemini, None, report)
         if worker is not None:
             private_gemini = worker / ".gemini"
+            generated = None
+            if config.worker_context or spec.read_first:
+                from cli_subagents import context, hosts
+
+                cwd = Path(spec.cwd)
+                native = {folder / "AGENTS.md" for folder in hosts._project_folders(cwd, "antigravity")}
+                source = root / "GEMINI.md"
+                body = context.worker_context(cwd, source, source, native, report["warnings"]) if config.worker_context else ""
+                required = context.required_context(spec.cwd, spec.read_first)
+                if body or required:
+                    data = source.read_bytes() if source.exists() else b""
+                    if required:
+                        data += b"\n\n" + required.encode("utf-8")
+                        if len(data) > 24000:
+                            raise ValueError("read_first exceeds Antigravity's 24000-byte rule limit")
+                    if body:
+                        extra = b"\n\n" + body.encode("utf-8")
+                        if len(data) + len(extra) <= 24000:
+                            data += extra
+                        else:
+                            report["warnings"].append("Worker context exceeds Antigravity's 24000-byte rule limit; "
+                                                      "using the original shared-context pointers.")
+                    generated = {"GEMINI.md": data}
             for folder, plan in shared_plans:
                 if folder != "antigravity-cli":
-                    self._sync_folder(root, private_gemini, folder, plan, report)
+                    self._sync_folder(root, private_gemini, folder, plan, report,
+                                      generated=generated if not folder else None)
+            if spec.read_first:
+                if not generated or (private_gemini / "GEMINI.md").read_bytes() != generated["GEMINI.md"]:
+                    raise ValueError("Could not supply read_first documents in the private Antigravity home")
+            if report.get("shared_skills_root") and (root.parent / ".agents/skills").is_dir():
+                self._sync_user_skills(root.parent, worker, report)
             self._sync_identity_files(root, private_gemini, account, report)
             self._mirror_login_marker(config, account, private_gemini, report)
             report["review_gate"] = self._write_hooks(root, private_gemini, report)
@@ -1205,12 +1261,39 @@ class AntigravityRuntime:
         return report
 
     @staticmethod
-    def _sync_folder(root: Path, gemini: Path, folder: str, plan: sync.SyncPlan, report: dict[str, Any]) -> None:
+    def _sync_folder(root: Path, gemini: Path, folder: str, plan: sync.SyncPlan, report: dict[str, Any], *,
+                     generated: dict[str, bytes | None] | None = None) -> None:
         part = sync.new_report()
-        sync.sync(root / folder, gemini / folder, plan, part)
+        entry = _shared_skill_entry(root) if folder == "config" else None
+        if folder == "config":
+            data = json.dumps({"entries": [entry]}, indent=2).encode("utf-8") if entry else None
+            generated = {**(generated or {}), "skills.json": data}
+        sync.sync(root / folder, gemini / folder, plan, part, generated=generated)
+        if entry:
+            report["shared_skills_root"] = entry["path"]
+        if entry and "skills.json" in part["copied"]:
+            excluded = set(entry.get("exclude", []))
+            report["skill_read_paths"] = [
+                str(skill) for skill in Path(entry["path"]).iterdir()
+                if skill.name not in excluded and not is_link(skill) and (skill / "SKILL.md").is_file()
+            ]
         prefix = f"{folder}/" if folder else ""
         for key, values in part.items():
             report[key] += [value if key in ("conflicts", "warnings") else prefix + value for value in values]
+
+    @staticmethod
+    def _sync_user_skills(source: Path, worker: Path, report: dict[str, Any]) -> None:
+        from cli_subagents import context
+
+        skills = source / ".agents/skills"
+        if is_link(skills) or is_link(skills.parent):
+            report["warnings"].append("User .agents/skills is linked; leaving it out of the private worker home.")
+            return
+        skip = frozenset(("skills", item.name) for item in skills.iterdir()
+                         if item.name.startswith(".") or is_link(item) or not context.discoverable_skill(item))
+        plan = sync.SyncPlan(folders=("skills",), skip=skip)
+        sync.sync(source / ".agents", worker / ".agents", plan, report)
+        report.setdefault("skill_read_paths", []).append(str(worker / ".agents/skills"))
 
     @staticmethod
     def _link_worker_state(gemini: Path, private_gemini: Path) -> None:
@@ -1500,6 +1583,10 @@ class AntigravityRuntime:
         parent = spec.parent or {}
         read_paths = [str(item) for item in [*(parent.get("instructions") or []), *(parent.get("skills") or []),
                                                *([parent["memory"]] if parent.get("memory") else [])]]
+        shared = setup.get("shared_skills_root")
+        if shared:
+            read_paths = [p for p in read_paths if not same_path(Path(p), Path(shared))]
+        read_paths.extend(setup.get("skill_read_paths", []))
         for base in (home / ".gemini", root):
             read_paths += [str(base / relative) for relative in SETUP_READ_PATHS]
         data = {
@@ -1538,6 +1625,8 @@ class AntigravityRuntime:
             raise RuntimeError("agy binary not found; install Antigravity CLI or set [antigravity] binary")
         home = Path(setup["worker_home"]) if setup.get("worker_home") else None
         warnings: list[str] = []
+        if spec.read_first and home is None:
+            raise ValueError("read_first requires a managed Antigravity home")
         gated_access = spec.access in GATED_ACCESS
         gate = gated_access and setup.get("review_gate") and home is not None
         if gated_access and self.worker_home(config, account) is not None and not gate:
@@ -1558,7 +1647,8 @@ class AntigravityRuntime:
         if sandbox:
             extra += SANDBOX_NOTE
         note = WORKER_NOTE.rstrip("]\n") + extra + "]\n\n" if extra else WORKER_NOTE
-        text = note + ("" if spec.resume_session else parent_note(spec.parent, "antigravity", (home / ".gemini" if home else gemini_root(config)) / "GEMINI.md")) + prompt
+        instructions = (home / ".gemini" if home else gemini_root(config)) / "GEMINI.md"
+        text = note + parent_note(spec.parent, "antigravity", instructions) + prompt
         if len(text) > MAX_PROMPT_CHARS:
             raise RuntimeError(
                 f"prompt is {len(text)} characters; Antigravity takes at most {MAX_PROMPT_CHARS}. "

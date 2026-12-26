@@ -293,6 +293,8 @@ class JobSpec:
     # host CLI's own session or thread id. Helpers have none: their root job's owner counts.
     owner_session: str | None = None
     title: str | None = None  # original task, inherited by continuations
+    strict_pins: bool = False
+    read_first: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

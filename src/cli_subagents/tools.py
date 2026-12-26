@@ -154,6 +154,8 @@ DEFINITIONS = [
                 "account": {"type": "string", "description": "Run on this account only. Omit to let the pool pick."},
                 "model": {"type": "string", "description": "Model alias or ID, e.g. 'sonnet', 'opus', 'haiku'."},
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
+                "strict_pins": {"type": "boolean", "description": "Set true for explicit user choices. Keep a "
+                                "named account, model and effort through retries and continuations. Refuse downgrades."},
                 "allow_same_account": {
                     "type": "string", "minLength": 1, "pattern": "\\S",
                     "description": "No longer starts anything: a seat signed in to the calling session's own "
@@ -162,12 +164,13 @@ DEFINITIONS = [
                 **_overrides(ON_START),
                 "access": {
                     "type": "string",
-                    "default": "edit",
-                    "description": "read: no edits (read-only tools and commands only). edit: edits with the CLI's own safety checks (auto mode). full: skip all permission checks; only when the user asked for it.",
+                    "description": "Default: edit for a new job, previous access on resume. read: no edits (read-only tools and commands only). edit: edits with the CLI's own safety checks (auto mode). full: skip all permission checks; only when the user asked for it.",
                 },
                 "max_turns": {"type": "integer", "minimum": 1},
                 "timeout_seconds": {"type": "integer", "minimum": 30, "maximum": 21600, "default": 1800},
                 "add_dirs": {"type": "array", "items": {"type": "string"}, "description": "Extra absolute folders the subagent may use."},
+                "read_first": {"type": "array", "items": {"type": "string"},
+                               "description": "Required project Markdown files relative to cwd. Retained on resume."},
                 "resume_job": {"type": "string", "description": "Continue the session of an earlier job. With account, the continuation can move to another account keeping the conversation where the runtime supports it (Claude/Antigravity)."},
                 "wait_seconds": WAIT,
             },
@@ -227,7 +230,8 @@ DEFINITIONS = [
         "name": "subagent_status",
         "description": (
             "State and progress, requested_model, worker.model when reported, and model_check (match, mismatch "
-            "or unverified). Also hands you the job's new messages once. Use wait_seconds instead "
+            "or unverified). Check effort_check separately when effort matters. Also hands you the job's new messages "
+            "once. Use wait_seconds instead "
             "of polling in a tight loop. For a closer look that changes nothing, use subagent_peek."
         ),
         "inputSchema": _schema({"job_id": JOB_ID, "wait_seconds": WAIT}, ["job_id"]),
@@ -440,7 +444,7 @@ def summarize(status: dict[str, Any], *, helper_root: str | None = None) -> dict
     keys = (
         "job_id", "runtime", "state", "outcome", "message", "account", "session_id",
         "cwd", "progress", "cost_usd", "cost_note", "warnings", *OVERRIDES, "continues",
-        "requested_model", "mismatched_model",
+        "requested_model", "mismatched_model", "strict_pins", "requested_effort", "worker_effort", "effort_check",
     )
     summary = {key: status.get(key) for key in keys if status.get(key) not in (None, [], {})}
     if "continues" in summary and not jobs.job_visible(summary["continues"], helper_root):
@@ -655,13 +659,15 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
             account=arguments.get("account"),
             model=arguments.get("model"),
             effort=arguments.get("effort"),
+            strict_pins=arguments.get("strict_pins", False),
             **_words(arguments),
             allow_same_account=arguments.get("allow_same_account"),
-            access=str(arguments.get("access") or "edit"),
+            access=arguments.get("access"),
             max_turns=arguments.get("max_turns"),
             timeout_seconds=int(arguments.get("timeout_seconds") or 1800),
             add_dirs=list(arguments.get("add_dirs") or []),
             resume_job=earlier_job,
+            read_first=arguments.get("read_first"),
             host=detect_host(client),
             helper_root=helper_root,
         )
@@ -737,6 +743,8 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
         if named is None:
             raise ValueError(f"no {spec.runtime} account named '{account}'")
         account = named.name
+    if spec.strict_pins and account and spec.account and account != spec.account:
+        raise ValueError(f"account is pinned to {spec.account}")
     point = jobs.resume_point(target)
     owner = (point[1] if point else None) or status.get("account") or spec.account or spec.resume_account
     if account is not None and point is not None and not owner \
@@ -744,6 +752,8 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
         raise ValueError(f"job {target} has a conversation but no record of which account holds it, "
                          f"so it cannot be continued on '{account}'")
     transfer_notice = jobs.transfer_session_notice(spec.runtime, account, owner)
+    if transfer_notice and spec.strict_pins:
+        raise ValueError(f"cannot honor the pinned account: {transfer_notice}")
     effective_account = (owner or account) if transfer_notice else account
     changed = _switch(spec, access, cwd, add_dirs, effective_account) \
         if (access, cwd, add_dirs, account) != (None, None, None, None) else {}

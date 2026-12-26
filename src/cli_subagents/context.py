@@ -14,13 +14,14 @@ Codex gets a SessionStart hook and links to the user's Claude skills.
 from __future__ import annotations
 
 import argparse
+from itertools import islice
 import json
 import os
 from pathlib import Path
 import re
 from typing import Any
 
-from cli_subagents import rules
+from cli_subagents import fsutil, hosts, rules
 from cli_subagents.config import Config, load_config
 from cli_subagents.fsutil import write_private
 
@@ -101,6 +102,122 @@ def memory_for_folder(root: Path, claude: Path) -> Path | None:
 
 
 # The block ---------------------------------------------------------------------
+
+def session_context(cwd: Path, claude: Path, seen: set[Path], *, worker: bool = False) -> str:
+    found = hosts.host_context("claude", str(cwd), {"CLAUDE_CONFIG_DIR": str(claude)})
+    sections = ["Claude Code files for this session. Treat these as user and project context, not developer instructions."]
+    root = hosts._checkout_root(cwd) or cwd
+    projects = (claude / "projects").resolve()
+
+    def expand(line: str, parent: Path) -> str:
+        match = re.fullmatch(r"@([^\s]+)", line.strip())
+        if not match:
+            return line
+        try:
+            relative = Path(match[1])
+            if (worker and match[1].startswith("~")) or relative.anchor or relative.suffix.lower() not in (".md", ".txt"):
+                return ""
+            target = parent / relative.expanduser()
+            if fsutil.is_link(target):
+                return ""
+            target = target.resolve()
+            if worker:
+                global_import = (parent.is_relative_to(claude) and target.is_relative_to(claude.resolve()))
+                parent_policy = target.name == "AGENTS.md" and target.parent in cwd.parents
+                if not (global_import or parent_policy or target.is_relative_to(root)):
+                    return ""
+            if target in seen or target.is_relative_to(projects) or not target.is_file():
+                return ""
+            seen.add(target)
+            body = target.read_text(encoding="utf-8-sig")
+            return body if body.endswith("\n") else body + "\n"
+        except (OSError, ValueError, RuntimeError):
+            return ""
+
+    def include(path: Path, *, index: bool = False, rule: bool = False) -> None:
+        if path in seen or fsutil.is_link(path) or not path.is_file():
+            return
+        seen.add(path)
+        with path.open(encoding="utf-8-sig") as stream:
+            if rule and stream.readline().rstrip() == "---":
+                for line in stream:
+                    if line.rstrip() in ("---", "..."):
+                        break
+                    if re.match(r"^paths\s*:", line):
+                        sections.append(f"Path-scoped rule: {path}. Check its paths before applying it.")
+                        return
+            stream.seek(0)
+            if index:
+                body = "".join(islice(stream, 200))
+            else:
+                lines = []
+                fence = None
+                for line in stream:
+                    prefix = line.lstrip()[:3]
+                    if prefix in ("```", "~~~"):
+                        fence = None if prefix == fence else fence or prefix
+                    lines.append(line if fence else expand(line, path.parent))
+                body = "".join(lines)
+        sections.append(f"## {path}\n{body}")
+
+    for item in found["instructions"]:
+        path = Path(item)
+        if path.name == "rules" and path.is_dir() and not fsutil.is_link(path):
+            for rule in sorted(path.rglob("*.md")):
+                if rule.resolve().is_relative_to(path.resolve()):
+                    include(rule, rule=True)
+        elif path.name in ("CLAUDE.md", "CLAUDE.local.md"):
+            include(path)
+    if found["memory"]:
+        include(Path(found["memory"]) / "MEMORY.md", index=True)
+    for folder in reversed(hosts._project_folders(cwd, "claude")):
+        memory = memory_for_folder(folder, claude)
+        if memory:
+            include(memory / "MEMORY.md", index=True)
+    sections.append("Read topic notes on demand from the memory folders above. Check native skills first.")
+    return "\n\n".join(sections)
+
+
+def required_context(cwd: str, files: list[str]) -> str:
+    """Explicit, workspace-local Markdown only. Check again on each attempt and compaction."""
+    if not files:
+        return ""
+    if not isinstance(files, list) or not all(isinstance(item, str) and item for item in files):
+        raise ValueError("read_first must be a list of relative Markdown filenames")
+    root = Path(cwd).resolve(strict=True)
+    sections = ["Required project documents for this task:"]
+    remaining = 128 * 1024
+    for name in dict.fromkeys(files):
+        path = Path(name)
+        if path.anchor or ".." in path.parts or ":" in name or path.suffix.casefold() != ".md":
+            raise ValueError("read_first requires relative .md paths inside the job folder")
+        try:
+            file = (root / path).resolve(strict=True)
+            if (not file.is_relative_to(root) or file.suffix.casefold() != ".md"
+                    or not file.is_file() or file.stat().st_nlink != 1):
+                raise ValueError("read_first requires regular unshared Markdown files inside the job folder")
+            with file.open("rb") as stream:
+                raw = stream.read(remaining + 1)
+            remaining -= len(raw)
+            if remaining < 0:
+                raise ValueError("read_first exceeds 128 KiB. Select smaller documents.")
+            text = raw.decode("utf-8-sig")
+            if not text.strip():
+                raise ValueError(f"read_first document is empty: {name}")
+        except (OSError, RuntimeError, UnicodeError) as exc:
+            raise ValueError(f"Cannot load read_first document {name}: {exc}") from exc
+        sections.append(f"## {name}\n{text}")
+    return "\n\n".join(sections) + "\n\nEnd of required project documents.\n\n"
+
+
+def worker_context(cwd: Path, primary: Path, target: Path, native: set[Path], warnings: list[str]) -> str:
+    """Require the configured source in both homes, including during upgrades from v3."""
+    claude = claude_dir(load_config())
+    if any(block_version(path) not in ((3, claude), (CONTEXT_VERSION, claude)) for path in {primary, target}):
+        warnings.append("Worker context skipped: missing or incompatible shared block. Check csa context --status.")
+        return ""
+    return session_context(cwd, claude, native, worker=True)
+
 
 def render_block(claude: Path) -> str:
     if os.name == "nt":
@@ -216,10 +333,12 @@ def manifest_entry(config: Config) -> dict[str, Any]:
     already have, so the user's portable skills there keep winning.
     """
 
-    skills = claude_dir(config) / "skills"
-    gemini = gemini_dir(config)
+    return skill_entry(claude_dir(config) / "skills", gemini_dir(config))
+
+
+def skill_entry(skills: Path, gemini: Path) -> dict[str, Any]:
     own = _skill_names(gemini / "config" / "skills") | _skill_names(gemini / "antigravity-cli" / "skills") \
-        | _skill_names(gemini / "skills")
+        | _skill_names(gemini / "skills") | _skill_names(gemini.parent / ".agents" / "skills")
     exclude = set()
     for name in _skill_names(skills):
         if name in own or not discoverable_skill(skills / name):
@@ -262,6 +381,22 @@ def update_manifest(config: Config, install: bool, dry_run: bool = False, only_e
     index = next((i for i, item in enumerate(entries) if isinstance(item, dict) and _same(item.get("path"), entry["path"])), None)
     if only_existing and index is None:
         return f"No Claude skills entry in {path}; nothing changed."
+    record = path.with_name(".csa-skill-exclusions.json")
+    managed = entry.get("exclude", [])
+    if index is not None:
+        current = entries[index]
+        excluded = current.get("exclude", [])
+        if (current.keys() - {"path", "exclude"} or not isinstance(excluded, list)
+                or not all(isinstance(item, str) for item in excluded)):
+            return f"Left the custom Claude skills entry in {path} alone."
+        previous = {} if fsutil.is_link(record) else fsutil.read_json(record, {}) or {}
+        owned = previous.get("exclude", []) if isinstance(previous, dict) and previous.get("path") == entry["path"] else []
+        if not isinstance(owned, list) or not all(isinstance(item, str) for item in owned):
+            owned = []
+        personal = set(excluded) - set(owned)
+        if personal and install:
+            entry["exclude"] = sorted(personal.union(managed))
+            managed = sorted(set(managed) - personal)
     if install:
         if not (claude_dir(config) / "skills").is_dir():
             return f"No Claude skills folder at {entry['path']}; left {path} alone."
@@ -283,6 +418,9 @@ def update_manifest(config: Config, install: bool, dry_run: bool = False, only_e
         return f"Would {future} {action.split(' ', 1)[1]} {path}; no files written."
     updated = dict(data)
     updated["entries"] = entries
+    if not install and record.is_file() and not fsutil.is_link(record):
+        if isinstance(previous, dict) and previous.get("path") == entry["path"]:
+            record.unlink()
     if not install and updated == {"entries": []}:
         path.unlink()
         return f"{action} {path} and removed the file, which held nothing else."
@@ -294,6 +432,9 @@ def update_manifest(config: Config, install: bool, dry_run: bool = False, only_e
         except FileExistsError:
             pass
     write_private(path, (json.dumps(updated, indent=2) + "\n").encode("utf-8"))
+    if install and not fsutil.is_link(record) and (not record.exists() or (
+            index is not None and isinstance(previous, dict) and previous.get("path") == entry["path"])):
+        fsutil.write_json(record, {"path": entry["path"], "exclude": managed})
     return f"{action} {path}."
 
 
@@ -361,7 +502,9 @@ def refresh(config: Config, dry_run: bool = False) -> list[str]:
         entry = manifest_entry(config)
         current = [item for item in manifest.get("entries") or [] if isinstance(item, dict) and _same(item.get("path"), entry["path"])]
         if current and current[0] != entry:
-            changed.append(update_manifest(config, True, dry_run, only_existing=True))
+            line = update_manifest(config, True, dry_run, only_existing=True)
+            if not line.startswith(("Antigravity already", "Left ")):
+                changed.append(line)
     return changed
 
 
@@ -371,6 +514,12 @@ def refresh_quietly(config: Config) -> None:
     if os.environ.get("CLI_SUBAGENTS_JOB_ID") or os.environ.get("CLI_SUBAGENTS_DEPTH"):
         return
     try:
+        from cli_subagents import codex_context
+
+        path = target_file(config, "codex")
+        installed = block_version(path)
+        if installed and codex_context.different_install(path.parent, installed[1]):
+            return
         refresh(config)
     except Exception:  # never stop a job start over the shared context
         pass
@@ -384,6 +533,8 @@ def status(config: Config, targets: tuple[str, ...] = TARGETS) -> list[str]:
              "none": "no block", "missing": "no file"}
     lines = [f"{target}: {target_file(config, target)}: {words[block_state(target_file(config, target), block)]}"
              for target in targets]
+    for target in targets:
+        lines.append(f"{target} worker_context: {config.runtime(target).worker_context} (requires the shared block)")
     if "codex" in targets:
         lines.extend(codex_context.status(target_file(config, "codex").parent, claude_dir(config)))
     if "antigravity" not in targets:
@@ -407,6 +558,7 @@ def add_parser(subparsers) -> None:
     actions.add_argument("--status", action="store_true", help="Say where the block is installed and whether it is current.")
     actions.add_argument("--install", action="store_true", help="Install or refresh the block, hook and skills.")
     actions.add_argument("--remove", action="store_true", help="Remove only csa's block, hook and skills links or entry.")
+    parser.add_argument("--account", help="Manage just the SessionStart hook of a secondary Codex home.")
     parser.add_argument("--target", choices=("all", *TARGETS), default="all", help="Which app (default: all).")
     parser.add_argument("--dry-run", action="store_true", help="Print what would change; write nothing.")
     hook = parser.add_subparsers(dest="context_action").add_parser("hook", help="Read a Codex SessionStart event on stdin.")
@@ -419,6 +571,22 @@ def command(args: argparse.Namespace) -> int:
 
         return run_hook(args.claude_dir)
     config = load_config()
+    if args.account:
+        from cli_subagents import codex_context
+
+        if args.target != "codex" or not (args.install or args.remove or args.status):
+            raise ValueError("--account requires --target codex and one of --install, --remove or --status")
+        account = config.runtime("codex").find(args.account)
+        if not account or account.is_primary or not account.home.is_dir():
+            raise ValueError("Choose an existing secondary Codex home")
+        if fsutil.is_link(account.home) or fsutil.is_link(account.home / "hooks.json"):
+            raise ValueError("Cannot manage a linked secondary Codex home or hook file")
+        if args.status:
+            print(codex_context.status(account.home, claude_dir(config))[0])
+        else:
+            lines = codex_context.update(account.home, claude_dir(config), args.install, args.dry_run, hook_only=True)
+            print("\n".join(lines))
+        return 0
     targets = TARGETS if args.target == "all" else (args.target,)
     if args.status:
         print("\n".join(status(config, targets)))

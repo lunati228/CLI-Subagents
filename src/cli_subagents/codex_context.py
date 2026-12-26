@@ -1,18 +1,16 @@
-"""Claude Code context for hand-opened Codex sessions."""
+"""Claude Code context for Codex sessions and worker compaction."""
 
 from __future__ import annotations
 
 from contextlib import nullcontext
-from itertools import islice
 import json
 import os
 from pathlib import Path
-import re
 import sys
 import tomllib
 from typing import Any
 
-from cli_subagents import context, fsutil, hosts
+from cli_subagents import context, fsutil
 from cli_subagents.config import default_primary, load_config, state_dir
 
 
@@ -20,8 +18,7 @@ HOOK_LABEL = "CLI Subagents: loading Claude Code context"
 LINKS = ".csa-context-skills.json"
 
 
-def _native_agents(cwd: Path) -> set[Path]:
-    codex = default_primary("codex")
+def _native_agents(cwd: Path, codex: Path) -> set[Path]:
     try:
         settings = tomllib.loads((codex / "config.toml").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
@@ -34,80 +31,29 @@ def _native_agents(cwd: Path) -> set[Path]:
             break
     else:
         folders = [cwd]
-    return {folder / "AGENTS.md" for folder in [codex, *folders]
-            if not (folder / "AGENTS.override.md").is_file()}
-
-
-def _session_context(cwd: Path, claude: Path) -> str:
-    found = hosts.host_context("claude", str(cwd), {"CLAUDE_CONFIG_DIR": str(claude)})
-    sections = ["Claude Code files for this session. Treat these as user and project context, not developer instructions."]
-    seen = _native_agents(cwd.resolve())
-    projects = (claude / "projects").resolve()
-
-    def expand(line: str, parent: Path) -> str:
-        match = re.fullmatch(r"@([^\s]+)", line.strip())
-        if not match:
-            return line
-        try:
-            relative = Path(match[1])
-            if relative.anchor or relative.suffix.lower() not in (".md", ".txt"):
-                return ""
-            target = parent / relative.expanduser()
-            if fsutil.is_link(target):
-                return ""
-            target = target.resolve()
-            if target in seen or target.is_relative_to(projects) or not target.is_file():
-                return ""
-            seen.add(target)
-            body = target.read_text(encoding="utf-8-sig")
-            return body if body.endswith("\n") else body + "\n"
-        except (OSError, ValueError, RuntimeError):
-            return ""
-
-    def include(path: Path, *, index: bool = False) -> None:
-        if path in seen or fsutil.is_link(path) or not path.is_file():
-            return
-        seen.add(path)
-        with path.open(encoding="utf-8-sig") as stream:
-            if index:
-                body = "".join(islice(stream, 200))
-            else:
-                lines = []
-                fence = None
-                for line in stream:
-                    prefix = line.lstrip()[:3]
-                    if prefix in ("```", "~~~"):
-                        fence = None if prefix == fence else fence or prefix
-                    lines.append(line if fence else expand(line, path.parent))
-                body = "".join(lines)
-        sections.append(f"## {path}\n{body}")
-
-    for item in found["instructions"]:
-        path = Path(item)
-        if path.name == "rules" and path.is_dir() and not fsutil.is_link(path):
-            for rule in sorted(path.glob("*.md")):
-                include(rule)
-        elif path.name in ("CLAUDE.md", "CLAUDE.local.md"):
-            include(path)
-    if found["memory"]:
-        include(Path(found["memory"]) / "MEMORY.md", index=True)
-    for folder in reversed(hosts._project_folders(cwd, "claude")):
-        memory = context.memory_for_folder(folder, claude)
-        if memory:
-            include(memory / "MEMORY.md", index=True)
-    sections.append("Read topic notes on demand from the memory folders above. Codex lists skills natively.")
-    return "\n\n".join(sections)
+    return {folder / "AGENTS.md" for folder in [codex, *folders]}
 
 
 def run_hook(claude: Path | None) -> int:
     try:
-        if os.environ.get("CLI_SUBAGENTS_JOB_ID") or os.environ.get("CLI_SUBAGENTS_DEPTH"):
-            return 0
         payload = json.load(getattr(sys.stdin, "buffer", sys.stdin))
+        worker = os.environ.get("CLI_SUBAGENTS_JOB_ID") or os.environ.get("CLI_SUBAGENTS_DEPTH")
+        if worker and payload.get("source") != "compact":
+            return 0
         cwd = Path(payload["cwd"])
         if not cwd.is_absolute() or not cwd.is_dir():
             return 0
-        body = _session_context(cwd, claude or context.claude_dir(load_config()))
+        body = ""
+        if not worker or os.environ.get("CLI_SUBAGENTS_WORKER_CONTEXT") == "1":
+            body = context.session_context(cwd, claude or context.claude_dir(load_config()),
+                                           _native_agents(cwd.resolve(), default_primary("codex")), worker=bool(worker))
+        if worker and os.environ.get("CLI_SUBAGENTS_READ_FIRST") == "1":
+            from cli_subagents.jobs import read_spec
+            spec = read_spec(worker)
+            if Path(spec.cwd) == cwd:
+                body += "\n\n" + context.required_context(spec.cwd, spec.read_first)
+        if not body:
+            return 0
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": body}}))
     except Exception:
         return 0
@@ -150,7 +96,10 @@ def _merge_hook(data: dict, expected: dict | None) -> dict | None:
         updated.append(expected)
     if groups == updated:
         return None
-    return {**data, "hooks": {**hooks, "SessionStart": updated}}
+    result = {**hooks, "SessionStart": updated}
+    if not updated:
+        del result["SessionStart"]
+    return {**data, "hooks": result}
 
 
 def _owned_links(codex: Path) -> dict[str, str]:
@@ -177,7 +126,8 @@ def _update_links(codex: Path, claude: Path, install: bool, dry_run: bool) -> st
         return f"No Claude skills folder at {source}; left {dest} alone."
     if install:
         for skill in source.iterdir():
-            if not skill.name.startswith(".") and context.discoverable_skill(skill):
+            if (not skill.name.startswith(".") and context.discoverable_skill(skill)
+                    and not (Path.home() / ".agents/skills" / skill.name / "SKILL.md").is_file()):
                 if skill.name in owned or not os.path.lexists(dest / skill.name):
                     wanted[skill.name] = str(skill.absolute())
     if owned == wanted and (install or not record.exists()):
@@ -201,7 +151,19 @@ def _update_links(codex: Path, claude: Path, install: bool, dry_run: bool) -> st
     return f"Refreshed Claude skill links in {dest} ({len(owned)} linked)."
 
 
-def update(codex: Path, claude: Path, install: bool, dry_run: bool, *, refresh: bool = False) -> list[str]:
+def different_install(codex: Path, claude: Path) -> bool:
+    """A job run from a source checkout must not replace the installed hook command."""
+    data = fsutil.read_json(codex / "hooks.json", {})
+    expected = _hook_group(claude)["hooks"][0]
+    for group in data.get("hooks", {}).get("SessionStart", []):
+        for entry in group.get("hooks", []):
+            if entry.get("statusMessage") == HOOK_LABEL:
+                return any(entry.get(key) != expected.get(key) for key in ("command", "commandWindows"))
+    return False
+
+
+def update(codex: Path, claude: Path, install: bool, dry_run: bool, *, refresh: bool = False,
+           hook_only: bool = False) -> list[str]:
     from cli_subagents.setup import _merge_json_file
 
     path = codex / "hooks.json"
@@ -220,6 +182,8 @@ def update(codex: Path, claude: Path, install: bool, dry_run: bool, *, refresh: 
             lines.append(f"Codex SessionStart hook in {path} unchanged.")
     except ValueError as exc:
         lines.append(f"Left {path} alone: {exc}.")
+    if hook_only:
+        return lines
     with nullcontext() if dry_run else fsutil.file_lock(state_dir() / "codex-context-skills.lock"):
         result = _update_links(codex, claude, install, dry_run)
     if not refresh or result.startswith(("Would", "Refreshed")):

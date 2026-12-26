@@ -280,6 +280,7 @@ class RuntimeConfig:
     max_jobs_by_room: list[list[float | int]] = field(default_factory=list)
     pools: list[QuotaPool] = field(default_factory=list)
     web_search: str | None = None  # [codex] only; unset preserves Codex's default
+    worker_context: bool = False
     network_access: bool = True  # [codex] only: network inside the sandbox for edit jobs (local test sockets too)
     accounts: list[Account] = field(default_factory=list)
     enabled: bool = True  # [opencode]: auto-discover unless explicitly disabled
@@ -755,6 +756,9 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
     web_search = data.get("web_search")
     if web_search is not None and (name != "codex" or web_search not in WEB_SEARCH_MODES):
         raise ValueError(f"[{name}] web_search must be under [codex] and one of {WEB_SEARCH_MODES}")
+    if "worker_context" in data and name not in ("codex", "antigravity"):
+        raise ValueError("worker_context belongs under [codex] or [antigravity]")
+    worker_context = _flag(data.get("worker_context", False), f"[{name}] worker_context")
     network_access = data.get("network_access", True)
     if not isinstance(network_access, bool) or ("network_access" in data and name != "codex"):
         raise ValueError(f"[{name}] network_access must be true or false, under [codex] only")
@@ -831,6 +835,7 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
         max_jobs_by_room=_room_steps(name, data.get("max_jobs_by_room")),
         pools=_quota_pools(name, data.get("pools", [])),
         web_search=web_search,
+        worker_context=worker_context,
         network_access=network_access,
         accounts=accounts,
     )
@@ -1097,6 +1102,8 @@ def dump_config(config: Config) -> str:
             lines.append(f"max_jobs_by_room = {json.dumps(runtime.max_jobs_by_room)}")
         if name == "codex" and runtime.web_search is not None:
             lines.append(f"web_search = {_toml_value(runtime.web_search)}")
+        if name in ("codex", "antigravity") and runtime.worker_context:
+            lines.append("worker_context = true")
         if name == "codex" and not runtime.network_access:
             lines.append("network_access = false")
         lines += _reviewer_lines(name, runtime.reviewers or [])

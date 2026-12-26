@@ -333,6 +333,11 @@ def main(action: str, job_id: str | None = None) -> int:
             return code
         if action == "pending":
             output = pending_context(read_input())
+        elif action == "read-first" and job_id:
+            from cli_subagents.context import required_context
+            spec = jobs.read_spec(job_id)
+            output = {"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                              "additionalContext": required_context(spec.cwd, spec.read_first)}}
         elif action == "inbox":
             try:
                 sys.stdin.read()  # the hook payload isn't needed; drain it so the host's write never blocks

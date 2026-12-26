@@ -77,6 +77,9 @@ def _job_arguments(parser: argparse.ArgumentParser, *, optional_prompt: bool = F
     parser.add_argument("--cwd", default=os.getcwd())
     parser.add_argument("--model")
     parser.add_argument("--effort")
+    parser.add_argument("--strict-pins", action="store_true",
+                        help="Keep a named account, model and effort across attempts and continuations. "
+                             "Refuse a downgrade or a confirmed mismatch.")
     parser.add_argument(
         "--allow-same-account", metavar="USER_WORDS",
         help="No longer starts anything: a seat signed in to the calling session's own account is always "
@@ -90,6 +93,8 @@ def _job_arguments(parser: argparse.ArgumentParser, *, optional_prompt: bool = F
     parser.add_argument("--timeout", type=int, default=1800, help="Seconds (default 1800).")
     parser.add_argument("--add-dir", action="append", default=[])
     parser.add_argument("--resume-job")
+    parser.add_argument("--read-first", action="append", metavar="PATH",
+                        help="Supply a project Markdown file relative to --cwd before work. Repeat for more files.")
     parser.add_argument("--prompt-file", metavar="PATH",
                         help="Read the task from this UTF-8 file (kept as is) instead of the prompt argument.")
 
@@ -104,7 +109,6 @@ def _start(args: argparse.Namespace) -> dict[str, Any]:
     if args.prompt is None:
         raise ValueError("a prompt or --prompt-file is required")
     prompt = _read_stdin() if args.prompt == "-" else args.prompt
-    access = args.access or "edit"
     return jobs.create_job(
         runtime=args.runtime,
         prompt=prompt,
@@ -112,13 +116,15 @@ def _start(args: argparse.Namespace) -> dict[str, Any]:
         account=args.account,
         model=args.model,
         effort=args.effort,
+        strict_pins=args.strict_pins,
         **_overrides(args),
         allow_same_account=getattr(args, "allow_same_account", None),
-        access=access,
+        access=args.access,
         max_turns=args.max_turns,
         timeout_seconds=args.timeout,
         add_dirs=[str(Path(item).resolve()) for item in args.add_dir],
         resume_job=args.resume_job,
+        read_first=args.read_first,
     )
 
 
@@ -1028,13 +1034,13 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
 
     hook = sub.add_parser("hook", help="Claude Code hook commands (see hooks/hooks.json).")
     hook.add_argument(
-        "action", choices=("await", "pending", "inbox", "claude-sandbox",
+        "action", choices=("await", "pending", "inbox", "read-first", "claude-sandbox",
                            "claude-sandbox-start", "claude-sandbox-end"),
         help="await: wake the main session when a job finishes or asks something. "
         "pending: list uncollected results at session start. inbox: a worker's follow-ups. "
         "claude-sandbox/start/end: opt-in main-session PowerShell containment.",
     )
-    hook.add_argument("job_id", nargs="?", help="The worker's job (inbox only).")
+    hook.add_argument("job_id", nargs="?", help="The worker's job (inbox and read-first).")
 
     runner = sub.add_parser("_runner", help=argparse.SUPPRESS)
     runner.add_argument("job_id")

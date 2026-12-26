@@ -145,6 +145,7 @@ def runtime_config(g, name, root):
         "pools": [QuotaPool(f"pool{index}", g.list(lambda: some_text(g), 1, 3),
                             *(maybe(g, lambda: g.integer(1, 9)) for _ in range(4))) for index in range(g.integer(0, 2))],
         "web_search": maybe(g, lambda: g.choice(config_module.WEB_SEARCH_MODES)) if codex else None,
+        "worker_context": (codex or agy) and g.boolean(),
         "network_access": not codex or g.boolean(), "enabled": g.boolean(),
         "accounts": [] if name == "opencode" else [account(g, name, f"a{index}.{g.word()}", root)
                                                     for index in range(g.integer(0, 3))],

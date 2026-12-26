@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from typing import Any
 import uuid
 
@@ -657,7 +658,7 @@ class ClaudeRuntime:
         warnings: list[str] = []
         quiet = thinks_aloud(model)
         argv += ["--settings", str(self._job_settings(spec.job_id, setup, warnings, access=spec.access,
-                                                      can_delegate=spec.can_delegate, plain_style=quiet,
+                                                      can_delegate=spec.can_delegate, plain_style=quiet, read_first=bool(spec.read_first),
                                                       thinking_summaries=not _custom_endpoint(account)))]
         servers = dict((read_json(Path(setup["mcp_config_path"]), {}) or {}).get("mcpServers") or {}) if setup.get("mcp_config_path") else {}
         servers[PARENT_SERVER] = parent_server(spec.job_id)
@@ -700,12 +701,12 @@ class ClaudeRuntime:
         env["DISABLE_AUTOUPDATER"] = "1"
         env["CLI_SUBAGENTS_DEPTH"] = str(spec.depth)
         env["CLI_SUBAGENTS_JOB_ID"] = spec.job_id
-        stdin = ("" if spec.resume_session else parent_note(spec.parent, "claude")) + prompt
+        stdin = parent_note(spec.parent, "claude") + prompt
         return Launch(argv=argv, env=env, stdin=stdin, session_id=session_id, warnings=warnings)
 
     def _job_settings(self, job_id: str, setup: dict[str, Any], warnings: list[str], *, access: str = "edit",
                       can_delegate: bool = False, plain_style: bool = False,
-                      thinking_summaries: bool = False) -> Path:
+                      thinking_summaries: bool = False, read_first: bool = False) -> Path:
         """The account's overlay plus inbox delivery and, for read jobs, shell validation.
 
         The hook is added next to the user's own hooks, never in place of them.
@@ -722,6 +723,12 @@ class ClaudeRuntime:
             settings["hooks"] = hooks
         else:
             warnings.append("settings.json hooks are not in the expected shape; the worker inbox hook was not added")
+        if read_first:
+            from cli_subagents.hooks import shell_command
+            shim = Path(__file__).resolve().parents[1] / "hook_shim.py"
+            entry = shell_command([sys.executable, "-I", str(shim), "--home", str(home()), "hook", "read-first", job_id])
+            group = {"matcher": "compact", "hooks": [entry]}
+            settings["hooks"] = {**hooks, "SessionStart": [*hooks.get("SessionStart", []), group]}
         if access == "read":
             hooks = settings.get("hooks", {})
             if not isinstance(hooks, dict) or not isinstance(hooks.get("PreToolUse", []), list):

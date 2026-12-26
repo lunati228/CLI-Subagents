@@ -102,7 +102,7 @@ The block tells the agent where to find your global and project instructions, sk
 
 For skills marked `disable-model-invocation: true` in the top level of `SKILL.md` frontmatter, csa skips the Codex link and adds the name to Antigravity's exclusions. The shared block and cross-host notes tell agents to use these skills only when you or a plan you approved explicitly name them. You can still ask the agent to read the original `SKILL.md`.
 
-Text outside the markers stays in place. The first change to an existing file keeps a copy beside it (`*.csa-context-backup`). Each job start and `csa update` refresh existing installations, including adding the Codex hook and links to older block-only setups. They never add a block you removed.
+Text outside the markers stays in place. The first change to an existing file keeps a copy beside it (`*.csa-context-backup`). Job starts from the same installation and `csa update` refresh existing installations, including adding the Codex hook and links to older block-only setups. They never add a block you removed.
 
 ```bash
 csa context              # print the block
@@ -113,7 +113,18 @@ csa context --remove     # remove csa's block, hook, skill links and manifest en
 
 `csa setup --no-context` skips these changes. MCP servers are not part of the block: each app keeps its own server list.
 
-Jobs that csa starts in another CLI still get a short per-job note. When the worker's own global file already carries a current block, that note leaves out the global files and skill folders and keeps what belongs to the job's folder: the instruction files of the folder and its parents (up to your home folder inside it, else the drive root, for Claude Code; up to the git checkout root for Codex and Antigravity) and the folder's project notes.
+### What reaches a worker
+
+A cross-CLI job receives a note pointing to relevant parent instructions, project skills and memory on each launch and continuation. Managed Antigravity homes also get a filtered skills manifest. Paths resolve against the source home. Existing native names win. Custom manifests with unsupported selectors stay local. Keep a single copy of each skill, including any reference files it uses.
+
+To send the contents of Claude instructions and up to 200 lines from each relevant memory index to workers, first review what those files contain. Enable `worker_context = true` under the existing `[codex]` or `[antigravity]` section of your CSA config only for providers you trust with this data. It defaults to false. Both homes need the shared block. Codex receives the text on stdin. Antigravity receives a private per-attempt `GEMINI.md`. When the combined file would exceed 24,000 bytes, CSA warns and keeps the original pointers. An unmanaged Antigravity home has no private copy.
+
+To require project documents for a particular job, add `--read-first plan.md --read-first research/notes.md` or pass `read_first` as a list to `subagent_start`. Use regular UTF-8 Markdown files under the job folder, up to 128 KiB combined. CSA checks them again on each launch and resume. Missing or oversized files stop the job. Antigravity requires a managed home with room in its 24,000-byte rule budget. Moving a continuation changes where those relative paths resolve.
+
+Claude workers use a compact hook for required documents. Codex can reload them on compaction with a trusted SessionStart hook. For a secondary Codex home use `csa context --target codex --account NAME --install --dry-run`, inspect the result, then omit `--dry-run` and review `/hooks` in that account. Use `--remove` with the same target and account to undo it. This manages only the CSA handler. Login, trust and other hooks remain local. Antigravity has no equivalent compaction event in this integration.
+
+Delivery cannot establish that the model followed a rule. Keep safety checks in the runtime and Git hooks. Native subagents use the host's own permissions and context rules.
+
 
 ## Any other MCP client
 
@@ -127,6 +138,6 @@ Copy the whole `skills/cli-subagents/` folder into the client's skills if it sup
 
 ## Which subagent CLI runs the work
 
-That's chosen per job with `runtime` (`claude`, `codex`, `antigravity` or `opencode`), independent of the host. A Codex session can start Claude Code subagents and the other way round. A subagent in a different CLI than its host gets a short note naming the host's instruction files (the job folder's and its parents'), skill folders and project notes, so it can follow the same conventions without anything being copied. With the [shared-context block](#your-claude-code-context-in-codex-and-antigravity) in place, the note names only what belongs to the job's folder.
+That's chosen per job with `runtime` (`claude`, `codex`, `antigravity` or `opencode`), independent of the host. A Codex session can start Claude Code subagents and the other way round. A subagent in a different CLI than its host gets a short note naming the host's instruction files (the job folder's and its parents'), skill folders and project notes, so it can follow the same conventions. With the [shared-context block](#your-claude-code-context-in-codex-and-antigravity) in place, the note names only what belongs to the job's folder.
 
 OpenCode is a worker only in this version, so there is no `csa setup --host opencode`. csa discovers the `opencode` v2 binary automatically; an absent binary adds no setup requirement, and `[opencode] enabled = false` turns it off. Free models are for personal projects only. See [OpenCode](opencode.md) for model defaults, data terms and the sandbox (csa's own on Windows; on macOS and Linux, Fence if you install it).

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.101
+
+- Managed Antigravity workers can discover global Claude skills and their references. Native names and manual-only skills retain their precedence.
+- [Worker context](docs/hosts.md#what-reaches-a-worker) is opt-in. Use `--read-first` for required project documents. Secondary Codex profiles can install their own context hook. A job from another checkout leaves the installed hook alone.
+- `--strict-pins` keeps named choices on retries and continuations. Model and effort evidence are reported separately. Omitted access on a resumed job now inherits its previous access.
+
 ## 0.2.100
 
 - `csa pick --pool NAME` limits the suggestions to the named pool. When it cannot take the job, the caller should ask before switching. Local delegation rules also decide when to resume a conversation or start fresh.

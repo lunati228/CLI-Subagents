@@ -18,8 +18,10 @@ class RepositoryChecks(unittest.TestCase):
         Path("guide.md").write_text("# Start\n", encoding="utf-8")
         files = {"README.md", "guide.md"}
         self.assertEqual(list(check.links(files)), [])
-        for wrong in ({"README.md"}, {"README.md", "Guide.md"}):
-            self.assertEqual(list(check.links(wrong)), ["README.md:1: repair link to guide.md"])
+        expected = ["README.md:1: repair link to guide.md"]
+        self.assertEqual(list(check.links({"README.md"})), expected)
+        Path("guide.md").rename("Guide.md")
+        self.assertEqual(list(check.links({"README.md", "Guide.md"})), expected)
 
     def test_anchors_ignore_code_and_number_repeated_headings(self):
         path = Path("notes.md")

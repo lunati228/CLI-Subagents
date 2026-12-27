@@ -19,7 +19,6 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import tomllib
 from typing import Any
 
@@ -28,7 +27,7 @@ from cli_subagents.hosts import parent_note
 from cli_subagents.config import Account, RuntimeConfig, state_dir
 from cli_subagents import mcp_translate
 from cli_subagents.plans import EFFORTS
-from cli_subagents.fsutil import copy_exclusive, file_lock, find_program, is_link, locate_program, no_window_kwargs, same_path, write_text
+from cli_subagents.fsutil import copy_exclusive, file_lock, find_program, is_link, locate_program, same_path, write_text
 from cli_subagents.runtimes.base import (
     DELEGATE_NOTE,
     WORKER_TOOLS_NOTE,
@@ -41,11 +40,10 @@ from cli_subagents.runtimes.base import (
     JobSpec,
     Launch,
     apply_proxy_env,
-    cached_probe,
     clean_environment,
     effective_proxy,
-    env_fingerprint,
 )
+from cli_subagents.runtimes.probes import RuntimeProbes
 
 SYNC_PLAN = sync.SyncPlan(folders=("skills", "plugins"), files=("AGENTS.md",))  # entries linked, file hard-linked
 FILE_AUTH = "cli_auth_credentials_store=file"
@@ -56,15 +54,21 @@ FILE_AUTH = "cli_auth_credentials_store=file"
 MAX_EFFORT_SINCE = (0, 138, 0)
 
 
+def _optional_config(path: Path) -> dict[str, Any]:
+    """Ignore unreadable settings for optional overrides (RT-21). MCP enforcement must fail closed."""
+
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return {}
+
+
 def configured_model(files: list[Path]) -> str | None:
     """The `model` these config.toml files set, the last one winning; None when a profile may set another."""
 
     model = None
     for path in files:
-        try:
-            data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-            continue
+        data = _optional_config(path)
         if "profile" in data:
             return None
         model = data.get("model", model)
@@ -122,12 +126,28 @@ STORAGE_RE = re.compile(
     re.IGNORECASE,
 )
 
-
-def _without_storage_errors(text: str) -> str:
-    return "\n".join(line for line in text.splitlines() if not STORAGE_RE.search(line))
 CAPACITY_RE = re.compile(r"selected model is at capacity|\bserver(?:[ _]is)?[ _]overloaded\b", re.IGNORECASE)
 AUTH_RE = re.compile(r"not logged in|\b401\b|unauthorized|log ?in again|token (has )?expired|refresh token", re.IGNORECASE)
 TOOL_ITEMS = {"command_execution", "file_change", "mcp_tool_call", "web_search"}
+
+
+def _without_storage_errors(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not STORAGE_RE.search(line))
+
+
+def _failure_outcome(terminal: str, stderr: str, diagnostics: str, *, failed_turn: bool) -> str:
+    # RT-25/L3: a turn.failed diagnosis wins even over stderr auth. A retry
+    # quota without a failed turn must yield to stderr auth instead.
+    if AUTH_RE.search(terminal):
+        return AUTH
+    if failed_turn and LIMIT_RE.search(_without_storage_errors(terminal)):
+        return USAGE_LIMIT
+    if AUTH_RE.search(_without_storage_errors(stderr)):
+        return AUTH
+    # With no terminal diagnosis, include earlier retry events as a fallback.
+    if LIMIT_RE.search(_without_storage_errors(diagnostics)):
+        return USAGE_LIMIT
+    return AUTH if AUTH_RE.search(diagnostics) else ERROR
 
 
 ROLLOUT_TAIL_BYTES = 4_000_000
@@ -213,11 +233,7 @@ def is_project_trusted(home: Path, project_dir: Path) -> bool:
     cfg = home / "config.toml"
     if not cfg.is_file():
         return False
-    try:
-        data = tomllib.loads(cfg.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return False
-    projects = data.get("projects")
+    projects = _optional_config(cfg).get("projects")
     if not isinstance(projects, dict):
         return False
     target = _norm_project_key(project_dir)
@@ -322,10 +338,7 @@ def configured_server_names(files: list[Path]) -> set[str]:
 
     names: set[str] = set()
     for path in files:
-        try:
-            servers = tomllib.loads(path.read_text(encoding="utf-8-sig")).get("mcp_servers")
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-            continue
+        servers = _optional_config(path).get("mcp_servers")
         if isinstance(servers, dict):
             names.update(str(name) for name in servers)
     return names
@@ -369,11 +382,7 @@ def reasoning_summary_args(config: RuntimeConfig, files: list[Path]) -> list[str
     profile = None
     profiles: dict[str, Any] = {}
     for path in files:
-        try:
-            # RT-21: a malformed (e.g. untrusted) project file must not abort the launch here.
-            data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-            continue
+        data = _optional_config(path)
         if "model_reasoning_summary" in data:
             return []
         profile = data.get("profile", profile)
@@ -388,11 +397,7 @@ def reasoning_summary_args(config: RuntimeConfig, files: list[Path]) -> list[str
 def configured_windows_sandbox(home: Path) -> str | None:
     """The `[windows] sandbox` value in the account home's config.toml, or None when it sets none."""
 
-    try:
-        data = tomllib.loads((home / "config.toml").read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return None
-    table = data.get("windows")
+    table = _optional_config(home / "config.toml").get("windows")
     value = table.get("sandbox") if isinstance(table, dict) else None
     return str(value) if value is not None else None
 
@@ -562,12 +567,7 @@ def _owned_entries(data: dict[str, Any]) -> list[tuple[tuple[str, ...], Any]]:
 
     entries: list[tuple[tuple[str, ...], Any]] = []
     for prefix in ACCOUNT_TABLES:
-        node: Any = data
-        for part in prefix:
-            if not isinstance(node, dict) or part not in node:
-                node = None
-                break
-            node = node[part]
+        _, node = _get_path(data, prefix)
         if isinstance(node, dict):
             for key, value in node.items():
                 entries.append(((*prefix, key), value))
@@ -650,9 +650,7 @@ def merge_config(primary: str, account: str) -> str:
 
     owned = _owned_entries(account_data) if account_data is not None else []
     kept = [(name, array, text) for name, array, text in _toml_blocks(account) if _account_owned(name)]
-    if account_data is not None and not owned:
-        return primary
-    if not kept and not owned:
+    if not owned and (account_data is not None or not kept):
         return primary
     own = {name for name, _array, _text in kept}
     parts = [text for name, _array, text in _toml_blocks(primary) if not (_account_owned(name) and name in own)]
@@ -673,17 +671,10 @@ def merge_config(primary: str, account: str) -> str:
                 return merged
             merged_data = None
         if merged_data is None or not all(_get_path(merged_data, path) == (True, val) for path, val in owned):
-            def _clone(obj: Any) -> Any:
-                if isinstance(obj, dict):
-                    return {k: _clone(v) for k, v in obj.items()}
-                if isinstance(obj, list):
-                    return [_clone(v) for v in obj]
-                return obj
-
-            rebuilt = _clone(primary_data)
+            # Both trees were parsed locally. Rebuild directly in the primary tree.
             for path, value in owned:
-                _set_path(rebuilt, path, _clone(value))
-            merged = _dump_toml(rebuilt)
+                _set_path(primary_data, path, value)
+            merged = _dump_toml(primary_data)
             verified = tomllib.loads(merged)
             if not all(_get_path(verified, path) == (True, val) for path, val in owned):
                 raise ValueError("merged Codex config could not preserve account-owned settings")
@@ -778,40 +769,23 @@ class CodexParser:
             return AttemptResult(SUCCESS, text=self.last_text, **common)
         # A completed turn can be followed by a fatal CLI failure. Keep earlier
         # recovered errors as warnings, but classify later errors and stderr.
-        sources = [*self.failures, *self.error_events[self._completed_error_count:], stderr_tail]
+        errors = self.error_events[self._completed_error_count:]
+        sources = [*self.failures, *errors, stderr_tail]
         haystack = "\n".join(part for part in sources if part)
         details = "\n".join(part for part in (haystack, *self.error_events, *self.error_items, stderr_tail) if part)
         message = next((line.strip() for line in details.splitlines() if line.strip()), "")[:300]
-        terminal = self.failures[-1:] or self.error_events[self._completed_error_count:][-1:]
-        terminal_text = "\n".join(terminal)
-        if CAPACITY_RE.search("\n".join([*terminal, stderr_tail])):
+        terminal_events = self.failures or errors
+        terminal = terminal_events[-1] if terminal_events else ""
+        if CAPACITY_RE.search(f"{terminal}\n{stderr_tail}"):
             return AttemptResult(ERROR, message=message or "model at capacity", text=self.last_text,
                                  error_text=details[-4000:], at_capacity=True, **common)
-        # RT-25: the terminal failure carries the diagnosis; earlier retry diagnostics
-        # (recovered error events still in `haystack`) only count as a fallback below.
-        # Terminal auth may live only in stderr; storage lines are stripped first (RT-26).
-        # L3: a turn.failed usage-limit diagnosis beats a stderr 401. Only the
-        # turn.failed text pre-empts stderr auth, so a retry quota that merely
-        # fell back into `terminal_text` still loses to a stderr-only 401.
-        failure_text = "\n".join(self.failures[-1:])
-        if AUTH_RE.search(failure_text):
+        outcome = _failure_outcome(terminal, stderr_tail, haystack, failed_turn=bool(self.failures))
+        if outcome == AUTH:
             return AttemptResult(AUTH, message=message or "authentication failed", text=self.last_text, **common)
-        if LIMIT_RE.search(_without_storage_errors(failure_text)):
+        if outcome == USAGE_LIMIT:
             return AttemptResult(
                 USAGE_LIMIT, message=message or "usage limit reached", text=self.last_text, error_text=details[-4000:], **common
             )
-        if AUTH_RE.search(terminal_text) or AUTH_RE.search(_without_storage_errors(stderr_tail)):
-            return AttemptResult(AUTH, message=message or "authentication failed", text=self.last_text, **common)
-        if LIMIT_RE.search(_without_storage_errors(terminal_text)):
-            return AttemptResult(
-                USAGE_LIMIT, message=message or "usage limit reached", text=self.last_text, error_text=details[-4000:], **common
-            )
-        if LIMIT_RE.search(_without_storage_errors(haystack)):
-            return AttemptResult(
-                USAGE_LIMIT, message=message or "usage limit reached", text=self.last_text, error_text=details[-4000:], **common
-            )
-        if AUTH_RE.search(haystack):
-            return AttemptResult(AUTH, message=message or "authentication failed", text=self.last_text, **common)
         message = f"codex exited with status {exit_code}" + (f": {message}" if message else "")
         return AttemptResult(ERROR, message=message, text=self.last_text, **common)
 
@@ -822,7 +796,7 @@ def require_local_command(args: list[str]) -> None:
             raise ValueError("CSA runs Codex locally. Use codex exec --cloud directly on your own approved login or csa cloud for another eligible account.")
 
 
-class CodexRuntime:
+class CodexRuntime(RuntimeProbes):
     name = "codex"
     _attempt_account: str | None = None
     _attempt_home: Path | None = None
@@ -863,78 +837,21 @@ class CodexRuntime:
     def _auth_args(self, account: Account) -> list[str]:
         return [] if account.is_primary else ["-c", FILE_AUTH]
 
-    def _run_quiet_streams(
-        self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None
-    ) -> tuple[int, str, str]:
-        """Run quietly, keeping stdout and stderr separate (RT-32)."""
-
-        command = self.find_binary(config)
-        if not command:
-            return 127, "codex binary not found", ""
-        try:
-            completed = subprocess.run(
-                [*command, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=60, env=env, stdin=subprocess.DEVNULL, **no_window_kwargs(),
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return 1, f"{type(exc).__name__}: {exc}", ""
-        return completed.returncode, completed.stdout or "", completed.stderr or ""
-
-    def _run_quiet(self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None) -> tuple[int, str]:
-        code, stdout, stderr = self._run_quiet_streams(config, args, env)
-        return code, stdout + stderr
-
-    def version(self, config: RuntimeConfig) -> str | None:
-        try:
-            command = self.find_binary(config)
-            env = clean_environment()
-            key = ("codex", "version", tuple(command), env_fingerprint(env)) if command else None
-        except Exception:
-            key = None  # unkeyable config (e.g. a test double): probe uncached, as before
-        if key is None:
-            code, output = self._run_quiet(config, ["--version"], env=clean_environment())
-            return output.strip().splitlines()[0] if code == 0 and output.strip() else None
-
-        def probe() -> str | None:
-            code, output = self._run_quiet(config, ["--version"], env=env)
-            return output.strip().splitlines()[0] if code == 0 and output.strip() else None
-
-        return cached_probe(key, probe, cacheable=lambda value: value is not None)
-
-    def auth_status(self, config: RuntimeConfig, account: Account) -> dict[str, Any]:
-        """`codex login status` for one account. Makes no model request."""
-
-        try:
-            command = self.find_binary(config)
-            env = self.account_env(config, account)
-            # The env carries CODEX_HOME for a non-default home; home/is_primary are
-            # keyed too (is_primary also picks the `login status` args), conservatively.
-            key = (("codex", "auth", tuple(command), env_fingerprint(env),
-                    str(account.home), account.is_primary) if command else None)
-        except Exception:
-            key = None  # unkeyable config (e.g. a test double): probe uncached, as before
-        if key is None:
-            return self._auth_status_probe(config, account)
-        return cached_probe(key, lambda: self._auth_status_probe(config, account),
-                            cacheable=lambda value: bool(value.get("loggedIn")))
-
     def _auth_status_probe(self, config: RuntimeConfig, account: Account) -> dict[str, Any]:
         code, stdout, stderr = self._run_quiet_streams(
             config, ["login", "status", *self._auth_args(account)], env=self.account_env(config, account))
         # RT-32: find the complete status line within stdout (a warning may precede it);
         # stderr is searched line-wise too, but never glued onto stdout's first line.
-        lines = [line.strip() for line in (stdout or "").splitlines() if line.strip()]
-        logged_in = code == 0 and any(line.lower().startswith("logged in") for line in lines)
-        if not logged_in and code == 0:
-            logged_in = any(line.strip().lower().startswith("logged in")
-                            for line in (stderr or "").splitlines() if line.strip())
-        combined = (stdout or "") + (stderr or "")
+        lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+        stderr_lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+        logged_in = code == 0 and any(line.lower().startswith("logged in") for line in (*lines, *stderr_lines))
+        combined = (stdout + stderr).lower()
         method = None
-        if "chatgpt" in combined.lower():
+        if "chatgpt" in combined:
             method = "chatgpt"
-        elif "api key" in combined.lower():
+        elif "api key" in combined:
             method = "api_key"
-        detail_lines = lines or [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+        detail_lines = lines or stderr_lines
         return {"loggedIn": logged_in, "authMethod": method, "detail": detail_lines[-1][:200] if detail_lines else None}
 
     def login_command(self, config: RuntimeConfig, account: Account) -> tuple[list[str], dict[str, str]]:

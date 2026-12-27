@@ -23,7 +23,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 from typing import Any
 import uuid
@@ -38,7 +37,6 @@ from cli_subagents.fsutil import (
     link_target,
     locate_program,
     make_dir_link,
-    no_window_kwargs,
     read_json,
     replace_with_copy,
     same_path,
@@ -61,11 +59,10 @@ from cli_subagents.runtimes.base import (
     JobSpec,
     Launch,
     apply_proxy_env,
-    cached_probe,
     clean_environment,
     effective_proxy,
-    env_fingerprint,
 )
+from cli_subagents.runtimes.probes import RuntimeProbes
 
 SYNC_PLAN = sync.SyncPlan(
     whole=("agents", "commands", "output-styles", "rules", "workflows"),
@@ -271,43 +268,30 @@ class ClaudeParser:
         is_error = bool(self.result and result.get("is_error"))
         error_text = str(result.get("result") or "") if is_error or not self.result else ""
         errors_text = "\n".join(str(item) for item in result.get("errors") or [])
-        haystack = "\n".join(part for part in (error_text, stderr_tail, self.last_retry_error or "") if part)
-        # RT-25: terminal fields (result text, errors[], stderr, status codes) carry the
-        # diagnosis; api_retry diagnostics are consulted only when they lack one.
-        terminal = "\n".join(part for part in (error_text, errors_text, stderr_tail) if part)
-        if result.get("api_error_status") == 529 or CAPACITY_RE.search(terminal):
+        result_errors = "\n".join(part for part in (error_text, errors_text) if part)
+        terminal = "\n".join(part for part in (result_errors, stderr_tail) if part)
+        status = result.get("api_error_status")
+        if status == 529 or CAPACITY_RE.search(terminal):
             return AttemptResult(ERROR, message=_first_line(terminal) or "model at capacity (HTTP 529)",
                                  text=text, error_text=terminal[-4000:], at_capacity=True, **common)
+        if status == 401:
+            return AttemptResult(AUTH, message=_first_line(terminal) or "authentication failed", text=text, **common)
+
+        # RT-25: only consult retry diagnostics when terminal fields lack a diagnosis.
+        haystack = "\n".join(part for part in (error_text, stderr_tail, self.last_retry_error or "") if part)
         rejected = bool(self.rate_limit and self.rate_limit.get("status") == "rejected")
-        status_429 = result.get("api_error_status") == 429
-        # A 429 or a `rejected` rate-limit event alone isn't enough (server throttling,
-        # an unrelated failure after a rejected window): it needs an error result that
-        # points at a limit as well.
-        names_limit = is_error and (status_429 or bool(LIMIT_HINT_RE.search("\n".join(part for part in (error_text, errors_text) if part))))
-        terminal_limited = not NOT_LIMIT_RE.search(terminal) and (
-            bool(LIMIT_RE.search(terminal)) or (rejected and names_limit))
-        if result.get("api_error_status") == 401:
-            return AttemptResult(AUTH, message=_first_line(terminal) or "authentication failed", text=text, **common)
-        if terminal_limited:
-            resets_at = _timestamp(self.rate_limit.get("resetsAt")) if rejected and self.rate_limit else None
-            return AttemptResult(
-                USAGE_LIMIT, message=_first_line(terminal) or "usage limit reached", text=text, resets_at=resets_at,
-                error_text=terminal[-4000:], **common,
-            )
-        if AUTH_RE.search(terminal) or TERMINAL_AUTH_RE.search(terminal):
-            return AttemptResult(AUTH, message=_first_line(terminal) or "authentication failed", text=text, **common)
-        # Fallback: no terminal diagnosis, so retry diagnostics may still classify.
-        not_limit = bool(NOT_LIMIT_RE.search(haystack))
-        fallback_names_limit = is_error and (status_429 or bool(LIMIT_HINT_RE.search(error_text)))
-        limited = not not_limit and (bool(LIMIT_RE.search(haystack)) or (rejected and fallback_names_limit))
-        if limited:
-            resets_at = _timestamp(self.rate_limit.get("resetsAt")) if rejected and self.rate_limit else None
-            return AttemptResult(
-                USAGE_LIMIT, message=_first_line(haystack) or "usage limit reached", text=text, resets_at=resets_at,
-                error_text=haystack[-4000:], **common,
-            )
-        if AUTH_RE.search(haystack):
-            return AttemptResult(AUTH, message=_first_line(haystack) or "authentication failed", text=text, **common)
+        for diagnostic, hints, is_terminal in ((terminal, result_errors, True), (haystack, error_text, False)):
+            # A rejected window alone can be unrelated. Require a limit hint in
+            # the error result itself before treating that event as exhaustion.
+            hinted = rejected and is_error and (status == 429 or LIMIT_HINT_RE.search(hints))
+            if not NOT_LIMIT_RE.search(diagnostic) and (LIMIT_RE.search(diagnostic) or hinted):
+                resets_at = _timestamp(self.rate_limit.get("resetsAt")) if rejected and self.rate_limit else None
+                return AttemptResult(
+                    USAGE_LIMIT, message=_first_line(diagnostic) or "usage limit reached", text=text, resets_at=resets_at,
+                    error_text=diagnostic[-4000:], **common,
+                )
+            if AUTH_RE.search(diagnostic) or (is_terminal and TERMINAL_AUTH_RE.search(diagnostic)):
+                return AttemptResult(AUTH, message=_first_line(diagnostic) or "authentication failed", text=text, **common)
         message = f"claude exited with status {exit_code}"
         detail = _first_line(haystack)
         if detail:
@@ -339,7 +323,7 @@ def _custom_endpoint(account: Account) -> bool:
     return isinstance(env, dict) and bool(str(env.get("ANTHROPIC_BASE_URL") or "").strip())
 
 
-class ClaudeRuntime:
+class ClaudeRuntime(RuntimeProbes):
     name = "claude"
 
     def find_binary(self, config: RuntimeConfig) -> list[str] | None:
@@ -370,74 +354,12 @@ class ClaudeRuntime:
         candidates += sorted((path for path in bundles if Path(path).is_file()), key=_version_key, reverse=True)
         return [candidates[0]] if candidates else None
 
-    def _run_quiet_streams(
-        self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None
-    ) -> tuple[int, str, str]:
-        """Run quietly, keeping stdout and stderr separate (RT-32)."""
-
-        command = self.find_binary(config)
-        if not command:
-            return 127, "claude binary not found", ""
-        try:
-            completed = subprocess.run(
-                [*command, *args],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=60,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                **no_window_kwargs(),
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return 1, f"{type(exc).__name__}: {exc}", ""
-        return completed.returncode, completed.stdout or "", completed.stderr or ""
-
-    def _run_quiet(self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None) -> tuple[int, str]:
-        code, stdout, stderr = self._run_quiet_streams(config, args, env)
-        return code, stdout + stderr
-
-    def version(self, config: RuntimeConfig) -> str | None:
-        try:
-            command = self.find_binary(config)
-            env = clean_environment()
-            key = ("claude", "version", tuple(command), env_fingerprint(env)) if command else None
-        except Exception:
-            key = None  # unkeyable config (e.g. a test double): probe uncached, as before
-        if key is None:
-            code, output = self._run_quiet(config, ["--version"], env=clean_environment())
-            return output.strip().splitlines()[0] if code == 0 and output.strip() else None
-
-        def probe() -> str | None:
-            code, output = self._run_quiet(config, ["--version"], env=env)
-            return output.strip().splitlines()[0] if code == 0 and output.strip() else None
-
-        return cached_probe(key, probe, cacheable=lambda value: value is not None)
-
     def account_env(self, config: RuntimeConfig, account: Account) -> dict[str, str]:
         env = clean_environment()
         apply_proxy_env(env, effective_proxy(config, account))
         if not (account.is_primary and same_path(account.home, _default_dir())):
             env["CLAUDE_CONFIG_DIR"] = str(account.home)
         return env
-
-    def auth_status(self, config: RuntimeConfig, account: Account) -> dict[str, Any]:
-        """`claude auth status --json` for one account. Makes no model request."""
-
-        try:
-            command = self.find_binary(config)
-            env = self.account_env(config, account)
-            # The env carries CLAUDE_CONFIG_DIR when the account has its own folder;
-            # home/is_primary are keyed too, conservatively, for the default-folder case.
-            key = (("claude", "auth", tuple(command), env_fingerprint(env),
-                    str(account.home), account.is_primary) if command else None)
-        except Exception:
-            key = None  # unkeyable config (e.g. a test double): probe uncached, as before
-        if key is None:
-            return self._auth_status_probe(config, account)
-        return cached_probe(key, lambda: self._auth_status_probe(config, account),
-                            cacheable=lambda value: bool(value.get("loggedIn")))
 
     def _auth_status_probe(self, config: RuntimeConfig, account: Account) -> dict[str, Any]:
         code, stdout, stderr = self._run_quiet_streams(config, ["auth", "status", "--json"], env=self.account_env(config, account))
@@ -598,15 +520,17 @@ class ClaudeRuntime:
             if isinstance(user, dict):
                 servers.update(user)
             projects = state.get("projects")
-            if isinstance(projects, dict):
-                for key, project in projects.items():
-                    if isinstance(project, dict) and _norm(str(key)) == wanted:
-                        local = project.get("mcpServers")
-                        if isinstance(local, dict):
-                            servers.update(local)
-                        names = project.get("disabledMcpServers")
-                        if isinstance(names, list):
-                            disabled.update(str(item) for item in names)
+            if not isinstance(projects, dict):
+                continue
+            for key, project in projects.items():
+                if not isinstance(project, dict) or _norm(str(key)) != wanted:
+                    continue
+                local = project.get("mcpServers")
+                if isinstance(local, dict):
+                    servers.update(local)
+                names = project.get("disabledMcpServers")
+                if isinstance(names, list):
+                    disabled.update(str(item) for item in names)
         for path in (primary / "settings.json", primary / "settings.local.json"):
             layer = read_json(path, {}) or {}
             if isinstance(layer, dict) and isinstance(layer.get("disabledMcpServers"), list):

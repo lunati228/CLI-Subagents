@@ -8,6 +8,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 from typing import Any, Callable, Hashable, Protocol, TypeVar
@@ -56,20 +57,21 @@ KEEP_ENV = {"CLAUDE_CODE_GIT_BASH_PATH", "CLI_SUBAGENTS_HOME"}
 PARENT_SERVER = "csa-parent"
 
 
+def _mcp_server(*args: str, **env: str) -> dict[str, Any]:
+    from cli_subagents.config import home
+
+    package_root = Path(__file__).resolve().parents[2]
+    return {
+        "command": sys.executable,
+        "args": ["-I", str(package_root / "cli_subagents" / "__main__.py"), "mcp", *args],
+        "env": {"PYTHONPATH": str(package_root), "CLI_SUBAGENTS_HOME": str(home()), **env},
+    }
+
+
 def parent_server(job_id: str) -> dict[str, Any]:
     """MCP server entry that gives a worker message_parent, ask_parent and check_parent_messages."""
 
-    import sys
-    from pathlib import Path
-
-    from cli_subagents.config import home
-
-    package_root = str(Path(__file__).resolve().parents[2])
-    return {
-        "command": sys.executable,
-        "args": ["-I", str(Path(package_root) / "cli_subagents" / "__main__.py"), "mcp", "--worker", job_id],
-        "env": {"PYTHONPATH": package_root, "CLI_SUBAGENTS_HOME": str(home())},
-    }
+    return _mcp_server("--worker", job_id)
 
 
 def delegate_server(job_id: str, depth: int, host: str) -> dict[str, Any]:
@@ -81,22 +83,7 @@ def delegate_server(job_id: str, depth: int, host: str) -> dict[str, Any]:
     everything the server says.
     """
 
-    import sys
-    from pathlib import Path
-
-    from cli_subagents.config import home
-
-    package_root = str(Path(__file__).resolve().parents[2])
-    return {
-        "command": sys.executable,
-        "args": ["-I", str(Path(package_root) / "cli_subagents" / "__main__.py"), "mcp", "--host", host, "--neutral"],
-        "env": {
-            "PYTHONPATH": package_root,
-            "CLI_SUBAGENTS_HOME": str(home()),
-            "CLI_SUBAGENTS_DEPTH": str(depth),
-            "CLI_SUBAGENTS_JOB_ID": job_id,
-        },
-    }
+    return _mcp_server("--host", host, "--neutral", CLI_SUBAGENTS_DEPTH=str(depth), CLI_SUBAGENTS_JOB_ID=job_id)
 
 
 WORKER_TOOLS_NOTE = (

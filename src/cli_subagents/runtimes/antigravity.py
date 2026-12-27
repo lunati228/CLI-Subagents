@@ -41,7 +41,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import time
-from typing import Any, Iterable, Iterator
+from typing import TYPE_CHECKING, Any, Iterable, Iterator
 
 from cli_subagents import agy_review, agy_steer, mcp_translate, messages, sync
 from cli_subagents.agy_review import store as review_store
@@ -86,6 +86,9 @@ from cli_subagents.runtimes.base import (
     parent_server,
 )
 from cli_subagents.runtimes.reviewers import AGY_REVIEW_BUDGET, build_chain
+
+if TYPE_CHECKING:
+    from cli_subagents.runtimes.base import AttemptDetails
 
 MAX_PROMPT_CHARS = 24_000  # the prompt travels as one command-line argument
 MAX_WINDOWS_CMDLINE_UTF16 = 32_000  # Windows limits the whole quoted command line, in UTF-16 code units
@@ -547,7 +550,7 @@ def quota_windows(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def _reset_time(result: dict[str, Any], error: Any, text: str) -> float | None:
-    values = []
+    values: list[Any] = []
     for source in (result, error if isinstance(error, dict) else {}):
         values.extend(source.get(key) for key in ("resets_at", "resetsAt", "reset_time", "resetTime"))
     match = re.search(r"reset(?:s)?(?: at| time)?[\s:=]+(\d{4}-\d\d-\d\d[T ][\d:.]+(?:Z|[+-]\d\d:\d\d)?)", text, re.IGNORECASE)
@@ -640,13 +643,14 @@ class AntigravityParser:
 
     def finish(self, exit_code: int | None, stderr_tail: str) -> AttemptResult:
         result = self.result or {}
-        common = {"session_id": self.session_id, "usage": result.get("usage"), "num_turns": result.get("num_turns"),
+        common: AttemptDetails = {"session_id": self.session_id, "usage": result.get("usage"), "num_turns": result.get("num_turns"),
                   "messages_seen": max(0, len(self._user_steps) - 1)}
-        raw_response = str(result.get("response") or "").strip()
-        response = self.final_text((raw_response or self.last_text).strip())
+        raw_response = result.get("response")
+        response_text = str(raw_response or "").strip()
+        response = self.final_text((response_text or self.last_text).strip())
         if result.get("status") == "SUCCESS" and exit_code == 0:
             denied = [item for item in result.get("denied_actions") or [] if isinstance(item, dict)]
-            if denied and not raw_response:
+            if denied and not response_text:
                 # RT-24: judge denied actions against the raw response, before progress text is
                 # substituted for it; keep that progress text as the error's partial output.
                 return AttemptResult(ERROR, message=self._denied_message(denied, stderr_tail), text=self.last_text, **common)
@@ -655,7 +659,6 @@ class AntigravityParser:
         error = result.get("error")
         error_text = error if isinstance(error, str) else str((error or {}).get("message") or "")
         # A terminal vendor error can appear in the response field of an ERROR result.
-        raw_response = result.get("response")
         quota_response = raw_response if (result.get("status") == "ERROR" and isinstance(raw_response, str)
                                          and THIRD_PARTY_QUOTA_RE.match(raw_response.lstrip())) else ""
         haystack = "\n".join(part for part in (error_text, quota_response, stderr_tail) if part)

@@ -20,7 +20,7 @@ import os
 from pathlib import Path
 import re
 import tomllib
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from cli_subagents import accounts as pool, sync
 from cli_subagents.hosts import parent_note
@@ -44,6 +44,9 @@ from cli_subagents.runtimes.base import (
     effective_proxy,
 )
 from cli_subagents.runtimes.probes import RuntimeProbes
+
+if TYPE_CHECKING:
+    from cli_subagents.runtimes.base import AttemptDetails
 
 SYNC_PLAN = sync.SyncPlan(folders=("skills", "plugins"), files=("AGENTS.md",))  # entries linked, file hard-linked
 FILE_AUTH = "cli_auth_credentials_store=file"
@@ -187,10 +190,15 @@ def last_rate_limits(path: Path) -> dict[str, Any] | None:
     return None
 
 
-def usage_windows(limits: dict[str, Any]) -> dict[str, dict[str, float | None]]:
+class UsageWindow(TypedDict):
+    utilization: float
+    resets_at: float | None
+
+
+def usage_windows(limits: dict[str, Any]) -> dict[str, UsageWindow]:
     """Codex's primary/secondary windows as the pool stores them: utilization 0..1 and reset epoch seconds."""
 
-    windows: dict[str, dict[str, float | None]] = {}
+    windows: dict[str, UsageWindow] = {}
     for key in ("primary", "secondary"):
         window = limits.get(key)
         if not isinstance(window, dict) or not isinstance(window.get("used_percent"), (int, float)):
@@ -548,8 +556,7 @@ def _toml_blocks(text: str) -> list[tuple[tuple[str, ...] | None, bool, str]]:
     in_string: str | None = None  # an open multi-line string's delimiter
     for line in text.splitlines(keepends=True):
         match = None if in_string else TABLE_HEADER_RE.match(line)
-        path = _key_path(match.group(2)) if match else None
-        if path is not None:
+        if match and (path := _key_path(match.group(2))) is not None:
             blocks.append((name, array, "".join(lines)))
             name, array, lines = path, bool(match.group(1)), []
         lines.append(line)
@@ -763,7 +770,7 @@ class CodexParser:
         return result
 
     def _finish(self, exit_code: int | None, stderr_tail: str) -> AttemptResult:
-        common = {"session_id": self.session_id, "usage": self.usage}
+        common: AttemptDetails = {"session_id": self.session_id, "usage": self.usage}
         if self.completed and not self.failures and exit_code == 0:
             # A finished turn is a success; errors Codex recovered from stay warnings in progress.
             return AttemptResult(SUCCESS, text=self.last_text, **common)

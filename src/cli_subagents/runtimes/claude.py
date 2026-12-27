@@ -24,7 +24,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import uuid
 
 from cli_subagents import sync
@@ -63,6 +63,9 @@ from cli_subagents.runtimes.base import (
     effective_proxy,
 )
 from cli_subagents.runtimes.probes import RuntimeProbes
+
+if TYPE_CHECKING:
+    from cli_subagents.runtimes.base import AttemptDetails
 
 SYNC_PLAN = sync.SyncPlan(
     whole=("agents", "commands", "output-styles", "rules", "workflows"),
@@ -242,7 +245,7 @@ class ClaudeParser:
 
     def finish(self, exit_code: int | None, stderr_tail: str) -> AttemptResult:
         result = self.result or {}
-        common = {
+        common: AttemptDetails = {
             "session_id": self.session_id,
             "cost_usd": result.get("total_cost_usd"),
             "usage": result.get("usage"),

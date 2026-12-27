@@ -18,7 +18,7 @@ import re
 import secrets
 import subprocess
 import time
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator, TypeGuard
 
 from cli_subagents import mcp_translate, messages, opencode_review
 from cli_subagents.agy_review import write_context
@@ -30,6 +30,9 @@ from cli_subagents.runtimes.base import (
     env_fingerprint, parent_server, thinks_aloud,
 )
 from cli_subagents.runtimes.reviewers import OPENCODE_REVIEW_BUDGET, build_chain
+
+if TYPE_CHECKING:
+    from cli_subagents.runtimes.base import OpenCodeDetails
 
 # RT-35: single source in opencode_review (the plugin's fallback default).
 DEFAULT_MODEL = opencode_review.DEFAULT_MODEL
@@ -466,7 +469,7 @@ def _midnight() -> float:
     return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
-def _numeric(value: Any) -> bool:
+def _numeric(value: object) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
@@ -557,7 +560,7 @@ class OpenCodeParser:
         return str(error.get("message") or (data.get("message") if isinstance(data, dict) else "") or error.get("name") or "OpenCode error")
 
     @staticmethod
-    def _no_route(details: str, common: dict[str, Any]) -> AttemptResult | None:
+    def _no_route(details: str, common: OpenCodeDetails) -> AttemptResult | None:
         """OpenCode's provider.no-route errors for csa's explicit model selection, in plain words."""
 
         variant = VARIANT_UNAVAILABLE_RE.search(details)
@@ -580,7 +583,7 @@ class OpenCodeParser:
         return None
 
     def finish(self, exit_code: int | None, stderr_tail: str) -> AttemptResult:
-        common = {"session_id": self.session_id, "text": self.last_text, "usage": self.usage or None,
+        common: OpenCodeDetails = {"session_id": self.session_id, "text": self.last_text, "usage": self.usage or None,
                   "cost_usd": self.cost_usd if self.num_turns else None, "num_turns": self.num_turns or None}
         if exit_code == 0 and not self.errors and self._events:
             return AttemptResult(SUCCESS, **common)

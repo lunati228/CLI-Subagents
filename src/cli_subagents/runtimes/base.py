@@ -11,7 +11,7 @@ import re
 import sys
 import threading
 import time
-from typing import Any, Callable, Hashable, Protocol, TypeVar
+from typing import Any, Callable, Hashable, NotRequired, Protocol, TypedDict, TypeVar
 
 from cli_subagents.config import Account, RuntimeConfig
 from cli_subagents.launch_options import ACCESS_LEVELS as ACCESS_LEVELS, require_local_execution
@@ -307,6 +307,19 @@ class Launch:
     warnings: list[str] = field(default_factory=list)
 
 
+class AttemptDetails(TypedDict):
+    """Fields a parser carries across success, refusal and retry outcomes."""
+
+    session_id: str | None
+    usage: dict[str, Any] | None
+    cost_usd: NotRequired[float | None]
+    num_turns: NotRequired[int | None]
+    messages_seen: NotRequired[int]
+
+
+class OpenCodeDetails(AttemptDetails):
+    text: str
+
 
 @dataclass
 class AttemptResult:
@@ -343,6 +356,9 @@ class Parser(Protocol):
 
 class Runtime(Protocol):
     name: str
+
+    def account_env(self, config: RuntimeConfig, account: Account) -> dict[str, str]:
+        ...
 
     def find_binary(self, config: RuntimeConfig) -> list[str] | None:
         ...

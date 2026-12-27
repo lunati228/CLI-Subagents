@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,7 +22,7 @@ from typing import Any
 
 from cli_subagents import mcp_translate, messages, opencode_review
 from cli_subagents.agy_review import write_context
-from cli_subagents.config import Account, RuntimeConfig, home, jobs_dir, state_dir
+from cli_subagents.config import Account, RuntimeConfig, home, jobs_dir
 from cli_subagents.fsutil import find_program, locate_program, make_private_dir, no_window_kwargs, python_executable, write_text
 from cli_subagents.runtimes.base import (
     AUTH, ERROR, PARENT_SERVER, STATUS_NOTE, SUCCESS, USAGE_LIMIT, WORKER_TOOLS_NOTE,

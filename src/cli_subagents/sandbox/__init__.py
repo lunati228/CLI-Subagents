@@ -13,7 +13,7 @@ from typing import Any
 
 from cli_subagents.config import SandboxSettings
 from cli_subagents.fsutil import make_private_dir
-from cli_subagents.sandbox.model import BackendInfo, PolicyError, SandboxError
+from cli_subagents.sandbox.model import BackendInfo, PolicyError as PolicyError, SandboxError
 from cli_subagents.sandbox.backends import get_backend
 
 def state(settings: SandboxSettings, backend: str = "mxc") -> tuple[str, str]:

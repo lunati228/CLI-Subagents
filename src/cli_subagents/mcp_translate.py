@@ -35,7 +35,6 @@ headers are never written into the overrides: Codex forwards them by variable na
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import json
 import os
 from pathlib import Path
 import re
@@ -43,7 +42,7 @@ import tomllib
 from typing import Any
 
 from cli_subagents.config import _toml_string
-from cli_subagents.fsutil import read_json, same_path
+from cli_subagents.fsutil import read_json
 
 # Server names that are this tool's own; Codex and Claude runs already handle them.
 SELF_NAMES = {"cli-subagents", "cli_subagents", "csa-parent", "csa_parent"}

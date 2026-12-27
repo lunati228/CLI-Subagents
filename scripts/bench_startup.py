@@ -40,7 +40,7 @@ def event_lines(count: int) -> str:
 
 def seed(home: Path, count: int) -> str:
     from cli_subagents import jobs
-    from cli_subagents.fsutil import process_start_time, write_json
+    from cli_subagents.fsutil import process_start_time
 
     os.environ["CLI_SUBAGENTS_HOME"] = str(home)
     project = home / "project"
@@ -102,7 +102,7 @@ def main() -> None:
             "jobs --json": [*base, "jobs", "--json"],
             "jobs --json --all": [*base, "jobs", "--json", "--all"],
             "jobs --json --all --session": [*base, "jobs", "--json", "--all", "--session", SESSION],
-            f"peek <finished> --json": [*base, "peek", peek_job, "--json"],
+            "peek <finished> --json": [*base, "peek", peek_job, "--json"],
             "usage --json --cached": [*base, "usage", "--json", "--cached"],
             "status <finished>": [*base, "status", peek_job],
             "result <finished>": [*base, "result", peek_job],

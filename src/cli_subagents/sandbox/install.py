@@ -15,7 +15,6 @@ Nothing here enables MXC telemetry or runs `--telemetry-consent`.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 from pathlib import Path
 import re

@@ -1078,8 +1078,8 @@ class AntigravityRuntime:
 
     # Shared setup
 
-    def _plans(self, root: Path, report: dict[str, Any], primary: bool = False) -> list[tuple[str, sync.SyncPlan]]:
-        files = {"config": list(CONFIG_FILES), "antigravity-cli": list(CLI_FILES)}
+    @staticmethod
+    def _plans(root: Path) -> list[tuple[str, sync.SyncPlan]]:
         try:
             # This tool's own plugin stays out: workers must not start subagents of their own.
             own = frozenset(
@@ -1091,11 +1091,11 @@ class AntigravityRuntime:
             own = frozenset()
         return [
             ("", ROOT_PLAN),
-            ("config", sync.SyncPlan(whole=("rules",), folders=("skills",), files=tuple(files["config"]))),
+            ("config", sync.SyncPlan(whole=("rules",), folders=("skills",), files=CONFIG_FILES)),
             (
                 "antigravity-cli",
                 sync.SyncPlan(
-                    whole=("rules",), folders=("skills", "plugins"), files=tuple(files["antigravity-cli"]), skip=own
+                    whole=("rules",), folders=("skills", "plugins"), files=CLI_FILES, skip=own
                 ),
             ),
         ]
@@ -1181,7 +1181,7 @@ class AntigravityRuntime:
         physical_home = os.path.normcase(str(home))
         lock_id = hashlib.sha256(os.fsencode(physical_home)).hexdigest()
         gemini = home / ".gemini"
-        shared_plans = self._plans(root, report, primary=account.is_primary)
+        shared_plans = self._plans(root)
         with ExitStack() as locks:
             try:
                 locks.enter_context(file_lock(state_dir() / "sync" / f"antigravity-home-{lock_id}.lock", timeout=30))
@@ -1216,29 +1216,7 @@ class AntigravityRuntime:
                 report["parent_channel"] = self._write_mcp_config(config, root, gemini, None, report)
         if worker is not None:
             private_gemini = worker / ".gemini"
-            generated = None
-            if config.worker_context or spec.read_first:
-                from cli_subagents import context, hosts
-
-                cwd = Path(spec.cwd)
-                native = {folder / "AGENTS.md" for folder in hosts._project_folders(cwd, "antigravity")}
-                source = root / "GEMINI.md"
-                body = context.worker_context(cwd, source, source, native, report["warnings"]) if config.worker_context else ""
-                required = context.required_context(spec.cwd, spec.read_first)
-                if body or required:
-                    data = source.read_bytes() if source.exists() else b""
-                    if required:
-                        data += b"\n\n" + required.encode("utf-8")
-                        if len(data) > 24000:
-                            raise ValueError("read_first exceeds Antigravity's 24000-byte rule limit")
-                    if body:
-                        extra = b"\n\n" + body.encode("utf-8")
-                        if len(data) + len(extra) <= 24000:
-                            data += extra
-                        else:
-                            report["warnings"].append("Worker context exceeds Antigravity's 24000-byte rule limit; "
-                                                      "using the original shared-context pointers.")
-                    generated = {"GEMINI.md": data}
+            generated = self._worker_rules(root, config, spec, report["warnings"])
             for folder, plan in shared_plans:
                 if folder != "antigravity-cli":
                     self._sync_folder(root, private_gemini, folder, plan, report,
@@ -1259,6 +1237,38 @@ class AntigravityRuntime:
             report["worker_home"] = str(worker)
             report["account_home"] = str(home)
         return report
+
+    @staticmethod
+    def _worker_rules(
+        root: Path, config: RuntimeConfig, spec: JobSpec, warnings: list[str]
+    ) -> dict[str, bytes | None] | None:
+        """Reserve space in the private GEMINI.md for required documents before optional context."""
+
+        if not (config.worker_context or spec.read_first):
+            return None
+        from cli_subagents import context, hosts
+
+        cwd = Path(spec.cwd)
+        native = {folder / "AGENTS.md" for folder in hosts._project_folders(cwd, "antigravity")}
+        source = root / "GEMINI.md"
+        body = context.worker_context(cwd, source, source, native, warnings) if config.worker_context else ""
+        required = context.required_context(spec.cwd, spec.read_first)
+        if not (body or required):
+            return None
+        limit = 24000
+        data = source.read_bytes() if source.exists() else b""
+        if required:
+            data += b"\n\n" + required.encode("utf-8")
+            if len(data) > limit:
+                raise ValueError(f"read_first exceeds Antigravity's {limit}-byte rule limit")
+        if body:
+            extra = b"\n\n" + body.encode("utf-8")
+            if len(data) + len(extra) <= limit:
+                data += extra
+            else:
+                warnings.append(f"Worker context exceeds Antigravity's {limit}-byte rule limit; "
+                                "using the original shared-context pointers.")
+        return {"GEMINI.md": data}
 
     @staticmethod
     def _sync_folder(root: Path, gemini: Path, folder: str, plan: sync.SyncPlan, report: dict[str, Any], *,

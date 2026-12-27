@@ -18,7 +18,7 @@ import shutil
 from typing import Any, Callable, Iterable
 
 from cli_subagents.account_names import own_name
-from cli_subagents.config import DEFAULT_REVIEWERS, ReviewerEntry, RuntimeConfig, load_config
+from cli_subagents.config import DEFAULT_REVIEWERS, Account, ReviewerEntry, RuntimeConfig, load_config
 from cli_subagents.fsutil import make_private_dir
 
 REVIEW_TIMEOUT = 75  # seconds for one reviewer call, before the chain's time budget cuts it
@@ -61,7 +61,7 @@ def _canonical_command(command: list[str]) -> list[str]:
     return result
 
 
-def _find_account(config: Any, entry: ReviewerEntry, provider: str) -> Any:
+def _find_account(config: RuntimeConfig, entry: ReviewerEntry, provider: str) -> Account:
     """The named reviewer account, or Unavailable when unknown or disabled (RT-27).
 
     Mirrors RuntimeConfig.worker_accounts(): a disabled account is never selected,
@@ -156,11 +156,12 @@ def _codex(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unse
     command = runtime.find_binary(codex_config)
     if not command:
         raise Unavailable("the codex CLI isn't installed")
-    if not Path(account.home).expanduser().is_dir():
+    codex_home = Path(account.home).expanduser()
+    if not codex_home.is_dir():
         raise Unavailable(f"its folder {account.home} doesn't exist")
     if dry:
         return {}
-    env = {"CODEX_HOME": str(Path(account.home).expanduser())}
+    env = {"CODEX_HOME": str(codex_home)}
     if home:
         env.update(HOME=home, USERPROFILE=home)
     result = {**base, "command": _canonical_command(command), "args": runtime._auth_args(account), "env": env}

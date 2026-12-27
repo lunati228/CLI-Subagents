@@ -19,7 +19,6 @@ from cli_subagents.errors import ToolError
 
 if TYPE_CHECKING:
     from cli_subagents.config import Account
-    from cli_subagents.runtimes.base import JobSpec
 
 
 def _print(value: Any) -> None:
@@ -131,6 +130,7 @@ def cmd_accounts(args: argparse.Namespace) -> int:
     from cli_subagents.config import config_lock, homes_dir, load_config, save_config
     from cli_subagents.fsutil import make_private_dir
     from cli_subagents.runtimes import get_runtime
+    from cli_subagents.runtimes.base import JobSpec
 
     config = load_config()
     runtime_config = config.runtime(args.runtime)
@@ -182,7 +182,7 @@ def cmd_accounts(args: argparse.Namespace) -> int:
         print(f"Added {args.runtime} account '{args.name}' with folder {home}")
         if getattr(runtime, "add_note", None):
             print(runtime.add_note)
-        report = runtime.prepare(runtime_config, account, _probe_spec(args.runtime))
+        report = runtime.prepare(runtime_config, account, JobSpec.probe(args.runtime))
         _print_setup(report)
         if args.no_login:
             print(f"Log in later with: csa accounts login {args.name} --runtime {args.runtime}")
@@ -215,16 +215,10 @@ def cmd_accounts(args: argparse.Namespace) -> int:
     if action == "login":
         return _login(runtime_config, runtime, account)
     if action == "sync":
-        _print_setup(runtime.prepare(runtime_config, account, _probe_spec(args.runtime, args.cwd)))
+        _print_setup(runtime.prepare(runtime_config, account, JobSpec.probe(args.runtime, args.cwd)))
         return 0
     print(f"Unknown action: {action}")
     return 2
-
-
-def _probe_spec(runtime: str, cwd: str | None = None) -> JobSpec:
-    from cli_subagents.runtimes.base import JobSpec
-
-    return JobSpec(job_id="probe", runtime=runtime, prompt="", cwd=str(Path(cwd or os.getcwd()).resolve()))
 
 
 def _print_setup(report: dict[str, Any]) -> None:
@@ -764,6 +758,7 @@ def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
     from cli_subagents.config import load_config
     from cli_subagents.fsutil import batch_argument_problem
     from cli_subagents.runtimes import get_runtime
+    from cli_subagents.runtimes.base import JobSpec
 
     config = load_config()
     runtime_config = config.runtime(args.runtime)
@@ -782,7 +777,7 @@ def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
             print(f"Every {args.runtime} account is cooling down after a usage limit.")
             return 1
         account = ranked[0]
-    setup = runtime.prepare(runtime_config, account, _probe_spec(args.runtime))
+    setup = runtime.prepare(runtime_config, account, JobSpec.probe(args.runtime))
     argv, env = runtime.interactive(runtime_config, account, setup)
     full_argv = [*argv, *extra]
     # The same guard workers get in fsutil.worker_process: a .cmd/.bat shim runs through

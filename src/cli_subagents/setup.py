@@ -922,10 +922,6 @@ def parse_account(value: str) -> tuple[str | None, str, Path]:
     return (runtime or None), name, Path(os.path.expandvars(folder)).expanduser().resolve()
 
 
-def _probe_spec(runtime: str) -> JobSpec:
-    return JobSpec(job_id="probe", runtime=runtime, prompt="", cwd=str(Path.cwd().resolve()))
-
-
 def setup_accounts(config: Config, values: list[str], report: Report) -> None:
     if not values:
         return
@@ -976,7 +972,7 @@ def setup_accounts(config: Config, values: list[str], report: Report) -> None:
         runtime_config = config.runtime(runtime)
         adapter = get_runtime(runtime)
         try:
-            setup = adapter.prepare(runtime_config, account, _probe_spec(runtime))
+            setup = adapter.prepare(runtime_config, account, JobSpec.probe(runtime))
         except Exception as exc:  # a sync problem shouldn't hide the rest of the summary
             report.failed.append(f"{runtime} account '{account.name}': syncing the shared setup failed: {exc}")
             continue

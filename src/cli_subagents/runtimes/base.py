@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 import copy
 import hashlib
 import os
+from pathlib import Path
 import re
 import threading
 import time
@@ -301,6 +302,10 @@ class JobSpec:
     title: str | None = None  # original task, inherited by continuations
     strict_pins: bool = False
     read_first: list[str] = field(default_factory=list)
+
+    @classmethod
+    def probe(cls, runtime: str, cwd: str | None = None) -> "JobSpec":
+        return cls(job_id="probe", runtime=runtime, prompt="", cwd=str(Path(cwd or os.getcwd()).resolve()))
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

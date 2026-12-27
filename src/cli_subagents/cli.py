@@ -8,23 +8,18 @@ import locale
 import math
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cli_subagents import __version__
-from cli_subagents.constants import DEFAULT_MAX_WAIT, OVERRIDES
+from cli_subagents.constants import ACCESS_LEVELS, DEFAULT_MAX_WAIT, NAME_RE, OVERRIDES, RUNTIMES
 from cli_subagents.errors import ToolError
 
-# Parser choices and the account-name pattern, valued here so building the parser (and printing
-# --version) does not import config or the runtime adapters. Same values as cli_subagents.config
-# (RUNTIMES, NAME_RE) and cli_subagents.runtimes.base.ACCESS_LEVELS; command functions import the
-# real modules when they run.
-RUNTIMES = ("claude", "codex", "antigravity", "opencode")
-ACCESS_LEVELS = ("read", "edit", "full")
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+if TYPE_CHECKING:
+    from cli_subagents.config import Account
+    from cli_subagents.runtimes.base import JobSpec
 
 
 def _print(value: Any) -> None:

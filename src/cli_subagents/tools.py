@@ -11,7 +11,7 @@ import time
 import types
 from typing import Any
 
-from cli_subagents.constants import OVERRIDES
+from cli_subagents.constants import ACCESS_LEVELS, OVERRIDES
 from cli_subagents.errors import ToolError  # noqa: F401  (re-exported)
 
 
@@ -25,12 +25,6 @@ def offered_runtimes(*args: Any, **kwargs: Any):
     from cli_subagents.runtimes import offered_runtimes as _offered_runtimes
 
     return _offered_runtimes(*args, **kwargs)
-
-
-def _access_levels():
-    from cli_subagents.runtimes.base import ACCESS_LEVELS
-
-    return ACCESS_LEVELS
 
 
 class _LazyModule(types.ModuleType):
@@ -65,13 +59,11 @@ class _LazyModule(types.ModuleType):
 
 
 def __getattr__(name: str):
-    # PEP 562: keep the old tools.RUNTIMES / tools.ACCESS_LEVELS exports lazy.
+    # PEP 562: keep the old tools.RUNTIMES export lazy.
     if name == "RUNTIMES":
         from cli_subagents.runtimes import AVAILABLE
 
         return AVAILABLE
-    if name == "ACCESS_LEVELS":
-        return _access_levels()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -350,7 +342,7 @@ def definitions(worker_job: str | None = None, *, neutral: bool = False) -> list
             runtime["enum"] = offered
         access = properties.get("access")
         if access and "enum" not in access:
-            access["enum"] = list(_access_levels())
+            access["enum"] = list(ACCESS_LEVELS)
         if neutral:
             # A worker has no use for advice on starting jobs from Claude Code's Bash tool.
             definition["description"] = _CLAUDE_CODE_ADVICE.sub("", definition["description"]).strip()
@@ -885,7 +877,7 @@ def _switch_note(spec: Any, changed: dict[str, Any]) -> str:
                           for label, value in _changes(changed))
     sentence = f"[csa] {joined[0].upper()}{joined[1:]}"
     old, new = spec.access, changed.get("access", spec.access)
-    levels = _access_levels()
+    levels = ACCESS_LEVELS
     if levels.index(new) > levels.index(old):
         sentence += f"; earlier {'read-only' if old == 'read' else 'permission'} limits no longer apply"
     elif levels.index(new) < levels.index(old):

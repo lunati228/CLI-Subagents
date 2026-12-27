@@ -14,9 +14,9 @@ import sys
 import tomllib
 from typing import Any, Iterator
 
+from cli_subagents.constants import NAME_RE, RUNTIMES
 from cli_subagents.fsutil import file_lock, write_private, write_text
 
-RUNTIMES = ("claude", "codex", "antigravity", "opencode")
 # Runtimes whose extra accounts are "use at your own risk" (Antigravity: Google's FAQ says
 # consumer plans don't support automated account rotation). Failover is on by default, as for
 # the others; with failover = "off", unpinned jobs run on the primary account only.
@@ -35,7 +35,6 @@ WEB_SEARCH_MODES = ("disabled", "cached", "indexed", "live")
 WINDOWS_SANDBOX_MODES = ("unelevated", "elevated", "off")
 REASONING_SUMMARY_MODES = ("detailed", "concise", "auto", "none", "off")
 SPEND_PERIODS = ("day", "week", "month", "total")
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 # A relative CLI_SUBAGENTS_HOME binds to the folder the process started in: resolving it on

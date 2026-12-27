@@ -12,10 +12,10 @@ import time
 from typing import Any, Callable, Hashable, Protocol, TypeVar
 
 from cli_subagents.config import Account, RuntimeConfig
+from cli_subagents.constants import ACCESS_LEVELS as ACCESS_LEVELS
 
 # Antigravity model names end in their reasoning effort; peek and cost accounting strip it.
 EFFORT_SUFFIX_RE = re.compile(r"-(minimal|low|medium|high|xhigh|max)$")
-ACCESS_LEVELS = ("read", "edit", "full")
 
 # Outcomes a finished attempt can have.
 SUCCESS = "success"

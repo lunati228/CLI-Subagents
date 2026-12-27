@@ -181,7 +181,7 @@ def sync(primary: Path, target: Path, plan: SyncPlan, report: dict[str, Any], *,
         except OSError as exc:
             report["warnings"].append(f"could not sync {relative}: {exc}")
 
-    write_json(manifest_path, {"version": 2, "primary": str(primary), "items": items})
+    save_manifest()
 
 
 def fallback_copies(target: Path) -> list[str]:
@@ -503,24 +503,20 @@ def _sync_dir(source: Path, destination: Path, relative: str, items: dict, repor
         remove_link(destination)
     elif destination.exists():
         if info and info.get("kind") == "copydir" and destination.is_dir():
-            if not _copydir_unchanged(destination, info):
-                matching = _matching_signatures(source, destination)
-                if matching is None:
-                    report["conflicts"].append(f"{relative}: changed in the account folder, left in place")
-                    return
-                items[relative] = {"kind": "copydir", "source": str(source),
-                                   "signature": matching[0], "source_signature": matching[1]}
+            if _copydir_unchanged(destination, info):
+                signature = tree_signature(source)
+                if signature != info.get("source_signature"):
+                    _refresh_copydir(source, destination, relative, items, report, signature, save_manifest)
                 return
-            signature = tree_signature(source)
-            if signature != info.get("source_signature"):
-                _refresh_copydir(source, destination, relative, items, report, signature, save_manifest)
-            return
+            conflict = "changed in the account folder"
+        else:
+            conflict = "account has its own copy"
         matching = _matching_signatures(source, destination)
-        if matching is not None:
+        if matching is None:
+            report["conflicts"].append(f"{relative}: {conflict}, left in place")
+        else:
             items[relative] = {"kind": "copydir", "source": str(source),
                                "signature": matching[0], "source_signature": matching[1]}
-            return
-        report["conflicts"].append(f"{relative}: account has its own copy, left in place")
         return
     _place_new_dir(source, destination, relative, items, report, save_manifest)
 

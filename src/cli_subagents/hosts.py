@@ -47,8 +47,7 @@ def detect_host(client_name: str | None = None, env: dict[str, str] | None = Non
 
 
 def _inside_resolved(path: Path, root: Path) -> bool:
-    p = os.path.normcase(os.path.normpath(str(path)))
-    r = os.path.normcase(os.path.normpath(str(root)))
+    p, r = _key(path), _key(root)
     return p == r or p.startswith(r.rstrip("\\/") + os.sep)
 
 

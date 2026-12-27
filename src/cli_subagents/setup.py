@@ -307,6 +307,24 @@ def _install_antigravity_plugin(config: Config, report: Report) -> None:
         report.failed.append(f"Antigravity: couldn't install the local plugin at {plugin}: {exc}")
 
 
+def _run_plugin_steps(host: str, command: list[str], env: dict[str, str], steps: list[list[str]],
+                      report: Report) -> tuple[str, int, str] | None:
+    """Return the first failed command, exit code and detail so the caller can choose its fallback."""
+
+    label = LABELS[host]
+    for args in steps:
+        shown = " ".join([SHORT[host], *args])
+        if report.dry_run:
+            report.done.append(f"{label}: would run `{shown}`")
+            continue
+        print(f"$ {shown}", flush=True)
+        code, stdout, stderr = run_command([*command, *args], env)
+        if code != 0:
+            return shown, code, _last_line(stdout, stderr)
+        report.done.append(f"{label}: ran `{shown}`")
+    return None
+
+
 def install_plugin(config: Config, host: str, report: Report, claude_route: str = "auto") -> None:
     if host == "antigravity":
         _install_antigravity_plugin(config, report)
@@ -329,30 +347,17 @@ def install_plugin(config: Config, host: str, report: Report, claude_route: str 
         if host == "codex":
             _remove_codex_viewers(runtime_config.primary, report)
         return
-    for args in steps:
-        shown = " ".join([SHORT[host], *args])
-        if report.dry_run:
-            report.done.append(f"{label}: would run `{shown}`")
-            continue
-        print(f"$ {shown}", flush=True)
-        code, stdout, stderr = run_command([*command, *args], env)
-        if code != 0:
-            detail = _last_line(stdout, stderr)
-            if host == "claude" and claude_route == "auto":
-                print(f"  failed (exit {code}): {detail}. Falling back to settings.json.", flush=True)
-                _declare_in_settings(runtime_config.primary, report, why=f"`{shown}` failed: {detail}")
-                return
-            report.failed.append(f"{label}: `{shown}` failed (exit {code}): {detail}")
-            report.add_todo(f"{label}: install the plugin by hand, or register only the MCP server with `{FALLBACK[host]}`.")
+    failure = _run_plugin_steps(host, command, env, steps, report)
+    if failure:
+        shown, code, detail = failure
+        if host == "claude" and claude_route == "auto":
+            print(f"  failed (exit {code}): {detail}. Falling back to settings.json.", flush=True)
+            _declare_in_settings(runtime_config.primary, report, why=f"`{shown}` failed: {detail}")
             return
-        report.done.append(f"{label}: ran `{shown}`")
-    if report.dry_run:
-        if host == "codex":
-            _remove_codex_viewers(runtime_config.primary, report)
-        report.add_todo(RELOAD[host])
+        report.failed.append(f"{label}: `{shown}` failed (exit {code}): {detail}")
+        report.add_todo(f"{label}: install the plugin by hand, or register only the MCP server with `{FALLBACK[host]}`.")
         return
-    after = _plugin_state(command, env)
-    if after["installed"] is False:
+    if not report.dry_run and _plugin_state(command, env)["installed"] is False:
         report.failed.append(f"{label}: the commands succeeded but `{SHORT[host]} plugin list` doesn't show {PLUGIN}.")
         return
     if host == "codex":
@@ -1241,6 +1246,14 @@ def _settings_declare_plugin(primary: Path) -> bool:
     return isinstance(data, dict) and isinstance(data.get("enabledPlugins"), dict) and PLUGIN_ID in data["enabledPlugins"]
 
 
+def _report_settings_refresh(host: str, primary: Path, report: Report) -> bool:
+    if host != "claude" or not _settings_declare_plugin(primary):
+        return False
+    report.unchanged.append(f"{LABELS[host]}: the plugin is declared in {primary / 'settings.json'}; a restart refreshes it.")
+    report.add_todo("Restart Claude Code so it refreshes the cli-subagents plugin.")
+    return True
+
+
 def update_plugin(config: Config, host: str, report: Report) -> bool:
     """Update the plugin in one host. Returns True when the host has it."""
 
@@ -1253,19 +1266,13 @@ def update_plugin(config: Config, host: str, report: Report) -> bool:
     runtime_config = config.runtime(host)
     command = get_runtime(host).find_binary(runtime_config)
     if command is None:
-        if host == "claude" and _settings_declare_plugin(runtime_config.primary):
-            report.unchanged.append(f"{label}: the plugin is declared in {runtime_config.primary / 'settings.json'}; a restart refreshes it.")
-            report.add_todo("Restart Claude Code so it refreshes the cli-subagents plugin.")
-            return True
-        return False
+        return _report_settings_refresh(host, runtime_config.primary, report)
     env = _host_env(config, host)
     state = _plugin_state(command, env)
     if state["installed"] is None:
         # Unknown is not absent: the list command timed out or gave no usable JSON, so
         # this host couldn't be inspected. Report that instead of skipping it silently.
-        if host == "claude" and _settings_declare_plugin(runtime_config.primary):
-            report.unchanged.append(f"{label}: the plugin is declared in {runtime_config.primary / 'settings.json'}; a restart refreshes it.")
-            report.add_todo("Restart Claude Code so it refreshes the cli-subagents plugin.")
+        if _report_settings_refresh(host, runtime_config.primary, report):
             return True
         report.failed.append(
             f"{label}: couldn't check whether {PLUGIN} is installed (`{SHORT[host]} plugin list` gave no usable answer), so it wasn't updated.")
@@ -1276,17 +1283,11 @@ def update_plugin(config: Config, host: str, report: Report) -> bool:
             report.add_todo("Restart Claude Code so it installs the cli-subagents plugin.")
             return True
         return False
-    for args in _update_steps(host):
-        shown = " ".join([SHORT[host], *args])
-        if report.dry_run:
-            report.done.append(f"{label}: would run `{shown}`")
-            continue
-        print(f"$ {shown}", flush=True)
-        code, stdout, stderr = run_command([*command, *args], env)
-        if code != 0:
-            report.failed.append(f"{label}: `{shown}` failed (exit {code}): {_last_line(stdout, stderr)}")
-            return True
-        report.done.append(f"{label}: ran `{shown}`")
+    failure = _run_plugin_steps(host, command, env, _update_steps(host), report)
+    if failure:
+        shown, code, detail = failure
+        report.failed.append(f"{label}: `{shown}` failed (exit {code}): {detail}")
+        return True
     if host == "codex":
         _remove_codex_viewers(runtime_config.primary, report)
     report.add_todo(RELOAD[host])

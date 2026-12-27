@@ -440,35 +440,29 @@ def update_manifest(config: Config, install: bool, dry_run: bool = False, only_e
 
 # Install, refresh, remove
 
-def install(config: Config, targets: tuple[str, ...] = TARGETS, dry_run: bool = False) -> list[str]:
+def _update_targets(config: Config, targets: tuple[str, ...], dry_run: bool, *, installing: bool) -> list[str]:
     from cli_subagents import codex_context
 
-    block = render_block(claude_dir(config))
+    block = render_block(claude_dir(config)) if installing else None
     lines = []
     for target in targets:
         path = target_file(config, target)
         lines.append(rules.update_file(path, block, dry_run, markers=(START, END), label=LABEL, backup_suffix=BACKUP))
-        if has_own_text(path):
+        if installing and has_own_text(path):
             lines.append(f"{path} also has text of your own outside the block; csa leaves it as it is.")
         if target == "antigravity":
-            lines.append(update_manifest(config, True, dry_run))
+            lines.append(update_manifest(config, installing, dry_run))
         else:
-            lines.extend(codex_context.update(path.parent, claude_dir(config), True, dry_run))
+            lines.extend(codex_context.update(path.parent, claude_dir(config), installing, dry_run))
     return lines
+
+
+def install(config: Config, targets: tuple[str, ...] = TARGETS, dry_run: bool = False) -> list[str]:
+    return _update_targets(config, targets, dry_run, installing=True)
 
 
 def remove(config: Config, targets: tuple[str, ...] = TARGETS, dry_run: bool = False) -> list[str]:
-    from cli_subagents import codex_context
-
-    lines = []
-    for target in targets:
-        path = target_file(config, target)
-        lines.append(rules.update_file(path, None, dry_run, markers=(START, END), label=LABEL, backup_suffix=BACKUP))
-        if target == "antigravity":
-            lines.append(update_manifest(config, False, dry_run))
-        else:
-            lines.extend(codex_context.update(path.parent, claude_dir(config), False, dry_run))
-    return lines
+    return _update_targets(config, targets, dry_run, installing=False)
 
 
 def block_version(path: Path) -> tuple[int, Path] | None:

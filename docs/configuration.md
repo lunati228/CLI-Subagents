@@ -185,15 +185,28 @@ When every extra account is disabled or explicit-only, workers without an `accou
 
 `auto_continue_with_helpers` (default `true`, every runtime) and `auto_continue_max_turns` (default 20) control what happens when a worker ends a turn successfully while helper jobs it started are still running (queued, starting or running in their stored state). Instead of ending the job, the runner resumes the same job and conversation in place with a fixed message naming the still-running helpers and telling the worker to wait for them with `subagent_wait` and carry on until its task is done. It repeats while any helper is active, at most `auto_continue_max_turns` times for one job (the counter is kept in the job's status, so a runner restart keeps counting); each continue is recorded as a `csa.auto_continue` event and shown by `csa peek`. Automatic continues are separate from follow-up turns: the follow-up cap does not block them, and a worker with an open question to its parent is never auto-continued (the turn ends, and the answer continues it as usual). With no helper active the job ends exactly as before. A job that times out is never auto-continued past its timeout: its result instead carries a note naming the helpers still running, which keep running after the job ends. Set `auto_continue_with_helpers = false` (or `auto_continue_max_turns = 0`) to turn this off.
 
+## Strict pins
+
+For a fixed choice, use `--strict-pins` on `csa run` or `csa start`, or `strict_pins: true` on `subagent_start`. Supply each choice that must stay fixed.
+
+| Choice | On retry or continuation |
+| --- | --- |
+| Account | A named account stays fixed, even with on-limit failover. A model pin alone leaves the account pool available. |
+| Model and effort | A conflicting continuation or a required effort downgrade is refused. A confirmed mismatch stops the worker and withholds its answer. |
+| Access | An omitted resume access inherits the old setting. A requested permission change still goes through the usual checks. |
+| Required documents | The job keeps its [read-first files](hosts.md#what-reaches-a-worker). Relative names resolve in the new working folder. |
+
+Check `model_check` and `effort_check` separately. A request or a missing provider report cannot confirm what ran. Nested jobs inherit strict handling of their own choices. See [pin tests](../tests/test_strict_pins.py) and [continuation tests](../tests/test_worker_context.py).
+
 ## Explicit-only accounts
 
 Set `explicit_only = true` in an account entry to keep it out of automatic selection and failover. This applies to every runtime. The account runs only when a start or a continuation names it: `--account NAME` on `csa run`, `csa start`, `csa message` or `csa resume`, or the MCP `account` field on `subagent_start`, `subagent_message` or `subagent_resume`. It must also be enabled and pass the other limits. With only explicit-only extra accounts and `include_primary = false`, unpinned jobs still fall back to the primary account.
 
-Continuing a job on another account works the same way on every runtime: name the account on the continuation (`csa message <job> --account NAME "<text>"`, `csa resume <job> --account NAME`, or `account` on `subagent_message` / `subagent_resume`) and the conversation carries over. Claude Code and Antigravity transfer the session to the named account. The other runtimes cannot move a session between account folders, so the continuation stays on the job's own account and says so. Onto an explicit-only account requires naming it. A job that started on an explicit-only account moves to a named other account the same way; unnamed, it stays only if it started there, otherwise the continuation is refused with the account it requires named. Naming the caller's own account is allowed for a continuation; fresh starts there are still refused (see the same-account rule in [Claude Code](claude-code.md#choosing-accounts-and-failover)).
+Without a conflicting [strict pin](#strict-pins), name the destination account on the continuation (`csa message <job> --account NAME "<text>"`, `csa resume <job> --account NAME`, or `account` on `subagent_message` / `subagent_resume`) and the conversation carries over. Claude Code and Antigravity transfer the session to the named account. The other runtimes cannot move a session between account folders, so the continuation stays on the job's own account and says so. Onto an explicit-only account requires naming it. A job that started on an explicit-only account moves to a named other account the same way; unnamed, it stays only if it started there, otherwise the continuation is refused with the account it requires named. Naming the caller's own account is allowed for a continuation; fresh starts there are still refused (see the same-account rule in [Claude Code](claude-code.md#choosing-accounts-and-failover)).
 
 `csa accounts list`, `subagent_accounts` and the `Room:` line show the flag. It defaults to `false`. `override` does not make an explicit-only account eligible for an unpinned job.
 
-On a usage limit with `failover = "on-limit"`, the next attempt goes to another enabled worker account: never an explicit-only one and never the caller's own account. A fresh job pinned to a regular account does not fail over; a continuation that named its account leases that account first (explicit-only and the caller's own included) and may then fail over the same way. With `failover = "off"` the limited job stops where it is, and its final message names the way on: `csa message <job> --account <name>`.
+On a usage limit with `failover = "on-limit"`, the next attempt goes to another enabled worker account: never an explicit-only one and never the caller's own account. A fresh job pinned to a regular account does not fail over; a continuation that named its account without strict pins leases that account first (explicit-only and the caller's own included) and may then fail over the same way. With `failover = "off"` the limited job stops where it is, and its final message names the way on: `csa message <job> --account <name>`.
 
 ## Account kind, label and pane section
 

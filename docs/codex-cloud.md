@@ -1,6 +1,6 @@
 # Codex Cloud for a local manager
 
-Run locally by default. A batch is one list of independent tasks for one saved environment, repository and commit. Choose it for the current request. Never preapprove future work or create standing permission by project. Run `csa cloud` with CSA 0.2.105. The examples below use `csa-cloud`, the separate Windows launcher for installations where the main CSA must stay on an older version. Replace it with `csa cloud` on a standard installation.
+Run locally by default. A batch is one list of independent tasks for one saved environment, repository and commit. Choose it for the current request. Never preapprove future work or create standing permission by project. Use `csa cloud` with CSA 0.2.105 or later. The examples below use `csa-cloud`, the separate Windows launcher for installations where the main CSA must stay on an older version. Replace it with `csa cloud` on a standard installation.
 
 ## Requirements
 
@@ -43,6 +43,8 @@ csa-cloud start BATCH_ID --approval "OWNER'S EXACT CLOUD APPROVAL"
 csa-cloud status BATCH_ID
 csa-cloud pending
 ```
+
+Repository tasks require a saved environment with the exact clean checkout. The default empty environment supports reports only. A GitHub connector read does not supply a checkout. The [collector](../src/cli_subagents/cloud.py) rejects MCP tool calls, nested delegation and model reroutes.
 
 The batch ID binds the full preview. Approval text stays local. The manager must check the quote against the conversation. Run start in the background. Exit 3 means inspect the records. The scheduler shares local CSA slots and runs additional tasks as capacity frees. Upgrade all local launchers to 0.2.105 for disconnected Cloud reservations to be recognized across clients. If a limit blocked tasks, repeating the approved start within 24 hours skips all previously attempted jobs. Never retry a disconnected job or automatically switch accounts. Use desktop to interrupt a running worker.
 

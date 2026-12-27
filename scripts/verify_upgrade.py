@@ -11,7 +11,10 @@ import unittest
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-PREVIOUS = "e07e87cd23e62e6d4d23b654b84cb8a51cb6540f"  # 0.2.101
+PREVIOUS = {
+    "0.2.101": "e07e87cd23e62e6d4d23b654b84cb8a51cb6540f",
+    "0.2.106": "baa2a51365248880f6a43f0da029d56a5bcdbd63",
+}
 
 # An existing MCP server keeps imported modules when a package upgrade replaces files.
 SESSION = """
@@ -19,7 +22,7 @@ import json, shutil, sys
 from pathlib import Path
 sys.path.insert(0, str(Path("src").resolve()))
 from cli_subagents import cli, mcp_server
-assert cli.__version__ == "0.2.101"
+assert cli.__version__ == sys.argv[3]
 server = mcp_server.Server(lambda reply: print(json.dumps(reply)))
 server.handle(json.loads(sys.stdin.readline()))
 if sys.argv[2] == "discovered":
@@ -35,7 +38,12 @@ for child in fsutil._SPAWNED:
 
 class Upgrade(unittest.TestCase):
     def test_existing_server_can_load_tools_and_start_a_job_after_upgrade(self):
-        archive = subprocess.check_output(["git", "archive", "--format=zip", PREVIOUS, "src"], cwd=ROOT)
+        for version, revision in PREVIOUS.items():
+            with self.subTest(version=version):
+                self.check_upgrade(version, revision)
+
+    def check_upgrade(self, version, revision):
+        archive = subprocess.check_output(["git", "archive", "--format=zip", revision, "src"], cwd=ROOT)
         for stage in ("initialized", "discovered"):
             with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
                 home = Path(tmp)
@@ -60,7 +68,8 @@ class Upgrade(unittest.TestCase):
                     {"id": 3, "method": "tools/call", "params": {"name": "subagent_start", "arguments": arguments}},
                 ]
                 data = "".join(json.dumps({"jsonrpc": "2.0", **msg}) + "\n" for msg in requests)
-                result = subprocess.run([sys.executable, "-I", "-B", "-c", SESSION, str(ROOT / "src/cli_subagents"), stage],
+                result = subprocess.run([sys.executable, "-I", "-B", "-c", SESSION, str(ROOT / "src/cli_subagents"),
+                                         stage, version],
                                         input=data, encoding="utf-8", cwd=tmp, env=env, capture_output=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 replies = {item["id"]: item for item in map(json.loads, result.stdout.splitlines())}

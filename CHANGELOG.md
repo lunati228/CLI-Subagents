@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.107 (unreleased)
+
+- The upgrade check now starts a job through an MCP server loaded from either 0.2.101 or 0.2.106, before and after the server has listed its tools.
+
 ## 0.2.106 (unreleased)
 
 - Cloud checkout checks accept the same GitHub origins as the local preview and stop when Git cannot verify a clean checkout. Prepare a fresh preview for unsent repository tasks. Previously submitted native turns can still be collected.

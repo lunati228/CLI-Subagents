@@ -8,8 +8,8 @@ interleaved, so background load on the PC hits every tree equally. Without --src
 is timed. The launcher `csa` runs the installed command and ignores --src.
 
 Never reads ~/.cli-subagents: the home is a fresh temp folder (CLI_SUBAGENTS_HOME).
-Seeds N finished jobs (events.jsonl of ~300 lines) and 5 active ones (events of 3000
-lines, runner = this process, so they count as alive), then times each command.
+Seeds N jobs. Up to five run with this process as their runner and 3000 events each.
+The rest, including the job used for peek, status and result, have 300 events each.
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 SESSION = "bench-session-1"
 
@@ -47,12 +48,13 @@ def seed(home: Path, count: int) -> str:
     project.mkdir(parents=True)
     first = ""
     for n in range(count):
-        os.environ["CLAUDE_CODE_SESSION_ID"] = SESSION if n % 2 == 0 else "other-session"
-        job = jobs.create_job(runtime="claude", prompt=f"fake task {n}", cwd=str(project), model="claude-haiku-5-5",
-                              start=False)["job_id"]
+        session = SESSION if n % 2 == 0 else "other-session"
+        with patch.dict(os.environ, CLAUDE_CODE_SESSION_ID=session):
+            job = jobs.create_job(runtime="claude", prompt=f"fake task {n}", cwd=str(project), model="claude-haiku-5-5",
+                                  start=False)["job_id"]
         first = first or job
         folder = jobs.job_dir(job)
-        active = n >= count - 5
+        active = n > 0 and n >= count - 5
         (folder / "events.jsonl").write_text(event_lines(3000 if active else 300), encoding="utf-8")
         now = time.time()
         if active:
@@ -62,10 +64,8 @@ def seed(home: Path, count: int) -> str:
             (folder / "result.md").write_text("done\n", encoding="utf-8")
             jobs.update_status(job, state="done", outcome="success", account="a1", started_at=now - 200,
                                finished_at=now - 100)
-        time.sleep(0.002)  # job ids sort by creation time
-    os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
-    # Pick a finished job to peek at.
-    return sorted(p.name for p in (home / "jobs").iterdir())[3]
+    # IDs have random suffixes within a second. Only creation order identifies a finished job.
+    return first
 
 
 def run(cmd: list[str], env: dict[str, str]) -> float:
@@ -85,6 +85,8 @@ def main() -> None:
     parser.add_argument("--importtime", action="store_true")
     parser.add_argument("--src", action="append", default=[], metavar="LABEL=PATH")
     args = parser.parse_args()
+    if args.jobs < 1 or args.runs < 1:
+        parser.error("--jobs and --runs must be positive")
     trees = dict(item.split("=", 1) for item in args.src) or {"tree": str(Path(__file__).resolve().parents[1] / "src")}
     if args.src:
         sys.path.insert(0, next(iter(trees.values())))

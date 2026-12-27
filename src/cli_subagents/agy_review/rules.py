@@ -543,7 +543,19 @@ def _flag_repl(match: re.Match[str]) -> str:
     return f"{name}{separator}***"
 
 
+# Job listings scan every tool event. URL and assignment rules require ':' or
+# '=', password switches use -p, and only auth schemes, setx and named flags
+# can match the remaining text.
+_REDACTION_MARKER = re.compile(r"[:=]|-p|\b(?:Bearer|Basic|setx)\b", re.IGNORECASE)
+
+
 def _redact(text: str) -> str:
+    if not _REDACTION_MARKER.search(text) and not _SENSITIVE_FLAG_RE.search(text):
+        return text
+    return _redact_values(text)
+
+
+def _redact_values(text: str) -> str:
     """Credentials out of a summary string before it reaches the log or the live view (GATE-21)."""
 
     text = _URL_USERINFO_RE.sub(r"\1***@", text)

@@ -8,12 +8,21 @@ import time
 from helpers import TempHome
 
 from cli_subagents import jobs
+from cli_subagents.agy_review import rules
 from cli_subagents.agy_review.rules import summarize
 from cli_subagents.fsutil import write_json
 from cli_subagents.runtimes.base import JobSpec
 
 
 class CommandSummaries(TempHome):
+    def test_display_shortcut_agrees_with_full_filter(self):
+        for text in ("https://u:fixture@host", "host/?apiKey=fixture", "KEY=fixture", "BEARER fixture",
+                     "Basic fixture", "authorization: token fixture", "curl -u me:fixture", "mysql -pfixture",
+                     "sshpass -p fixture ssh host", "docker login -P fixture", "setx KEY fixture",
+                     "setx /P fixture KEY value", "example --token fixture", "git diff --stat"):
+            with self.subTest(text=text):
+                self.assertEqual(rules._redact(text), rules._redact_values(text))
+
     def test_compact_sensitive_flag_names_with_equals(self):
         for name in ("password", "passwd", "pwd", "secret", "token", "apikey", "accesstoken", "refreshtoken",
                      "auth", "credential", "clientsecret", "privatekey", "accessToken", "PRIVATE_KEY"):

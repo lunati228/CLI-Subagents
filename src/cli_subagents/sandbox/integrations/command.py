@@ -5,9 +5,12 @@ from __future__ import annotations
 import base64
 import os
 from pathlib import Path
+import secrets
 import subprocess
+from typing import Any
 
-from cli_subagents.sandbox.model import Command, Network, PolicyError
+from cli_subagents.fsutil import python_executable, write_json
+from cli_subagents.sandbox.model import Command, Network, Policy, PolicyError
 
 # Keep toolchain/build settings, not the agent's login or provider credentials.
 ENV_NAMES = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "PROGRAMFILES", "PROGRAMFILES(X86)",
@@ -52,6 +55,17 @@ def host_discovery_env(env: dict[str, str]) -> dict[str, str]:
             if value:
                 merged[name] = value
     return merged
+
+
+def write_request(folder: Path, policy: Policy, command: Command, backend: dict[str, Any]) -> Path:
+    request = folder / ("command-" + secrets.token_hex(16) + ".json")
+    write_json(request, {"version": 1, "policy": policy.to_dict(), "command": command.to_dict(), "backend": backend})
+    return request
+
+
+def powershell_wrapper(launcher: Path, request: Path) -> str:
+    return (f"& {literal(python_executable())} '-I' {literal(str(launcher))} '--request' {literal(str(request))} "
+            "'--parent-pid' $PID; exit $LASTEXITCODE")
 
 
 def powershell_command(line: str, cwd: str, env: dict[str, str], network: Network, timeout: float) -> Command:

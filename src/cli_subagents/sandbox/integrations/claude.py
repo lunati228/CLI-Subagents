@@ -7,16 +7,17 @@ import json
 import math
 import os
 from pathlib import Path
-import secrets
 import sys
 from typing import Any
 
 from cli_subagents.agy_review.paths import inside_any, network_path
 from cli_subagents.config import home, load_config
-from cli_subagents.fsutil import make_private_dir, python_executable, read_json, write_json
+from cli_subagents.fsutil import make_private_dir, read_json, write_json
 from cli_subagents.sandbox import SHIMS, add_shims, policy
 from cli_subagents.sandbox.backends import get_backend
-from cli_subagents.sandbox.integrations.command import ENV_NAMES, host_discovery_env, literal, powershell_command
+from cli_subagents.sandbox.integrations.command import (
+    ENV_NAMES, host_discovery_env, powershell_command, powershell_wrapper, write_request,
+)
 from cli_subagents.sandbox.launcher import recover
 from cli_subagents.sandbox.model import Network, Policy, PolicyError
 
@@ -140,12 +141,9 @@ def handle(event: dict[str, Any], action: str) -> dict[str, Any] | None:
     # A narrow read grant exposes only the tool stand-in, not session state.
     filesystem.readonly.append(str(folder / SHIMS))
     command = powershell_command(tool["command"], cwd, env, Network.LOOPBACK, timeout)
-    request = folder / ("command-" + secrets.token_hex(16) + ".json")
-    write_json(request, {"version": 1, "policy": filesystem.to_dict(), "command": command.to_dict(),
-                         "backend": state["backend"]})
+    request = write_request(folder, filesystem, command, state["backend"])
     launcher = Path(__file__).resolve().parents[1] / "__main__.py"
-    wrapper = (f"& {literal(python_executable())} '-I' {literal(str(launcher))} '--request' {literal(str(request))} "
-               "'--parent-pid' $PID; exit $LASTEXITCODE")
+    wrapper = powershell_wrapper(launcher, request)
     # Omit permissionDecision: Claude still checks the rewritten invocation.
     updated = {**tool, "command": wrapper, "timeout": int(timeout * 1000)}
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": updated}}

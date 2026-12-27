@@ -1,7 +1,7 @@
 # Auto-continue a job whose helpers are still running — proof note
 
 Date: 2026-12-11. Commit: `b0265dd1628b6f948218d51657e958dbada6dee8` (base; the change itself is uncommitted in the worktree).
-Machine: DESKTOP-4SSJMVR, Windows 11 (10.0.26300), Python 3.12.10. No real model calls, no network, no spend; all runs use fake attempts and a temporary `CLI_SUBAGENTS_HOME`.
+Windows 11 (10.0.26300), Python 3.12.10. No real model calls, no network, no spend; all runs use fake attempts and a temporary `CLI_SUBAGENTS_HOME`.
 
 ## Problem
 

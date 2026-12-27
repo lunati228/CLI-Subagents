@@ -25,6 +25,7 @@ jobs:
         run: |
           python -m pip install ruff==0.17.8 mypy==2.5.0
           python -m unittest discover -s scripts -v
+          python scripts/verify_upgrade.py -v
           python scripts/check.py --lint --base "$BASE"
 
   core:

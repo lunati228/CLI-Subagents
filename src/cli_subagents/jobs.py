@@ -30,6 +30,7 @@ from cli_subagents import accounts, limits, model_rules, plans, quota
 from cli_subagents.account_names import job_record
 from cli_subagents.config import RUNTIMES, jobs_dir, load_config, state_dir
 from cli_subagents.constants import OVERRIDES
+from cli_subagents.launch_options import require_local_execution
 from cli_subagents.fsutil import (
     ADMISSION_STALL_TIMEOUT_S,
     file_lock,
@@ -51,7 +52,7 @@ from cli_subagents.fsutil import (
 from cli_subagents import context as shared_context
 from cli_subagents.hosts import NATIVE_SUBAGENTS, detect_host, host_context
 from cli_subagents.runtimes import get_runtime
-from cli_subagents.runtimes.base import ACCESS_LEVELS, CANCELLED, ERROR, LOST, PAUSED, SUCCESS, JobSpec, require_local_execution
+from cli_subagents.runtimes.base import ACCESS_LEVELS, CANCELLED, ERROR, LOST, PAUSED, SUCCESS, JobSpec
 from cli_subagents.worktrees import repository_checkouts
 
 ACTIVE_STATES = ("queued", "starting", "running")

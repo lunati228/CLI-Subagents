@@ -1,10 +1,4 @@
-"""Parser choices shared without importing adapters at startup."""
-
-import re
-
-RUNTIMES = ("claude", "codex", "antigravity", "opencode")
-ACCESS_LEVELS = ("read", "edit", "full")
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+"""CLI options shared by watch and follow."""
 
 # The options that hold the user's own words, one per kind of limit, and what each lifts. None lifts another's limit.
 OVERRIDES = {

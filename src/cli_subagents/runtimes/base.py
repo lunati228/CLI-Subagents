@@ -13,7 +13,7 @@ import time
 from typing import Any, Callable, Hashable, Protocol, TypeVar
 
 from cli_subagents.config import Account, RuntimeConfig
-from cli_subagents.constants import ACCESS_LEVELS as ACCESS_LEVELS
+from cli_subagents.launch_options import ACCESS_LEVELS as ACCESS_LEVELS, require_local_execution
 
 # Antigravity model names end in their reasoning effort; peek and cost accounting strip it.
 EFFORT_SUFFIX_RE = re.compile(r"-(minimal|low|medium|high|xhigh|max)$")
@@ -256,12 +256,6 @@ def cached_probe(key: Hashable, probe: Callable[[], T], *, ttl: float = PROBE_TT
 def clear_probe_cache() -> None:
     with _probe_lock:
         _probe_cache.clear()
-
-
-def require_local_execution(fields: dict[str, Any]) -> None:
-    """Check before a tool or a saved job discards unknown fields."""
-    if fields.get("execution", "local") != "local" or "cloud_env" in fields or "cloud" in fields:
-        raise ValueError("This entry point supports local execution only. Use codex exec --cloud directly on your own approved login or csa cloud for another eligible account.")
 
 
 @dataclass

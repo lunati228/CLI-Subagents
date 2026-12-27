@@ -11,7 +11,8 @@ import time
 import types
 from typing import Any
 
-from cli_subagents.constants import ACCESS_LEVELS, OVERRIDES
+from cli_subagents.constants import OVERRIDES
+from cli_subagents.launch_options import ACCESS_LEVELS, require_local_execution
 from cli_subagents.errors import ToolError  # noqa: F401  (re-exported)
 
 
@@ -627,8 +628,6 @@ def wait_any(job_ids: list[str], timeout: float, progress=None, *,
 def _call(name: str, arguments: dict[str, Any], progress=None, client: str | None = None, *,
           helper_root: str | None = None, cancelled=None) -> Any:
     if name in ("subagent_start", "subagent_resume", "subagent_message"):
-        from cli_subagents.runtimes.base import require_local_execution
-
         require_local_execution(arguments)
     if name == "subagent_wait":
         job_ids = arguments.get("job_ids") or ([arguments["job_id"]] if arguments.get("job_id") else [])

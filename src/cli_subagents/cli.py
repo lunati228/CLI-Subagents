@@ -14,7 +14,8 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from cli_subagents import __version__
-from cli_subagents.constants import ACCESS_LEVELS, DEFAULT_MAX_WAIT, NAME_RE, OVERRIDES, RUNTIMES
+from cli_subagents.constants import DEFAULT_MAX_WAIT, OVERRIDES
+from cli_subagents.launch_options import ACCESS_LEVELS, NAME_RE, RUNTIMES
 from cli_subagents.errors import ToolError
 
 if TYPE_CHECKING:

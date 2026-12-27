@@ -14,7 +14,7 @@ import sys
 import tomllib
 from typing import Any, Iterator
 
-from cli_subagents.constants import NAME_RE, RUNTIMES
+from cli_subagents.launch_options import NAME_RE, RUNTIMES
 from cli_subagents.fsutil import file_lock, write_private, write_text
 
 # Runtimes whose extra accounts are "use at your own risk" (Antigravity: Google's FAQ says

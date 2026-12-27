@@ -242,6 +242,10 @@ def thread_id(folder):
     return None
 
 
+def batch_id(members):
+    return "batch-" + digest(json.dumps(members, sort_keys=True).encode())
+
+
 def make_batch(args):
     """The batch digest binds every task, path, checkout, environment and generated prompt."""
     source = read_json(Path(args.file))
@@ -260,7 +264,7 @@ def make_batch(args):
         paths = task.get("paths", [])
         check(all(isinstance(name, str) and safe_path(name) for name in paths), "Unsafe file path")
         names = {path.casefold() for path in paths}
-        check(not names.intersection(used), "Two workers would edit the same file")
+        check(names.isdisjoint(used), "Two workers would edit the same file")
         used.update(names)
         plans.append(prepare(Namespace(env=source.get("env", ""), repo=source.get("repo"),
                                        account=source.get("account", "primary"), cwd=source.get("cwd"),
@@ -268,7 +272,7 @@ def make_batch(args):
     check(len({plan["base"] for plan in plans}) == 1, "Base changed while planning")
     members = {plan["job"]: plan["confirm"] for plan in plans}
     check(len(members) == len(plans), "Duplicate job ID. Prepare the batch again.")
-    batch = "batch-" + digest(json.dumps(members, sort_keys=True).encode())
+    batch = batch_id(members)
     for plan in plans:
         save_plan({k: v for k, v in plan.items() if k not in ("confirm", "outgoing")}, batch)
     write_json(root() / "batches" / f"{batch}.json", members)
@@ -278,9 +282,7 @@ def make_batch(args):
 def members_for(batch):
     check(re.fullmatch("batch-[a-f0-9]{64}", batch), "Invalid batch ID")
     members = read_json(root() / "batches" / f"{batch}.json")
-    check(isinstance(members, dict) and members and
-          "batch-" + digest(json.dumps(members, sort_keys=True).encode()) == batch,
-          "Unknown or changed batch")
+    check(isinstance(members, dict) and members and batch_id(members) == batch, "Unknown or changed batch")
     return members
 
 
@@ -333,6 +335,17 @@ def pending_jobs():
     return ids
 
 
+def check_pending_paths(spec):
+    if not spec["paths"]:
+        return
+    names = {name.casefold() for name in spec["paths"]}
+    for other in pending_jobs():
+        _, other_spec, _ = load(other)
+        if other_spec["repo"].casefold() == spec["repo"].casefold():
+            check(names.isdisjoint(p.casefold() for p in other_spec["paths"]),
+                  "A pending Cloud job already owns one of these paths")
+
+
 def cli_completed(folder):
     with (folder / "events.jsonl").open("rb") as events:
         try:
@@ -366,16 +379,10 @@ def start(args):
                       "ChatGPT subscription login required")
                 wire = prompt(spec)
                 record = {"state": "unresolved", "started": time.time(), "approval": args.approval,
-                          "confirm": args.confirm, "sent_sha256": digest(wire.encode())}
-                record.update(batch=batch, remote_pending=True)
+                          "confirm": args.confirm, "sent_sha256": digest(wire.encode()),
+                          "batch": batch, "remote_pending": True}
                 with file_lock(root() / "admit.lock"):
-                    if spec["paths"]:
-                        names = {name.casefold() for name in spec["paths"]}
-                        for other in pending_jobs():
-                            _, other_spec, _ = load(other)
-                            if other_spec["repo"].casefold() == spec["repo"].casefold():
-                                check(names.isdisjoint(p.casefold() for p in other_spec["paths"]),
-                                      "A pending Cloud job already owns one of these paths")
+                    check_pending_paths(spec)
                     write_json(folder / "status.json", record)
                     lease.reserve_cloud(args.job)
                 with (folder / "events.jsonl").open("xb") as events, (folder / "stderr.log").open("xb") as err:

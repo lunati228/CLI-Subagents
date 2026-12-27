@@ -113,9 +113,12 @@ def verify(cwd, base, paths, patch, tree, scratch):
         def run(*args, data=None):
             return git(dest, *args, data=data, objects=objects)
 
-        run("read-tree", base)
-        run("apply", "--cached", "--binary", "--whitespace=nowarn", "-", data=patch)
-        check(run("write-tree").decode().strip() == tree, "Returned tree mismatch")
+        def replay(data, mismatch):
+            run("read-tree", base)
+            run("apply", "--cached", "--binary", "--whitespace=nowarn", "-", data=data)
+            check(run("write-tree").decode().strip() == tree, mismatch)
+
+        replay(patch, "Returned tree mismatch")
         entries = run("diff-index", "--cached", "--no-renames", "--raw", "-z", base, "--").split(b"\0")
         check(len(entries) >= 3 and len(entries) % 2, "No changes")
         changed = []
@@ -131,7 +134,5 @@ def verify(cwd, base, paths, patch, tree, scratch):
         # Export only the changes Git actually parsed, never trailing or ignored input.
         clean = run("diff", "--cached", "--no-renames", "--binary", "--full-index",
                     "--no-ext-diff", "--no-textconv", base, "--")
-        run("read-tree", base)
-        run("apply", "--cached", "--binary", "--whitespace=nowarn", "-", data=clean)
-        check(run("write-tree").decode().strip() == tree, "Local patch did not replay")
+        replay(clean, "Local patch did not replay")
         return clean, changed

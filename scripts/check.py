@@ -1,0 +1,101 @@
+"""Repository checks. Run from the checkout root with a full Git history."""
+
+import argparse
+import ast
+from collections import Counter
+import io
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from urllib.parse import unquote
+from zipfile import ZipFile
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+
+def tracked():
+    return {p.decode() for p in git("ls-files", "-z").split(b"\0") if p}
+
+
+def links(files):
+    for name in sorted(files):
+        if not name.endswith(".md"):
+            continue
+        path = Path(name)
+        fence = False
+        for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if line.lstrip().startswith(("```", "~~~")):
+                fence = not fence
+            if fence:
+                continue
+            for match in re.finditer(r"\]\(([^\s)]+)", line):
+                target = unquote(match[1].split("#")[0].split("?")[0])
+                if not target or re.match(r"[a-zA-Z]+:|//", target):
+                    continue
+                dest = (path.parent / target).resolve()
+                if dest.is_relative_to(Path.cwd()):
+                    rel = dest.relative_to(Path.cwd()).as_posix()
+                    if rel in files or (dest.is_dir() and any(f.startswith(rel + "/") for f in files)):
+                        continue
+                yield f"{name}:{line_no}: repair link to {target}"
+
+
+def versions():
+    project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
+    plugin = json.loads(Path(".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+    module = ast.parse(Path("src/cli_subagents/__init__.py").read_text(encoding="utf-8"))
+    package = [ast.literal_eval(node.value) for node in module.body if isinstance(node, ast.Assign)
+               and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets)]
+    if package != [project["version"]] or plugin["version"] != project["version"]:
+        yield "Align the package, pyproject.toml and .claude-plugin/plugin.json versions"
+
+
+def diagnostics(root):
+    result = subprocess.run([sys.executable, "-m", "mypy", "--python-version", "3.11",
+                             "--ignore-missing-imports", "--no-pretty", "--no-color-output",
+                             "--no-incremental", "src/cli_subagents"], cwd=root,
+                            stdout=subprocess.PIPE, text=True)
+    errors = Counter(re.sub(r":\d+(?::\d+)?: error:", ": error:", line)
+                     for line in result.stdout.splitlines() if ": error:" in line)
+    if result.returncode not in (0, 1) or bool(result.returncode) != bool(errors):
+        raise SystemExit(result.stdout or "mypy did not finish")
+    return errors
+
+
+def compare_types(base):
+    with tempfile.TemporaryDirectory() as old:
+        with ZipFile(io.BytesIO(git("archive", "--format=zip", base, "src", "pyproject.toml"))) as archive:
+            archive.extractall(old)
+        before = diagnostics(old)
+    after = diagnostics(".")
+    print(f"mypy {base[:9]} {before.total()}, current {after.total()}")
+    return (after - before).elements()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--types-from", metavar="COMMIT")
+    parser.add_argument("--lint", action="store_true")
+    args = parser.parse_args()
+    files = tracked()
+    errors = [*versions(), *links(files)]
+    if args.types_from:
+        base = git("rev-parse", "--verify", "--end-of-options", args.types_from + "^{commit}").decode().strip()
+        errors.extend(compare_types(base))
+    if args.lint:
+        cmd = [sys.executable, "-m", "ruff", "check", "--select", "F,E9", "src", "tests", "adapters", "scripts"]
+        if subprocess.run(cmd).returncode:
+            errors.append("Fix the lint diagnostics above")
+    if errors:
+        raise SystemExit("\n".join(errors))
+    print("Checked release versions and local Markdown paths.")
+
+
+if __name__ == "__main__":
+    main()

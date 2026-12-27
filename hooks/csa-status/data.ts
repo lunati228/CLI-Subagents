@@ -286,6 +286,14 @@ const inactiveJobOutcome = (job: Job): { status: string; result: RowResult } => 
   return { status: 'failed', result: 'failed' }
 }
 
+type JobStatus = { state: string; outcome: string | null }
+
+export const detailStatus = (data: JobStatus | null, live: JobStatus | null) => {
+  // A paused feed stops polling. Only a fresh peek sees a later cancellation from another client.
+  if (data?.state === 'cancelled' || (data?.state === 'done' && data.outcome === 'cancelled')) return data
+  return { state: live?.state ?? data?.state ?? null, outcome: live?.outcome ?? data?.outcome ?? null }
+}
+
 // Which controls a job's detail offers. The state decides first, because the detail reads the
 // live state beside a peek outcome that can be stale: an active job (queued, running on its
 // worker, or waiting on an answer) can be paused or cancelled whatever the outcome says; a

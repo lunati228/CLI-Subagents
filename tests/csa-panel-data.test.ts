@@ -3,7 +3,7 @@ import type { AgentInfo } from 'claude-code'
 import type { Account } from '../types'
 
 import {
-  activeJob, agentRows, ago, appendLive, appRow, cleanTitle, costSummary, endedJobs, jobControls, modelName, parseFeed,
+  activeJob, agentRows, ago, appendLive, appRow, cleanTitle, costSummary, detailStatus, endedJobs, jobControls, modelName, parseFeed,
   parseJobs, parsePeek, parseUsage, sessionJobs, tidyLine, usageView,
 } from '../hooks/csa-status/data'
 import { fullUsage, job, now, peek, usage } from './csa-panel-fixtures'
@@ -279,6 +279,17 @@ test('a csa job counts as active while queued, running or waiting on an answer, 
   // included, and `waiting` for one with an open question.
   for (const state of ['queued', 'running', 'waiting']) expect(activeJob({ ...job, state })).toBe(true)
   for (const state of ['done', 'failed', 'cancelled', 'paused']) expect(activeJob({ ...job, state })).toBe(false)
+})
+
+test('refresh after cancellation retires controls even when the feed stopped at pause', () => {
+  const paused = { state: 'paused', outcome: 'paused' }
+  const cancelled = { state: 'done', outcome: 'cancelled' }
+  const fresh = detailStatus(cancelled, paused)
+  expect(fresh).toEqual(cancelled)
+  expect(jobControls(fresh.state, fresh.outcome)).toEqual({ pause: false, resume: false, cancel: false })
+  expect(detailStatus({ state: 'running', outcome: null }, paused)).toEqual(paused)
+  expect(detailStatus(paused, cancelled)).toEqual(cancelled)
+  expect(detailStatus(null, paused)).toEqual(paused)
 })
 
 test('controls follow the job\'s state: pause and cancel while it runs, resume a paused, usage-limited or errored job, none once cancelled or done', () => {

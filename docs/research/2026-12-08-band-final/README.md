@@ -14,7 +14,7 @@ The live shot is `screenshots/live-0.2.66.png` (975 × 195 device px, 125% scale
 |---|---|---|
 | Live band in 0.2.66 (screenshot removed on 2026-12-10: it showed the maintainer's own spend or account names) | Preview of the 0.2.66 band (screenshot removed on 2026-12-10: it showed the maintainer's own spend or account names) | Band after this change (screenshot removed on 2026-12-10: it showed the maintainer's own spend or account names) |
 
-Loading at the same width: [before](screenshots/before-live-loading.png), [after](screenshots/after-live-loading.png).
+Loading at the same width: before ([redacted](../REDACTIONS.md)), after ([redacted](../REDACTIONS.md)).
 
 ## What changed, and the UI engineering rule behind each
 
@@ -42,7 +42,7 @@ Not changed: the panes, `data.ts`, `register.tsx`, Python, the presses and the l
 | 1000 px | Loaded at 1000 px (screenshot removed on 2026-12-10: it showed the maintainer's own spend or account names) | Loading at 1000 px (screenshot removed on 2026-12-10: it showed the maintainer's own spend or account names) | 148 |
 | 1400 px | Loaded at 1400 px (screenshot removed on 2026-12-10: it showed the maintainer's own spend or account names) | Loading at 1400 px (screenshot removed on 2026-12-10: it showed the maintainer's own spend or account names) | 349 |
 
-The same widths before this change: `screenshots/before-*.png`. All three meters at 100%: [after](screenshots/after-full-meters.png), [before](screenshots/before-full-meters.png).
+The same widths before this change: `screenshots/before-*.png`. All three meters at 100%: after ([redacted](../REDACTIONS.md)), before ([redacted](../REDACTIONS.md)).
 
 The Playwright capture (`preview/capture.js`) checks every page at 320, 400, 700, 1000 and 1400 px: three rows, three tracks, no clipped label, no overflow, the highlighted subagent count, identical row, track and button rectangles between loaded and loading, the same rows on the first render, and tab order Spend, Agents, Usage. Both variants passed. The geometry is in [layout-before.json](layout-before.json) and [layout-after.json](layout-after.json); the column positions quoted above came from the rendered spans of the same pages.
 

@@ -93,6 +93,23 @@ def section_rules(files):
                 yield f"{name}:{line}: remove the divider and keep only a useful heading"
 
 
+def test_entry_points(files):
+    for name in sorted(files):
+        path = Path(name)
+        if not path.match("test_*.py") or path.is_symlink():
+            continue
+        tree = ast.parse(path.read_bytes(), filename=name)
+        last_class = max((item.lineno for item in tree.body if isinstance(item, ast.ClassDef)), default=0)
+        for node in tree.body:
+            if node.lineno >= last_class:
+                break
+            if not isinstance(node, ast.If) or ast.unparse(node.test) != "__name__ == '__main__'":
+                continue
+            if any(isinstance(call, ast.Call) and ast.unparse(call.func) == "unittest.main"
+                   for call in ast.walk(node)):
+                yield f"{name}:{node.lineno}: move unittest.main() below the last test class"
+
+
 def versions(base=None):
     project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
     plugin = json.loads(Path(".claude-plugin/plugin.json").read_text(encoding="utf-8"))
@@ -141,7 +158,7 @@ def main():
     base = None
     if args.base:
         base = git("rev-parse", "--verify", "--end-of-options", args.base + "^{commit}").decode().strip()
-    errors = [*versions(base), *links(files), *section_rules(files)]
+    errors = [*versions(base), *links(files), *section_rules(files), *test_entry_points(files)]
     if base:
         errors.extend(compare_types(base))
     if args.lint:
@@ -150,7 +167,7 @@ def main():
             errors.append("Fix the lint diagnostics above")
     if errors:
         raise SystemExit("\n".join(errors))
-    print("Checked release versions, local Markdown links and section dividers.")
+    print("Checked release versions, local Markdown links, section dividers and test entry points.")
 
 
 if __name__ == "__main__":

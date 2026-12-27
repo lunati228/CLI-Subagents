@@ -503,10 +503,6 @@ class HostLimitTests(TempHome):
         call.assert_called_once_with(["C:/tools/claude.exe", "--add-dir", "C:/R&D", "--model", "x"], env={"A": "1"})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class HomeOptionTests(unittest.TestCase):
     def test_launch_passthrough_works_with_a_global_home_option(self):
         import os, tempfile
@@ -551,3 +547,7 @@ class HomeOptionTests(unittest.TestCase):
                 self.assertTrue((root / "csa" / "config.toml").exists())
                 self.assertFalse((root / "acct" / "config.toml").exists())
                 self.assertEqual([a.name for a in load_config().runtime("claude").accounts], ["x"])
+
+
+if __name__ == "__main__":
+    unittest.main()

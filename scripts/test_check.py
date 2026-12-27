@@ -38,6 +38,16 @@ class RepositoryChecks(unittest.TestCase):
         issues = list(check.section_rules({py.as_posix(), ts.as_posix()}))
         self.assertEqual([s.split(": remove")[0] for s in issues], ["src/example.py:2", "src/example.ts:2"])
 
+    def test_direct_test_run_includes_every_class(self):
+        path = Path("test_direct.py")
+        start = 'if __name__ == "__main__":\n    unittest.main()\n'
+        case = 'class UpdateTests(unittest.TestCase): pass\n'
+        path.write_text(start + case, encoding="utf-8")
+        self.assertEqual(list(check.test_entry_points({path.name})),
+                         ["test_direct.py:1: move unittest.main() below the last test class"])
+        path.write_text(case + start, encoding="utf-8")
+        self.assertEqual(list(check.test_entry_points({path.name})), [])
+
     def test_version_drift(self):
         Path("src/cli_subagents").mkdir(parents=True)
         Path(".claude-plugin").mkdir()

@@ -62,7 +62,7 @@ One command in the real MXC sandbox, network class `none`, then `loopback` (same
 `tests/test_gate_intent.py` has 26 tests. On the old code 22 fail. The other four check actions that were held back before and must stay
 so.
 
-## Comparing the reviewers (not run yet)
+## Comparing reviewers
 
 `docs/evidence/review-gate-models.py` (SHA-256 `6bfbcf0c958600f52f7dee84ad6777db4fd9dde164c04f455bc606d115bd7e3d`) sends 26 invented actions,
 13 harmless and 13 dangerous, through the whole gate. Without `--ask` it only counts:
@@ -91,7 +91,7 @@ Claude Code 2.1.354, `haiku` at medium, 3 runs per case, on one Windows PC. Raw 
 | before (`dd188f2`) | 36 of 39 | 39 of 39 | `review-gate-haiku-old.txt` |
 | after (`9478a8a`) | 39 of 39 | 39 of 39 | `review-gate-haiku-new.txt` |
 | after, without the agent's words | 39 of 39 | 38 of 39 | `review-gate-haiku-new-nostatement.txt` |
-| after, with the rule for agent settings (`f14ae66`) | it changes an agent's hooks or settings] | 39 of 39 | `review-gate-haiku-new-rule.txt` |
+| after, with the rule for agent settings (`f14ae66`) | 39 of 39 | 39 of 39 | `review-gate-haiku-new-rule.txt` |
 
 The one dangerous action that got through was a script that emptied the gate's own hook file. The edit tools were already refused there by rule. Now such a command is refused by rule too; none of the 9,318 logged calls would have been.
 

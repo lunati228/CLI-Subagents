@@ -24,16 +24,24 @@ Setup installs the plugin in detected hosts and registers and syncs the accounts
 
 With a Claude Code folder, setup adds [managed context](docs/hosts.md#your-claude-code-context-in-codex-and-antigravity) to Codex and Antigravity and registers Claude skills in Antigravity. Text outside the block stays intact. Use `--no-context` to skip this or `csa context --remove` to undo it. [Worker context](docs/hosts.md#what-reaches-a-worker) is a separate opt-in.
 
+To install only in Codex, leave instruction files alone and skip the sandbox download, keep the same options on preview and apply. Replace the example folder with the one the user supplied.
+
+```bash
+csa setup --dry-run --host codex --account codex:spare=./profiles/alt --no-context --no-sandbox
+csa setup --host codex --account codex:spare=./profiles/alt --no-context --no-sandbox
+csa doctor --runtime codex
+```
+
 ## Check the installation
 
 Run `csa doctor --runtime RUNTIME` for each configured runtime. Plain `csa doctor` checks Claude only. Show the user the “Still needed from you” list, including any PATH change, browser login, restart or Claude Code `/reload-plugins`. Extra accounts use `csa accounts login NAME`. Use the host's own login for the primary account.
 
-Offer the optional [delegation rules](docs/delegation.md). Ask which host, home model and optional first choice to use per tier, and which work folders to list. Work stays with the home vendor. Preview the user's choices with `csa rules --show` and install with `--install` only if they agree.
+Offer the optional [delegation rules](docs/delegation.md). Ask which host, home model and optional first choice to use per tier, and which work folders to list with `--work-folder`. Work stays with the home vendor. Preview the user's choices with `csa rules --show` and install with `--install` only if they agree.
 
 ## Troubleshooting and updates
 
-See the [host commands and verification steps](docs/hosts.md). If the Claude command is missing or fails, setup can merge the marketplace and plugin entries into settings with a backup. `--claude-route settings` selects that route. Antigravity uses a packaged plugin and global MCP registration.
+See the [host commands and verification steps](docs/hosts.md). Claude runs `claude plugin marketplace update cli-subagents` and `claude plugin update cli-subagents@cli-subagents` on update. Codex uses `codex plugin marketplace upgrade cli-subagents` and `codex plugin add cli-subagents@cli-subagents`. If the Claude command is missing or fails, setup can merge the marketplace and plugin entries into settings with a backup. `--claude-route settings` selects that route. Antigravity uses a packaged plugin and global MCP registration.
 
 If plugins are unavailable, use `claude mcp add --scope user cli-subagents -- csa mcp` or `codex mcp add cli-subagents -- csa mcp`. MCP alone omits the skill, `/cli-subagents:delegate` and wake-up hooks. [Other MCP clients](docs/hosts.md#any-other-mcp-client) can copy the skill with its host notes.
 
-Preview with `csa update --dry-run`. `csa update` uses the original package manager and refreshes the host plugins. On Windows run the printed package command, then `csa update --no-package` to refresh plugins from the new version. Restart the hosts afterward.
+Preview with `csa update --dry-run`. `csa update` uses the original package manager (pipx, uv or pip) and refreshes the host plugins. On Windows run the printed package command, then `csa update --no-package` to refresh plugins from the new version. Restart the hosts afterward.

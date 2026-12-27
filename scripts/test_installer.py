@@ -1,0 +1,28 @@
+"""Parse the published commands. Never execute an install or contact a provider."""
+
+from pathlib import Path
+import shlex
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from cli_subagents.cli import build_parser
+
+
+class Installer(unittest.TestCase):
+    def test_codex_only_example(self):
+        parser = build_parser()
+        lines = (ROOT / "llms-install.md").read_text(encoding="utf-8").splitlines()
+        commands = [shlex.split(line)[1:] for line in lines if line.startswith("csa ") and
+                    ("--host codex" in line or line.startswith("csa doctor --runtime codex"))]
+        preview, apply, doctor = map(parser.parse_args, commands)
+        self.assertEqual(preview.command, "setup")
+        self.assertTrue(preview.dry_run)
+        self.assertFalse(apply.dry_run)
+        preview.dry_run = False
+        self.assertEqual(vars(preview), vars(apply))
+        self.assertEqual(apply.host, ["codex"])
+        self.assertEqual(apply.account, ["codex:spare=./profiles/alt"])
+        self.assertTrue(apply.no_sandbox and apply.no_context)
+        self.assertEqual((doctor.command, doctor.runtime, doctor.live), ("doctor", "codex", False))

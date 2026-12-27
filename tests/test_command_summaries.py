@@ -8,14 +8,24 @@ import time
 from helpers import TempHome
 
 from cli_subagents import jobs
+from cli_subagents.agy_review.rules import summarize
 from cli_subagents.fsutil import write_json
 from cli_subagents.runtimes.base import JobSpec
 
 
 class CommandSummaries(TempHome):
+    def test_sensitive_flags_mask_one_whole_argument(self):
+        for value in ("a,fixture", "a]fixture", r'"a\"fixture"', '"a`"fixture"', r'a\ fixture',
+                      '"a, fixture"', "'a b'fixture", "a=fixture"):
+            for separator in (" ", "="):
+                with self.subTest(value=value, separator=separator):
+                    command = f"show --token{separator}{value} --format short"
+                    shown = summarize({"name": "run_command", "args": {"CommandLine": command}})
+                    self.assertEqual(shown, f"show --token{separator}*** --format short")
+
     def test_follow_peek_and_live_mask_command_arguments_before_clipping(self):
         marker = "sample-value-only"
-        command = f"example --token {marker}"
+        command = f'example --token {marker} --token x,{marker} --api-key="a\\"{marker}"'
         events = {
             "antigravity": {"event": "step_update", "step_update": {
                 "step_index": 1, "step_type": "tool", "tool_name": "run_command",

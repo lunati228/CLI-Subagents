@@ -464,9 +464,12 @@ _SENSITIVE_ASSIGN_RE = re.compile(
     r"(?i)(\$env:|\$)?(\\?[\"']?)([A-Za-z_][A-Za-z0-9_-]*)(\2)(\s*[:=]\s*)"
     r"(\\\"[^\"]*\"|\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
 )
+# Shell values can join quoted and bare fragments. A comma or closing bracket
+# inside a token is data, unlike the delimiters in a JSON assignment.
 _SENSITIVE_FLAG_RE = re.compile(
     r"(?i)(-{1,2}[\w-]*(?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?token|refresh[-_]?token"
-    r"|auth|credential|client[-_]?secret|private[-_]?key)[\w-]*\s+)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
+    r"|auth|credential|client[-_]?secret|private[-_]?key)[\w-]*(?:\s*=\s*|\s+))"
+    r"""(?:[^\s"'\\`^]++|[\\`^][\s\S]?|"(?:[^"\\`]|[\\`][\s\S]?)*+"?|'[^']*+'?)++"""
 )
 _AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]+")
 # Any other scheme (Authorization: token abc): the word after it is the credential.
@@ -547,8 +550,9 @@ def _redact(text: str) -> str:
     text = _SETX_PASSWORD_RE.sub(r"\1***", text)
     text = _SETX_RE.sub(_setx_repl, text)
     text = _ATTACHED_PASSWORD_RE.sub(_attached_password_repl, text)
-    text = _SENSITIVE_ASSIGN_RE.sub(_assign_repl, text)
-    return _SENSITIVE_FLAG_RE.sub(r"\1***", text)
+    # Resolve attached -p values first, then mask whole flags before assignment delimiters split them.
+    text = _SENSITIVE_FLAG_RE.sub(r"\1***", text)
+    return _SENSITIVE_ASSIGN_RE.sub(_assign_repl, text)
 
 
 def _quoted(raw: str) -> tuple[str, str]:

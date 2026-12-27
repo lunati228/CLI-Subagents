@@ -32,6 +32,8 @@ csa setup --host codex --account codex:spare=./profiles/alt --no-context --no-sa
 csa doctor --runtime codex
 ```
 
+On supported Windows hosts, doctor still checks MXC after `--no-sandbox`. If MXC is absent, doctor can exit with status 1 even when Codex setup succeeded. Report the missing sandbox separately. Keep the user's download choice.
+
 ## Check the installation
 
 Run `csa doctor --runtime RUNTIME` for each configured runtime. Plain `csa doctor` checks Claude only. Show the user the “Still needed from you” list, including any PATH change, browser login, restart or Claude Code `/reload-plugins`. Extra accounts use `csa accounts login NAME`. Use the host's own login for the primary account.

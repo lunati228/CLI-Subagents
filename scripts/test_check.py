@@ -29,6 +29,15 @@ class RepositoryChecks(unittest.TestCase):
                         encoding="utf-8")
         self.assertEqual(list(check.links({path.name})), ["notes.md:7: missing heading #example"])
 
+    def test_dividers_in_comments_only(self):
+        Path("src").mkdir()
+        py = Path("src/example.py")
+        ts = Path("src/example.ts")
+        py.write_text('label = "# Menu --------------------"\n# Menu --------------------\n', encoding="utf-8")
+        ts.write_text('// Browser constraint\n// --------------------\n', encoding="utf-8")
+        issues = list(check.section_rules({py.as_posix(), ts.as_posix()}))
+        self.assertEqual([s.split(": remove")[0] for s in issues], ["src/example.py:2", "src/example.ts:2"])
+
     def test_version_drift(self):
         Path("src/cli_subagents").mkdir(parents=True)
         Path(".claude-plugin").mkdir()

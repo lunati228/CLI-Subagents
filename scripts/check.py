@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tokenize
 import tomllib
 from urllib.parse import unquote
 from zipfile import ZipFile
@@ -73,6 +74,25 @@ def links(files):
                     yield f"{name}:{line_no}: missing heading {match[1]}"
 
 
+def section_rules(files):
+    for name in sorted(files):
+        if not name.startswith(("src/", "tests/", "adapters/", "hooks/", "scripts/")):
+            continue
+        path = Path(name)
+        if path.suffix == ".py":
+            with tokenize.open(path) as source:
+                comments = [(t.start[0], t.string) for t in tokenize.generate_tokens(source.readline)
+                            if t.type == tokenize.COMMENT]
+        elif path.suffix in (".ts", ".tsx"):
+            comments = [(n, line) for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+                        if line.lstrip().startswith("//")]
+        else:
+            continue
+        for line, comment in comments:
+            if re.search(r" -{18,}\s*$", comment):
+                yield f"{name}:{line}: remove the divider and keep only a useful heading"
+
+
 def versions(base=None):
     project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
     plugin = json.loads(Path(".claude-plugin/plugin.json").read_text(encoding="utf-8"))
@@ -121,7 +141,7 @@ def main():
     base = None
     if args.base:
         base = git("rev-parse", "--verify", "--end-of-options", args.base + "^{commit}").decode().strip()
-    errors = [*versions(base), *links(files)]
+    errors = [*versions(base), *links(files), *section_rules(files)]
     if base:
         errors.extend(compare_types(base))
     if args.lint:
@@ -130,7 +150,7 @@ def main():
             errors.append("Fix the lint diagnostics above")
     if errors:
         raise SystemExit("\n".join(errors))
-    print("Checked release versions, local Markdown paths and headings.")
+    print("Checked release versions, local Markdown links and section dividers.")
 
 
 if __name__ == "__main__":

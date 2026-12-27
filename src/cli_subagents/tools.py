@@ -127,7 +127,7 @@ def _words(arguments: dict[str, Any]) -> dict[str, Any]:
     return {name: arguments[name] for name in OVERRIDES if arguments.get(name) is not None}
 
 
-DEFINITIONS = [
+DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "subagent_start",
         "description": (
@@ -706,7 +706,9 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
         return reply
     if name == "subagent_accounts":
         selected = arguments.get("runtime")
-        reports = {"runtimes": [account_report(runtime) for runtime in offered_runtimes() if not selected or runtime == selected]}
+        reports: dict[str, Any] = {
+            "runtimes": [account_report(runtime) for runtime in offered_runtimes() if not selected or runtime == selected]
+        }
         if room := room_note(model=arguments.get("model") or None, model_runtime=selected or None):
             reports["room"] = room
         return reports

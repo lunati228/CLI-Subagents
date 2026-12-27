@@ -982,8 +982,8 @@ def setup_accounts(config: Config, values: list[str], report: Report) -> None:
             report.failed.append(f"{runtime} account '{account.name}': syncing the shared setup failed: {exc}")
             continue
         report.done.append(f"{runtime} account '{account.name}': shared setup synced")
-        if getattr(adapter, "add_note", None):
-            report.notes.append(f"{runtime} account '{account.name}': {adapter.add_note}")
+        if note := getattr(adapter, "add_note", None):
+            report.notes.append(f"{runtime} account '{account.name}': {note}")
         for message in (setup.get("conflicts") or []) + (setup.get("warnings") or []):
             report.notes.append(f"{runtime} account '{account.name}': {message}")
         if adapter.find_binary(runtime_config) is None:

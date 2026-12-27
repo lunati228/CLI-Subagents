@@ -65,8 +65,8 @@ def _overrides(args: argparse.Namespace) -> dict[str, str]:
     return {name: words for name in OVERRIDES if (words := getattr(args, name, None)) is not None}
 
 
-def _job_arguments(parser: argparse.ArgumentParser, *, optional_prompt: bool = False) -> None:
-    parser.add_argument("prompt", nargs="?" if optional_prompt else None, help="The task. Use '-' to read it from stdin.")
+def _job_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("prompt", nargs="?", help="The task. Use '-' to read it from stdin.")
     parser.add_argument("--runtime", default="claude", choices=RUNTIMES)
     parser.add_argument("--account")
     parser.add_argument("--cwd", default=os.getcwd())
@@ -141,10 +141,11 @@ def cmd_accounts(args: argparse.Namespace) -> int:
 
     if action == "reset":
         # The primary account can cool down too, so 'primary' is a valid name here.
-        if not args.name or runtime_config.find(args.name) is None:
+        selected = runtime_config.find(args.name) if args.name else None
+        if selected is None:
             print(f"No {args.runtime} account named '{args.name or ''}'. See: csa accounts list")
             return 1
-        name = runtime_config.find(args.name).name
+        name = selected.name
         cleared = accounts.clear_cooldown(args.runtime, name)
         print(f"{args.runtime} account '{name}': " + ("cooldown cleared" if cleared else "had no cooldown"))
         return 0
@@ -178,8 +179,8 @@ def cmd_accounts(args: argparse.Namespace) -> int:
             make_private_dir(home)
             save_config(config)
         print(f"Added {args.runtime} account '{args.name}' with folder {home}")
-        if getattr(runtime, "add_note", None):
-            print(runtime.add_note)
+        if note := getattr(runtime, "add_note", None):
+            print(note)
         report = runtime.prepare(runtime_config, account, JobSpec.probe(args.runtime))
         _print_setup(report)
         if args.no_login:
@@ -191,29 +192,28 @@ def cmd_accounts(args: argparse.Namespace) -> int:
         with config_lock():
             config = load_config()
             runtime_config = config.runtime(args.runtime)
-            account = runtime_config.find(args.name)
-            if account is None:
+            current = runtime_config.find(args.name)
+            if current is None:
                 print(f"No {args.runtime} account named '{args.name}'. See: csa accounts list")
                 return 1
             if action == "remove":
-                runtime_config.accounts = [item for item in runtime_config.accounts if item is not account]
+                runtime_config.accounts = [item for item in runtime_config.accounts if item is not current]
                 save_config(config)
-                print(f"Removed '{account.name}' from the config. Its folder was left as is: {account.home}")
+                print(f"Removed '{current.name}' from the config. Its folder was left as is: {current.home}")
                 return 0
-            account.enabled = action == "enable"
+            current.enabled = action == "enable"
             save_config(config)
-            print(f"{account.name}: {'enabled' if account.enabled else 'disabled'}")
+            print(f"{current.name}: {'enabled' if current.enabled else 'disabled'}")
             return 0
 
-    account = runtime_config.find(args.name)
-    if account is None:
+    if named is None:
         print(f"No {args.runtime} account named '{args.name}'. See: csa accounts list")
         return 1
 
     if action == "login":
-        return _login(runtime_config, runtime, account)
+        return _login(runtime_config, runtime, named)
     if action == "sync":
-        _print_setup(runtime.prepare(runtime_config, account, JobSpec.probe(args.runtime, args.cwd)))
+        _print_setup(runtime.prepare(runtime_config, named, JobSpec.probe(args.runtime, args.cwd)))
         return 0
     print(f"Unknown action: {action}")
     return 2
@@ -677,7 +677,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
     if args.watch:
         from cli_subagents.watch import watch
 
-        new_job = result.get("new_job")
+        new_job = result["new_job"]
         print(f"[csa] job {args.job_id} resumed as job {new_job['job_id']}")
         # Only an account switch gets a second line; a plain resume announces nothing extra.
         if result.get("note") or "account" in (result.get("changed") or {}):
@@ -875,7 +875,7 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     doctor.add_argument("--cwd", default=os.getcwd())
 
     for name, help_text in (("run", "Run a task and print the result."), ("start", "Start a task in the background.")):
-        _job_arguments(sub.add_parser(name, help=help_text), optional_prompt=True)  # or --prompt-file
+        _job_arguments(sub.add_parser(name, help=help_text))  # or --prompt-file
     run_parser = sub.choices["run"]
     run_parser.description = ("A completed run with a confirmed model mismatch exits 1 and withholds the final "
                               "answer. This also applies to watch and follow. A warning does not cancel a running job.")

@@ -59,8 +59,6 @@ class ContinueAccessTests(TempHome):
         self.unavailable.stop()
         super().tearDown()
 
-    # Helpers -----------------------------------------------------------------
-
     def add_account(self, runtime, name, *, explicit_only=False):
         config = load_config()
         home = self.root / "homes" / runtime / name
@@ -93,7 +91,7 @@ class ContinueAccessTests(TempHome):
         self.open_records.append(reply["new_job"]["job_id"])
         return reply, jobs.read_spec(reply["new_job"]["job_id"])
 
-    # Stopped jobs ------------------------------------------------------------
+    # Stopped jobs
 
     def test_stopped_job_continues_with_new_access_folder_and_extra_folders(self):
         job = self.stopped()
@@ -156,7 +154,7 @@ class ContinueAccessTests(TempHome):
         _reply, spec = self.cont(self.stopped(runtime="antigravity", session="conv-1"), access="edit")
         self.assertTrue(spec.prompt.startswith("[note] Your access is now edit"), spec.prompt[:80])
 
-    # Account moves -------------------------------------------------------------
+    # Account moves
 
     def test_explicit_only_origin_moves_to_named_other_account(self):
         self.add_account("claude", "other")
@@ -295,7 +293,7 @@ class ContinueAccessTests(TempHome):
             tools.continue_job(job, "go", account="missing")
         self.assertEqual(jobs.latest_continuation(job), job)
 
-    # Running jobs --------------------------------------------------------------
+    # Running jobs
 
     def test_running_job_is_paused_then_continued(self):
         os.environ["FAKE_CODEX_SCENARIO"] = "success_pause"  # the worker keeps running after its turn
@@ -406,7 +404,7 @@ class ContinueAccessTests(TempHome):
         self.assertEqual(reply["delivered"], "queued for the running subagent")
         self.assertFalse((jobs.job_dir(job) / "cancel").exists())
 
-    # Parent cap and full -----------------------------------------------------
+    # Parent cap and full
 
     def helper_of(self, parent_access):
         parent = jobs.create_job(runtime="codex", prompt="lead", cwd=str(self.project), access=parent_access,
@@ -438,7 +436,7 @@ class ContinueAccessTests(TempHome):
         with self.assertRaisesRegex(ValueError, "outside the parent job's authorized folders"):
             tools.continue_job(helper, "go", cwd=str(outside))
 
-    # Front ends --------------------------------------------------------------
+    # Front ends
 
     def test_cli_message_takes_the_switch_options(self):
         job = self.stopped()

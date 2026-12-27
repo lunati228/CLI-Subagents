@@ -771,7 +771,7 @@ class AntigravityRuntime:
             return [str(restored)]
         return None
 
-    # Accounts -------------------------------------------------------------
+    # Accounts
 
     def account_env(self, config: RuntimeConfig, account: Account) -> dict[str, str]:
         """The primary keeps the normal environment; an extra account gets its own HOME and a file login."""
@@ -941,7 +941,7 @@ class AntigravityRuntime:
             "prompt: agy thinks it runs over SSH and queries the terminal."
         )
 
-    # Conversation transfer ------------------------------------------------
+    # Conversation transfer
 
     @staticmethod
     def conversation_folder(account: Account) -> Path:
@@ -1076,7 +1076,7 @@ class AntigravityRuntime:
                 raise
         return True
 
-    # Shared setup ---------------------------------------------------------
+    # Shared setup
 
     def _plans(self, root: Path, report: dict[str, Any], primary: bool = False) -> list[tuple[str, sync.SyncPlan]]:
         files = {"config": list(CONFIG_FILES), "antigravity-cli": list(CLI_FILES)}
@@ -1539,7 +1539,7 @@ class AntigravityRuntime:
             found += [prefix + item for item in sync.fallback_copies(gemini / folder if folder else gemini)]
         return found
 
-    # Review gate ----------------------------------------------------------
+    # Review gate
 
     def _reviewer_chain(self, config: RuntimeConfig, job: Path, warnings: list[str],
                         reviewer_home: str | None = None) -> list[dict[str, Any]]:
@@ -1614,8 +1614,6 @@ class AntigravityRuntime:
         if setup.get("account_home"):
             data["agent_homes"] = [setup["account_home"]]
         return agy_review.write_context(job / "review-context.json", data)
-
-    # Launch ---------------------------------------------------------------
 
     def launch(
         self, config: RuntimeConfig, account: Account, spec: JobSpec, prompt: str, setup: dict[str, Any]

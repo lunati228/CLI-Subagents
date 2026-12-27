@@ -602,7 +602,6 @@ class UsageViewTests(TempHome):
         stored = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(stored["a2"]["observed_at"], legacy_at)
         self.assertEqual(stored["a2"]["updated"], legacy_at)
-        # A second load changes nothing.
         self.assertEqual(accounts.load_usage("claude")["a2"]["observed_at"], legacy_at)
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["a2"]["updated"], legacy_at)
         # _age uses the backfilled observation; the snapshot shows figures again.

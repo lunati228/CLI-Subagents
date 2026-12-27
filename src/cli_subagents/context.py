@@ -38,7 +38,7 @@ BACKUP = ".csa-context-backup"
 SLUG_MAX = 200  # Claude Code shortens longer project folder names and adds a hash
 
 
-# Paths ------------------------------------------------------------------------
+# Paths
 
 def claude_dir(config: Config) -> Path:
     return Path(config.runtime("claude").primary).expanduser()
@@ -101,7 +101,7 @@ def memory_for_folder(root: Path, claude: Path) -> Path | None:
         return None
 
 
-# The block ---------------------------------------------------------------------
+# The block
 
 def session_context(cwd: Path, claude: Path, seen: set[Path], *, worker: bool = False) -> str:
     found = hosts.host_context("claude", str(cwd), {"CLAUDE_CONFIG_DIR": str(claude)})
@@ -298,7 +298,7 @@ def has_own_text(path: Path) -> bool:
     return bool(text.strip())
 
 
-# Antigravity's skills manifest ---------------------------------------------------
+# Antigravity's skills manifest
 
 def _skill_names(folder: Path) -> set[str]:
     try:
@@ -438,7 +438,7 @@ def update_manifest(config: Config, install: bool, dry_run: bool = False, only_e
     return f"{action} {path}."
 
 
-# Install, refresh, remove -----------------------------------------------------------
+# Install, refresh, remove
 
 def install(config: Config, targets: tuple[str, ...] = TARGETS, dry_run: bool = False) -> list[str]:
     from cli_subagents import codex_context
@@ -547,8 +547,6 @@ def status(config: Config, targets: tuple[str, ...] = TARGETS) -> list[str]:
                  + ("reads the Claude skills folder" if found else "no Claude skills entry"))
     return lines
 
-
-# Command ---------------------------------------------------------------------------
 
 def add_parser(subparsers) -> None:
     parser = subparsers.add_parser(

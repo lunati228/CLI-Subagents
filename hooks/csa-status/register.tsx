@@ -470,7 +470,6 @@ const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, s
   }
 }
 
-// ---------------------------------------------------------------------------------------------
 // The open job's controls (`csa pause|resume|cancel <id>`). A press writes its pending word and
 // returns; the command runs after that draw, like every read a press starts. Its raw result is
 // read, not a JSON payload: a control answers in words, and a failure is shown in the detail.

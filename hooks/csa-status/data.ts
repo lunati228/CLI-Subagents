@@ -9,7 +9,6 @@ const WINDOW_LABELS: Record<string, string> = { '5h': '5-hour', five_hour: '5-ho
 
 export const windowLabel = (name: string) => WINDOW_LABELS[name] ?? name.replace(/_/g, ' ')
 
-// ---------------------------------------------------------------------------------------------
 // Reading the csa JSON feeds. Fields newer csa releases add are optional, so an older feed still
 // parses; a field that is present must have the right shape.
 
@@ -121,9 +120,6 @@ export const appendLive = (live: Live | null, read: LiveRead): Live => {
   return { cursor: read.cursor, running: read.running, state: read.state, outcome: read.outcome, heartbeat: read.heartbeat, items, next }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Text a person reads: titles, heartbeats, model names, durations.
-
 const capital = (word: string) => word.charAt(0).toUpperCase() + word.slice(1)
 
 // A brief's routing header (`[depth 1 of 2: ...]`) says nothing about the task. csa strips it
@@ -174,9 +170,6 @@ export const ago = (ms: number) => {
 }
 
 export const usd = (value: number) => `$${value.toFixed(2)}`
-
-// ---------------------------------------------------------------------------------------------
-// Which jobs belong to this session.
 
 const isWindowsPath = (path: string) => /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/])/i.test(path)
 const comparablePath = (path: string) => isWindowsPath(path)
@@ -238,7 +231,6 @@ export const endedJobs = (before: Job[] | null, after: Job[]) => {
   return after.filter(job => active.has(job.job_id) && !activeJob(job) && !job.parent_job && !job.chain_context)
 }
 
-// ---------------------------------------------------------------------------------------------
 // The Agents pane: one row per piece of work, a native agent or a csa job (with its continuations).
 
 export type RowOpen = { kind: 'view'; agentId: string } | { kind: 'peek'; jobId: string } | null
@@ -413,7 +405,6 @@ export const agentRows = (native: AgentInfo[], jobs: Job[], now: number) => {
 
 export const workflowActive = (runs: WorkflowRun[]) => runs.reduce((total, run) => total + Object.keys(run.active).length, 0)
 
-// ---------------------------------------------------------------------------------------------
 // The Usage pane: one compact row per account (or per model group) with the 5-hour
 // and weekly windows side by side. Keep the feed's percent left for comparisons.
 
@@ -587,7 +578,6 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
   return { sections: sections.filter(section => section.items.length > 0), tightest }
 }
 
-// ---------------------------------------------------------------------------------------------
 // What the chat cost: this session's own figure and every csa job it started, by model.
 
 type PricedKind = Exclude<CostKind, 'none'>
@@ -648,7 +638,6 @@ export const costSummary = (sessionUsd: number | null, mainModel: string | null,
   return { total: combinedCost(sessionUsd, jobs), models: ordered.map(({ subtotal, ...cost }) => cost) }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Bars: SVG in px, shared by the band and panes. Fill grows with usage.
 
 const CALM = '#5b8fd9'

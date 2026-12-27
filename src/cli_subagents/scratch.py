@@ -43,7 +43,7 @@ class ScratchError(ValueError):
     """The command was refused or failed; the message says what to do."""
 
 
-# git -------------------------------------------------------------------------
+# git
 
 
 @dataclass
@@ -164,7 +164,7 @@ def _diff(checkout: Checkout, old: str, new: str) -> dict[str, tuple[Entry, Entr
     return found
 
 
-# Records ---------------------------------------------------------------------
+# Records
 
 
 @dataclass
@@ -236,7 +236,7 @@ def _find(path: str, *, unfinished: bool = False) -> Copy:
     return copy
 
 
-# Paths -----------------------------------------------------------------------
+# Paths
 
 
 def _parents(path: str) -> list[str]:
@@ -311,7 +311,7 @@ def _note(text: str) -> None:
     print(f"csa: {text}", file=sys.stderr)
 
 
-# make ------------------------------------------------------------------------
+# make
 
 
 def _here() -> Checkout:
@@ -413,7 +413,7 @@ def make(name: str, *, links: Iterable[str] = (), folder: str | None = None) -> 
     return copy
 
 
-# diff and land ---------------------------------------------------------------
+# diff and land
 
 
 def _now(copy: Copy) -> tuple[str, list[str]]:
@@ -544,7 +544,7 @@ def _land(copy: Copy, origin: Checkout) -> tuple[list[str], list[str]]:
     return todo, notes
 
 
-# remove ----------------------------------------------------------------------
+# remove
 
 
 def _unsaved(copy: Copy) -> list[str]:
@@ -596,9 +596,6 @@ def remove(copy: Copy, *, discard: bool = False) -> None:
             raise ScratchError(f"{folder} has changes that were neither landed nor committed on a branch:{_listed(unsaved)}\n"
                                "Land them (csa scratch land), commit them on a branch, or throw them away with --discard.")
     _drop(copy)
-
-
-# Command ---------------------------------------------------------------------
 
 
 def add_parser(subparsers: Any) -> None:

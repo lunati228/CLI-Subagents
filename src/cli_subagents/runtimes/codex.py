@@ -943,7 +943,7 @@ class CodexRuntime:
             raise RuntimeError("codex binary not found; install Codex or set [codex] binary")
         return [*command, "login", *self._auth_args(account)], self.account_env(config, account)
 
-    # Shared setup ---------------------------------------------------------
+    # Shared setup
 
     def prepare(self, config: RuntimeConfig, account: Account, spec: JobSpec) -> dict[str, Any]:
         report = sync.new_report()
@@ -1005,7 +1005,7 @@ class CodexRuntime:
         write_text(marker, "config.toml is generated from the primary setup on every run\n")
         report["copied"].append("config.toml")
 
-    # Launch ---------------------------------------------------------------
+    # Launch
 
     def _access_args(self, access: str, resume: bool) -> list[str]:
         if access == "full":

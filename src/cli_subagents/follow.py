@@ -57,7 +57,7 @@ _DISPLAY_ESCAPES = {
 _DISPLAY_ESCAPES.update({0x2028: "\\u2028", 0x2029: "\\u2029"})
 
 
-# Formatting helpers ------------------------------------------------------------
+# Formatting helpers
 
 
 def block(prefix: str, text: Any) -> list[str]:
@@ -151,7 +151,7 @@ def duration(seconds: float) -> str:
     return f"{rest}s"
 
 
-# Describers: one per runtime -----------------------------------------------------
+# Describers: one per runtime
 
 
 class Describer:
@@ -555,7 +555,7 @@ def describer_for(runtime: str) -> Describer:
     return DESCRIBERS.get(runtime, Describer)()
 
 
-# Model names and progress -------------------------------------------------------
+# Model names and progress
 
 # Short friendly names for worker models, used wherever a follow names the model.
 _MODEL_NAMES = (("deepseek", "DeepSeek"), ("sol", "Codex"), ("luna", "Codex"), ("gpt", "Codex"), ("codex", "Codex"),
@@ -810,7 +810,7 @@ class Activity:
         return f"{name}: {doing}"
 
 
-# The review gate's log (Antigravity) ------------------------------------------------
+# The review gate's log (Antigravity)
 
 REVIEW_LOG = "review.jsonl"
 REVIEW_FOLLOWED = "review-followed.json"
@@ -851,7 +851,7 @@ def review_line(record: dict[str, Any]) -> str:
     return f"review: {verb} {what} ({how})"
 
 
-# Reading events.jsonl -------------------------------------------------------------
+# Reading events.jsonl
 
 
 def iter_lines(path: Path, start: int = 0, final: bool = False) -> Iterator[tuple[int, bytes]]:
@@ -899,9 +899,6 @@ def decode(raw: bytes) -> dict[str, Any] | None:
     return event if isinstance(event, dict) else None
 
 
-# Following -------------------------------------------------------------------------
-
-
 class Follower:
     wrong_model: str | None = None  # the line about another model than asked for, once it was shown
 
@@ -924,8 +921,6 @@ class Follower:
         self.review_replay = start is None
         self.status: dict[str, Any] = {}
 
-    # Output
-
     def emit(self, *lines: str) -> None:
         stream = self.out or sys.stdout
         for line in lines:
@@ -946,8 +941,6 @@ class Follower:
     def command(self, text: str) -> str:
         # A shell comment preserves the existing CLI arguments.
         return f"{text} # csa-token {self.token}"
-
-    # Steps
 
     def header(self) -> None:
         spec, status = self.spec, self.status
@@ -1141,8 +1134,6 @@ class Follower:
             except OSError:
                 pass
 
-    # End markers
-
     def elapsed(self) -> float:
         status = self.status
         started = status.get("started_at") or status.get("created_at") or self.spec.created
@@ -1237,8 +1228,6 @@ class Follower:
         self.control(f"QUESTION from the worker (id {question_id})")
         messages.mark_followed(self.job_id, {question_id})  # after the frame is written+flushed
         return 0
-
-    # Main loop
 
     def run(self) -> int:
         self.status = jobs.read_status(self.job_id)

@@ -62,8 +62,6 @@ class Watcher:
         self.status: dict[str, Any] = {}
         self.notes: list[dict[str, Any]] = []
 
-    # Output
-
     def emit(self, *lines: str) -> None:
         stream = self.out or sys.stdout
         for line in lines:
@@ -77,8 +75,6 @@ class Watcher:
             return duration(float(end) - float(started))
         except (TypeError, ValueError):
             return "0s"
-
-    # Reading
 
     def read_events(self, final: bool = False) -> None:
         self.wrong_model = self.wrong_model or ran_model.problem(self.spec.model, self.status.get("mismatched_model"))
@@ -118,8 +114,6 @@ class Watcher:
         messages.mark_delivered(self.job_id, {str(item["id"]) for item in fresh + self.notes})
         return fresh
 
-    # Lines
-
     def heartbeat(self) -> None:
         state = self.status.get("state")
         if state == "queued":
@@ -154,8 +148,6 @@ class Watcher:
         if len(notes) > MAX_NOTES:
             lines.append(f"  ({len(notes) - MAX_NOTES} earlier note(s): csa peek {self.job_id})")
         return lines
-
-    # Endings
 
     def finished(self) -> int:
         job = self.job_id
@@ -256,8 +248,6 @@ class Watcher:
     def still_running(self) -> int:
         self.emit(f"[csa] STILL RUNNING · job {self.job_id} · {self.elapsed()} · watch again: csa watch {self.job_id}")
         return 0
-
-    # Main loop
 
     def run(self) -> int:
         self.status = jobs.read_status(self.job_id)

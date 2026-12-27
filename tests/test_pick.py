@@ -186,7 +186,7 @@ class PickTests(TempHome):
     def pools(self, *args):
         return list(dict.fromkeys(pool for pool, _ in self.order(*args)))
 
-    # Order -------------------------------------------------------------------
+    # Order
 
     def test_every_group_tier_and_kind_keeps_the_written_order(self):
         rows = {
@@ -264,7 +264,7 @@ class PickTests(TempHome):
         with self.assertRaisesRegex(ValueError, "access must be"):
             jobs.create_job(prompt="task", cwd=str(self.project), start=False, runtime="codex", access=pick.OPEN_ACCESS)
 
-    # Seats and account switches ----------------------------------------------
+    # Seats and account switches
 
     def test_the_native_agent_follows_the_app_through_every_account(self):
         expected = {
@@ -328,7 +328,7 @@ order = ["opus"]
         self.assertEqual([item["account"] for item in answer["options"] if item["pool"] == "opus"], ["second"])
         self.assertIn("this session's own account", answer["no_room"][0]["reason"])
 
-    # Callers -----------------------------------------------------------------
+    # Callers
 
     def test_calls_from_codex(self):
         self.become("codex")
@@ -396,7 +396,7 @@ order = ["opus"]
         self.assertEqual(answer["options"], [])
         self.assertIn("do the work yourself", answer["next"])
 
-    # Room --------------------------------------------------------------------
+    # Room
 
     def reasons(self, *args):
         return {(item["pool"], item["account"]): item["reason"] for item in self.answer(*args)["no_room"]}
@@ -474,7 +474,7 @@ order = ["opus"]
         self.assertEqual(self.reasons(), {("big", "primary"): "5% left, kept for debug"})
         self.assertEqual(self.pools("high", "debug")[0], "big")
 
-    # Groups ------------------------------------------------------------------
+    # Groups
 
     def test_the_group_comes_from_the_folder(self):
         inner = self.shop / "app" / "src"
@@ -511,7 +511,7 @@ order = ["opus"]
             self.assertEqual(code, 2)
             self.assertIn("--tier with one of: low, high", out)
 
-    # Setup, output and log ---------------------------------------------------
+    # Setup, output and log
 
     def test_no_config_says_how_to_set_it_up_and_its_example_works(self):
         (self.home / "pick.toml").unlink()

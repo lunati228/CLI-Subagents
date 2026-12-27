@@ -128,7 +128,7 @@ def _has_marketplace(data: Any) -> bool:
     return any(item.get("name") == MARKETPLACE for item in _items(data))
 
 
-# Hosts -----------------------------------------------------------------------
+# Hosts
 
 
 def _antigravity_installed(config: Config) -> bool:
@@ -850,7 +850,7 @@ def claude_sandbox_hook_status(config: Config) -> tuple[str, bool]:
             f"{'matches' if matches else 'does not match'} mode {mode}."), matches
 
 
-# Accounts --------------------------------------------------------------------
+# Accounts
 
 
 def register_account(config: Config, runtime: str, name: str, home: Path) -> tuple[str, Account]:
@@ -988,7 +988,7 @@ def setup_accounts(config: Config, values: list[str], report: Report) -> None:
             report.add_todo(f"Log in {runtime} account '{account.name}' in a browser: `csa accounts login {account.name}{flag}`.")
 
 
-# Main ------------------------------------------------------------------------
+# Main
 
 
 def primary_login_hint(host: str) -> str:
@@ -1118,7 +1118,7 @@ def format_report(report: Report, name: str = "setup") -> str:
     return "\n".join(lines)
 
 
-# Update ----------------------------------------------------------------------
+# Update
 
 PACKAGE_SOURCE = f"git+{REPO_URL}"
 MANUAL_PACKAGE = (

@@ -113,7 +113,6 @@ class DeliveryTests(LifecycleBase):
         job = self.finished()
         self.assertEqual(tools.call("subagent_result", {"job_id": job})["result"], "done on a1")
         self.assertFalse(jobs.is_pending(job))
-        # Asking again still works.
         report = tools.call("subagent_wait", {"job_ids": [job], "timeout_seconds": 5})
         self.assertEqual(report["finished"][0]["result"], "done on a1")
         # The hook stays silent: the model already has the result.

@@ -214,8 +214,6 @@ class Runner:
         self._fallback_parts: tuple[bool, bool] = (False, False)
         self._fallback_rich = False  # a composed continuation fallback, preserved across hops
 
-    # Helpers ---------------------------------------------------------------
-
     def cancelled(self) -> bool:
         return (self.folder / "cancel").exists()
 
@@ -421,8 +419,6 @@ class Runner:
             # Publish the offset in status before the event, as capacity retries do.
             self.status(auto_continue_turns=self.auto_continues, auto_continue_helpers=helpers)
             events.write((json.dumps({"type": "csa.auto_continue", **record}) + "\n").encode())
-
-    # Main loop -------------------------------------------------------------
 
     def run(self) -> int:
         self.status(state="starting", started_at=time.time())

@@ -78,7 +78,7 @@ def _norm(path: str) -> str:
     return os.path.normcase(os.path.normpath(path.replace("/", os.sep)))
 
 
-# Collecting ---------------------------------------------------------------
+# Collecting
 
 
 @dataclass
@@ -471,7 +471,7 @@ def collect_native_servers(host: str, primary: Path, cwd: str, environ: dict[str
     return result
 
 
-# Shared helpers -----------------------------------------------------------
+# Shared helpers
 
 
 def _transport(server: dict[str, Any]) -> str | None:
@@ -538,7 +538,7 @@ def _safe_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", name)
 
 
-# Codex --------------------------------------------------------------------
+# Codex
 
 
 @dataclass
@@ -644,7 +644,7 @@ def _codex_one(
     return None
 
 
-# Antigravity --------------------------------------------------------------
+# Antigravity
 
 
 def to_agy(servers: dict[str, dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], list[str]]:
@@ -679,7 +679,7 @@ def to_agy(servers: dict[str, dict[str, Any]]) -> tuple[dict[str, dict[str, Any]
     return result, warnings
 
 
-# OpenCode -----------------------------------------------------------------
+# OpenCode
 
 
 @dataclass

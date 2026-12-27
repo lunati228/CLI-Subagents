@@ -316,7 +316,7 @@ def progress_file_lock(path: Path, stall_timeout: float = ADMISSION_STALL_TIMEOU
     finally:
         unlock(handle)
 
-# Links -----------------------------------------------------------------------
+# Links
 
 
 def is_link(path: Path) -> bool:
@@ -415,9 +415,6 @@ def tree_signature(path: Path, follow_links: bool = False) -> str:
                     file_hash.update(chunk)
             digest.update(b"F\0" + rel.encode("utf-8") + b"\0" + str(size).encode("ascii") + b"\0" + file_hash.digest())
     return "v2:" + digest.hexdigest()
-
-
-# Processes -------------------------------------------------------------------
 
 
 def _deref_tree_digest(root: Path, digest: Any) -> str:

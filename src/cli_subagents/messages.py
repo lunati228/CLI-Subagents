@@ -106,7 +106,7 @@ def _to_worker(text: str, reply_to: str | None) -> dict[str, Any]:
     return {**record, "from_job": sender} if sender else record
 
 
-# Worker side ------------------------------------------------------------------
+# Worker side
 
 
 def post_from_worker(job_id: str, text: str, kind: str = "message") -> dict[str, Any]:
@@ -288,7 +288,7 @@ def wait_for_reply(job_id: str, question_id: str, timeout: float) -> dict[str, A
         time.sleep(min(delay, max(0.0, deadline - now)))
 
 
-# Main-session side --------------------------------------------------------------
+# Main-session side
 
 
 def post_to_worker(job_id: str, text: str, reply_to: str | None = None) -> dict[str, Any]:

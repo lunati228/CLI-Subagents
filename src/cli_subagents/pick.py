@@ -55,7 +55,7 @@ Every key, with a longer example: https://github.com/lunati228/CLI-Subagents/blo
 Next: ask your user which models they want per tier, or choose without csa pick."""
 
 
-# Configuration ---------------------------------------------------------------
+# Configuration
 
 
 @dataclass(frozen=True)
@@ -268,7 +268,7 @@ def load(path: Path) -> PickConfig:
     return PickConfig(groups, tiers, pools, order, rules, _text(data.get("fallback"), "fallback"))
 
 
-# Order -----------------------------------------------------------------------
+# Order
 
 
 def _key(path: Path) -> str:
@@ -325,7 +325,7 @@ def ordered(config: PickConfig, group: str, tier: str, kind: str | None = None, 
     return pools, rule
 
 
-# Room ------------------------------------------------------------------------
+# Room
 
 
 @dataclass
@@ -470,7 +470,7 @@ def _stamp(value: Any) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-# Options ---------------------------------------------------------------------
+# Options
 
 
 @dataclass(frozen=True)
@@ -688,7 +688,7 @@ def choose(config: PickConfig, csa: Config, *, group: str, tier: str, kind: str 
     return answer
 
 
-# Output ----------------------------------------------------------------------
+# Output
 
 
 def _whole(value: float | None) -> int | None:
@@ -771,9 +771,6 @@ def record(answer: dict[str, Any], kind_given: bool) -> None:
             handle.write((json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8"))
     except OSError:
         pass  # Codex's sandbox, for one, may not allow writes there
-
-
-# Command ---------------------------------------------------------------------
 
 
 def add_parser(subparsers: Any) -> None:

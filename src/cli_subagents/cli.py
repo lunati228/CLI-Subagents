@@ -123,9 +123,6 @@ def _start(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
-# Accounts --------------------------------------------------------------------
-
-
 def cmd_accounts(args: argparse.Namespace) -> int:
     from cli_subagents import accounts, setup, tools
     from cli_subagents.config import config_lock, homes_dir, load_config, save_config
@@ -244,9 +241,6 @@ def _login(runtime_config, runtime, account: Account) -> int:
     return subprocess.call(argv, env=env, cwd=cwd)
 
 
-# Setup -----------------------------------------------------------------------
-
-
 def cmd_setup(args: argparse.Namespace) -> int:
     from cli_subagents import setup
     from cli_subagents.config import load_config
@@ -269,9 +263,6 @@ def cmd_update(args: argparse.Namespace) -> int:
     print()
     print(setup.format_report(report, "update"))
     return code
-
-
-# Doctor ----------------------------------------------------------------------
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -413,7 +404,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if problems else 0
 
 
-# Jobs ------------------------------------------------------------------------
+# Jobs
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -745,9 +736,6 @@ def cmd_jobs(args: argparse.Namespace) -> int:
     return 0
 
 
-# Interactive launcher --------------------------------------------------------
-
-
 def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
     """Open an interactive CLI on the account with the most room, with the shared setup."""
     if args.runtime == "codex":
@@ -793,7 +781,7 @@ def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
     return subprocess.call(full_argv, env=env)
 
 
-# Entry point -----------------------------------------------------------------
+# Entry point
 
 
 def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:

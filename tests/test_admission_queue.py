@@ -66,7 +66,7 @@ class AdmissionQueueTests(TempHome):
         def start():
             try:
                 outcome = ("ok", jobs.create_job(runtime="codex", prompt="x", cwd=str(self.project)))
-            except Exception as exc:  # recorded, then classified by the assertions
+            except Exception as exc:
                 outcome = (type(exc).__name__, str(exc))
             with lock:
                 results.append(outcome)
@@ -129,7 +129,7 @@ class AdmissionQueueTests(TempHome):
         def run(outcome, done=None):
             try:
                 outcome.append(("ok", jobs.create_job(runtime="codex", prompt="x", cwd=str(self.project))))
-            except Exception as exc:  # recorded, then classified by the assertions
+            except Exception as exc:
                 outcome.append((type(exc).__name__, str(exc)))
             if done is not None:
                 done.set()
@@ -186,7 +186,7 @@ class AdmissionQueueTests(TempHome):
                 outcome = ("lease" if lease is not None else "busy", lease)
                 if not busy and lease is None:
                     outcome = ("neither", None)
-            except Exception as exc:  # recorded, then classified by the assertions
+            except Exception as exc:
                 outcome = (type(exc).__name__, str(exc))
             with lock:
                 results.append(outcome)

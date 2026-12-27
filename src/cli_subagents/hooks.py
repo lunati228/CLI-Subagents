@@ -92,7 +92,7 @@ def find_job_id(value: Any, depth: int = 0) -> str | None:
     return None
 
 
-# await ---------------------------------------------------------------------
+# await
 
 
 def _finished_summary(job_id: str, status: dict[str, Any]) -> str:
@@ -176,7 +176,7 @@ def _watch(job_id: str, deadline_seconds: float) -> tuple[int, str]:
         time.sleep(POLL_SECONDS)
 
 
-# pending -------------------------------------------------------------------
+# pending
 
 
 def _same_dir(left: str, right: str) -> bool:
@@ -305,7 +305,7 @@ def pending_context(payload: dict[str, Any]) -> dict[str, Any] | None:
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "\n".join(lines)}}
 
 
-# inbox (worker side) ---------------------------------------------------------
+# inbox (worker side)
 
 
 def inbox_context(job_id: str) -> dict[str, Any] | None:
@@ -315,9 +315,6 @@ def inbox_context(job_id: str) -> dict[str, Any] | None:
     if not parts:
         return None
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "\n\n".join(parts)}}
-
-
-# Entry point -------------------------------------------------------------------
 
 
 def main(action: str, job_id: str | None = None) -> int:

@@ -13,7 +13,6 @@ type Press = () => void | Promise<unknown>
 // between rows, `lg` between sections. The Usage pane keeps its bars aligned by column.
 const PANE_GAUGE_PX = 56
 
-// ---------------------------------------------------------------------------------------------
 // The band: context and session, quota windows, then activity and actions.
 
 export type BandModel = {
@@ -203,9 +202,6 @@ export const spendPane = (ui: Ui, cost: CostSummary, jobs: 'reading' | 'missing'
   )
 }
 
-// ---------------------------------------------------------------------------------------------
-// The Usage pane.
-
 export type SessionFacts = {
   lines: string[]
   git: string | null
@@ -322,7 +318,6 @@ export const usagePane = (ui: Ui, m: {
   )
 }
 
-// ---------------------------------------------------------------------------------------------
 // The Agents pane: one card per piece of work, as the app's own background-task list draws them.
 //
 // Tiers, by weight and colour more than size: the model and effort lead in the band's amber

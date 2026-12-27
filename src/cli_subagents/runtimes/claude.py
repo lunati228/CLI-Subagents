@@ -342,8 +342,6 @@ def _custom_endpoint(account: Account) -> bool:
 class ClaudeRuntime:
     name = "claude"
 
-    # Binary --------------------------------------------------------------
-
     def find_binary(self, config: RuntimeConfig) -> list[str] | None:
         override = os.environ.get("CLI_SUBAGENTS_CLAUDE_COMMAND")
         if override:
@@ -514,7 +512,7 @@ class ClaudeRuntime:
             return False
         return True
 
-    # Shared setup ---------------------------------------------------------
+    # Shared setup
 
     def prepare(self, config: RuntimeConfig, account: Account, spec: JobSpec) -> dict[str, Any]:
         """Bring the account folder in line with the primary setup and build flag files."""
@@ -635,8 +633,6 @@ class ClaudeRuntime:
             else:
                 report["warnings"].append(f"plugin {plugin_id} is enabled but its folder was not found")
         return directories
-
-    # Launch ---------------------------------------------------------------
 
     def launch(
         self, config: RuntimeConfig, account: Account, spec: JobSpec, prompt: str, setup: dict[str, Any]

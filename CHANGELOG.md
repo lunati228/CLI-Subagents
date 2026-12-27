@@ -2,6 +2,7 @@
 
 ## 0.2.107 (unreleased)
 
+- The delegation command now shows how to keep explicit account, model and effort choices fixed. The OpenCode guide and quick start distinguish guarded jobs from full access.
 - The upgrade check now starts a job through an MCP server loaded from either 0.2.101 or 0.2.106, before and after the server has listed its tools.
 
 ## 0.2.106 (unreleased)

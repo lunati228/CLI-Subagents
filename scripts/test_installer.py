@@ -26,3 +26,15 @@ class Installer(unittest.TestCase):
         self.assertEqual(apply.account, ["codex:spare=./profiles/alt"])
         self.assertTrue(apply.no_sandbox and apply.no_context)
         self.assertEqual((doctor.command, doctor.runtime, doctor.live), ("doctor", "codex", False))
+
+    def test_delegate_preserves_an_explicit_model_and_effort(self):
+        guide = (ROOT / "commands/delegate.md").read_text(encoding="utf-8")
+        examples = guide.split("`")[1::2]
+        command, = [line for line in examples if line.startswith("csa run ")]
+        pins = next((line for line in examples if line.startswith("--strict-pins")), "")
+        args = shlex.split(command.replace("<absolute path of the current project>", ".").replace("<task file>", "task.md"))
+        job = build_parser().parse_args([*args[1:], "--runtime", "codex", "--model", "chosen",
+                                         "--effort", "high", *shlex.split(pins)])
+        self.assertEqual((job.command, job.watch, job.access, job.prompt_file), ("run", True, "read", "task.md"))
+        self.assertEqual((job.model, job.effort, job.strict_pins), ("chosen", "high", True))
+        self.assertIn("strict_pins: true", examples)

@@ -415,6 +415,53 @@ def status_for(job):
             "exit_code": record.get("exit_code"), "folder": str(folder)}
 
 
+def approved_turn(receipt, spec, confirm):
+    check(len(receipt["turns"]) == 1, "Need one turn with no follow-ups")
+    turn = receipt["turns"][0]
+    check(turn["status"] in ("completed", "failed", "interrupted"), "Turn is still active")
+    users = [i for i in turn["items"] if i["type"] == "userMessage"]
+    check(len(users) == 1 and len(users[0]["content"]) == 1, "Missing or ambiguous user message")
+    sent = users[0]["content"][0]
+    wire = sent["text"].replace("\r\n", "\n")
+    check(sent["type"] == "text" and any(preview(spec, msg)["confirm"] == confirm
+                                          for msg in (wire, wire.removesuffix("\n"), wire.rstrip() + "\n")),
+          "Receipt does not match the approved job")
+    check(not turn.get("nextCursor") and not turn.get("hasMore")
+          and not turn.get("itemCursor") and not turn.get("nextItemCursor"),
+          "Incomplete command history")
+    check(turn.get("id"), "Missing turn ID")
+    return turn
+
+
+def verified_answer(thread, turn):
+    check(thread.get("model") == MODEL and thread.get("reasoningEffort") == EFFORT,
+          "Astra High unverified. Keep unresolved or discard the terminal turn.")
+    check(turn["status"] == "completed" and not turn.get("error"), "Hosted turn failed or was interrupted")
+    answers = [i["text"] for i in turn["items"] if i["type"] == "agentMessage" and i.get("phase") == "final_answer"]
+    check(len(answers) == 1 and answers[0].strip(), "Missing or ambiguous final answer")
+    check(not any(i["type"] in ("collabAgentToolCall", "modelRerouted", "mcpToolCall") for i in turn["items"]),
+          "Unsupported delegation or model change")
+    return answers[0]
+
+
+def export_outputs(turn, spec, patch_file):
+    outputs = []
+    for item in turn["items"]:
+        if item["type"] != "commandExecution" or not item.get("output"):
+            continue
+        output = item["output"]
+        text = output.get("text", "")
+        if not text.startswith(("CSA0 ", "CSA1", "CSA2")):
+            continue
+        if patch_file and text.startswith(("CSA1-", "CSA2-")):
+            continue
+        check(item["status"] == "completed" and item["exitCode"] == 0
+              and output.get("truncated") is False, "Incomplete export command")
+        outputs.append(text.strip())
+    check(outputs and outputs[0] == f"CSA0 {spec['job']} {spec['base']}", "Missing verified checkout evidence")
+    return outputs
+
+
 def collect(args):
     with file_lock(job_dir(args.job) / "submit.lock", timeout=0):
         folder, spec, record = load(args.job)
@@ -444,20 +491,7 @@ def collect(args):
                           reason=args.discard, collected_at=time.time())
             write_json(folder / "status.json", record)
             return status_for(args.job)
-        check(len(receipt["turns"]) == 1, "Need one turn with no follow-ups")
-        turn = receipt["turns"][0]
-        check(turn["status"] in ("completed", "failed", "interrupted"), "Turn is still active")
-        users = [i for i in turn["items"] if i["type"] == "userMessage"]
-        check(len(users) == 1 and len(users[0]["content"]) == 1, "Missing or ambiguous user message")
-        sent = users[0]["content"][0]
-        wire = sent["text"].replace("\r\n", "\n")
-        check(sent["type"] == "text" and any(preview(spec, msg)["confirm"] == record["confirm"]
-                                              for msg in (wire, wire.removesuffix("\n"), wire.rstrip() + "\n")),
-              "Receipt does not match the approved job")
-        check(not turn.get("nextCursor") and not turn.get("hasMore")
-              and not turn.get("itemCursor") and not turn.get("nextItemCursor"),
-              "Incomplete command history")
-        check(turn.get("id"), "Missing turn ID")
+        turn = approved_turn(receipt, spec, record["confirm"])
         if native:
             record.update(state="unresolved")
             write_json(folder / "status.json", record)
@@ -465,25 +499,10 @@ def collect(args):
         if args.discard and args.discard.strip():
             record.update(state="discarded", reason=args.discard)
         else:
-            check(thread.get("model") == MODEL and thread.get("reasoningEffort") == EFFORT,
-                  "Astra High unverified. Keep unresolved or discard the terminal turn.")
-            check(turn["status"] == "completed" and not turn.get("error"), "Hosted turn failed or was interrupted")
-            answers = [i["text"] for i in turn["items"] if i["type"] == "agentMessage" and i.get("phase") == "final_answer"]
-            check(len(answers) == 1 and answers[0].strip(), "Missing or ambiguous final answer")
-            check(not any(i["type"] in ("collabAgentToolCall", "modelRerouted", "mcpToolCall") for i in turn["items"]),
-                  "Unsupported delegation or model change")
+            answer = verified_answer(thread, turn)
+            outputs = []
             if spec["repo"] != "none":
-                outputs = []
-                for item in turn["items"]:
-                    if item["type"] == "commandExecution" and item.get("output"):
-                        output = item["output"]
-                        if output.get("text", "").startswith(("CSA0 ", "CSA1", "CSA2")):
-                            if args.patch and output["text"].startswith(("CSA1-", "CSA2-")):
-                                continue
-                            check(item["status"] == "completed" and item["exitCode"] == 0
-                                  and output.get("truncated") is False, "Incomplete export command")
-                            outputs.append(output["text"].strip())
-                check(outputs and outputs[0] == f"CSA0 {spec['job']} {spec['base']}", "Missing verified checkout evidence")
+                outputs = export_outputs(turn, spec, args.patch)
             if spec["paths"]:
                 patch, tree = decode(outputs[1:], spec["base"], patch_file=Path(args.patch) if args.patch else None)
                 cwd = spec["cwd"]
@@ -491,7 +510,7 @@ def collect(args):
                 clean, paths = verify(cwd, spec["base"], spec["paths"], patch, tree, folder)
                 write_private(folder / "review.patch", clean)
                 record.update(patch_sha256=digest(clean), files=paths, tree=tree)
-            write_text(folder / "result.md", answers[0])
+            write_text(folder / "result.md", answer)
             record.update(state="review", model=MODEL, effort=EFFORT)
         record.update(thread_id=tid, remote_pending=False, turn=turn["id"], remote_status=turn["status"], collected_at=time.time())
         write_json(folder / "status.json", record)

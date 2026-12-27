@@ -934,18 +934,22 @@ def _tier_for(command: str, _depth: int = 0) -> tuple[int, str | None]:
     return tier, reason
 
 
+def command_reasons(command: str, _depth: int = 0) -> tuple[str | None, str | None]:
+    """Get the denial and review reasons in one pass through nested commands."""
+    tier, reason = _tier_for(command, _depth)
+    return (reason if tier == 2 else None, reason if tier == 1 else None)
+
+
 def denial(command: str, _depth: int = 0) -> str | None:
     """A reason this command must never run (unambiguous credential extraction), or None."""
 
-    tier, reason = _tier_for(command, _depth)
-    return reason if tier == 2 else None
+    return command_reasons(command, _depth)[0]
 
 
 def review_reason(command: str, _depth: int = 0) -> str | None:
     """A reason this command must go to the reviewer rather than be auto-approved, or None."""
 
-    tier, reason = _tier_for(command, _depth)
-    return reason if tier == 1 else None
+    return command_reasons(command, _depth)[1]
 
 
 INTERPRETER_RE = re.compile(
@@ -1370,9 +1374,13 @@ def path_words_ex(command: str, cwd: str | None = None) -> tuple[list[str], bool
     so the caller must not treat the matches as proof of safety.
     """
 
+    return expand_path_words((word for word, _ in path_candidates(command)), cwd)
+
+
+def expand_path_words(words: Iterable[str], cwd: str | None) -> tuple[list[str], bool]:
     found = []
     truncated = False
-    for candidate, _git_revision in path_candidates(command):
+    for candidate in words:
         found.append(candidate)
         if cwd and GLOB_CHARS & set(candidate) and not paths.network_path(candidate):
             matches, hit_bound = expand_bounded(candidate, cwd)

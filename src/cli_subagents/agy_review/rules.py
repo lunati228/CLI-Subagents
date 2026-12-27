@@ -186,9 +186,14 @@ def _truthy(value: Any) -> bool:
     return value is True or (isinstance(value, str) and value.strip().strip('"').lower() == "true")
 
 
+def _tool_args(tool_call: dict[str, Any]) -> dict[str, Any]:
+    args = tool_call.get("args")
+    return args if isinstance(args, dict) else {}
+
+
 def decide(tool_call: dict[str, Any], payload: dict[str, Any], context: dict[str, Any]) -> Verdict:
     name = str(tool_call.get("name") or "")
-    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    args = _tool_args(tool_call)
     scope = Scope(context, payload)
 
     if name in PERMISSION_TOOLS:
@@ -316,7 +321,7 @@ def _command_line(line: str, args: dict[str, Any], scope: Scope) -> Verdict:
     cwd, cwd_reason = scope.check(cwd_value)
     if cwd_reason:
         return deny(f"the working folder is off limits: {cwd_reason}")
-    reason = commands.denial(line)
+    reason, review_reason = commands.command_reasons(line)
     if reason:
         return deny(f"this command is not allowed: {reason}")
     tagged = commands.path_candidates(line)
@@ -354,7 +359,7 @@ def _command_line(line: str, args: dict[str, Any], scope: Scope) -> Verdict:
     setup = commands.agent_setup_write(_without_folders(line, scope.artifacts))
     if setup:
         return deny(f"this command is not allowed: {setup}")
-    flagged = (commands.review_reason(line)
+    flagged = (review_reason
                or commands.delete_review(line, cwd=cwd, inside_workspace=scope.deletable)
                or commands.suspicious(line))
     if broad_read and (scope.access == "read" or not sandboxed):
@@ -362,7 +367,7 @@ def _command_line(line: str, args: dict[str, Any], scope: Scope) -> Verdict:
     # A wildcard that matches a secret file (cat .en*) is not plainly safe: the reviewer decides.
     # Expansion itself is bounded (visited entries and seconds); a truncated expansion proves
     # nothing about the files it never reached, so it is suspicious too.
-    expanded, truncated = commands.path_words_ex(line, cwd)
+    expanded, truncated = commands.expand_path_words(named, cwd)
     wildcard_secret = any(scope.check(match, base=cwd)[1] for match in expanded
                           if match not in named and paths.network_kind(match) is None)
     wildcard_reason = ("a wildcard expansion was too large to check fully" if truncated and not scope.secrets_hidden else
@@ -615,7 +620,7 @@ def _setx_repl(match: re.Match[str]) -> str:
 def summarize(tool_call: dict[str, Any], limit: int = 160) -> str:
     """A short one-line description of the call for the log and the live view."""
 
-    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    args = _tool_args(tool_call)
     for key in ("CommandLine", "AbsolutePath", "TargetFile", "Path", "DirectoryPath", "SearchPath", "SearchDirectory", "Url", "URL"):
         value = args.get(key)
         if isinstance(value, str) and value.strip():

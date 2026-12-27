@@ -31,7 +31,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Iterator
 
 from . import commands, paths, rules
 from .parent import clip
@@ -608,6 +608,19 @@ def reviewer_env(config: dict[str, Any], base: dict[str, str] | None = None) -> 
     return env
 
 
+def _review_events(output: str) -> Iterator[dict[str, Any]]:
+    for line in output.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            yield event
+
+
 def ask_agy(config: dict[str, Any], prompt: str) -> str:
     command = list(config.get("command") or [])
     if not command:
@@ -623,15 +636,8 @@ def ask_agy(config: dict[str, Any], prompt: str) -> str:
     argv += [f"--print-timeout={max(10, int(timeout) - 10)}s", f"--print={prompt}"]
     output = _run(argv, env=reviewer_env(config), cwd=str(config.get("work_dir") or os.getcwd()), stdin="", timeout=timeout)
     result = None
-    for line in output.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict) and event.get("event") == "result":
+    for event in _review_events(output):
+        if event.get("event") == "result":
             result = event.get("result") or {}
     if not isinstance(result, dict):
         raise ReviewError("the reviewer ended without a result")
@@ -661,28 +667,26 @@ def ask_claude(config: dict[str, Any], prompt: str) -> str:
     except ReviewError as exc:
         # claude exits 1 with a JSON result that names the cause (a usage limit, a missing login).
         data = _json_object(exc.output)
-        if data.get("is_error") and data.get("result"):
+        if data and data.get("is_error") and data.get("result"):
             raise ReviewError(f"the Claude reviewer failed: {str(data['result'])[:200]}") from exc
         raise
-    start = output.find("{")
-    try:
-        data = json.loads(output[start:]) if start >= 0 else None
-    except ValueError:
-        data = None
-    if not isinstance(data, dict):
+    data = _json_object(output)
+    if data is None:
         raise ReviewError("the Claude reviewer printed no JSON result")
     if data.get("is_error"):
         raise ReviewError(f"the Claude reviewer failed: {str(data.get('result') or data.get('subtype'))[:200]}")
     return str(data.get("result") or "")
 
 
-def _json_object(text: str) -> dict[str, Any]:
+def _json_object(text: str) -> dict[str, Any] | None:
     start = (text or "").find("{")
+    if start < 0:
+        return None
     try:
-        data = json.loads(text[start:]) if start >= 0 else None
+        data = json.loads(text[start:])
     except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
+        return None
+    return data if isinstance(data, dict) else None
 
 
 # Codex features that give the model tools. All are turned off for the reviewer; the
@@ -737,18 +741,11 @@ def ask_codex(config: dict[str, Any], prompt: str) -> str:
         output = _run(codex_argv(config, code_mode_host=True), env=reviewer_env(config),
                       cwd=str(config.get("work_dir") or os.getcwd()), stdin=prompt, timeout=left)
     text, failure, completed = "", "", False
-    for line in output.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
+    for event in _review_events(output):
         kind = event.get("type")
-        item = event.get("item") if isinstance(event.get("item"), dict) else {}
+        item = event.get("item")
+        if not isinstance(item, dict):
+            item = {}
         if kind in ("item.started", "item.completed") and (
                 item.get("type") in CODEX_TOOL_ITEMS or (host and item.get("type") not in CODEX_HOST_MODE_ITEMS)):
             raise ReviewError("the Codex reviewer tried to use a tool")
@@ -757,8 +754,9 @@ def ask_codex(config: dict[str, Any], prompt: str) -> str:
         elif kind == "turn.completed":
             completed = True
         elif kind in ("turn.failed", "error"):
-            error = event.get("error") if isinstance(event.get("error"), dict) else event
-            failure = str(error.get("message") or kind)
+            error = event.get("error")
+            source = error if isinstance(error, dict) else event
+            failure = str(source.get("message") or kind)
     if failure:
         raise ReviewError(f"the Codex reviewer failed: {failure[:200]}")
     if not completed or not text.strip():

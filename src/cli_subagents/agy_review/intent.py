@@ -28,7 +28,9 @@ def _last_words(events: Path) -> str:
             raw = handle.read()
     except OSError:
         return ""
-    notes, streamed, calls = "", [], set()
+    notes = ""
+    streamed: list[str] = []
+    calls: set[str] = set()
     for line in reversed(raw.splitlines()):
         try:
             event = json.loads(line)
@@ -36,8 +38,12 @@ def _last_words(events: Path) -> str:
             continue  # the first line may be cut, the last one still being written
         if not isinstance(event, dict):
             continue
-        part = event.get("part") if isinstance(event.get("part"), dict) else {}
-        step = event.get("step_update") if isinstance(event.get("step_update"), dict) else {}
+        part = event.get("part")
+        if not isinstance(part, dict):
+            part = {}
+        step = event.get("step_update")
+        if not isinstance(step, dict):
+            step = {}
         kind = event.get("type")
         if step.get("step_type") == "agent_response" and isinstance(step.get("text_delta"), str):
             streamed.append(step["text_delta"])

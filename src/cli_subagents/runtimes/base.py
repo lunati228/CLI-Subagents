@@ -260,7 +260,7 @@ def clear_probe_cache() -> None:
 def require_local_execution(fields: dict[str, Any]) -> None:
     """Check before a tool or a saved job discards unknown fields."""
     if fields.get("execution", "local") != "local" or "cloud_env" in fields or "cloud" in fields:
-        raise ValueError("CSA supports local execution only. Cannot verify or recover a hosted turn.")
+        raise ValueError("This entry point supports local execution only. Use codex exec --cloud directly on your own approved login or csa cloud for another eligible account.")
 
 
 @dataclass

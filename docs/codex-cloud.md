@@ -1,10 +1,16 @@
 # Codex Cloud for a local manager
 
-Run locally by default. A batch is one list of independent tasks for one saved environment, repository and commit. Choose it for the current request. Never preapprove future work or create standing permission by project. Run `csa cloud` with CSA 0.2.104. The examples below use `csa-cloud`, the separate Windows launcher for installations where the main CSA must stay on an older version. Replace it with `csa cloud` on a standard installation.
+Run locally by default. A batch is one list of independent tasks for one saved environment, repository and commit. Choose it for the current request. Never preapprove future work or create standing permission by project. Run `csa cloud` with CSA 0.2.105. The examples below use `csa-cloud`, the separate Windows launcher for installations where the main CSA must stay on an older version. Replace it with `csa cloud` on a standard installation.
 
 ## Requirements
 
 Submission uses the signed Windows x64 executable from [OpenAI's 0.180.0 package](https://registry.npmjs.org/@openai%2fcodex/0.180.0-win32-x64). The CLI checks its [pinned digest](research/codex-cloud/README.md) at `cloud/bin/0.180.0/codex.exe` under the CSA home. Use a separate copy. Keep the primary Codex installation in place. The normal installer does not fetch this executable.
+
+## Choose the launcher
+
+- Claude managing a Codex job, or Codex targeting a verified different subscription, can use `csa-cloud start`. Same-account dispatch through CSA is refused for both single jobs and batches. If the login folders differ, CSA compares ChatGPT user IDs via the official local app-server. Unknown identity stops the start.
+- Codex on its own account runs the official Codex CLI directly. The desktop sidebar thread tool in the tested version offers local and worktree targets. `spawn_agent` does not select a hosted environment. Use the direct procedure below.
+- All paths need the same owner approval, quota checks and local verification. A direct CLI invocation runs outside CSA's scheduler. Check available capacity yourself and include all active workers. Never use it to bypass a limit or a denied action.
 
 ## Prepare once
 
@@ -24,16 +30,31 @@ Submission uses the signed Windows x64 executable from [OpenAI's 0.180.0 package
 }
 ```
 
-With no checkout use `"repo": "none"`, omit `cwd` and give report tasks only. The primary subscription, Astra High and CSA limits apply automatically. Preview locally, review the outgoing text and obtain one explicit approval covering the list. A changed scope requires a new preview and approval.
+With no checkout use `"repo": "none"`, omit `cwd` and give report tasks only. The default account is primary. A different eligible subscription can be named in the JSON with `account`. Astra High and the configured limits still apply. Preview locally, review the outgoing text and obtain one explicit approval covering the list. A changed scope requires a new preview and approval.
 
 ```text
 csa-cloud batch tasks.json
+```
+
+For Claude or a verified different account, launch the approved batch with the ID from the preview.
+
+```text
 csa-cloud start BATCH_ID --approval "OWNER'S EXACT CLOUD APPROVAL"
 csa-cloud status BATCH_ID
 csa-cloud pending
 ```
 
-The batch ID binds the full preview. Approval text stays local. The manager must check the quote against the conversation. Run start in the background. Exit 3 means inspect the records. The scheduler shares local CSA slots and runs additional tasks as capacity frees. Upgrade all local launchers to 0.2.104 for disconnected Cloud reservations to be recognized across clients. If a limit blocked tasks, repeating the approved start within 24 hours skips all previously attempted jobs. Never retry a disconnected job or automatically switch accounts. Use desktop to interrupt a running worker.
+The batch ID binds the full preview. Approval text stays local. The manager must check the quote against the conversation. Run start in the background. Exit 3 means inspect the records. The scheduler shares local CSA slots and runs additional tasks as capacity frees. Upgrade all local launchers to 0.2.105 for disconnected Cloud reservations to be recognized across clients. If a limit blocked tasks, repeating the approved start within 24 hours skips all previously attempted jobs. Never retry a disconnected job or automatically switch accounts. Use desktop to interrupt a running worker.
+
+## Direct native dispatch from Codex
+
+Use the approved preview's exact `outgoing` text on stdin. From an empty folder outside Git, use the signed Codex 0.180.0 binary named above or a compatible later CLI. In a separate process use only the selected ChatGPT login with no API key or provider overrides. Keep the emitted thread ID and job ID together. Run once per approved task within the available capacity.
+
+```text
+codex exec --cloud --env ENV_ID --ignore-user-config --skip-git-repo-check --json -m gpt-6.3-astra --effort high -
+```
+
+The native CLI submits one turn. It does not import patches, schedule a CSA batch, or recover an interrupted stream. Never use a resume prompt just to check the status. Keep a direct task out of `csa-cloud start`. Once it is terminal, use the receipt procedure below with `--native-thread THREAD_UUID --approval "ORIGINAL CLOUD APPROVAL"`. For a single preview outside a batch also supply `--confirm DIGEST`. This links the existing turn to the local review record without a launch.
 
 ## Collect in Codex desktop
 

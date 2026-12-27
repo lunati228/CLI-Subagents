@@ -819,7 +819,7 @@ class CodexParser:
 def require_local_command(args: list[str]) -> None:
     for arg in args:
         if arg.partition("=")[0] in ("--cloud", "--env", "--remote"):
-            raise ValueError("CSA runs Codex locally. Cloud and remote routing flags are unsupported.")
+            raise ValueError("CSA runs Codex locally. Use codex exec --cloud directly on your own approved login or csa cloud for another eligible account.")
 
 
 class CodexRuntime:

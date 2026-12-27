@@ -57,3 +57,9 @@ Hosted start and completion times in Unix seconds were 1798339520 to 1798339579 
 Use the same two-file base tree as the first fixture. Write `worker b`, `worker c` or `worker d` plus LF to `label.txt` and rename `remove.txt` to `renamed.txt`. For b, add `payload.bin` with `b"\0" + hashlib.shake_256(b"batch-b").digest(70000)`. For c and d add `payload.txt` with `b"reproducible sample line\n"` repeated 8,500 or 65,000 times. Stage and generate the same full-index binary diff with renames disabled. Use `gzip -n -c` and 6,144-byte chunks. Desktop history was read in pages of four items. Decode, verify the Git tree, apply in a second disposable checkout and compare the file bytes. All three passed.
 
 Reproduce scheduler and transfer checks with `python -m unittest test_cloud_backend` using the test PYTHONPATH. Eight simultaneous workers were tested with fake CLIs. Live probes tested the hosted transport separately. No private repository was connected.
+
+## Same-account routing
+
+On Windows with the pinned 0.180.0 CLI, `codex login status` identified the authentication method only. The public [account/read result](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L670-L691) included distinct ChatGPT user IDs for two configured login homes. The probe requested no refresh and kept the identities in memory. Workspace IDs do not identify individual users.
+
+The same-account start was refused with an empty ledger. A direct CLI invocation with the exact prepared task returned Linux from `uname -s`, exit 0. Desktop metadata confirmed Astra High. Collecting that receipt with `--native-thread` returned review with no further launch. Fake-client tests cover aliases, different homes sharing one login, missing ID evidence, a distinct eligible secondary account, a Claude manager and direct recovery.

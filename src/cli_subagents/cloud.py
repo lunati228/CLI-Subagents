@@ -15,10 +15,11 @@ import uuid
 from . import accounts, jobs, limits, model_rules, quota
 from .plans import account_cap
 from .cloud_patch import CHUNK, check, decode, repo_base, safe_path, verify
-from .config import home, load_config
+from .config import default_primary, home, load_config
+from .cloud_identity import chatgpt_id
 from .fsutil import file_lock, make_private_dir, read_json, unlock, write_json, write_private, write_text
 from .hosts import detect_host
-from .runtimes.codex import LIMIT_RE
+from .runtimes.codex import FILE_AUTH, LIMIT_RE
 
 MODEL = "gpt-6.3-astra"
 EFFORT = "high"
@@ -147,17 +148,52 @@ def environment(account):
     return env
 
 
-def acquire(spec):
-    config = load_config()
-    runtime = config.runtime("codex")
-    account = runtime.find(spec["account"])
-    check(account and account.enabled and account.is_primary and account in runtime.pool_accounts(),
-          "Only the named primary ChatGPT subscription is supported")
-    check(detect_host() != "codex" or not accounts.caller_accounts(runtime, [account]),
-          "Cannot start a worker on this session's own Codex account")
-    check(not runtime.pools and not runtime.proxy and not account.spend_caps and account.spend_cap_usd is None
+NATIVE_ROUTE = ("Use the official Codex CLI directly from an empty folder on the approved login: "
+                "codex exec --cloud --env ENV_ID --ignore-user-config --skip-git-repo-check --json "
+                "-m gpt-6.3-astra --effort high - (0.180.0 or newer). "
+                "Keep the owner's approval, quota and local verification rules.")
+
+
+def auth_args(account):
+    return [] if account.is_primary else ["-c", FILE_AUTH]
+
+
+def target(runtime, name):
+    account = runtime.find(name)
+    check(account and account.enabled and account in runtime.pool_accounts(),
+          "Use an enabled Codex subscription account")
+    check(not runtime.pools and not runtime.proxy and not account.proxy and not account.spend_caps
+          and account.spend_cap_usd is None and account.openrouter_weekly_cap_usd is None
           and account.job_budget_usd is None and account.kind in (None, "subscription"),
           "Unsupported account policy. Keep this job local.")
+    return account
+
+
+def dispatch_route(runtime, account):
+    """Check only new dispatches. Recovery must work regardless of the collecting host."""
+    host = detect_host()
+    if host != "codex" and not (host == "unknown" and os.environ.get("CODEX_SESSION_ID")):
+        return
+    refusal = "Cannot start a worker on this session's own Codex account. " + NATIVE_ROUTE
+    check(not accounts.caller_accounts(runtime, [account]), refusal)
+    binary = pinned_binary()
+    caller = environment(account)
+    caller["CODEX_HOME"] = str(default_primary("codex"))
+    current = chatgpt_id(binary, caller, [])
+    chosen = chatgpt_id(binary, environment(account), auth_args(account))
+    check(current and chosen, "Cannot verify distinct ChatGPT users. No Cloud worker started. "
+          "Check the selected logins. For your own login, " + NATIVE_ROUTE)
+    check(current != chosen, refusal)
+
+
+def acquire(spec, checked=None):
+    config = load_config()
+    runtime = config.runtime("codex")
+    account = target(runtime, spec["account"])
+    if checked is None:
+        dispatch_route(runtime, account)
+    else:
+        check(checked == account, "Account configuration changed during the batch")
     model_rules.check(config.model_rules, runtime, [account], MODEL, EFFORT, None)
     with file_lock(home() / "state" / "admission.lock"):
         admission = limits.admit(config, "codex", account=account.name, model=MODEL, effort=EFFORT)
@@ -245,8 +281,10 @@ def run_batch(args):
         _, first, _ = load(todo[0].job)
         config = load_config()
         runtime = config.runtime("codex")
-        account = runtime.find(first["account"])
-        check(account and account.is_primary, "Use the primary subscription")
+        account = target(runtime, first["account"])
+        dispatch_route(runtime, account)
+        for request in todo:
+            request.checked = account
         cap, _ = quota.room_cap(runtime, time.time(), MODEL, pinned=account.name)
         counts = limits.count_active()
         available = account_cap(runtime, account) - accounts.busy_slots(runtime, account)
@@ -300,12 +338,12 @@ def start(args):
         check(batch == getattr(args, "batch", None), "Use the approved batch ID to start this job")
         if spec["cwd"]:
             check(repo_base(spec["cwd"], spec["repo"]) == spec["base"], "Local base changed")
-        binary = pinned_binary()
-        lease = acquire(spec)
+        lease = acquire(spec, getattr(args, "checked", None))
         try:
+            binary = pinned_binary()
             env = environment(lease.account)
             with tempfile.TemporaryDirectory(dir=folder) as empty:
-                auth = subprocess.run([binary, "login", "status"], env=env, cwd=empty,
+                auth = subprocess.run([binary, "login", "status", *auth_args(lease.account)], env=env, cwd=empty,
                                       capture_output=True, timeout=30)
                 check(auth.returncode == 0 and b"Logged in using ChatGPT" in auth.stdout + auth.stderr,
                       "ChatGPT subscription login required")
@@ -325,7 +363,7 @@ def start(args):
                     lease.reserve_cloud(args.job)
                 with (folder / "events.jsonl").open("xb") as events, (folder / "stderr.log").open("xb") as err:
                     command = [binary, "exec", "--cloud", "--ignore-user-config", "--skip-git-repo-check",
-                               "--json", "--env", spec["env"], "-m", MODEL, "--effort", EFFORT,
+                               "--json", *auth_args(lease.account), "--env", spec["env"], "-m", MODEL, "--effort", EFFORT,
                                "-o", str(folder / "answer.txt"), "-"]
                     try:
                         result = subprocess.run(command, input=wire.encode(), env=env, cwd=empty,
@@ -363,7 +401,19 @@ def status_for(job):
 def collect(args):
     with file_lock(job_dir(args.job) / "submit.lock", timeout=0):
         folder, spec, record = load(args.job)
-        check(record["state"] == "unresolved", "No pending submission for this job")
+        native = args.native_thread
+        if native:
+            check(record["state"] == "prepared", "Cannot associate an attempted job with another thread")
+            check(re.search(r"(?i)\bcloud\b", args.approval or "") and len(args.approval.split()) >= 3,
+                  "Supply the owner's explicit approval of the native Cloud run")
+            confirm = preview(spec)["confirm"]
+            if record.get("batch"):
+                check(members_for(record["batch"]).get(args.job) == confirm, "Batch plan changed")
+            else:
+                check(confirm == args.confirm, "Confirm the exact preview used for native dispatch")
+            record.update(confirm=confirm, approval=args.approval, native=True, thread_id=native)
+        else:
+            check(record["state"] == "unresolved", "No pending submission for this job")
         receipt = read_json(Path(args.receipt))
         check(isinstance(receipt, dict) and receipt.get("schemaVersion") == 1, "Use a Codex desktop read_thread receipt")
         thread = receipt["thread"]
@@ -373,7 +423,7 @@ def collect(args):
         check(not known or tid == known, "Wrong Cloud thread")
         check(thread["status"]["type"] == "idle" and receipt["page"]["hasMore"] is False,
               "Need a complete, idle thread")
-        if receipt["turns"] == [] and known == tid and args.discard and args.discard.strip():
+        if not native and receipt["turns"] == [] and known == tid and args.discard and args.discard.strip():
             write_json(folder / "receipt.json", receipt)
             record.update(state="discarded", remote_pending=False, remote_status="empty",
                           reason=args.discard, collected_at=time.time())
@@ -393,6 +443,9 @@ def collect(args):
               and not turn.get("itemCursor") and not turn.get("nextItemCursor"),
               "Incomplete command history")
         check(turn.get("id"), "Missing turn ID")
+        if native:
+            record.update(state="unresolved")
+            write_json(folder / "status.json", record)
         write_json(folder / "receipt.json", receipt)
         if args.discard and args.discard.strip():
             record.update(state="discarded", reason=args.discard)
@@ -452,6 +505,9 @@ def add_parser(sub):
     receive = operations.add_parser("collect", allow_abbrev=False, help="Verify a trusted local desktop receipt")
     receive.add_argument("job")
     receive.add_argument("--receipt", required=True)
+    receive.add_argument("--native-thread", help="Associate a prepared job with an existing direct Codex Cloud turn")
+    receive.add_argument("--approval", help="Owner's original approval of that direct Cloud turn")
+    receive.add_argument("--confirm", help="Preview digest for a single direct job")
     receive.add_argument("--patch", help="Optional original binary Git diff retrieved separately from this thread")
     receive.add_argument("--discard", help="Record a reason to reject the confirmed terminal turn without importing")
     operations.add_parser("pending", allow_abbrev=False)

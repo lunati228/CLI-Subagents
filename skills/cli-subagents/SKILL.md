@@ -11,6 +11,8 @@ From a main session, use the native **Agent** tool in Claude Code, **`spawn_agen
 
 Shared context and tools depend on runtime and setup. Include the relevant rules in the task and verify required access before relying on a worker. OpenCode uses the user's one profile and keeps the job on it after a free-model limit.
 
+Cloud dispatch is separate and requires explicit approval for the scope, environment and repository. For the Codex manager's own login use the official `codex exec --cloud` directly. Claude and Codex on a verified different login can use `csa cloud start`. Keep quota and local review checks on both routes. See [Cloud batches](../../docs/codex-cloud.md).
+
 ## One way to run a job
 
 Every job runs the same way, for every model and tier: you (the manager) start it, keep a heartbeat on it, peek at it, message it and collect its result yourself, with no relay in between.

@@ -21,9 +21,11 @@ from cli_subagents.fsutil import read_json
 class CloudTests(TempHome):
     def setUp(self):
         super().setUp()
+        os.environ.pop("CODEX_SESSION_ID", None)
         self.write_config()
         self.codex = self.root / "codex"
         self.codex.mkdir()
+        self.expected_home = self.codex
         with (self.home / "config.toml").open("a", encoding="utf-8") as file:
             file.write(f'\n[codex]\nprimary = {json.dumps(str(self.codex))}\ninclude_primary = true\n')
         self.thread = str(uuid.uuid4())
@@ -59,7 +61,7 @@ class CloudTests(TempHome):
         self.assertNotIn("OPENAI_API_KEY", kw["env"])
         self.assertNotIn("CLI_SUBAGENTS_JOB_ID", kw["env"])
         self.assertNotIn("CODEX_API_KEY", kw["env"])
-        self.assertEqual(kw["env"]["CODEX_HOME"], str(self.codex))
+        self.assertEqual(kw["env"]["CODEX_HOME"], str(self.expected_home))
         self.assertIn("--cloud", argv)
         self.assertIn("--ignore-user-config", argv)
         self.assertEqual(argv[argv.index("-m") + 1], "gpt-6.3-astra")
@@ -201,6 +203,89 @@ class CloudTests(TempHome):
         self.start(later)
         self.assertEqual(len(self.calls), 3)
         self.assertEqual(len(self.cli("pending")["pending"]), 2)
+
+    def test_same_codex_home_and_alias_stop_single_and_batch_before_launch(self):
+        with (self.home / "config.toml").open("a", encoding="utf-8") as file:
+            file.write('primary_aliases = ["again"]\n')
+        p = self.plan()
+        b = self.batch(["one", "two"], account="again")
+        with patch.dict(os.environ, CODEX_HOME=str(self.codex), CODEX_THREAD_ID="fixture"), \
+                patch.object(cloud, "chatgpt_id", side_effect=AssertionError), \
+                patch.object(cloud.limits, "admit", side_effect=AssertionError):
+            for message in (self.start(p, code=2), self.launch_batch(b, code=2)):
+                self.assertIn("codex exec --cloud", message)
+                self.assertNotIn("spawn_agent", message)
+            self.assertEqual(self.cli("pending")["pending"], [])
+            denial = self.cli("start", p["job"], "--confirm", p["confirm"], "--approval",
+                              "Owner approves Cloud sample", code=2)
+            self.assertIn("codex exec --cloud", denial)
+        self.assertFalse(self.calls)
+
+    def test_distinct_homes_need_verified_different_users(self):
+        p = self.plan()
+        with patch.dict(os.environ, CODEX_SESSION_ID="fixture"):
+            for ids in (["same", "same"], [None, "other"], ["one", None]):
+                with patch.object(cloud, "chatgpt_id", side_effect=ids):
+                    self.assertIn("codex exec --cloud", self.start(p, code=2))
+            self.assertFalse(self.calls)
+            with patch.object(cloud, "chatgpt_id", side_effect=["caller", "other"]):
+                self.start(p)
+            with patch.object(cloud, "chatgpt_id", side_effect=AssertionError):
+                self.assertEqual(self.collect(p, self.evidence(p))["state"], "review")
+
+    def test_claude_to_codex_on_primary_skips_self_check(self):
+        with patch.dict(os.environ, CLAUDECODE="1", CODEX_HOME=str(self.codex)), \
+                patch.object(cloud, "chatgpt_id", side_effect=AssertionError):
+            self.start(self.plan())
+        self.assertEqual(len(self.calls), 1)
+
+    def test_secondary_explicit_subscription_with_distinct_identity(self):
+        self.expected_home = self.root / "other"
+        self.expected_home.mkdir()
+        with (self.home / "config.toml").open("a", encoding="utf-8") as file:
+            file.write(f'\n[[codex.accounts]]\nname = "other"\nhome = {json.dumps(str(self.expected_home))}\n')
+        b = self.batch(["one", "two"], account="other")
+        with patch.dict(os.environ, CODEX_THREAD_ID="fixture", CODEX_HOME=str(self.codex)):
+            with patch.object(cloud, "chatgpt_id", side_effect=["x", "x"]):
+                self.assertIn("own Codex account", self.launch_batch(b, code=2))
+            with patch.object(cloud, "chatgpt_id", side_effect=["x", "y"]) as probe:
+                result = self.launch_batch(b)
+                self.assertTrue(all(not job.get("error") for job in result["jobs"]), result)
+                self.assertEqual(probe.call_count, 2)
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("cli_auth_credentials_store=file", self.calls[0])
+
+    def test_native_receipt_import_never_dispatches(self):
+        p = self.plan()
+        receipt = self.evidence(p)
+        with patch.dict(os.environ, CODEX_THREAD_ID="active", CODEX_HOME=str(self.codex)), \
+                patch.object(cloud, "pinned_binary", side_effect=AssertionError):
+            direct = ["--approval", "Approved Cloud dispatch", "--confirm", p["confirm"]]
+            self.collect(p, receipt, "--native-thread", str(uuid.uuid4()), *direct, code=2)
+            self.collect(p, receipt, "--native-thread", self.thread, code=2)
+            ok = self.collect(p, receipt, "--native-thread", self.thread, *direct)
+            self.assertEqual(ok["state"], "review")
+            self.collect(p, receipt, "--native-thread", self.thread, *direct, code=2)
+        self.assertFalse(self.calls)
+
+    def test_identity_read_uses_public_user_id_without_refresh(self):
+        from unittest.mock import Mock
+
+        class Sink(io.BytesIO):
+            def close(self):
+                pass
+
+        for identity in ("one", None):
+            process = Mock()
+            process.stdin = Sink()
+            data = {"account": {"type": "chatgpt", "email": "same@example.invalid"}, "userId": identity}
+            process.stdout = io.BytesIO((json.dumps({"id": 1, "result": {"ready": True}}) + "\n"
+                                         + json.dumps({"id": 2, "result": data}) + "\n").encode())
+            with patch.object(subprocess, "Popen", return_value=process):
+                self.assertEqual(cloud.chatgpt_id("fake", {}, []), identity)
+            requests = [json.loads(v) for v in process.stdin.getvalue().splitlines()]
+            self.assertEqual([x["method"] for x in requests], ["initialize", "initialized", "account/read"])
+            self.assertEqual(requests[-1]["params"], {"refreshToken": False})
 
     def test_owner_restrictions(self):
         p = self.plan()

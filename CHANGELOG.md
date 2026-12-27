@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.105
+
+- Route same-account Cloud launches to the native Codex CLI. Verify distinct ChatGPT users across login folders. Keep local collection and recovery available from any manager.
+
 ## 0.2.104
 
 - Approve a batch once and run independent Codex Cloud workers within the configured CSA limits. Collect each result separately.

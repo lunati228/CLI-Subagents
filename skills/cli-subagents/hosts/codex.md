@@ -2,7 +2,9 @@
 
 ## Running jobs
 
-Use Codex's native `spawn_agent` for work on the account your session already uses.
+Use Codex's native `spawn_agent` for local work on the account your session already uses.
+For explicitly approved hosted tasks on this same account, use the official `codex exec --cloud` directly.
+Keep approval, quota, evidence and integration checks in place. See [Cloud batches](../../../docs/codex-cloud.md).
 
 Run jobs with the MCP tools: `subagent_start` (complete task, absolute `cwd`,
 `access`, and `runtime`, `model`, `effort` as needed), then `subagent_wait`;

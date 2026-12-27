@@ -175,45 +175,24 @@ const json = (result: ProcessRunResult | null): unknown => {
 
 const payload = async (command: () => Promise<ProcessRunResult>) => json(await run(command))
 
-// Last attempt time per jobs list, whatever it answered. The atom's `at` stays put when a
-// poll's figures are unchanged (no redraw), so staleness is judged from these instead.
-let ownJobsCheckedAt = 0
-let allJobsCheckedAt = 0
-// The session list's last successful read: the band judges its freshness from this.
+// Track attempts separately for each list. Identical reads keep the atom's timestamp
+// to avoid a redraw, but still count toward the next poll.
+const newJobPoll = () => ({ checkedAt: 0, retryAt: 0, retryDelay: JOBS_PANE_MS })
+const ownPoll = newJobPoll()
+const allPoll = newJobPoll()
+const pollFor = (all: boolean) => all ? allPoll : ownPoll
+// The band judges freshness from the session list's last successful read.
 let ownJobsOkAt = 0
-const jobsCheckedAt = (all: boolean) => all ? allJobsCheckedAt : ownJobsCheckedAt
-const jobsStale = (all: boolean, now: number, interval: number) => now - jobsCheckedAt(all) >= interval
 
-// A jobs list that keeps failing is retried less and less often: after 10s, 20s, then every
-// 30s, until a read succeeds and puts it back on its normal cadence. The delay doubles per
-// failure up to the cap and is kept per list, like the last-attempt times above. The cap stays
-// short on purpose: one slow csa must not hide a new job for minutes.
-const JOB_FAIL_BASE_MS = JOBS_PANE_MS
+// Retry failures after 10s, 20s, then every 30s. A longer delay could hide new jobs for minutes.
 const JOB_FAIL_MAX_MS = 30_000
-let ownRetryDelay = JOB_FAIL_BASE_MS
-let allRetryDelay = JOB_FAIL_BASE_MS
-let ownRetryAt = 0
-let allRetryAt = 0
-const jobsReady = (all: boolean, now: number, interval: number) =>
-  jobsStale(all, now, interval) && now >= (all ? allRetryAt : ownRetryAt)
-const noteJobsFailure = (all: boolean, now: number) => {
-  const delay = all ? allRetryDelay : ownRetryDelay
-  if (all) {
-    allRetryAt = now + delay
-    allRetryDelay = Math.min(delay * 2, JOB_FAIL_MAX_MS)
-  } else {
-    ownRetryAt = now + delay
-    ownRetryDelay = Math.min(delay * 2, JOB_FAIL_MAX_MS)
-  }
+const jobsReady = (all: boolean, now: number, interval: number) => {
+  const poll = pollFor(all)
+  return now - poll.checkedAt >= interval && now >= poll.retryAt
 }
-const noteJobsSuccess = (all: boolean) => {
-  if (all) {
-    allRetryAt = 0
-    allRetryDelay = JOB_FAIL_BASE_MS
-  } else {
-    ownRetryAt = 0
-    ownRetryDelay = JOB_FAIL_BASE_MS
-  }
+const resetRetry = (poll: ReturnType<typeof newJobPoll>) => {
+  poll.retryAt = 0
+  poll.retryDelay = JOBS_PANE_MS
 }
 
 // What a jobs read leaves: changed figures, or the last good ones when the read failed.
@@ -221,15 +200,17 @@ const noteJobsSuccess = (all: boolean) => {
 // A failure after one already marked keeps the atom too: the mark is already shown, so marking
 // it again would only redraw the pane for every backed-off retry.
 const keptJobs = (prev: Reading<Job[]> | null, data: Job[] | null, now: number, all: boolean): Reading<Job[]> => {
-  const gap = now - jobsCheckedAt(all)
-  if (all) allJobsCheckedAt = now; else ownJobsCheckedAt = now
+  const poll = pollFor(all)
+  const gap = now - poll.checkedAt
+  poll.checkedAt = now
   if (data === null) {
-    noteJobsFailure(all, now)
+    poll.retryAt = now + poll.retryDelay
+    poll.retryDelay = Math.min(poll.retryDelay * 2, JOB_FAIL_MAX_MS)
     if (!prev) return { at: now, data }
     if (!prev.data || prev.failed) return prev
     return { ...prev, at: now, failed: true }
   }
-  noteJobsSuccess(all)
+  resetRetry(poll)
   if (!all) ownJobsOkAt = now
   if (prev?.data && JSON.stringify(prev.data) === JSON.stringify(data)) {
     // Unchanged figures skip the redraw, except once when this poll ends a stale stretch the
@@ -490,8 +471,7 @@ const refreshJobLists = async ($: EngineInterface) => {
 // with the failure back-off reset, instead of waiting for the next poll to notice the job.
 const refreshSessionJobsNow = async ($: EngineInterface) => {
   if (!(await isOnDesktop($))) return
-  ownRetryAt = 0
-  ownRetryDelay = JOB_FAIL_BASE_MS
+  resetRetry(ownPoll)
   await refreshJobLists($)
 }
 
@@ -840,7 +820,7 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
     csaState: reading === null ? 'reading' : reading.data === null ? 'missing' : 'ready',
     // A list kept from an earlier look while its fresh read runs, or from before a read that failed;
     // a regular poll never shows it.
-    isUpdating: reading !== null && (reading.failed === true || now - jobsCheckedAt(showAll) >= 2 * JOBS_PANE_MS),
+    isUpdating: reading !== null && (reading.failed === true || now - pollFor(showAll).checkedAt >= 2 * JOBS_PANE_MS),
   }, {
     // The switch draws from the kept list at once; the fresh read runs after that redraw.
     scope: value => async () => {

@@ -68,11 +68,12 @@ const present = (value: unknown) => text(value) && value.trim() ? value : null
 
 export const parsePeek = (payload: unknown, id: string): Peek | null => {
   if (!record(payload) || payload.job_id !== id || !text(payload.state) || !Array.isArray(payload.tool_calls)) return null
+  const now = present(payload.now)
   return {
     state: payload.state,
     outcome: present(payload.outcome),
     model: present(payload.worker_model) ?? present(payload.model),
-    now: present(payload.now) && tidyLine(payload.now as string),
+    now: now && tidyLine(now),
     message: present(payload.message),
     tools: payload.tool_calls.filter(record).map(call => {
       const status = present(call.status)
@@ -103,16 +104,21 @@ export const parseFeed = (payload: unknown, id: string): LiveRead | null => {
     outcome: present(payload.outcome),
     heartbeat: present(payload.heartbeat),
     skipped: number(payload.skipped) ? payload.skipped : 0,
-    items: payload.items.flatMap((item): LiveItem[] => record(item) && present(item.text)
-      ? [{ kind: LIVE_KINDS.includes(item.kind as LiveKind) ? item.kind as LiveKind : 'notice', text: item.text as string }]
-      : []),
+    items: payload.items.flatMap((item): LiveItem[] => {
+      if (!record(item)) return []
+      const body = present(item.text)
+      if (!body) return []
+      const kind = LIVE_KINDS.find(candidate => candidate === item.kind) ?? 'notice'
+      return [{ kind, text: body }]
+    }),
   }
 }
 
 // A read added to what the view keeps: a reset starts over, and items `--limit` left out are named.
 export const appendLive = (live: Live | null, read: LiveRead): Live => {
-  const kept = read.reset || !live ? [] : live.items
-  let next = read.reset || !live ? 0 : live.next
+  const reset = read.reset || !live
+  const kept = reset ? [] : live.items
+  let next = reset ? 0 : live.next
   const fresh: LiveItem[] = read.skipped > 0
     ? [{ kind: 'notice', text: `${read.skipped} earlier item${read.skipped === 1 ? '' : 's'} not shown` }, ...read.items]
     : read.items
@@ -263,9 +269,8 @@ const effortText = (effort: string | null | undefined) => effort && effort !== '
 
 // The feed names success, cancelled and usage_limit; every other ending reaches it as `failed`,
 // without its reason (peek.py `_job_row`), which `csa peek` keeps.
-const jobOutcome = (job: Job): { status: string; result: RowResult } => {
+const inactiveJobOutcome = (job: Job): { status: string; result: RowResult } => {
   const outcome = job.outcome ?? (job.state === 'done' ? 'success' : job.state)
-  const active = job.state === 'queued' || job.state === 'running' || job.state === 'waiting' || job.state === 'starting'
   // The state wins over the outcome: the two can disagree when a stale outcome is read beside a
   // fresher state, and a stale `paused` must not resurrect a cancelled, active, done, failed or
   // successful job. A failed state with a `usage_limit` outcome still reads as a limit below:
@@ -275,7 +280,7 @@ const jobOutcome = (job: Job): { status: string; result: RowResult } => {
   if (job.state === 'success') return { status: 'done', result: 'done' }
   if (outcome === 'success' || outcome === 'done') return { status: 'done', result: 'done' }
   if (job.state === 'done' && outcome === 'paused') return { status: 'done', result: 'done' }
-  if (!active && job.state !== 'failed' && outcome === 'paused') return { status: 'paused', result: 'paused' }
+  if (job.state !== 'starting' && job.state !== 'failed' && outcome === 'paused') return { status: 'paused', result: 'paused' }
   if (outcome === 'cancelled') return { status: 'cancelled', result: 'cancelled' }
   if (outcome === 'usage_limit') return { status: 'hit usage limit', result: 'limit' }
   return { status: 'failed', result: 'failed' }
@@ -293,11 +298,8 @@ export const jobControls = (state: string | null | undefined, outcome?: string |
   if (state === 'queued' || state === 'running' || state === 'waiting' || state === 'starting')
     return { pause: true, resume: false, cancel: true }
   if (state === 'paused') return { pause: false, resume: true, cancel: true }
-  if (state === 'cancelled' || state === 'success') return { pause: false, resume: false, cancel: false }
-  if (state === 'done')
-    return outcome && outcome !== 'paused' && outcome !== 'cancelled' && outcome !== 'success' && outcome !== 'done'
-      ? { pause: false, resume: true, cancel: false }
-      : { pause: false, resume: false, cancel: false }
+  if (state === 'cancelled' || state === 'success' || (state === 'done' && outcome === 'paused'))
+    return { pause: false, resume: false, cancel: false }
   if (state === 'failed') return { pause: false, resume: true, cancel: false }
   if (outcome === 'paused') return { pause: false, resume: true, cancel: true }
   if (outcome && outcome !== 'cancelled' && outcome !== 'success' && outcome !== 'done')
@@ -340,7 +342,7 @@ export const jobRow = (job: Job, now: number, chain = [job]): AgentRow => {
       line: heartbeatLine(job), continuation, open, sortAt: startedMs ?? now,
     }
   }
-  const { status, result } = jobOutcome(job)
+  const { status, result } = inactiveJobOutcome(job)
   const took = !continuation && job.duration_seconds != null ? ` · ${ago(job.duration_seconds * 1000)}` : ''
   const ended = startedMs !== null && job.duration_seconds != null ? startedMs + job.duration_seconds * 1000 : startedMs ?? 0
   return { key: `job-${job.job_id}`, title, meta: `${model} · ${where}${took}`, status, tone: undefined, result, line: null, continuation, open, sortAt: ended }
@@ -487,15 +489,16 @@ export const appRow = (limits: Limit[], nowMs: number): QuotaRow => {
 
 export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) => {
   const now = nowMs / 1000
-  const spendAccounts = new Set(usage?.spend.map(item => item.account) ?? [])
+  const spend = usage?.spend ?? []
+  const spendAccounts = new Set(spend.map(item => item.account))
   // An account's `section` in config gives its OpenRouter key figures a section of their own, after Neon.
-  const keySections = [...new Set((usage?.spend ?? []).map(item => present(item.section)).filter(Boolean) as string[])]
+  const keySections = [...new Set(spend.map(item => present(item.section)).filter(text))]
   const order = [
     ...USAGE_PRIORITY.slice(0, 3),
     ...keySections.map(title => ({ key: `key:${title}`, title, muted: false })),
     ...USAGE_PRIORITY.slice(3),
   ]
-  const sections: QuotaSection[] = order.map(section => ({ ...section, items: [] as QuotaSection['items'] }))
+  const sections: QuotaSection[] = order.map(section => ({ ...section, items: [] }))
   const add = (key: string, item: QuotaRow | SpendRow) =>
     sections.find(section => section.key === key)!.items.push(item)
   add('claude', appRow(limits, nowMs))
@@ -546,7 +549,6 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
     }
   }
 
-  const spend = usage?.spend ?? []
   for (const item of spend) {
     const section = present(item.section)
     const isOver = item.over_cap ?? (item.used_usd !== null && item.cap_usd !== null && item.used_usd > item.cap_usd)

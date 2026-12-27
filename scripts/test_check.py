@@ -15,11 +15,17 @@ class RepositoryChecks(unittest.TestCase):
 
     def test_links_need_a_tracked_destination_with_the_right_case(self):
         Path("README.md").write_text("[use](guide.md#start)\n", encoding="utf-8")
-        Path("guide.md").touch()
+        Path("guide.md").write_text("# Start\n", encoding="utf-8")
         files = {"README.md", "guide.md"}
         self.assertEqual(list(check.links(files)), [])
         for wrong in ({"README.md"}, {"README.md", "Guide.md"}):
             self.assertEqual(list(check.links(wrong)), ["README.md:1: repair link to guide.md"])
+
+    def test_anchors_ignore_code_and_number_repeated_headings(self):
+        path = Path("notes.md")
+        path.write_text("# Start\n# Start\n~~~\n# Example\n~~~\n[second](#start-1)\n[missing](#example)\n",
+                        encoding="utf-8")
+        self.assertEqual(list(check.links({path.name})), ["notes.md:7: missing heading #example"])
 
     def test_version_drift(self):
         Path("src/cli_subagents").mkdir(parents=True)

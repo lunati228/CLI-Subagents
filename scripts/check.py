@@ -6,6 +6,7 @@ from collections import Counter
 import io
 import json
 from pathlib import Path
+import posixpath
 import re
 import subprocess
 import sys
@@ -23,27 +24,53 @@ def tracked():
     return {p.decode() for p in git("ls-files", "-z").split(b"\0") if p}
 
 
+def headings(path):
+    used = set()
+    for _, line in markdown(path):
+        match = re.match(r"^#{1,6}\s+(.+)$", line)
+        if match:
+            name = re.sub(r"[^\w -]", "", match[1].strip().lower()).replace(" ", "-")
+            suffix = 0
+            slug = name
+            while slug in used:
+                suffix += 1
+                slug = f"{name}-{suffix}"
+            used.add(slug)
+    return used
+
+
+def markdown(path):
+    fence = False
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if line.lstrip().startswith(("```", "~~~")):
+            fence = not fence
+        elif not fence:
+            yield number, line
+
+
 def links(files):
+    anchors = {}
     for name in sorted(files):
         if not name.endswith(".md"):
             continue
         path = Path(name)
-        fence = False
-        for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if line.lstrip().startswith(("```", "~~~")):
-                fence = not fence
-            if fence:
-                continue
+        for line_no, line in markdown(path):
             for match in re.finditer(r"\]\(([^\s)]+)", line):
                 target = unquote(match[1].split("#")[0].split("?")[0])
-                if not target or re.match(r"[a-zA-Z]+:|//", target):
+                if re.match(r"[a-zA-Z]+:|//", target):
                     continue
-                dest = (path.parent / target).resolve()
-                if dest.is_relative_to(Path.cwd()):
-                    rel = dest.relative_to(Path.cwd()).as_posix()
-                    if rel in files or (dest.is_dir() and any(f.startswith(rel + "/") for f in files)):
-                        continue
-                yield f"{name}:{line_no}: repair link to {target}"
+                rel = posixpath.normpath(posixpath.join(posixpath.dirname(name), target)) if target else name
+                if rel not in files:
+                    if not any(f.startswith(rel + "/") for f in files):
+                        yield f"{name}:{line_no}: repair link to {target}"
+                    continue
+                anchor = unquote(match[1].partition("#")[2])
+                if not anchor or not rel.endswith(".md"):
+                    continue
+                if rel not in anchors:
+                    anchors[rel] = headings(Path(rel))
+                if anchor not in anchors[rel]:
+                    yield f"{name}:{line_no}: missing heading {match[1]}"
 
 
 def versions(base=None):
@@ -103,7 +130,7 @@ def main():
             errors.append("Fix the lint diagnostics above")
     if errors:
         raise SystemExit("\n".join(errors))
-    print("Checked release versions and local Markdown paths.")
+    print("Checked release versions, local Markdown paths and headings.")
 
 
 if __name__ == "__main__":

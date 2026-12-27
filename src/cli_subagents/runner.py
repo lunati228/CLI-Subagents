@@ -760,7 +760,6 @@ class Runner:
             return self._with_rotation_hint("the job ran out of time before an account was free")
         workers = self.runtime_config.worker_accounts()
         if len(workers) <= 1 and not self.config.max_jobs and not self.runtime_config.max_jobs:
-            # One account: its job slots stayed taken by other jobs; another account doesn't exist.
             slots = self.runtime_config.max_jobs_per_account
             return (f"{limits.NAMES.get(self.spec.runtime, self.spec.runtime)}'s {slots} job slot"
                     f"{'s' if slots != 1 else ''} stayed taken by other jobs for {self.queue_seconds // 60} "

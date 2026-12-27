@@ -88,8 +88,6 @@ class ResumeTests(TempHome):
         self.records_to_close.append(new_job)
         return new_job
 
-    # 1. Override on continuations
-
     def test_continuation_keeps_the_original_override_at_a_full_cap(self):
         job = self.stopped_job(override=WORDS)
         self.full_cap()
@@ -126,8 +124,6 @@ class ResumeTests(TempHome):
             cli._message(args)
         self.assertEqual(call.call_args.args[1]["override"], NEW_WORDS)
 
-    # 2. A continuation refused only by a cap waits instead
-
     def test_continuation_without_override_queues_at_a_full_cap(self):
         job = self.stopped_job()
         self.full_cap()
@@ -158,8 +154,6 @@ class ResumeTests(TempHome):
                                 resume_job=status["job_id"], start=False)
         self.assertEqual(jobs.read_spec(again["job_id"]).resume_session, "thread-primary")
 
-    # 3. Resuming stopped jobs
-
     def test_list_marks_resumable_jobs_and_their_continuations(self):
         job = self.stopped_job()
         new_job = self.message({"job_id": job, "text": "continue"})
@@ -173,8 +167,6 @@ class ResumeTests(TempHome):
             cli.main(["jobs", "--resumable"])
         lines = output.getvalue()
         self.assertNotIn(job, lines)  # already continued: resume the newest job of the chain
-
-    # 4. The PC was switched off mid-job
 
     def test_killed_runner_leaves_a_continuable_codex_job(self):
         os.environ["FAKE_CODEX_SCENARIO"] = "success_pause"  # the worker keeps running after its turn
@@ -259,8 +251,6 @@ class ResumeTests(TempHome):
         with self.assertRaises(ValueError) as caught:
             jobs.create_job(runtime="codex", prompt="go", cwd=str(self.project), resume_job=status["job_id"], start=False)
         self.assertIn("never started", str(caught.exception))
-
-    # 5. Continuation advice respects local delegation rules
 
     def test_local_rules_can_require_a_fresh_worker(self):
         from cli_subagents import peek, watch

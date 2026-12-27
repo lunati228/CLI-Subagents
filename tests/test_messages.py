@@ -4,6 +4,7 @@ import os
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from helpers import TempHome
@@ -98,7 +99,8 @@ class MessageTests(TempHome):
         job = self.start()
         jobs.wait_for(job, 30)
         argv = self.records()[-1]["argv"]
-        config = json.loads(open(argv[argv.index("--mcp-config") + 1], encoding="utf-8").read())
+        path = Path(argv[argv.index("--mcp-config") + 1])
+        config = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(config["mcpServers"]["csa-parent"]["args"][-1], job)
         self.assertIn("mcp__csa-parent", argv)
 

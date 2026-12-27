@@ -193,6 +193,13 @@ class Describer:
 # Claude Code: `claude -p --output-format stream-json --verbose`
 
 _PATH_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookRead"}
+def _display_argument(value: Any) -> str:
+    # Mask before clipping. A cut through a quoted value can hide its closing delimiter.
+    from cli_subagents.agy_review.rules import _redact
+
+    return _redact(str(value or ""))
+
+
 def _first_text_field(data: Any, keys: tuple[str, ...]) -> str:
     if isinstance(data, dict):
         for key in keys:
@@ -228,7 +235,7 @@ def claude_tool_summary(name: str, data: Any) -> str:
         value = plural(len(data["todos"]), "item")
     else:
         value = _first_text_field(data, _GENERIC_KEYS)
-    return short(value)
+    return short(_display_argument(value))
 
 
 def _tool_result_text(content: Any) -> str:
@@ -339,7 +346,7 @@ class CodexDescriber(Describer):
             if item_type in CODEX_TOOL_ITEMS:
                 self.tool_calls += 1
             if item_type == "command_execution":
-                return block("$ ", item.get("command") or "")
+                return block("$ ", _display_argument(item.get("command")))
             if item_type == "mcp_tool_call":
                 return [f"tool: {item.get('server') or '?'}/{item.get('tool') or '?'}"]
             if item_type == "todo_list":
@@ -455,9 +462,9 @@ class AntigravityDescriber(Describer):
                 detail = f"{params['ServerName']}/{params['ToolName']}"
             else:
                 detail = _first_text_field(params, _AGY_PARAMS)
-            return lines + [f"tool: {tool}" + (f" · {short(detail)}" if detail else "")]
+            return lines + [f"tool: {tool}" + (f" · {short(_display_argument(detail))}" if detail else "")]
         detail = _first_text_field(step, _AGY_FIELDS)
-        return lines + [f"step: {step_type}" + (f" · {short(detail)}" if detail else "")]
+        return lines + [f"step: {step_type}" + (f" · {short(_display_argument(detail))}" if detail else "")]
 
 
 # OpenCode: `opencode run --format json` (finished parts, not text deltas)
@@ -522,7 +529,7 @@ class OpenCodeDescriber(Describer):
             name = short(part.get("tool") or "tool", 80)
             # Never dump input objects, environment variables or tool output bodies.
             summary = _first_text_field(state.get("input"), _OPENCODE_SUMMARY_KEYS)
-            lines = [f"tool: {name}" + (f" · {short(summary)}" if summary else "")]
+            lines = [f"tool: {name}" + (f" · {short(_display_argument(summary))}" if summary else "")]
             if state.get("status") == "error":
                 error = state.get("error")
                 if isinstance(error, dict):
@@ -723,7 +730,7 @@ class Activity:
                 return
             self._seen.add(call_id)
         detail = _first_text_field(state.get("input"), _OPENCODE_ACTIVITY_KEYS)
-        self.add(str(part.get("tool") or "tool"), detail, call_id or "-")
+        self.add(str(part.get("tool") or "tool"), _display_argument(detail), call_id or "-")
         metadata = object_or_empty(state.get("metadata"))
         output = state.get("output") if isinstance(state.get("output"), str) else str(metadata.get("output") or "")
         self.result(call_id or "-", state.get("status") == "error", output, metadata.get("exit"))

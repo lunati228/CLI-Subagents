@@ -2,7 +2,7 @@
 
 ## Installing for someone
 
-Follow the [installer](llms-install.md). Warn before the Windows sandbox download. Let the user handle logins, permission prompts and restarts. Offer delegation rules only as an option. Never read, copy or print credentials or edit managed homes under `~/.cli-subagents/homes/`. Get consent before `doctor --live` or any real job that uses quota.
+Follow the [installer](llms-install.md). Warn before the Windows [sandbox](docs/sandbox.md) download of about 540 MB. Use `--no-sandbox` to skip it. The implementation and policy live in [src/cli_subagents/sandbox/](src/cli_subagents/sandbox/). Let the user handle logins, permission prompts and restarts. Offer delegation rules only as an option. Never read, copy or print credentials or edit managed homes under `~/.cli-subagents/homes/`. Get consent before `doctor --live` or any real job that uses quota.
 
 ## Working on the repository
 

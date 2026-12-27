@@ -30,7 +30,7 @@ python -m unittest discover -s tests -t tests                 # full suite, afte
 | | Before (`main`) | After (branch) |
 |---|---|---|
 | New tests (`test_always_resume`, 15 tests, 17 with subtests) | 0 pass: 5 failures, 12 errors | 15 of 15 pass (19.5 s) |
-| Full suite | not needed for the claim | 1085 of 1086 pass, 6 skipped (1316.7 s); see the note on `test_capacity` |
+| Full suite | not needed for the claim | 1086 ran in 1316.7 s, with 1079 passes, 6 skips and 1 failure (see `test_capacity` below) |
 
 ### Before: raw summary (`main` + new tests)
 

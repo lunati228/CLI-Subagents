@@ -2,6 +2,8 @@
 
 ## 0.2.107 (unreleased)
 
+- Command summaries in follow, peek and the live feed mask recognized credential arguments before shortening them. Original event files are unchanged.
+- Refreshing a paused job after cancellation in another client now removes the obsolete controls.
 - The delegation command now shows how to keep explicit account, model and effort choices fixed. The OpenCode guide and quick start distinguish guarded jobs from full access.
 - The upgrade check now starts a job through an MCP server loaded from either 0.2.101 or 0.2.106, before and after the server has listed its tools.
 

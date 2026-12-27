@@ -59,8 +59,7 @@ One command in the real MXC sandbox, network class `none`, then `loopback` (same
 
 ## Tests
 
-`tests/test_gate_intent.py` has 26 tests. On the old code 22 fail. The other four check actions that were held back before and must stay
-so.
+At `9478a8a`, [test_gate_intent.py](../../tests/test_gate_intent.py) had 26 tests. Against the older code, 22 failed. The other four covered actions that still needed review. The settings rule at `f14ae66` added a 27th test.
 
 ## Comparing reviewers
 

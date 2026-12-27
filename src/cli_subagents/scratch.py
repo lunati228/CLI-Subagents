@@ -366,7 +366,7 @@ def _links(source: Checkout, wanted: Iterable[str], known: Collection[str]) -> d
             raise ScratchError(f"--link {item}: git tracks files in it, and the copy gets those as its own files")
         links[text] = (source.root / text).resolve()
     for path in links:
-        if set(_parents(path)) & set(links):
+        if any(parent in links for parent in _parents(path)):
             raise ScratchError(f"--link {path}: a folder above it is linked too, so it is there already")
     return links
 

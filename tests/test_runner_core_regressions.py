@@ -223,9 +223,7 @@ class PumpTests(TempHome):
         self.assertLess(time.monotonic() - started, 5)
 
 
-class CooldownOrderTests(TempHome):
-    """CORE-19: the cooldown must be published before the lease is released."""
-
+class FailoverHome(TempHome):
     def setUp(self):
         super().setUp()
         config = load_config()
@@ -239,6 +237,10 @@ class CooldownOrderTests(TempHome):
             runtime.failover = "on-limit"
             runtime.when_full = "queue"
         save_config(config)
+
+
+class CooldownOrderTests(FailoverHome):
+    """CORE-19: the cooldown must be published before the lease is released."""
 
     def test_cooldown_is_published_before_lease_release(self):
         record = jobs.create_job(runtime="codex", prompt="task", cwd=str(self.project), access="read", start=False)
@@ -267,22 +269,8 @@ class CooldownOrderTests(TempHome):
         self.assertIsNotNone(accounts.cooldown_until(accounts.load_usage("codex").get("a1")))
 
 
-class TransferRecoveryTests(TempHome):
+class TransferRecoveryTests(FailoverHome):
     """CORE-10: a failed session transfer must carry the original task, not claim a summary."""
-
-    def setUp(self):
-        super().setUp()
-        config = load_config()
-        for name, runtime in config.runtimes.items():
-            if name == "opencode":
-                continue
-            runtime.primary = self.root / name
-            runtime.primary.mkdir(exist_ok=True)
-            runtime.include_primary = False
-            runtime.accounts = [Account(a, self.root / name / a) for a in ("a1", "a2")]
-            runtime.failover = "on-limit"
-            runtime.when_full = "queue"
-        save_config(config)
 
     def test_failed_transfer_starts_new_session_with_original_task(self):
         original = jobs.create_job(runtime="codex", prompt="ORIGINAL TASK: paint the fence green",

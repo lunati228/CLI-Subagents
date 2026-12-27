@@ -11,7 +11,7 @@ What the user says in chat overrides this skill. A tier, model, account or key t
 
 **Work** means anything under `<your-work-folder>` or anything else for an employer. Everything else is a personal project. Write your own definition of work here; the rules below use it to decide which accounts may see the code.
 
-Keep Codex workers on the local PC by default. Never fall back to Cloud. Cloud needs the user's explicit approval for the task, environment and repository (or no repository), including any file transfer. CSA cannot yet verify and recover hosted turns. Stop if the task requires Cloud.
+Keep Codex workers on the local PC by default. Never fall back to Cloud. Cloud needs the user's explicit approval for the task, environment and repository (or no repository), including any file transfer. Cloud can write tests and run portable checks. A local manager must collect the desktop receipt, review the patch, run platform-specific tests and handle integration. Missing evidence leaves the job unresolved.
 
 ## 1. When to delegate
 

@@ -1,0 +1,239 @@
+"""Cloud tests use only a fake CLI, fake desktop receipts and disposable local Git objects."""
+
+import base64
+from contextlib import redirect_stdout, redirect_stderr
+from hashlib import sha256
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+from unittest.mock import patch
+import uuid
+
+from helpers import TempHome
+from cli_subagents import cli, cloud, cloud_patch, jobs, accounts
+from cli_subagents.fsutil import read_json
+
+
+class CloudTests(TempHome):
+    def setUp(self):
+        super().setUp()
+        self.write_config()
+        self.codex = self.root / "codex"
+        self.codex.mkdir()
+        with (self.home / "config.toml").open("a", encoding="utf-8") as file:
+            file.write(f'\n[codex]\nprimary = {json.dumps(str(self.codex))}\ninclude_primary = true\n')
+        self.thread = str(uuid.uuid4())
+        self.receipt = self.root / "receipt.json"
+        self.git_run = subprocess.run
+        self.calls = []
+        self.failure = None
+
+    def cli(self, *args, code=0):
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            rc = cli.main(["cloud", *args])
+        self.assertEqual(rc, code, err.getvalue() + out.getvalue())
+        return json.loads(out.getvalue()) if code != 2 else err.getvalue()
+
+    def plan(self, **kw):
+        plan = self.cli("prepare", "--env", "asenvcfg_base", "--repo", "none", "--account", "primary",
+                        "--task", "Check the sample", **kw)
+        self.assertNotIn(str(self.root), plan["outgoing"])
+        return plan
+
+    def run_fake(self, argv, **kw):
+        if Path(argv[0]).stem == "git":
+            return self.git_run(argv, **kw)
+        self.assertEqual(argv[0], "pinned-client")
+        if "login" in argv:
+            output = b"Logged in using ChatGPT" if self.failure != "auth" else b"API key"
+            return subprocess.CompletedProcess(argv, 0, output, b"")
+        self.calls.append(argv)
+        self.assertEqual(list(Path(kw["cwd"]).iterdir()), [])
+        self.assertNotIn("OPENAI_API_KEY", kw["env"])
+        self.assertNotIn("CLI_SUBAGENTS_JOB_ID", kw["env"])
+        self.assertNotIn("CODEX_API_KEY", kw["env"])
+        self.assertEqual(kw["env"]["CODEX_HOME"], str(self.codex))
+        self.assertIn("--cloud", argv)
+        self.assertIn("--ignore-user-config", argv)
+        self.assertEqual(argv[argv.index("-m") + 1], "gpt-6.3-astra")
+        self.assertEqual(argv[argv.index("--effort") + 1], "high")
+        self.sent = kw["input"].decode()
+        if self.failure == "quota":
+            kw["stderr"].write(b"usage limit")
+            return subprocess.CompletedProcess(argv, 1)
+        kw["stdout"].write((json.dumps({"type": "thread.started", "thread_id": self.thread}) + "\n").encode())
+        if self.failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, 1)
+        if self.failure == "cancel":
+            raise KeyboardInterrupt
+        if self.failure == "lost":
+            return subprocess.CompletedProcess(argv, 1)
+        kw["stdout"].write(b'{"type":"turn.completed"}\n')
+        return subprocess.CompletedProcess(argv, 0)
+
+    def start(self, plan, approval="Owner approves Cloud for this sample", code=3):
+        with patch.object(cloud, "pinned_binary", return_value="pinned-client"), \
+                patch.object(cloud.subprocess, "run", side_effect=self.run_fake):
+            return self.cli("start", plan["job"], "--approval", approval, "--confirm", plan["confirm"], code=code)
+
+    def evidence(self, plan, outputs=()):
+        items = [{"type": "userMessage", "content": [{"type": "text", "text": plan["outgoing"]}]}]
+        for output in outputs:
+            items.append({"type": "commandExecution", "status": "completed", "exitCode": 0,
+                          "output": {"text": output, "truncated": False}})
+        items.append({"type": "agentMessage", "phase": "final_answer", "text": "Report"})
+        return dict(schemaVersion=1, thread=dict(id=self.thread, hostId="durable", status=dict(type="idle"),
+                    model=cloud.MODEL, reasoningEffort="high"), page=dict(hasMore=False),
+                    turns=[dict(id="turn1", status="completed", items=items)])
+
+    def collect(self, plan, receipt, *extra, code=0):
+        self.receipt.write_text(json.dumps(receipt), encoding="utf-8")
+        return self.cli("collect", plan["job"], "--receipt", str(self.receipt), *extra, code=code)
+
+    def test_preview_approval_pinning_and_no_replay(self):
+        p = self.plan()
+        self.assertFalse((cloud.root() / "pending").exists())
+        self.start(p, approval="yes", code=2)
+        self.start(dict(p, confirm="forged"), code=2)
+        self.assertFalse(self.calls)
+        with patch.dict(os.environ, OPENAI_API_KEY="fixture", CODEX_API_KEY="fixture"):
+            result = self.start(p)
+        self.assertEqual(result["state"], "unresolved")
+        self.assertEqual(self.sent, p["outgoing"])
+        self.assertEqual(self.cli("pending")["thread_id"], self.thread)
+        self.assertIn("Already attempted", self.start(p, code=2))
+        self.start(p, code=2)
+        self.start(self.plan(), code=2)
+        self.assertEqual(len(self.calls), 1)
+        receipt = self.evidence(p)
+        self.assertEqual(self.collect(p, receipt)["state"], "review")
+        self.assertFalse((cloud.root() / "pending").exists())
+        self.assertFalse(jobs.job_dir(p["job"]).exists())
+        self.collect(p, receipt, code=2)
+
+    def test_owner_restrictions(self):
+        p = self.plan()
+        with patch.dict(os.environ, CODEX_HOME=str(self.codex), CODEX_THREAD_ID="fixture"):
+            self.assertIn("own Codex account", self.start(p, code=2))
+        with patch.dict(os.environ, CLI_SUBAGENTS_DEPTH="1"):
+            self.assertIn("local manager", self.start(p, code=2))
+        with patch.object(cloud.limits, "acquire_execution_slots", return_value=None):
+            self.assertIn("slot", self.start(p, code=2))
+        self.failure = "auth"
+        self.assertIn("ChatGPT", self.start(p, code=2))
+        self.assertFalse(self.calls)
+        self.assertIn("unverified", self.cli("start", p["job"], "--confirm", p["confirm"],
+                                            "--approval", "Approved Cloud sample", code=2))
+
+    def test_reject_unsafe_request(self):
+        for task in ("read ~/private", "use ghp_" + "1" * 25, "look in C:\\something"):
+            self.cli("prepare", "--env", "asenvcfg_base", "--account", "primary",
+                     "--repo", "none", "--task", task, code=2)
+        for path in ("../escape", "/abs", "C:/foo", ".git/config", ".env", "CON.txt", "a\\b", "AGENTS.md"):
+            self.assertFalse(cloud_patch.safe_path(path))
+        self.cli("prepare", "--env", "asenvcfg_base", "--repo", "none", "--account", "primary",
+                 "--task", "test", "--cwd", str(self.project), code=2)
+
+    def test_reconcile_after_lost_client_or_interrupt(self):
+        for failure in ("lost", "timeout", "cancel"):
+            self.failure = failure
+            p = self.plan()
+            self.assertEqual(self.start(p)["state"], "unresolved")
+            r = self.evidence(p)
+            r["turns"][0]["status"] = "inProgress"
+            self.collect(p, r, "--discard", "test", code=2)
+            r["turns"][0]["status"] = "interrupted" if failure == "cancel" else "completed"
+            if failure == "cancel":
+                self.collect(p, r, code=2)
+                self.assertEqual(self.collect(p, r, "--discard", "stopped")["state"], "discarded")
+            else:
+                self.assertEqual(self.collect(p, r)["state"], "review")
+        self.assertEqual(len(self.calls), 3)
+
+    def test_stale_plan_and_rejected_evidence(self):
+        plan = self.plan()
+        with patch.object(cloud.time, "time", return_value=plan["created"] + 86401):
+            self.assertIn("Expired", self.start(plan, code=2))
+        self.start(plan)
+        receipt = self.evidence(plan)
+        receipt["turns"][0]["items"].append({"type": "mcpToolCall"})
+        self.collect(plan, receipt, code=2)
+        receipt["turns"][0]["status"] = "failed"
+        self.collect(plan, receipt, code=2)
+        self.collect(plan, receipt, "--discard", "failed")
+        self.assertFalse((cloud.job_dir(plan["job"]) / "result.md").exists())
+
+    def test_limit_no_rotation(self):
+        self.failure = "quota"
+        self.assertEqual(self.start(self.plan())["state"], "refused")
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("cooldown_until", accounts.load_usage("codex")["primary"])
+
+    def test_unverified_fails_closed(self):
+        p = self.plan()
+        self.start(p)
+        for field, value in (("id", str(uuid.uuid4())), ("hostId", "local"), ("reasoningEffort", None),
+                             ("reasoningEffort", "medium"), ("model", "wrong"), ("status", {"type": "active"})):
+            r = self.evidence(p)
+            r["thread"][field] = value
+            self.collect(p, r, code=2)
+        r = self.evidence(p)
+        r["turns"][0]["items"][0]["content"][0]["text"] = "wrong"
+        self.collect(p, r, code=2)
+        r = self.evidence(p)
+        r["turns"][0]["items"].pop()
+        self.collect(p, r, code=2)
+        r = self.evidence(p)
+        r["page"]["hasMore"] = True
+        self.collect(p, r, code=2)
+        folder = cloud.job_dir(p["job"])
+        self.assertFalse((folder / "result.md").exists())
+        self.assertEqual(read_json(folder / "status.json")["state"], "unresolved")
+
+    def test_edit_return_uses_isolated_index_and_no_working_tree_writes(self):
+        def git(*args, data=None):
+            return cloud_patch.git(self.project, *args, data=data)
+        git("init", "-q", "--object-format=sha1")
+        git("remote", "add", "origin", "https://github.com/example/sample")
+        label = self.project / "label.txt"
+        label.write_bytes(b"old\n")
+        git("add", "label.txt")
+        tree = git("write-tree").decode().strip()
+        commit = git("-c", "user.name=Test", "-c", "user.email=t@example.invalid",
+                     "commit-tree", tree, "-m", "fixture").decode().strip()
+        git("update-ref", "HEAD", commit)
+        git("update-ref", "refs/remotes/origin/main", commit)
+        p = self.cli("prepare", "--env", "asenvcfg_sample", "--repo", "example/sample", "--account",
+                     "primary", "--task", "Update the sample", "--cwd", str(self.project), "--path", "label.txt",
+                     "--path", "blob.bin")
+        self.start(p)
+        self.assertEqual(self.sent, p["outgoing"])
+        label.write_bytes(b"new\n")
+        blob = self.project / "blob.bin"
+        blob.write_bytes(b"\0" + os.urandom(6000))
+        git("add", ".")
+        new = git("write-tree").decode().strip()
+        data = git("diff", "--cached", "--binary", "--full-index", commit)
+        git("read-tree", commit)
+        label.write_bytes(b"user edits\n")
+        blob.unlink()
+        header = f"CSA1 {commit} {new} {len(data)} {sha256(data).hexdigest()}"
+        chunks = [f"CSA1-{i // 4096} " + base64.b64encode(data[i:i+4096]).decode() for i in range(0, len(data), 4096)]
+        outputs = [f"CSA0 {p['job']} {commit}", header, *chunks]
+        for broken in (outputs[:-1], outputs + chunks, outputs[:2] + chunks[::-1], outputs[1:],
+                       [outputs[0], header.replace(new, tree), *chunks], outputs[:-1] + [outputs[-1][:-1] + "!"]):
+            self.collect(p, self.evidence(p, broken), code=2)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            cloud_patch.verify(self.project, commit, ["label.txt"], data, new, self.root)
+        r = self.evidence(p, outputs)
+        r["turns"][0]["items"][2]["output"]["truncated"] = True
+        self.collect(p, r, code=2)
+        ok = self.collect(p, self.evidence(p, outputs))
+        self.assertEqual(ok["state"], "review")
+        self.assertEqual(label.read_bytes(), b"user edits\n")
+        self.assertFalse(blob.exists())
+        self.assertEqual(git("write-tree").decode().strip(), tree)
+        self.assertEqual(git("rev-parse", "HEAD").decode().strip(), commit)
+        self.assertTrue((Path(ok["folder"]) / "review.patch").is_file())

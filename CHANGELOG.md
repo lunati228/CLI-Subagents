@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.103
+
+- Add a separate, manager-only `csa cloud` workflow. It requires an approved preview and a Codex desktop receipt. Returned patches stay outside the checkout for local review.
+
 ## 0.2.102
 
 - Reject Codex Cloud and remote routing flags in local launch commands. Refuse hosted execution requests and saved jobs instead of silently running them locally.

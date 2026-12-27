@@ -30,6 +30,14 @@ With an empty unauthenticated home, Cloud rejected each of `--sandbox read-only`
 
 Run `python -m unittest test_local_execution test_cloud_patch_proof` with the repository's test PYTHONPATH. The fixture contains two `git write-tree` results, SHA-256 and a base64-encoded `git diff --cached --binary --full-index` against the first tree. The test checks a separately pinned digest before importing into a disposable repository. It verifies all three paths and rejects replay. No production importer uses model-generated text.
 
-## What would unblock execution
+## Requirements for unattended execution
 
 Require explicit approval bound to the task, environment, repository and revision. Verify access controls, model and effort independently. Prove a supported standalone client can read a disconnected turn without submitting again, confirm interruption and retrieve complete artifacts, including untracked files and any commits. Retain the account slot while remote state is unknown. A local timeout, a partial answer or a missing patch cannot authorize a retry or a successful result.
+
+## Limited backend follow-up
+
+The [manager workflow](../../codex-cloud.md) now uses the desktop record for one hosted turn. The local runner alone still cannot finish the job.
+
+A second empty-environment probe created synthetic files in Linux and returned two base64 chunks through separate command outputs. The final message contained no patch. The local verifier recovered 7,764 bytes, including a binary addition, a rename expressed as delete/add, and a text edit. The original and regenerated SHA-256 both matched `75eb9ec8e1b4039d46cce4b592a0997a8ff995d526e1a038775e98c3d37b140f`. The base tree was `f036e16984503b4b5341d52d0be84ecefbe1f2e5` and the result tree was `ab8f5129bdcafb1a4f868b20324e35b19ed4db7d`. That desktop record omitted effort, so the byte test alone could not qualify the job for acceptance. A separate report-only probe returned Astra High metadata. Replaying its actual CLI events and desktop receipt in an isolated ledger reached review.
+
+Reproduce the binary input with Python `b"\0" + hashlib.shake_256(b"synthetic-781").digest(5400)` as `binary.dat`, change `label.txt` from `old` to `new`, and rename `remove.txt` containing `gone` to `renamed.txt` (each text value ends with a newline). Use the same binary diff options as above plus `--no-renames`. The offline backend suite covers the complete edit flow with a disposable repository and fake provider. An authenticated private checkout has not been tested.

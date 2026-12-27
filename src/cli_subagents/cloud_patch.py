@@ -1,17 +1,19 @@
-"""Check a bounded Git patch against an isolated index. Never write into the checkout."""
+"""Check a Git patch against an isolated index. Never write into the checkout."""
 
 import base64
+import gzip
 import hashlib
+import io
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import zlib
 
 from .fsutil import find_program
 
-CHUNK = 4096
-MAX_CHUNKS = 16
+CHUNK = 6144
 
 
 def check(ok, message):
@@ -55,32 +57,50 @@ def repo_base(cwd, repo):
     return base
 
 
-def decode(outputs, base):
-    header = [s for s in outputs if s.startswith("CSA1 ")]
-    check(len(header) == 1, "Missing or duplicate patch manifest")
-    fields = header[0].split()
-    check(len(fields) == 5 and fields[1] == base and re.fullmatch("[0-9a-f]{40}", fields[2])
-          and re.fullmatch("[0-9]{1,6}", fields[3]), "Invalid manifest or wrong base")
+def decode(outputs, base, *, patch_file=None):
+    """CSA2 gzip chunks, or the original file retrieved separately by the manager."""
+    headers = [s for s in outputs if s.startswith(("CSA1 ", "CSA2 "))]
+    check(len(headers) == 1, "Missing or duplicate patch manifest")
+    fields = headers[0].split()
+    legacy = fields[0] == "CSA1"
+    check(len(fields) == (5 if legacy else 6) and fields[1] == base and re.fullmatch("[0-9a-f]{40}", fields[2])
+          and re.fullmatch("[0-9]+", fields[3]) and re.fullmatch("[0-9a-f]{64}", fields[4]),
+          "Invalid manifest or wrong base")
     size = int(fields[3])
-    check(0 < size <= CHUNK * MAX_CHUNKS, "Empty or oversized patch")
-    chunks = [s for s in outputs if s.startswith("CSA1-")]
-    check(len(chunks) == (size + CHUNK - 1) // CHUNK, "Missing or duplicate patch chunks")
-    patch = bytearray()
-    for i, s in enumerate(chunks):
-        tag, _, payload = s.partition(" ")
-        check(tag == f"CSA1-{i}" and len(payload) <= 5500, "Invalid chunk order or size")
-        part = base64.b64decode(payload, validate=True)
-        check(len(part) == min(CHUNK, size - len(patch)), "Truncated chunk")
-        patch.extend(part)
-    check(hashlib.sha256(patch).hexdigest() == fields[4], "Patch digest mismatch")
-    return bytes(patch), fields[2]
+    wire_size = size if legacy else int(fields[5])
+    check(size > 0 and wire_size > 0, "Empty patch")
+    if patch_file is not None:
+        check(patch_file.is_file() and patch_file.stat().st_size == size, "Wrong patch file size")
+        patch = patch_file.read_bytes()
+    else:
+        chunk = 4096 if legacy else CHUNK
+        chunks = [s for s in outputs if s.startswith(("CSA1-", "CSA2-"))]
+        check(len(chunks) == (wire_size + chunk - 1) // chunk, "Missing or duplicate patch chunks")
+        wire = io.BytesIO()
+        for i, s in enumerate(chunks):
+            tag, _, payload = s.partition(" ")
+            check(tag == f"{fields[0]}-{i}" and len(payload) <= 4 * ((chunk + 2) // 3), "Invalid chunk order or size")
+            part = base64.b64decode(payload, validate=True)
+            check(len(part) == min(chunk, wire_size - wire.tell()), "Truncated chunk")
+            wire.write(part)
+        wire.seek(0)
+        if legacy:
+            patch = wire.read()
+        else:
+            try:
+                with gzip.GzipFile(fileobj=wire) as stream:
+                    patch = stream.read(size + 1)
+            except (OSError, EOFError, OverflowError, zlib.error) as error:
+                raise ValueError("Invalid gzip patch") from error
+    check(len(patch) == size and hashlib.sha256(patch).hexdigest() == fields[4], "Patch digest mismatch")
+    return patch, fields[2]
 
 
 def verify(cwd, base, paths, patch, tree, scratch):
     """Apply into disposable Git objects and index. No checkout, filters or hooks from the project."""
-    check(patch.startswith(b"diff --git ") and len(patch) <= CHUNK * MAX_CHUNKS, "Invalid patch")
+    check(patch.startswith(b"diff --git "), "Invalid patch")
     for size in re.findall(rb"^(?:literal|delta) ([0-9]+)", patch, re.M):
-        check(int(size) <= 1024 * 1024, "Oversized binary change")
+        check(int(size) <= max(1024 * 1024, len(patch) * 1024), "Implausible binary change size")
     objects = Path(git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "objects").decode().strip())
     check(objects.is_dir() and os.pathsep not in str(objects), "Missing local object store")
     with tempfile.TemporaryDirectory(dir=scratch) as dest:

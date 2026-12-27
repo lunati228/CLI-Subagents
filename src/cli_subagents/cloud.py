@@ -1,5 +1,7 @@
 """Manager-operated Cloud turns. Keep their ledger separate from resumable local workers."""
 
+from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -10,8 +12,9 @@ import tempfile
 import time
 import uuid
 
-from . import accounts, jobs, limits, model_rules
-from .cloud_patch import CHUNK, MAX_CHUNKS, check, decode, repo_base, safe_path, verify
+from . import accounts, jobs, limits, model_rules, quota
+from .plans import account_cap
+from .cloud_patch import CHUNK, check, decode, repo_base, safe_path, verify
 from .config import home, load_config
 from .fsutil import file_lock, make_private_dir, read_json, unlock, write_json, write_private, write_text
 from .hosts import detect_host
@@ -68,14 +71,16 @@ git add -A -- {file_args}
 test -z "$(git diff --name-only)"
 test -z "$(git ls-files --others --exclude-standard)"
 git diff --cached --binary --full-index --no-ext-diff --no-textconv --no-renames "$BASE" -- > "$OUT"
-echo CSA1 "$BASE" "$(git write-tree)" "$(wc -c < "$OUT")" "$(sha256sum "$OUT" | cut -d' ' -f1)"
-Then use a separate shell call per {CHUNK} bytes for the entire file. Replace N with 0,1,... in order.
-echo CSA1-N $(dd if=/tmp/{job}.patch bs={CHUNK} skip=N count=1 status=none | base64 -w0)
-Stop if empty or more than {MAX_CHUNKS} chunks. Keep these outputs in tool results only. Final answer is a short report.
+gzip -n -c "$OUT" > "$OUT.gz"
+echo CSA2 "$BASE" "$(git write-tree)" "$(wc -c < "$OUT")" "$(sha256sum "$OUT" | cut -d' ' -f1)" "$(wc -c < "$OUT.gz")"
+Divide the last number by {CHUNK}, rounding up. Emit that many chunks in order, one shell tool call each.
+Replace both N placeholders with the zero-based index. No loops or abbreviations.
+echo CSA2-N $(dd if=/tmp/{job}.patch.gz bs={CHUNK} skip=N count=1 status=none | base64 -w0)
+Keep both files in the VM for recovery. Never include bytes in the final answer. Return a short report.
 """
 
 
-def prepare(args):
+def prepare(args, *, save=True):
     check(args.account and re.fullmatch(r"[a-zA-Z0-9._-]+", args.account), "Name a CSA account")
     check(re.fullmatch(r"asenvcfg_[a-zA-Z0-9_-]{1,120}", args.env), "Use a saved environment ID")
     task = args.task.strip()
@@ -95,16 +100,22 @@ def prepare(args):
         base = repo_base(cwd, args.repo)
     spec = dict(job=jobs.new_job_id(), env=args.env, repo=args.repo, cwd=cwd, base=base, paths=paths,
                 task=task, account=args.account, model=MODEL, effort=EFFORT, created=time.time())
+    if save:
+        save_plan(spec)
+    return preview(spec)
+
+
+def save_plan(spec, batch=None):
     folder = job_dir(spec["job"])
     make_private_dir(folder.parent)
     folder.mkdir(mode=0o700)
     write_json(folder / "plan.json", spec)
-    write_json(folder / "status.json", {"state": "prepared"})
-    return preview(spec)
+    write_json(folder / "status.json", {"state": "prepared", "batch": batch})
 
 
-def preview(spec):
-    wire = prompt(spec)
+def preview(spec, wire=None):
+    if wire is None:
+        wire = prompt(spec)
     identifier = digest(json.dumps([spec, wire], sort_keys=True).encode())
     return {**spec, "outgoing": wire, "confirm": identifier}
 
@@ -117,9 +128,14 @@ def load(job):
     return folder, spec, status
 
 
+def binary_hash(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def pinned_binary():
     binary = root() / "bin" / "0.180.0" / "codex.exe"
-    check(binary.is_file() and digest(binary.read_bytes()) == BINARY_SHA256, "Missing or unverified Codex 0.180.0")
+    check(binary.is_file() and binary_hash(binary) == BINARY_SHA256, "Missing or unverified Codex 0.180.0")
     return str(binary)
 
 
@@ -173,15 +189,115 @@ def thread_id(folder):
     return None
 
 
+def make_batch(args):
+    """The batch digest binds every task, path, checkout, environment and generated prompt."""
+    source = read_json(Path(args.file))
+    check(isinstance(source, dict) and set(source) <= {"repo", "env", "account", "cwd", "tasks"},
+          "Use one environment, repository, optional checkout and account, and a tasks list")
+    tasks = source.get("tasks")
+    check(isinstance(tasks, list) and tasks, "Provide one or more tasks")
+    plans = []
+    used = set()
+    for task in tasks:
+        if isinstance(task, str):
+            task = {"task": task}
+        check(isinstance(task, dict) and set(task) <= {"task", "paths"}
+              and isinstance(task.get("task"), str) and isinstance(task.get("paths", []), list),
+              "Each entry needs task text and optional paths")
+        paths = task.get("paths", [])
+        check(all(isinstance(name, str) and safe_path(name) for name in paths), "Unsafe file path")
+        names = {path.casefold() for path in paths}
+        check(not names.intersection(used), "Two workers would edit the same file")
+        used.update(names)
+        plans.append(prepare(Namespace(env=source.get("env", ""), repo=source.get("repo"),
+                                       account=source.get("account", "primary"), cwd=source.get("cwd"),
+                                       task=task["task"], path=paths), save=False))
+    check(len({plan["base"] for plan in plans}) == 1, "Base changed while planning")
+    members = {plan["job"]: plan["confirm"] for plan in plans}
+    check(len(members) == len(plans), "Duplicate job ID. Prepare the batch again.")
+    batch = "batch-" + digest(json.dumps(members, sort_keys=True).encode())
+    for plan in plans:
+        save_plan({k: v for k, v in plan.items() if k not in ("confirm", "outgoing")}, batch)
+    write_json(root() / "batches" / f"{batch}.json", members)
+    return {"batch": batch, "jobs": plans}
+
+
+def members_for(batch):
+    check(re.fullmatch("batch-[a-f0-9]{64}", batch), "Invalid batch ID")
+    members = read_json(root() / "batches" / f"{batch}.json")
+    check(isinstance(members, dict) and members and
+          "batch-" + digest(json.dumps(members, sort_keys=True).encode()) == batch,
+          "Unknown or changed batch")
+    return members
+
+
+def run_batch(args):
+    members = members_for(args.job)
+    todo, results = [], {}
+    for job, confirm in members.items():
+        _, spec, record = load(job)
+        check(record.get("batch") == args.job and preview(spec)["confirm"] == confirm, "Batch plan changed")
+        if record["state"] == "prepared":
+            todo.append(Namespace(job=job, confirm=confirm, approval=args.approval, batch=args.job))
+        else:
+            results[job] = status_for(job)
+    if todo:
+        _, first, _ = load(todo[0].job)
+        config = load_config()
+        runtime = config.runtime("codex")
+        account = runtime.find(first["account"])
+        check(account and account.is_primary, "Use the primary subscription")
+        cap, _ = quota.room_cap(runtime, time.time(), MODEL, pinned=account.name)
+        counts = limits.count_active()
+        available = account_cap(runtime, account) - accounts.busy_slots(runtime, account)
+        widths = [available, len(todo)]
+        for ceiling in (runtime.max_jobs, cap):
+            if ceiling is not None:
+                widths.append(ceiling - counts.by_runtime.get("codex", 0))
+        if config.max_jobs is not None:
+            widths.append(config.max_jobs - counts.total)
+        width = min(widths)
+        check(width > 0, "No available Cloud capacity")
+        with ThreadPoolExecutor(max_workers=width) as pool:
+            submitted = {pool.submit(start, request): request.job for request in todo}
+            for future in as_completed(submitted):
+                job = submitted[future]
+                try:
+                    results[job] = future.result()
+                except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                    results[job] = {**status_for(job), "error": str(error)}
+    return {"batch": args.job, "jobs": [results[j] for j in members]}
+
+
+def pending_jobs():
+    ids = []
+    for path in sorted((root() / "jobs").glob("*/status.json")):
+        status = read_json(path)
+        if isinstance(status, dict) and status.get("state") == "unresolved":
+            ids.append(path.parent.name)
+    return ids
+
+
+def cli_completed(folder):
+    with (folder / "events.jsonl").open("rb") as events:
+        try:
+            return any(json.loads(line).get("type") == "turn.completed" for line in events)
+        except (ValueError, AttributeError):
+            return False
+
+
 def start(args):
-    with file_lock(root() / "submit.lock"):
+    check(re.search(r"(?i)\bcloud\b", args.approval) and len(args.approval.split()) >= 3,
+          "Supply the owner's explicit Cloud approval in their own words")
+    if args.job.startswith("batch-"):
+        return run_batch(args)
+    with file_lock(job_dir(args.job) / "submit.lock", timeout=0):
         folder, spec, status = load(args.job)
         check(status["state"] == "prepared", "Already attempted. Check the original Cloud thread.")
         check(preview(spec)["confirm"] == args.confirm and 0 <= time.time() - spec["created"] < 86400,
               "Expired or changed plan. Prepare again.")
-        check(re.search(r"(?i)\bcloud\b", args.approval) and len(args.approval.split()) >= 3,
-              "Supply the owner's explicit Cloud approval in their own words")
-        check(not (root() / "pending").exists(), "Reconcile the previous Cloud job first")
+        batch = status.get("batch")
+        check(batch == getattr(args, "batch", None), "Use the approved batch ID to start this job")
         if spec["cwd"]:
             check(repo_base(spec["cwd"], spec["repo"]) == spec["base"], "Local base changed")
         binary = pinned_binary()
@@ -196,8 +312,17 @@ def start(args):
                 wire = prompt(spec)
                 record = {"state": "unresolved", "started": time.time(), "approval": args.approval,
                           "confirm": args.confirm, "sent_sha256": digest(wire.encode())}
-                write_json(folder / "status.json", record)
-                write_text(root() / "pending", args.job)
+                record.update(batch=batch, remote_pending=True)
+                with file_lock(root() / "admit.lock"):
+                    if spec["paths"]:
+                        names = {name.casefold() for name in spec["paths"]}
+                        for other in pending_jobs():
+                            _, other_spec, _ = load(other)
+                            if other_spec["repo"].casefold() == spec["repo"].casefold():
+                                check(names.isdisjoint(p.casefold() for p in other_spec["paths"]),
+                                      "A pending Cloud job already owns one of these paths")
+                    write_json(folder / "status.json", record)
+                    lease.reserve_cloud(args.job)
                 with (folder / "events.jsonl").open("xb") as events, (folder / "stderr.log").open("xb") as err:
                     command = [binary, "exec", "--cloud", "--ignore-user-config", "--skip-git-repo-check",
                                "--json", "--env", spec["env"], "-m", MODEL, "--effort", EFFORT,
@@ -216,34 +341,29 @@ def start(args):
                         accounts.set_cooldown("codex", lease.account.name, accounts.cooldown_end(error, None, minutes),
                                               "Cloud usage limit")
                         record.update(state="refused")
-                if record.get("state") == "refused":
-                    write_json(folder / "status.json", record)
-                    (root() / "pending").unlink()
-                    return status_for(args.job)
+                record["remote_pending"] = not (record["state"] == "refused" or
+                                                 (record.get("exit_code") == 0 and cli_completed(folder)))
                 write_json(folder / "status.json", record)
                 return status_for(args.job)
         finally:
-            lease.release()
+            lease.release(keep_owner=read_json(folder / "status.json", {}).get("remote_pending", False))
 
 
 def status_for(job):
+    if job.startswith("batch-"):
+        return {"batch": job, "jobs": [status_for(key) for key in members_for(job)]}
     folder, spec, record = load(job)
     return {"job": job, "env": spec["env"], "repo": spec["repo"], "state": record["state"],
+            "batch": record.get("batch"), "remote_pending": bool(record.get("remote_pending")),
             "files": record.get("files", []), "patch_sha256": record.get("patch_sha256"),
             "thread_id": record.get("thread_id") or thread_id(folder),
             "exit_code": record.get("exit_code"), "folder": str(folder)}
 
 
 def collect(args):
-    with file_lock(root() / "submit.lock"):
+    with file_lock(job_dir(args.job) / "submit.lock", timeout=0):
         folder, spec, record = load(args.job)
-        pending = root() / "pending"
-        if record["state"] in ("review", "discarded", "refused") and pending.exists() and pending.read_text() == args.job:
-            pending.unlink()
-            return status_for(args.job)
-        check(pending.read_text() == args.job and record["state"] == "unresolved", "No pending submission for this job")
-        check(preview(spec)["confirm"] == record["confirm"], "Plan changed after approval")
-        check(Path(args.receipt).stat().st_size <= 4 * 1024 * 1024, "Oversized receipt")
+        check(record["state"] == "unresolved", "No pending submission for this job")
         receipt = read_json(Path(args.receipt))
         check(isinstance(receipt, dict) and receipt.get("schemaVersion") == 1, "Use a Codex desktop read_thread receipt")
         thread = receipt["thread"]
@@ -251,16 +371,25 @@ def collect(args):
         check(str(uuid.UUID(tid)) == tid and thread.get("hostId") == "durable", "Not a hosted thread")
         known = record.get("thread_id") or thread_id(folder)
         check(not known or tid == known, "Wrong Cloud thread")
-        check(thread["status"]["type"] == "idle" and receipt["page"]["hasMore"] is False
-              and len(receipt["turns"]) == 1, "Need one complete, idle thread with no follow-ups")
+        check(thread["status"]["type"] == "idle" and receipt["page"]["hasMore"] is False,
+              "Need a complete, idle thread")
+        if receipt["turns"] == [] and known == tid and args.discard and args.discard.strip():
+            write_json(folder / "receipt.json", receipt)
+            record.update(state="discarded", remote_pending=False, remote_status="empty",
+                          reason=args.discard, collected_at=time.time())
+            write_json(folder / "status.json", record)
+            return status_for(args.job)
+        check(len(receipt["turns"]) == 1, "Need one turn with no follow-ups")
         turn = receipt["turns"][0]
         check(turn["status"] in ("completed", "failed", "interrupted"), "Turn is still active")
         users = [i for i in turn["items"] if i["type"] == "userMessage"]
         check(len(users) == 1 and len(users[0]["content"]) == 1, "Missing or ambiguous user message")
         sent = users[0]["content"][0]
-        check(sent["type"] == "text" and sent["text"].replace("\r\n", "\n").rstrip() == prompt(spec).rstrip(),
+        wire = sent["text"].replace("\r\n", "\n")
+        check(sent["type"] == "text" and any(preview(spec, msg)["confirm"] == record["confirm"]
+                                              for msg in (wire, wire.removesuffix("\n"), wire.rstrip() + "\n")),
               "Receipt does not match the approved job")
-        check(len(turn["items"]) < 100 and not turn.get("nextCursor") and not turn.get("hasMore")
+        check(not turn.get("nextCursor") and not turn.get("hasMore")
               and not turn.get("itemCursor") and not turn.get("nextItemCursor"),
               "Incomplete command history")
         check(turn.get("id"), "Missing turn ID")
@@ -280,13 +409,15 @@ def collect(args):
                 for item in turn["items"]:
                     if item["type"] == "commandExecution" and item.get("output"):
                         output = item["output"]
-                        if output.get("text", "").startswith(("CSA0 ", "CSA1")):
+                        if output.get("text", "").startswith(("CSA0 ", "CSA1", "CSA2")):
+                            if args.patch and output["text"].startswith(("CSA1-", "CSA2-")):
+                                continue
                             check(item["status"] == "completed" and item["exitCode"] == 0
                                   and output.get("truncated") is False, "Incomplete export command")
                             outputs.append(output["text"].strip())
                 check(outputs and outputs[0] == f"CSA0 {spec['job']} {spec['base']}", "Missing verified checkout evidence")
             if spec["paths"]:
-                patch, tree = decode(outputs[1:], spec["base"])
+                patch, tree = decode(outputs[1:], spec["base"], patch_file=Path(args.patch) if args.patch else None)
                 cwd = spec["cwd"]
                 check(repo_base(cwd, spec["repo"]) == spec["base"], "Local HEAD changed. Use the approved base.")
                 clean, paths = verify(cwd, spec["base"], spec["paths"], patch, tree, folder)
@@ -294,9 +425,9 @@ def collect(args):
                 record.update(patch_sha256=digest(clean), files=paths, tree=tree)
             write_text(folder / "result.md", answers[0])
             record.update(state="review", model=MODEL, effort=EFFORT)
-        record.update(thread_id=tid, turn=turn["id"], remote_status=turn["status"], collected_at=time.time())
+        record.update(thread_id=tid, remote_pending=False, turn=turn["id"], remote_status=turn["status"], collected_at=time.time())
         write_json(folder / "status.json", record)
-        pending.unlink()
+
         return status_for(args.job)
 
 
@@ -304,21 +435,24 @@ def add_parser(sub):
     parser = sub.add_parser("cloud", help="Prepare, submit or reconcile an explicitly approved Codex Cloud turn.",
                             allow_abbrev=False)
     operations = parser.add_subparsers(dest="operation", required=True)
+    batch = operations.add_parser("batch", allow_abbrev=False, help="Preview a JSON list of tasks for one checkout")
+    batch.add_argument("file")
     plan = operations.add_parser("prepare", allow_abbrev=False, help="Local preview only")
     plan.add_argument("--env", required=True)
-    plan.add_argument("--account", required=True)
+    plan.add_argument("--account", default="primary")
     plan.add_argument("--repo", required=True, help="GitHub owner/repository, or none for an empty environment")
     plan.add_argument("--cwd", help="Local checkout root for base verification")
     plan.add_argument("--path", action="append", help="Exact permitted file. Omit for report only.")
     plan.add_argument("--task", required=True, help="Brief sent as plain text. No local context is added.")
     submit = operations.add_parser("start", allow_abbrev=False, help="Submit once and wait for the CLI")
     submit.add_argument("job")
-    submit.add_argument("--confirm", required=True, help="Digest of the exact approved preview")
+    submit.add_argument("--confirm", help="Digest of the exact approved preview")
     submit.add_argument("--approval", required=True, help="Owner's own words approving Cloud for this scope")
     operations.add_parser("status", allow_abbrev=False).add_argument("job")
     receive = operations.add_parser("collect", allow_abbrev=False, help="Verify a trusted local desktop receipt")
     receive.add_argument("job")
     receive.add_argument("--receipt", required=True)
+    receive.add_argument("--patch", help="Optional original binary Git diff retrieved separately from this thread")
     receive.add_argument("--discard", help="Record a reason to reject the confirmed terminal turn without importing")
     operations.add_parser("pending", allow_abbrev=False)
 
@@ -328,12 +462,11 @@ def command(args):
           "Only the local manager can operate Cloud jobs")
     try:
         if args.operation == "pending":
-            file = root() / "pending"
-            result = status_for(file.read_text()) if file.exists() else {"pending": None}
+            result = {"pending": [status_for(key) for key in pending_jobs()]}
         elif args.operation == "status":
             result = status_for(args.job)
         else:
-            result = {"prepare": prepare, "start": start, "collect": collect}[args.operation](args)
+            result = {"prepare": prepare, "batch": make_batch, "start": start, "collect": collect}[args.operation](args)
     except (OSError, KeyError, TypeError, IndexError, AttributeError, subprocess.SubprocessError) as exc:
         raise ValueError(f"Cloud job remains unverified ({type(exc).__name__}). Check the plan, CLI and receipt.") from exc
     print(json.dumps(result, ensure_ascii=True))

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.104
+
+- Approve a batch once and run independent Codex Cloud workers within the configured CSA limits. Collect each result separately.
+- Compress patches, check their digest and replay them locally. Large changes can also use the original patch file with the desktop record.
+
 ## 0.2.103
 
 - Add a separate, manager-only `csa cloud` workflow. It requires an approved preview and a Codex desktop receipt. Returned patches stay outside the checkout for local review.

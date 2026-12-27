@@ -3,7 +3,9 @@
 import base64
 from contextlib import redirect_stdout, redirect_stderr
 from hashlib import sha256
+import gzip
 import io
+import threading
 import json
 import os
 from pathlib import Path
@@ -25,6 +27,7 @@ class CloudTests(TempHome):
         with (self.home / "config.toml").open("a", encoding="utf-8") as file:
             file.write(f'\n[codex]\nprimary = {json.dumps(str(self.codex))}\ninclude_primary = true\n')
         self.thread = str(uuid.uuid4())
+        self.barrier = None
         self.receipt = self.root / "receipt.json"
         self.git_run = subprocess.run
         self.calls = []
@@ -50,6 +53,8 @@ class CloudTests(TempHome):
             output = b"Logged in using ChatGPT" if self.failure != "auth" else b"API key"
             return subprocess.CompletedProcess(argv, 0, output, b"")
         self.calls.append(argv)
+        if self.barrier:
+            self.barrier.wait(timeout=45)
         self.assertEqual(list(Path(kw["cwd"]).iterdir()), [])
         self.assertNotIn("OPENAI_API_KEY", kw["env"])
         self.assertNotIn("CLI_SUBAGENTS_JOB_ID", kw["env"])
@@ -63,7 +68,8 @@ class CloudTests(TempHome):
         if self.failure == "quota":
             kw["stderr"].write(b"usage limit")
             return subprocess.CompletedProcess(argv, 1)
-        kw["stdout"].write((json.dumps({"type": "thread.started", "thread_id": self.thread}) + "\n").encode())
+        tid = str(uuid.uuid4()) if self.barrier else self.thread
+        kw["stdout"].write((json.dumps({"type": "thread.started", "thread_id": tid}) + "\n").encode())
         if self.failure == "timeout":
             raise subprocess.TimeoutExpired(argv, 1)
         if self.failure == "cancel":
@@ -94,7 +100,7 @@ class CloudTests(TempHome):
 
     def test_preview_approval_pinning_and_no_replay(self):
         p = self.plan()
-        self.assertFalse((cloud.root() / "pending").exists())
+        self.assertEqual(self.cli("pending")["pending"], [])
         self.start(p, approval="yes", code=2)
         self.start(dict(p, confirm="forged"), code=2)
         self.assertFalse(self.calls)
@@ -102,16 +108,99 @@ class CloudTests(TempHome):
             result = self.start(p)
         self.assertEqual(result["state"], "unresolved")
         self.assertEqual(self.sent, p["outgoing"])
-        self.assertEqual(self.cli("pending")["thread_id"], self.thread)
+        self.assertEqual(self.cli("pending")["pending"][0]["thread_id"], self.thread)
         self.assertIn("Already attempted", self.start(p, code=2))
         self.start(p, code=2)
-        self.start(self.plan(), code=2)
         self.assertEqual(len(self.calls), 1)
         receipt = self.evidence(p)
         self.assertEqual(self.collect(p, receipt)["state"], "review")
-        self.assertFalse((cloud.root() / "pending").exists())
+        self.assertEqual(self.cli("pending")["pending"], [])
         self.assertFalse(jobs.job_dir(p["job"]).exists())
         self.collect(p, receipt, code=2)
+
+    def batch(self, tasks, code=0, **kwargs):
+        path = self.root / "plan.json"
+        path.write_text(json.dumps({**dict(repo="none", env="asenvcfg_base", tasks=tasks), **kwargs}))
+        return self.cli("batch", str(path), code=code)
+
+    def launch_batch(self, plan, code=3):
+        with patch.object(cloud, "pinned_binary", return_value="pinned-client"), \
+                patch.object(cloud.subprocess, "run", side_effect=self.run_fake):
+            return self.cli("start", plan["batch"], "--approval", "Approve Cloud for these tasks", code=code)
+
+    def set_caps(self, cap):
+        with (self.home / "config.toml").open("a", encoding="utf-8") as file:
+            file.write(f"primary_max_jobs = {cap}\nmax_jobs = {cap}\n")
+
+    def test_batch_eight_workers_one_approval_and_independent_returns(self):
+        self.set_caps(8)
+        p = self.batch([f"Check sample {n}" for n in range(8)])
+        self.assertFalse(self.calls)
+        self.assertIn("batch ID", self.start(p["jobs"][0], code=2))
+        self.barrier = threading.Barrier(8)
+        result = self.launch_batch(p)
+        self.assertEqual([x["state"] for x in result["jobs"]], ["unresolved"] * 8, result)
+        self.assertEqual(len({x["thread_id"] for x in result["jobs"]}), 8)
+        self.assertEqual(len(self.cli("pending")["pending"]), 8)
+        self.assertEqual(len(self.calls), 8)
+        self.launch_batch(p)
+        self.assertEqual(len(self.calls), 8)
+        for plan, job in reversed(list(zip(p["jobs"], result["jobs"]))):
+            self.thread = job["thread_id"]
+            self.collect(plan, self.evidence(plan))
+        self.assertEqual(self.cli("pending")["pending"], [])
+        self.assertTrue(all(j["state"] == "review" for j in self.cli("status", p["batch"])["jobs"]))
+
+    def test_occupied_local_slot_and_more_tasks_than_slots(self):
+        self.set_caps(3)
+        p = self.batch(["one", "two", "three", "four"])
+        runtime = cloud.load_config().runtime("codex")
+        lease, _, _ = accounts.acquire(runtime, pinned="primary", model=cloud.MODEL)
+        self.assertIsNotNone(lease)
+        self.addCleanup(lease.release)
+        self.barrier = threading.Barrier(2)
+        r = self.launch_batch(p)
+        self.assertTrue(all(not j.get("error") for j in r["jobs"]), r)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(accounts.busy_slots(runtime, runtime.primary_account()), 1)
+
+    def test_edit_overlap_scope_and_batch_tamper(self):
+        with patch.object(cloud, "repo_base", return_value="a" * 40):
+            error = self.batch([{"task": "one", "paths": ["file.txt"]}, {"task": "two", "paths": ["FILE.txt"]}],
+                               repo="example/sample", env="asenvcfg_fake", cwd=str(self.project), code=2)
+            self.assertIn("same file", error)
+        p = self.batch(["one", "two"])
+        path = cloud.job_dir(p["jobs"][1]["job"]) / "plan.json"
+        path.write_text(json.dumps({**read_json(path), "task": "different"}))
+        self.assertIn("changed", self.launch_batch(p, code=2))
+        self.assertFalse(self.calls)
+
+    def test_quota_room_step_limits_batch(self):
+        self.set_caps(8)
+        p = self.batch(["one", "two", "three", "four"])
+        self.barrier = threading.Barrier(2)
+        with patch.object(cloud.quota, "room_cap", return_value=(2, 8)):
+            result = self.launch_batch(p)
+        self.assertEqual(len(self.calls), 4)
+        self.assertTrue(all(not j.get("error") for j in result["jobs"]), result)
+
+    def test_unknown_turn_reserves_its_slot_until_confirmed(self):
+        self.set_caps(2)
+        self.failure = "lost"
+        p, q, later = self.plan(), self.plan(), self.plan()
+        self.start(p)
+        self.start(q)
+        self.start(later, code=2)
+        runtime = cloud.load_config().runtime("codex")
+        self.assertEqual(accounts.busy_slots(runtime, runtime.primary_account()), 2)
+        blocked, _, _ = accounts.acquire(runtime, pinned="primary", model=cloud.MODEL)
+        self.assertIsNone(blocked)
+        self.assertEqual(len(self.calls), 2)
+        self.collect(p, self.evidence(p))
+        self.failure = None
+        self.start(later)
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(len(self.cli("pending")["pending"]), 2)
 
     def test_owner_restrictions(self):
         p = self.plan()
@@ -165,6 +254,22 @@ class CloudTests(TempHome):
         self.collect(plan, receipt, "--discard", "failed")
         self.assertFalse((cloud.job_dir(plan["job"]) / "result.md").exists())
 
+    def test_empty_thread_requires_explicit_discard_and_matching_id(self):
+        self.failure = "lost"
+        p = self.plan()
+        self.start(p)
+        r = self.evidence(p)
+        r["turns"] = []
+        self.collect(p, r, code=2)
+        r["thread"]["id"] = str(uuid.uuid4())
+        self.collect(p, r, "--discard", "empty", code=2)
+        r["thread"]["id"] = self.thread
+        r["thread"]["status"]["type"] = "active"
+        self.collect(p, r, "--discard", "empty", code=2)
+        r["thread"]["status"]["type"] = "idle"
+        self.assertEqual(self.collect(p, r, "--discard", "empty")["state"], "discarded")
+        self.assertFalse((cloud.job_dir(p["job"]) / "result.md").exists())
+
     def test_limit_no_rotation(self):
         self.failure = "quota"
         self.assertEqual(self.start(self.plan())["state"], "refused")
@@ -212,15 +317,17 @@ class CloudTests(TempHome):
         self.assertEqual(self.sent, p["outgoing"])
         label.write_bytes(b"new\n")
         blob = self.project / "blob.bin"
-        blob.write_bytes(b"\0" + os.urandom(6000))
+        blob.write_bytes(b"\0" + os.urandom(1100000))
         git("add", ".")
         new = git("write-tree").decode().strip()
         data = git("diff", "--cached", "--binary", "--full-index", commit)
         git("read-tree", commit)
         label.write_bytes(b"user edits\n")
         blob.unlink()
-        header = f"CSA1 {commit} {new} {len(data)} {sha256(data).hexdigest()}"
-        chunks = [f"CSA1-{i // 4096} " + base64.b64encode(data[i:i+4096]).decode() for i in range(0, len(data), 4096)]
+        packed = gzip.compress(data, mtime=0)
+        self.assertGreater(len(packed), 1024 * 1024)
+        header = f"CSA2 {commit} {new} {len(data)} {sha256(data).hexdigest()} {len(packed)}"
+        chunks = [f"CSA2-{i // 6144} " + base64.b64encode(packed[i:i+6144]).decode() for i in range(0, len(packed), 6144)]
         outputs = [f"CSA0 {p['job']} {commit}", header, *chunks]
         for broken in (outputs[:-1], outputs + chunks, outputs[:2] + chunks[::-1], outputs[1:],
                        [outputs[0], header.replace(new, tree), *chunks], outputs[:-1] + [outputs[-1][:-1] + "!"]):
@@ -230,6 +337,11 @@ class CloudTests(TempHome):
         r = self.evidence(p, outputs)
         r["turns"][0]["items"][2]["output"]["truncated"] = True
         self.collect(p, r, code=2)
+        original = self.root / "sample.patch"
+        original.write_bytes(data[:-1])
+        self.collect(p, self.evidence(p, outputs[:2]), "--patch", str(original), code=2)
+        original.write_bytes(data)
+        self.assertEqual(cloud_patch.decode([header], commit, patch_file=original), (data, new))
         ok = self.collect(p, self.evidence(p, outputs))
         self.assertEqual(ok["state"], "review")
         self.assertEqual(label.read_bytes(), b"user edits\n")

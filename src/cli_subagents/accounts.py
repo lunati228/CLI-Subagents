@@ -624,9 +624,15 @@ class Lease:
         for path in paths:
             write_json(_owner_path(path), {"pid": pid, "started": started, "job_id": job_id})
 
-    def release(self) -> None:
+    def reserve_cloud(self, job_id: str) -> None:
+        """A disconnected Cloud turn can outlive the local CLI and its runner."""
+        paths = ([self.path] if self.path is not None else []) + [path for _, path in self.pool_slots]
+        for path in paths:
+            write_json(_owner_path(path), {"cloud_job": job_id})
+
+    def release(self, *, keep_owner: bool = False) -> None:
         try:
-            if self.path is not None:
+            if self.path is not None and not keep_owner:
                 _owner_path(self.path).unlink(missing_ok=True)
         except OSError:
             pass
@@ -634,7 +640,8 @@ class Lease:
             unlock(self.handle)
             for handle, path in self.pool_slots:
                 try:
-                    _owner_path(path).unlink(missing_ok=True)
+                    if not keep_owner:
+                        _owner_path(path).unlink(missing_ok=True)
                 except OSError:
                     pass
                 finally:
@@ -663,6 +670,10 @@ def _orphan_alive(lock_path: Path) -> bool:
     owner = read_json(_owner_path(lock_path))
     if not isinstance(owner, dict):
         return False
+    job = owner.get("cloud_job")
+    if isinstance(job, str) and re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}", job):
+        status = read_json(state_dir().parent / "cloud" / "jobs" / job / "status.json")
+        return not isinstance(status, dict) or status.get("remote_pending") is not False
     try:
         pid = int(owner.get("pid") or 0)
         started = owner.get("started")

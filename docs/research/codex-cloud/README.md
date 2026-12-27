@@ -41,3 +41,19 @@ The [manager workflow](../../codex-cloud.md) now uses the desktop record for one
 A second empty-environment probe created synthetic files in Linux and returned two base64 chunks through separate command outputs. The final message contained no patch. The local verifier recovered 7,764 bytes, including a binary addition, a rename expressed as delete/add, and a text edit. The original and regenerated SHA-256 both matched `75eb9ec8e1b4039d46cce4b592a0997a8ff995d526e1a038775e98c3d37b140f`. The base tree was `f036e16984503b4b5341d52d0be84ecefbe1f2e5` and the result tree was `ab8f5129bdcafb1a4f868b20324e35b19ed4db7d`. That desktop record omitted effort, so the byte test alone could not qualify the job for acceptance. A separate report-only probe returned Astra High metadata. Replaying its actual CLI events and desktop receipt in an isolated ledger reached review.
 
 Reproduce the binary input with Python `b"\0" + hashlib.shake_256(b"synthetic-781").digest(5400)` as `binary.dat`, change `label.txt` from `old` to `new`, and rename `remove.txt` containing `gone` to `renamed.txt` (each text value ends with a newline). Use the same binary diff options as above plus `--no-renames`. The offline backend suite covers the complete edit flow with a disposable repository and fake provider. An authenticated private checkout has not been tested.
+
+## Parallel and large transfers, 2026-12-27
+
+Windows x64, same pinned CLI and empty subscription environment. Each completed desktop record reported Astra High. The manager checked the command outputs independently of the final message.
+
+| Probe | Raw bytes | Gzip bytes | Chunks | Verified SHA-256 of regenerated patch |
+| --- | ---: | ---: | ---: | --- |
+| b | 91,031 | 73,846 | 13 | `9b28c8fe206ed2f4f5fc55b3a2411e31fc65d8deb0e282b06402e51ba173e3a1` |
+| c | 221,793 | 990 | 1 | `2209bbc82d82c416bb2a0e2eec1ba99d0d0b3e72c17772d7f650bffa43bbc461` |
+| d | 1,690,794 | 4,547 | 1 | `0f62ce0538f8c69bcc605e30f30458e53c95f90bb1f49135d4eeb46ef1060f8f` |
+
+Hosted start and completion times in Unix seconds were 1798339520 to 1798339579 for c and 1798339524 to 1798339591 for d, a 55 second overlap. A fourth submission timed out before turn start. Its thread was idle with zero turns, checked twice. No automatic retry.
+
+Use the same two-file base tree as the first fixture. Write `worker b`, `worker c` or `worker d` plus LF to `label.txt` and rename `remove.txt` to `renamed.txt`. For b, add `payload.bin` with `b"\0" + hashlib.shake_256(b"batch-b").digest(70000)`. For c and d add `payload.txt` with `b"reproducible sample line\n"` repeated 8,500 or 65,000 times. Stage and generate the same full-index binary diff with renames disabled. Use `gzip -n -c` and 6,144-byte chunks. Desktop history was read in pages of four items. Decode, verify the Git tree, apply in a second disposable checkout and compare the file bytes. All three passed.
+
+Reproduce scheduler and transfer checks with `python -m unittest test_cloud_backend` using the test PYTHONPATH. Eight simultaneous workers were tested with fake CLIs. Live probes tested the hosted transport separately. No private repository was connected.

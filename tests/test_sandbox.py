@@ -9,7 +9,6 @@ import io
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,7 +20,7 @@ from fake_wxc import split_windows
 from helpers import TempHome
 from test_opencode import OpenCodeHome
 
-from cli_subagents import fsutil, jobs, messages, sandbox
+from cli_subagents import fsutil, jobs, sandbox
 from cli_subagents.config import SandboxSettings, dump_config, load_config
 from cli_subagents.fsutil import read_json
 from cli_subagents.sandbox import mxc, policy

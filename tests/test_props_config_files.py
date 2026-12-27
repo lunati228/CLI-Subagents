@@ -7,7 +7,6 @@ interruption at any step, and a second run changes nothing.
 import dataclasses
 import json
 import os
-from pathlib import Path
 import unittest
 from unittest.mock import patch
 

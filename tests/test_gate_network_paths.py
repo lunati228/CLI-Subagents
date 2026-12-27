@@ -14,7 +14,6 @@ import glob
 import json
 import os
 import pathlib
-import sys
 import unittest
 from unittest import mock
 
@@ -202,7 +201,7 @@ class NetworkPathTests(TempCase):
         # The part after `https:` is `//host/...`, which once read as a share and was refused.
         url = "https://raw.githubusercontent.com/owner/repo/0123abcd/dir/README.md"
         for line in (f"curl.exe -sL {url} -o out.md", f"curl {url}", f"Invoke-WebRequest -Uri {url}",
-                     f"Invoke-WebRequest -Uri:{url}", f"git clone https://github.com/owner/repo"):
+                     f"Invoke-WebRequest -Uri:{url}", "git clone https://github.com/owner/repo"):
             for access, sandbox in (("read", False), ("edit", True), ("edit", False)):
                 with self.subTest(line=line, access=access, sandbox=sandbox),                         mock.patch.object(paths, "IS_WINDOWS", True):
                     verdict = self.decide("run_command", {"CommandLine": line, "Cwd": str(self.ws)},

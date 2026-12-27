@@ -20,7 +20,7 @@ from cli_subagents import cli, jobs, limits, peek, tools
 from cli_subagents import follow as follow_module
 from cli_subagents import watch as watch_module
 from cli_subagents.config import Account, load_config, save_config
-from cli_subagents.fsutil import read_json, write_json, write_text
+from cli_subagents.fsutil import read_json, write_text
 from cli_subagents.runtimes.antigravity import AntigravityRuntime
 from cli_subagents.runtimes.base import JobSpec
 from cli_subagents.runtimes.claude import ClaudeRuntime

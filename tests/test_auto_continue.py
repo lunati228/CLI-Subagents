@@ -87,7 +87,7 @@ class AutoContinueTests(AutoContinueBase):
 
     def test_no_continue_with_open_question(self):
         runner = self.runner()
-        child_id = self.child(runner.job_id)
+        self.child(runner.job_id)
         calls = []
 
         def attempt(lease, prompt, session, owner, fallback):

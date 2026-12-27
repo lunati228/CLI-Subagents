@@ -11,7 +11,7 @@ from unittest.mock import patch
 from helpers import TempHome
 
 from cli_subagents import accounts, claude_usage, jobs, limits, plans, spend, tools, usage_view
-from cli_subagents.config import dump_config, load_config, save_config
+from cli_subagents.config import load_config, save_config
 
 
 class LimitTests(TempHome):

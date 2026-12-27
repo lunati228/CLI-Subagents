@@ -295,7 +295,6 @@ class InboxFinalizationTests(RobustnessBase):
         self.assertIn(note[0], result)
 
     def test_follow_up_queued_before_a_failure_is_reported(self):
-        from cli_subagents.runtimes.base import ERROR
 
         sent, status, result = self.run_queueing([AttemptResult(ERROR, message="worker crashed", session_id="s1")],
                                                  hook=True)

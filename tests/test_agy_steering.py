@@ -1,6 +1,5 @@
 """Messages to a running Antigravity job: they reach the worker mid-turn, and the review gate knows them."""
 
-import contextlib
 import json
 import os
 from pathlib import Path

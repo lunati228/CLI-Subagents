@@ -20,6 +20,7 @@ from ntpath import basename
 from pathlib import Path
 from typing import Any
 
+from cli_subagents.records import object_or_empty
 from cli_subagents import jobs, messages, ran_model
 from cli_subagents.account_names import job_record
 from cli_subagents.accounts import account_text, paid_by
@@ -519,7 +520,7 @@ def _job_row(folder: Path, status: dict, spec: dict, state: str, runtime: str | 
     effort = status.get("assigned_effort") or spec.get("effort")
     if runtime == "antigravity" and isinstance(model, str) and (suffix := EFFORT_SUFFIX_RE.search(model)):
         effort = suffix.group()[1:]
-    init = status.get("init") if isinstance(status.get("init"), dict) else {}
+    init = object_or_empty(status.get("init"))
     reported_model = clean(init.get("model")) or model
     cost = JobCost(runtime or "", account, reported_model, status, spec, config)
     if active:
@@ -579,7 +580,7 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
     chain = _chain(job_id, helper_root, status)
 
     log = ToolLog(runtime, str(spec.get("cwd") or ""))
-    init = status.get("init") if isinstance(status.get("init"), dict) else {}
+    init = object_or_empty(status.get("init"))
     models = ran_model.ModelReport(model, ran_model.model_id(status.get("worker_model", init.get("model"))),
                                    status.get("mismatched_model"))
     _, last_text = _read_activity(folder / "events.jsonl", log, models=models)

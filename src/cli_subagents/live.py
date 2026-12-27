@@ -24,6 +24,7 @@ import time
 import zlib
 from typing import Any
 
+from cli_subagents.records import object_or_empty
 from cli_subagents import jobs, messages
 from cli_subagents.account_names import job_record
 from cli_subagents.follow import MESSAGE_CHARS, decode, describer_for, display_text, model_name
@@ -64,7 +65,7 @@ def decode_cursor(cursor: str | None) -> dict[str, Any] | None:
 
 
 def _model(status: dict, spec: dict, runtime: str) -> str | None:
-    init = status.get("init") if isinstance(status.get("init"), dict) else {}
+    init = object_or_empty(status.get("init"))
     model = clean(init.get("model")) or spec.get("model")
     if not model:
         try:
@@ -77,7 +78,9 @@ def _model(status: dict, spec: dict, runtime: str) -> str | None:
 
 
 def _restore(runtime: str, describer: Any, activity: PanelActivity, state: dict[str, Any]) -> None:
-    seen = state.get("s") if isinstance(state.get("s"), list) else []
+    seen = state.get("s")
+    if not isinstance(seen, list):
+        seen = []
     if runtime == "antigravity":
         describer._seen = {index for index in seen if type(index) is int}
     elif runtime == "opencode":

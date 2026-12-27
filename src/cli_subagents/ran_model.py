@@ -19,24 +19,22 @@ def reported(event: dict[str, Any]) -> str | None:
 
     if event.get("parent_tool_use_id"):
         return None
-    if event.get("type") == "system" and event.get("subtype") == "init":
-        model = event.get("model")
-    elif event.get("type") == "assistant":
-        message = event.get("message")
-        model = message.get("model") if isinstance(message, dict) else None
-    elif event.get("type") == "stream_event":
+    kind = event.get("type")
+    if kind == "system" and event.get("subtype") == "init":
+        source = event
+    elif kind == "assistant":
+        source = event.get("message")
+    elif kind == "stream_event":
         part = event.get("event")
         if not isinstance(part, dict) or part.get("type") != "message_start":
             return None
-        message = part.get("message")
-        model = message.get("model") if isinstance(message, dict) else None
+        source = part.get("message")
     elif event.get("event") == "init":
-        init = event.get("init")
-        model = init.get("model") if isinstance(init, dict) else None
+        source = event.get("init")
     else:
         return None
-    # Claude Code writes its own notices, such as a usage limit, as messages of the model "<synthetic>".
-    return model_id(model)
+    # Claude Code labels its own notices with "<synthetic>".
+    return model_id(source.get("model")) if isinstance(source, dict) else None
 
 
 def model_id(value: Any) -> str | None:

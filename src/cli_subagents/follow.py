@@ -32,6 +32,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Iterator, TextIO
 
+from cli_subagents.records import object_or_empty
 from cli_subagents import identity, jobs, messages, ran_model
 from cli_subagents.accounts import account_text
 from cli_subagents.config import load_config
@@ -192,6 +193,15 @@ class Describer:
 # Claude Code: `claude -p --output-format stream-json --verbose`
 
 _PATH_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookRead"}
+def _first_text_field(data: Any, keys: tuple[str, ...]) -> str:
+    if isinstance(data, dict):
+        for key in keys:
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return ""
+
+
 _GENERIC_KEYS = ("command", "file_path", "path", "pattern", "url", "query", "description", "skill", "prompt", "name")
 
 
@@ -217,7 +227,7 @@ def claude_tool_summary(name: str, data: Any) -> str:
     elif name == "TodoWrite" and isinstance(data.get("todos"), list):
         value = plural(len(data["todos"]), "item")
     else:
-        value = next((data[key] for key in _GENERIC_KEYS if isinstance(data.get(key), str) and data[key].strip()), "")
+        value = _first_text_field(data, _GENERIC_KEYS)
     return short(value)
 
 
@@ -439,20 +449,21 @@ class AntigravityDescriber(Describer):
         tool = step.get("tool_name")
         if isinstance(tool, str) and tool:
             # agy 1.3.6: step_type "tool", the name and some parameters under tool_info
-            params = (step.get("tool_info") or {}).get("parameters") if isinstance(step.get("tool_info"), dict) else None
-            params = params if isinstance(params, dict) else {}
+            info = object_or_empty(step.get("tool_info"))
+            params = object_or_empty(info.get("parameters"))
             if params.get("ServerName") and params.get("ToolName"):
                 detail = f"{params['ServerName']}/{params['ToolName']}"
             else:
-                detail = next((params[key] for key in _AGY_PARAMS if isinstance(params.get(key), str) and params[key].strip()), "")
+                detail = _first_text_field(params, _AGY_PARAMS)
             return lines + [f"tool: {tool}" + (f" · {short(detail)}" if detail else "")]
-        detail = next((step[key] for key in _AGY_FIELDS if isinstance(step.get(key), str) and step[key].strip()), "")
+        detail = _first_text_field(step, _AGY_FIELDS)
         return lines + [f"step: {step_type}" + (f" · {short(detail)}" if detail else "")]
 
 
 # OpenCode: `opencode run --format json` (finished parts, not text deltas)
 
-_OPENCODE_SUMMARY_KEYS = ("command", "filePath", "file_path", "path", "pattern", "query", "url", "description")
+_OPENCODE_ACTIVITY_KEYS = ("command", "filePath", "file_path", "path", "pattern", "query", "url")
+_OPENCODE_SUMMARY_KEYS = (*_OPENCODE_ACTIVITY_KEYS, "description")
 
 
 class OpenCodeDescriber(Describer):
@@ -509,10 +520,8 @@ class OpenCodeDescriber(Describer):
                 self._tools.add(key)
             self.tool_calls += 1
             name = short(part.get("tool") or "tool", 80)
-            data = state.get("input")
             # Never dump input objects, environment variables or tool output bodies.
-            summary = next((data[key] for key in _OPENCODE_SUMMARY_KEYS
-                            if isinstance(data.get(key), str) and data[key].strip()), "") if isinstance(data, dict) else ""
+            summary = _first_text_field(state.get("input"), _OPENCODE_SUMMARY_KEYS)
             lines = [f"tool: {name}" + (f" · {short(summary)}" if summary else "")]
             if state.get("status") == "error":
                 error = state.get("error")
@@ -713,11 +722,9 @@ class Activity:
             if call_id in self._seen:
                 return
             self._seen.add(call_id)
-        data = state.get("input") if isinstance(state.get("input"), dict) else {}
-        detail = next((data[key] for key in _OPENCODE_SUMMARY_KEYS if key != "description"
-                       and isinstance(data.get(key), str) and data[key].strip()), "")
+        detail = _first_text_field(state.get("input"), _OPENCODE_ACTIVITY_KEYS)
         self.add(str(part.get("tool") or "tool"), detail, call_id or "-")
-        metadata = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+        metadata = object_or_empty(state.get("metadata"))
         output = state.get("output") if isinstance(state.get("output"), str) else str(metadata.get("output") or "")
         self.result(call_id or "-", state.get("status") == "error", output, metadata.get("exit"))
 

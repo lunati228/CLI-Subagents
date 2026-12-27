@@ -14,7 +14,7 @@ import uuid
 
 from . import accounts, jobs, limits, model_rules, quota
 from .plans import account_cap
-from .cloud_patch import CHUNK, check, decode, repo_base, safe_path, verify
+from .cloud_patch import CHUNK, check, decode, origins, repo_base, safe_path, verify
 from .config import default_primary, home, load_config
 from .cloud_identity import chatgpt_id
 from .fsutil import file_lock, make_private_dir, read_json, unlock, write_json, write_private, write_text
@@ -39,7 +39,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def prompt(spec):
+def prompt(spec, *, legacy=False):
     job = spec["job"]
     text = (f"[depth 2 of 2: you can't start subagents] Cloud job {job}. "
             "Use only the approved task workspace. No remote writes, publishing, pushes, PRs, "
@@ -51,15 +51,33 @@ def prompt(spec):
     text += (f"Use only the prepared checkout of github.com/{spec['repo']}. "
              f"Check origin, clean status and git rev-parse HEAD == {base} before work. "
              "Stop and report any mismatch. Read AGENTS.md and applicable tracked instructions.\n")
-    text += f"""Run this as the first shell check at the repo root. Stop on failure.
-set -eu
-case "$(git remote get-url origin)" in https://github.com/{spec['repo']}|https://github.com/{spec['repo']}.git|git@github.com:{spec['repo']}.git) ;; *) exit 1 ;; esac
+    # Previously approved native turns must still match their original prompt byte for byte.
+    if legacy:
+        checkout = f"""case "$(git remote get-url origin)" in https://github.com/{spec['repo']}|https://github.com/{spec['repo']}.git|git@github.com:{spec['repo']}.git) ;; *) exit 1 ;; esac
 test -z "$(git status --porcelain)"
 test "$(git rev-parse HEAD)" = "{base}"
-echo CSA0 {job} {base}
+"""
+    else:
+        checkout = f"""origin=$(git remote get-url origin)
+origin=$(printf '%s' "$origin" | LC_ALL=C tr 'A-Z' 'a-z')
+case "$origin" in {"|".join(origins(spec["repo"]))}) ;; *) exit 1 ;; esac
+status=$(git status --porcelain)
+test -z "$status"
+head=$(git rev-parse HEAD)
+test "$head" = "{base}"
+"""
+    text += f"""Run this as the first shell check at the repo root. Stop on failure.
+set -eu
+{checkout}echo CSA0 {job} {base}
 """
     if not spec["paths"]:
         return text + "Report only. Do not edit files.\n" + spec["task"]
+    clean = '''git diff --quiet --
+untracked=$(git ls-files --others --exclude-standard)
+test -z "$untracked"'''
+    if legacy:
+        clean = '''test -z "$(git diff --name-only)"
+test -z "$(git ls-files --others --exclude-standard)"'''
     file_args = " ".join(f"'{path}'" for path in spec["paths"])
     return text + f"""Edit only these paths: {json.dumps(spec['paths'])}. No commits.
 {spec['task']}
@@ -69,8 +87,7 @@ BASE={base}
 test "$(git rev-parse HEAD)" = "$BASE"
 OUT=/tmp/{job}.patch
 git add -A -- {file_args}
-test -z "$(git diff --name-only)"
-test -z "$(git ls-files --others --exclude-standard)"
+{clean}
 git diff --cached --binary --full-index --no-ext-diff --no-textconv --no-renames "$BASE" -- > "$OUT"
 gzip -n -c "$OUT" > "$OUT.gz"
 echo CSA2 "$BASE" "$(git write-tree)" "$(wc -c < "$OUT")" "$(sha256sum "$OUT" | cut -d' ' -f1)" "$(wc -c < "$OUT.gz")"
@@ -406,11 +423,9 @@ def collect(args):
             check(record["state"] == "prepared", "Cannot associate an attempted job with another thread")
             check(re.search(r"(?i)\bcloud\b", args.approval or "") and len(args.approval.split()) >= 3,
                   "Supply the owner's explicit approval of the native Cloud run")
-            confirm = preview(spec)["confirm"]
-            if record.get("batch"):
-                check(members_for(record["batch"]).get(args.job) == confirm, "Batch plan changed")
-            else:
-                check(confirm == args.confirm, "Confirm the exact preview used for native dispatch")
+            confirm = members_for(record["batch"]).get(args.job) if record.get("batch") else args.confirm
+            check(confirm == preview(spec)["confirm"] or confirm == preview(spec, prompt(spec, legacy=True))["confirm"],
+                  "Confirm the exact preview used for native dispatch")
             record.update(confirm=confirm, approval=args.approval, native=True, thread_id=native)
         else:
             check(record["state"] == "unresolved", "No pending submission for this job")

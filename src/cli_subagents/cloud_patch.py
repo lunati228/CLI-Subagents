@@ -43,13 +43,18 @@ def git(cwd, *args, data=None, objects=None):
     return result.stdout
 
 
+def origins(repo):
+    for prefix in ("https://github.com/", "git@github.com:", "ssh://git@github.com/"):
+        for suffix in ("", ".git"):
+            yield prefix + repo.lower() + suffix
+
+
 def repo_base(cwd, repo):
     check(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*", repo),
           "Specify the GitHub owner/repository")
     check(git(cwd, "rev-parse", "--show-prefix").strip() == b"", "Use the checkout root")
     url = git(cwd, "remote", "get-url", "origin").decode().strip()
-    check(re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
-                       + re.escape(repo) + r"(?:\.git)?", url, re.I), "Origin does not match approved repository")
+    check(url.lower() in origins(repo), "Origin does not match approved repository")
     base = git(cwd, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
     check(re.fullmatch("[0-9a-f]{40}", base), "Only SHA-1 Git repositories supported")
     refs = git(cwd, "for-each-ref", "--contains", base, "--format=%(refname)", "refs/remotes/origin/")

@@ -13,7 +13,7 @@ Python 3.11+, standard library at runtime. Start with the [repository map](READM
 | Use temporary homes and fake providers. Never invoke a real provider or use real profiles in tests. | `tests/helpers.py` supplies TempHome and fake launchers. Review new subprocesses separately. |
 | Preserve provider-specific access, effort, account, resume and context behavior. | `python -m unittest discover -s tests -t tests` and the [feature checks](.agents/skills/verify-csa/SKILL.md) |
 | Keep Cloud separate from local launch. Collect native turns without dispatching again. | `test_local_execution`, `test_cloud_backend` and `test_cloud_checkout` |
-| Raise the package and plugin versions together for shipped changes, including commands, hooks and skills. | `python scripts/check.py` checks agreement. Review the bump against the base. |
+| Raise the package and plugin versions together for shipped changes, including commands, hooks and skills. | `python scripts/check.py` checks agreement. Add `--base COMMIT` for the bump and type comparison. |
 | Keep linked documents in Git. | `python scripts/check.py` checks local Markdown destinations. |
 
 For the [cleanup branch](plans/cleanup/PLAN.md), use the [project hook](plans/cleanup/hooks.md) at startup, resume and after compaction. Host trust and permission decisions stay with the user.

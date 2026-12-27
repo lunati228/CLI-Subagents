@@ -46,7 +46,7 @@ def links(files):
                 yield f"{name}:{line_no}: repair link to {target}"
 
 
-def versions():
+def versions(base=None):
     project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
     plugin = json.loads(Path(".claude-plugin/plugin.json").read_text(encoding="utf-8"))
     module = ast.parse(Path("src/cli_subagents/__init__.py").read_text(encoding="utf-8"))
@@ -54,6 +54,13 @@ def versions():
                and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets)]
     if package != [project["version"]] or plugin["version"] != project["version"]:
         yield "Align the package, pyproject.toml and .claude-plugin/plugin.json versions"
+
+    if base:
+        shipped = ("src/", "skills/", "hooks/", "commands/", ".claude-plugin/", "mcp_config.json", "plugin.json")
+        changes = git("diff", "--name-only", "-z", base, "--", *shipped)
+        old = tomllib.loads(git("show", base + ":pyproject.toml").decode())["project"]["version"]
+        if changes and project["version"] == old:
+            yield "Bump all three versions when changing shipped files"
 
 
 def diagnostics(root):
@@ -80,16 +87,18 @@ def compare_types(base):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--types-from", metavar="COMMIT")
+    parser.add_argument("--base", metavar="COMMIT", help="Compare types and shipped versions")
     parser.add_argument("--lint", action="store_true")
     args = parser.parse_args()
     files = tracked()
-    errors = [*versions(), *links(files)]
-    if args.types_from:
-        base = git("rev-parse", "--verify", "--end-of-options", args.types_from + "^{commit}").decode().strip()
+    base = None
+    if args.base:
+        base = git("rev-parse", "--verify", "--end-of-options", args.base + "^{commit}").decode().strip()
+    errors = [*versions(base), *links(files)]
+    if base:
         errors.extend(compare_types(base))
     if args.lint:
-        cmd = [sys.executable, "-m", "ruff", "check", "--select", "F,E9", "src", "tests", "adapters", "scripts"]
+        cmd = [sys.executable, "-m", "ruff", "check", "--no-cache", "--select", "F,E9", "src", "tests", "adapters", "scripts"]
         if subprocess.run(cmd).returncode:
             errors.append("Fix the lint diagnostics above")
     if errors:

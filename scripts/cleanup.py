@@ -45,7 +45,6 @@ def main():
     parser.add_argument("receipt", nargs="?")
     args = parser.parse_args()
     state = state_path(args.session)
-    body = context()
     if args.action == "hook":
         event = json.load(sys.stdin)
         if event["session_id"] != args.session or Path(event["cwd"]).resolve() != ROOT:
@@ -53,6 +52,8 @@ def main():
         if event["hook_event_name"] != "SessionStart":
             raise ValueError("Expected SessionStart")
     if args.action in ("open", "hook"):
+        state.unlink(missing_ok=True)
+        body = context()
         key = challenge(body)
         state.write_text(key, encoding="ascii")
         text = packet(body, key)
@@ -61,7 +62,11 @@ def main():
         else:
             print(text)
         return
+    body = context()
     validate(state.read_text(encoding="ascii"), args.receipt, body)
+    subprocess.run(["git", "ls-files", "--error-unmatch", "--", *DOCUMENTS], cwd=ROOT, check=True,
+                   stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "diff", "--exit-code", "--quiet", "--", *DOCUMENTS], cwd=ROOT, check=True)
     if args.action == "brief":
         task = sys.stdin.read().strip()
         if not task:
@@ -69,7 +74,6 @@ def main():
         print(packet(body, args.receipt) + "\n" + task)
     else:
         subprocess.run(["git", "diff", "--cached", "--check"], cwd=ROOT, check=True)
-        subprocess.run(["git", "diff", "--exit-code", "--quiet", "--", *DOCUMENTS], cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":

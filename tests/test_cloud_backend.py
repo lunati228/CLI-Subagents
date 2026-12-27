@@ -668,7 +668,8 @@ class CloudTests(TempHome):
         url = "https://github.com/example/sample.git"
         # A local repository substitutes for GitHub. All network protocols are disabled.
         env = dict(os.environ, GIT_ALLOW_PROTOCOL="file", REWRITE="url." + self.project.as_uri() + ".insteadOf=" + url)
-        script = script.replace("git clone ", 'git -c "$REWRITE" clone ')
+        # Match the Linux worker. Windows checkout conversion changes the raw instruction blob.
+        script = script.replace("git clone ", 'git -c "$REWRITE" -c core.autocrlf=false clone ')
         for i, bad in enumerate([p["tree"], p["base"], p["rules"]["AGENTS.md"], None]):
             folder = self.root / str(i)
             folder.mkdir()

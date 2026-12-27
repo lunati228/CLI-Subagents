@@ -159,7 +159,7 @@ def prepare(
     registration = {"command": str(python), "args": [str(bridge / "launch_mcp.py")], "env": env}
     report = {
         "written": write,
-        "new_state_files": sorted(set(("broker-secret.bin", "broker-tokens.json")) - existing.keys()),
+        "new_state_files": sorted({"broker-secret.bin", "broker-tokens.json"} - existing.keys()),
         "broker_rule_count": len(tokens),
         "agy_settings_changed": bool(write and configure_agy),
         "venv_python_present": python.is_file(),

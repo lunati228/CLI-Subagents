@@ -30,6 +30,7 @@ from capabilities import detect_capabilities
 from model_catalog import load_model_catalog
 from settings_guard import enforce_bridge_settings
 from workspace_policy import (
+    path_is_inside,
     parse_trusted_roots_env,
     parse_workspace_root_env,
     validate_project_root,
@@ -108,16 +109,6 @@ def _resolve_path(value: str | None, default: Path) -> Path:
     return path.resolve()
 
 
-def _path_is_inside(path: Path, root: Path) -> bool:
-    path = path.resolve()
-    root = root.resolve()
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return path == root
-
-
 def _trusted_roots() -> list[Path]:
     roots: list[Path] = []
     configured_default = parse_workspace_root_env(os.environ.get(ENV_WORKSPACE_ROOT, ""))
@@ -150,7 +141,7 @@ def _trusted_roots() -> list[Path]:
 
 def _require_trusted_workspace(path: Path, field_name: str) -> None:
     roots = _trusted_roots()
-    if not roots or not any(_path_is_inside(path, root) for root in roots):
+    if not roots or not any(path_is_inside(path, root) for root in roots):
         raise ValueError(
             f"{field_name} must be inside a Codex project marked trusted or an "
             f"explicit {ENV_TRUSTED_ROOTS} root"
@@ -385,7 +376,7 @@ def _run_antigravity(
     # so a rejected delegation never mutates the user's AGY settings.
     resolved_add_dirs = [_resolve_path(item, resolved_cwd) for item in (add_dirs or [])]
     for item in resolved_add_dirs:
-        if not _path_is_inside(item, resolved_cwd):
+        if not path_is_inside(item, resolved_cwd):
             raise ValueError("add_dirs items must remain inside the selected project root")
 
     final_prompt = _prompt_for_mode(

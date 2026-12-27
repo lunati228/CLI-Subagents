@@ -33,7 +33,7 @@ FORBIDDEN_WORKSPACE_MARKERS = (
 )
 
 
-def _path_is_inside(path: Path, root: Path) -> bool:
+def path_is_inside(path: Path, root: Path) -> bool:
     path = path.resolve()
     root = root.resolve()
     try:
@@ -54,7 +54,7 @@ def validate_project_root(path: Path, field_name: str) -> None:
     if any(ord(char) < 32 for char in str(resolved)):
         raise ValueError(f"{field_name} contains control characters")
     windows_root = Path(os.environ.get("WINDIR", r"C:\Windows")).resolve()
-    if _path_is_inside(resolved, windows_root):
+    if path_is_inside(resolved, windows_root):
         raise ValueError(f"{field_name} cannot be inside the Windows system directory")
     normalized = str(resolved).replace("\\", "/").lower()
     if any(marker in normalized for marker in FORBIDDEN_WORKSPACE_MARKERS):

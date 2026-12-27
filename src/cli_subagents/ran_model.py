@@ -19,6 +19,7 @@ def reported(event: dict[str, Any]) -> str | None:
 
     if event.get("parent_tool_use_id"):
         return None
+    source: object
     kind = event.get("type")
     if kind == "system" and event.get("subtype") == "init":
         source = event

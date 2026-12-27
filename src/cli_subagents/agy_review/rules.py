@@ -548,8 +548,7 @@ def _redact(text: str) -> str:
     text = _SETX_RE.sub(_setx_repl, text)
     text = _ATTACHED_PASSWORD_RE.sub(_attached_password_repl, text)
     text = _SENSITIVE_ASSIGN_RE.sub(_assign_repl, text)
-    text = _SENSITIVE_FLAG_RE.sub(r"\1***", text)
-    return text
+    return _SENSITIVE_FLAG_RE.sub(r"\1***", text)
 
 
 def _quoted(raw: str) -> tuple[str, str]:

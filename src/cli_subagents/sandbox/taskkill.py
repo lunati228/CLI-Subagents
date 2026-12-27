@@ -111,7 +111,7 @@ def main(args: list[str]) -> int:
         if pid != parent:
             children.setdefault(parent, []).append(pid)
     known = {pid for pid, _parent, _name in table}
-    targets = [pid for pid in pids]
+    targets = list(pids)
     targets += [pid for pid, _parent, name in table if any(fnmatch.fnmatch(name.lower(), image) for image in images)]
     code = 0
     # SBX-26: an /IM pattern that matches nothing is "not found", not a success.

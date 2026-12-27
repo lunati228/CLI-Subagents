@@ -162,7 +162,8 @@ def main():
     if base:
         errors.extend(compare_types(base))
     if args.lint:
-        cmd = [sys.executable, "-m", "ruff", "check", "--no-cache", "--select", "F,E9", "src", "tests", "adapters", "scripts"]
+        cmd = [sys.executable, "-m", "ruff", "check", "--no-cache", "--select",
+               "F,E9,C405,C416,C420,PIE810,RET504,SIM114,PERF102", "src", "tests", "adapters", "scripts"]
         if subprocess.run(cmd).returncode:
             errors.append("Fix the lint diagnostics above")
     if errors:

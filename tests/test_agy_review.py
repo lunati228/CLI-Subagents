@@ -1068,12 +1068,12 @@ class GapTests(TempCase):
         for line in ("git log HEAD~1", "git diff HEAD~1", "git show HEAD~1", "git blame HEAD~1",
                      "git rev-parse HEAD~1"):
             with self.subTest(line=line):
-                self.assertTrue({word: exempt for word, exempt in commands.path_candidates(line)}["HEAD~1"])
+                self.assertTrue(dict(commands.path_candidates(line))["HEAD~1"])
         for line, word in (("git add FOO~1", "FOO~1"), ("git checkout HEAD~1", "HEAD~1"),
                            ("git restore HEAD~1", "HEAD~1"), ("git rm HEAD~1", "HEAD~1"),
                            ("git reset HEAD~1", "HEAD~1"), ("git status HEAD~1", "HEAD~1")):
             with self.subTest(line=line):
-                self.assertFalse({candidate: exempt for candidate, exempt in commands.path_candidates(line)}[word])
+                self.assertFalse(dict(commands.path_candidates(line))[word])
         self.assertEqual(self.run_cmd("git add FOO~1", access="read", sandbox=False).action, "review")
         self.assertEqual(self.run_cmd("git diff HEAD~1", access="read", sandbox=False).action, "approve")
         self.assertEqual(self.run_cmd("git log HEAD~1", access="read", sandbox=False).action, "approve")

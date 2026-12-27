@@ -194,7 +194,7 @@ class ReviewerLaunchTests(OpenCodeHome):
         ):
             context, _settings = self.context_of(self.launch(access="edit"))
         extra, primary = context["reviewers"]
-        inherited = {key: "host-value" for key in (*GOOGLE_LOGIN_ENV, *SSH_ENV, *XDG_ENV)}
+        inherited = dict.fromkeys((*GOOGLE_LOGIN_ENV, *SSH_ENV, *XDG_ENV), "host-value")
         inherited["google_api_key"] = "host-value"
         extra_env = reviewer.reviewer_env(extra, inherited)
         primary_env = reviewer.reviewer_env(primary, inherited)

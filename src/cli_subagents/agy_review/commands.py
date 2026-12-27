@@ -489,7 +489,7 @@ def _long_option_names(spec: tuple[str, str]) -> set[str]:
 
 
 _SAFE_LONGS_BY_PROGRAM = {name: _long_option_names(spec) for name, spec in READ_OPTIONS.items()}
-_SAFE_LONGS_BY_PROGRAM.update({alias: _SAFE_LONGS_BY_PROGRAM["grep"] for alias in ("egrep", "fgrep")})
+_SAFE_LONGS_BY_PROGRAM.update(dict.fromkeys(("egrep", "fgrep"), _SAFE_LONGS_BY_PROGRAM["grep"]))
 _SAFE_LONGS_BY_PROGRAM["echo"] = set()  # echo takes no options in READ_OPTIONS
 _GIT_LOG_SAFE_LONGS = _long_option_names(GIT_OPTIONS["log"])
 # Clause tokens come from lowercased padded text, so compare lowercased:

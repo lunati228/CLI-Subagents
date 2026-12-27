@@ -299,7 +299,7 @@ class EnvironmentTests(unittest.TestCase):
     """Item 9."""
 
     def test_openai_endpoint_and_org_are_removed(self):
-        source = {key: "x" for key in ("OPENAI_BASE_URL", "OPENAI_ORGANIZATION", "OPENAI_PROJECT", "OPENAI_API_BASE")}
+        source = dict.fromkeys(("OPENAI_BASE_URL", "OPENAI_ORGANIZATION", "OPENAI_PROJECT", "OPENAI_API_BASE"), "x")
         self.assertEqual(clean_environment({**source, "PATH": "p"}), {"PATH": "p"})
 
 

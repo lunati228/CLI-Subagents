@@ -160,9 +160,8 @@ def detect_hosts(config: Config) -> list[str]:
         if host == "antigravity":
             if _antigravity_installed(config):
                 found.append(host)
-        elif get_runtime(host).find_binary(config.runtime(host)):
-            found.append(host)
-        elif host == "claude" and config.runtime("claude").primary.is_dir():
+        elif (get_runtime(host).find_binary(config.runtime(host))
+              or (host == "claude" and config.runtime("claude").primary.is_dir())):
             found.append(host)
     return found
 

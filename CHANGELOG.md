@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.106 (unreleased)
+
+- Cloud checkout checks accept the same GitHub origins as the local preview and stop when Git cannot verify a clean checkout. Prepare a fresh preview for unsent repository tasks. Previously submitted native turns can still be collected.
+- [Installation instructions](llms-install.md) now cover all hosts in one place. The quick start checks each runtime without launching paid or quota-consuming jobs.
+
 ## 0.2.105
 
 - Route same-account Cloud launches to the native Codex CLI. Verify distinct ChatGPT users across login folders. Keep local collection and recovery available from any manager.

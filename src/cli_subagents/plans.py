@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+from typing import overload
 
 from cli_subagents.config import Account, RuntimeConfig
 from cli_subagents.fsutil import read_json, same_path
@@ -281,6 +282,14 @@ def effort_suffix(model: str | None) -> str | None:
 REWRITABLE_EFFORTS = ("low", "medium", "high")
 
 
+@overload
+def replace_effort_suffix(model: str, effort: str | None) -> str: ...
+
+
+@overload
+def replace_effort_suffix(model: None, effort: str | None) -> None: ...
+
+
 def replace_effort_suffix(model: str | None, effort: str | None) -> str | None:
     """Rewrite an Antigravity model id's effort suffix; unchanged without a suffix or effort.
 
@@ -310,24 +319,20 @@ def normalize_model(runtime: str, model: str | None, effort: str | None = None) 
     effort (an explicit effort argument still wins) so account effort caps can apply (ACCT-6).
     """
 
-    if runtime == "antigravity":
-        raw = (model or "").strip()
-        if not raw:
-            return None, (effort.strip() if isinstance(effort, str) and effort.strip() else effort)
-        eff = effort.strip() if isinstance(effort, str) and effort.strip() else None
-        return raw, (eff or effort_suffix(raw))
-    if runtime != "opencode":
+    if runtime not in ("opencode", "antigravity"):
         return model, effort
+
     raw = (model or "").strip()
+    explicit = effort.strip() if isinstance(effort, str) else None
     if not raw:
-        return None, (effort.strip() if isinstance(effort, str) and effort.strip() else effort)
+        return None, explicit or effort
+    if runtime == "antigravity":
+        return raw, explicit or effort_suffix(raw)
+
     base, mark, variant = raw.partition("#")
     if mark and not variant.strip():
-        return raw, (effort.strip() if isinstance(effort, str) and effort.strip() else effort)
-    base = base.strip() or None
-    parsed_variant = variant.strip() or None if mark else None
-    eff = effort.strip() if isinstance(effort, str) and effort.strip() else None
-    return base, (eff or parsed_variant)
+        return raw, explicit or effort
+    return base.strip() or None, explicit or variant.strip() or None
 
 
 def model_allowed(runtime: RuntimeConfig, limits: Limits, model: str | None) -> bool:

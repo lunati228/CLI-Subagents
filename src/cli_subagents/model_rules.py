@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from fnmatch import fnmatchcase
 import re
+from typing import TypeGuard
 
 from cli_subagents import plans
 from cli_subagents.config import Account, ModelRule, RuntimeConfig
@@ -52,8 +53,8 @@ def rule_for(rules: Sequence[ModelRule], runtime: str, model: str) -> ModelRule 
     return next((rule for rule, pattern in patterns if pattern == ANY), None)
 
 
-def _known(runtime: str, model: str | None) -> bool:
-    return bool(model) and _plain(model) not in VAGUE.get(runtime, ())
+def _known(model: str | None, runtime: str) -> TypeGuard[str]:
+    return model is not None and bool(model) and _plain(model) not in VAGUE.get(runtime, ())
 
 
 def _hidden_effort(runtime: str, model: str) -> bool:
@@ -91,7 +92,7 @@ def fill(rules: Sequence[ModelRule], runtime: RuntimeConfig, candidates: Sequenc
         offered = plans.account_limits(runtime, only).models if only else None
         model, effort = plans.normalize_model(
             runtime.runtime, offered[0] if offered and len(offered) == 1 else runtime.default_model, effort)
-    if not effort and _known(runtime.runtime, model):
+    if not effort and _known(model, runtime.runtime):
         rule = rule_for(rules, runtime.runtime, model)
         effort = rule.default_effort if rule else None
     return model, effort
@@ -122,7 +123,7 @@ def problem(rules: Sequence[ModelRule], runtime: str, model: str | None, effort:
 
     if not rules:
         return None
-    if not _known(runtime, model):
+    if not _known(model, runtime):
         return ("Name the model and its effort: your user's model rules decide which pairs run, and this start "
                 f"{f'says only {model}' if model else 'names no model'}.")
     rule = rule_for(rules, runtime, model)
@@ -164,13 +165,15 @@ def check(rules: Sequence[ModelRule], runtime: RuntimeConfig, candidates: Sequen
     found = problem(rules, runtime.runtime, model, effort, helper=helper)
     if found is None:
         return None
-    pair = problem(rules, runtime.runtime, model, effort)
-    named = _known(runtime.runtime, model)
-    actual = _effective(runtime.runtime, model, effort) if named else None
-    hidden = named and _hidden_effort(runtime.runtime, model)
-    by_effort = named and not hidden and bool(rule_for(rules, runtime.runtime, model).efforts)
-    if (not named or (actual is None and by_effort)) and (override_model or found == pair):
-        raise ModelRuleError(f"{pair} No override replaces that.")
+    if not _known(model, runtime.runtime):
+        raise ModelRuleError(f"{found} No override replaces that.")
+    actual = _effective(runtime.runtime, model, effort)
+    if actual is None and not _hidden_effort(runtime.runtime, model):
+        rule = rule_for(rules, runtime.runtime, model)
+        if rule and rule.efforts:
+            pair = problem(rules, runtime.runtime, model, effort) if helper else found
+            if override_model or found == pair:
+                raise ModelRuleError(f"{pair} No override replaces that.")
     if override_model:
         return f"{model} at {actual or 'its own effort'} is outside the user's model rules; override_model let it through"
     if _offered(runtime, candidates, model, actual):

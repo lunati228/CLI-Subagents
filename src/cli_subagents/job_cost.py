@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
+from cli_subagents.records import object_or_empty
 from cli_subagents.config import RuntimeConfig, account_kind
 from cli_subagents.follow import decode
 from cli_subagents.identity import clean, rollout_settings
@@ -89,16 +90,17 @@ COST_EVENTS = {
 Tokens = dict[str, int | None]
 
 
-def _object(value: Any) -> dict:
-    return value if isinstance(value, dict) else {}
-
-
 def _count(value: Any) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
 def _tokens(usage: Any, keys: tuple[str, ...]) -> Tokens:
-    return {key: _count(_object(usage).get(field)) for key, field in zip(TOKEN_KEYS, keys)}
+    return {key: _count(object_or_empty(usage).get(field)) for key, field in zip(TOKEN_KEYS, keys)}
+
+
+def _has_counts(tokens: Tokens) -> bool:
+    # A provider that reports zero still supplied a measurement.
+    return any(value is not None for value in tokens.values())
 
 
 def _money(value: Any) -> float | None:
@@ -147,7 +149,7 @@ def event_rows(path: Path, runtime: str, *, activity: bool = False) -> Iterator[
 
 
 def _agy_result(event: dict) -> tuple[str | None, Tokens]:
-    result = _object(event.get("result"))
+    result = object_or_empty(event.get("result"))
     session = result.get("conversation_id") or event.get("conversation_id")
     return clean(session), _tokens(result.get("usage"), AGY_KEYS)
 
@@ -166,7 +168,7 @@ def _previous_agy_usage(parent: Any, session: str) -> Tokens | None:
         for _, event in event_rows(folder / "events.jsonl", "antigravity"):
             if event.get("event") == "result":
                 previous_session, counts = _agy_result(event)
-                if previous_session == session and any(value is not None for value in counts.values()):
+                if previous_session == session and _has_counts(counts):
                     prior = counts
         if prior is not None:
             return prior
@@ -196,8 +198,8 @@ def _checked_snapshot(state: Any) -> dict[str, Any] | None:
     pending = None if pending is None else _snapshot_tokens(pending)
     if tokens is None or (state.get("cu") is not None and pending is None):
         return None
-    usd = state.get("usd")
-    if type(usd) not in (int, float) or not math.isfinite(usd) or usd < 0:
+    usd = _money(state.get("usd"))
+    if usd is None:
         return None
     if state.get("kind") not in (None, "api_estimate", "billed", "none"):
         return None  # the only kinds JobCost._add/finish can hold
@@ -215,7 +217,7 @@ def _checked_snapshot(state: Any) -> dict[str, Any] | None:
     seen = state.get("seen")
     if not isinstance(seen, list) or any(not isinstance(step, str) for step in seen):
         return None
-    return {"t": tokens, "kind": state.get("kind"), "usd": float(usd), "model": state.get("model"),
+    return {"t": tokens, "kind": state.get("kind"), "usd": usd, "model": state.get("model"),
             "thread": state.get("thread"), "cu": pending, "agy": checked_agy, "seen": list(seen)}
 
 
@@ -275,7 +277,7 @@ class JobCost:
         return True
 
     def _add(self, tokens: Tokens, usd: float | None, kind: str = "api_estimate") -> None:
-        if all(value is None for value in tokens.values()):
+        if not _has_counts(tokens):
             return
         for key, count in tokens.items():
             if count is not None:
@@ -295,18 +297,18 @@ class JobCost:
         # API-key and OpenRouter accounts are billed per token; a subscription's dollars are an estimate.
         billing = account_kind(configured) if configured else "subscription"
         tokens = _tokens(event.get("usage"), CLAUDE_KEYS)
-        breakdown = _object(event.get("modelUsage"))
+        breakdown = object_or_empty(event.get("modelUsage"))
         rates = OPENROUTER if billing == "openrouter" else ANTHROPIC
         models = [_model_id(name) for name in breakdown] or [_model_id(self.model)]
         if event.get("subtype") == "error_during_execution" and not any(tokens.values()) and not breakdown:
             return
         if billing != "openrouter" and all(model in rates for model in models):
             recorded = _money(event.get("total_cost_usd"))
-            if recorded is not None and any(value is not None for value in tokens.values()):
+            if recorded is not None and _has_counts(tokens):
                 self._add(tokens, recorded, "billed" if billing == "api" else "api_estimate")
                 return
         kind = "api_estimate" if billing == "subscription" else "billed"
-        if len(models) == 1 and any(value is not None for value in tokens.values()):
+        if len(models) == 1 and _has_counts(tokens):
             self._add(tokens, _price(rates.get(models[0]), tokens), kind)
         else:
             for model, detail in breakdown.items():
@@ -352,10 +354,10 @@ class JobCost:
                 self.codex_usage = tokens
         elif self.runtime == "antigravity":
             if event.get("event") == "init":
-                self.model = clean(_object(event.get("init")).get("model")) or self.model
+                self.model = clean(object_or_empty(event.get("init")).get("model")) or self.model
             elif event.get("event") == "result":
                 session, tokens = _agy_result(event)
-                if not any(value is not None for value in tokens.values()):
+                if not _has_counts(tokens):
                     return
                 prior = self.agy_usage.get(session) if session else None
                 if prior is None and session and self.continues and self.resume_session in (None, session):
@@ -370,14 +372,14 @@ class JobCost:
                               if value is not None else None for key, value in tokens.items()}
                 self._add(tokens, _price(API_RATES.get(_model_id(self.model)), tokens))
         elif self.runtime == "opencode" and kind == "step_finish":
-            part = _object(event.get("part"))
+            part = object_or_empty(event.get("part"))
             step_id = clean(part.get("id"))
             if step_id and step_id in self.seen_steps:
                 return
             if step_id:
                 self.seen_steps.add(step_id)
-            usage = _object(part.get("tokens"))
-            cache = _object(usage.get("cache"))
+            usage = object_or_empty(part.get("tokens"))
+            cache = object_or_empty(usage.get("cache"))
             tokens = _tokens({**usage, "read": cache.get("read"), "write": cache.get("write")},
                              ("input", "output", "read", "write"))
             self._add(tokens, None)

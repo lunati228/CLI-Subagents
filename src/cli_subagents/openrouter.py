@@ -151,15 +151,20 @@ def _in_period(entry: dict[str, Any], now: float, period: str) -> float | None:
     return _number(entry.get(f"usage_{period}")) if _period_start(now, period) <= at <= now else None
 
 
-def key_usage(account: Account, *, refresh: bool, force: bool = False) -> dict[str, float | None]:
-    """The pane's two spend periods from one read, with a same-period cache fallback."""
-
-    now = time.time()
+def _cached_usage(account: Account) -> tuple[Path, dict[str, Any]]:
     path = state_dir() / "openrouter-usage.json"
     try:
         entry = _entry(path, account)
     except OSError:
         entry = {}
+    return path, entry
+
+
+def key_usage(account: Account, *, refresh: bool, force: bool = False) -> dict[str, float | None]:
+    """The pane's two spend periods from one read, with a same-period cache fallback."""
+
+    now = time.time()
+    path, entry = _cached_usage(account)
     at = _number(entry.get("at")) or 0
     expires = max(_period_start(now, "weekly"), _period_start(now, "monthly"))
     if refresh and (force or "usage_monthly" not in entry or at < expires or not 0 <= now - at < CACHE_SECONDS):
@@ -172,11 +177,7 @@ def weekly_usage(account: Account, now: float | None = None, *, cached_only: boo
     """USD the account's OpenRouter key spent this UTC week, or None when unknown."""
 
     now = time.time() if now is None else now
-    path = state_dir() / "openrouter-usage.json"
-    try:
-        entry = _entry(path, account)
-    except OSError:
-        entry = {}
+    path, entry = _cached_usage(account)
     used = _in_period(entry, now, "weekly")
     if cached_only or (used is not None and 0 <= now - (_number(entry.get("at")) or 0) < CACHE_SECONDS):
         return used

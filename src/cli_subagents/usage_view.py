@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from cli_subagents.records import object_or_empty
 from cli_subagents import accounts, plans, quota, spend
 from cli_subagents.config import Account, Config, RuntimeConfig, account_kind, config_path, state_dir
 from cli_subagents.fsutil import file_lock, read_json, try_lock, unlock, write_json
@@ -185,7 +186,7 @@ def refresh_codex(config: Config) -> None:
                 observed = before.st_mtime
                 stored_at = record.get("observed_at")
                 stored_at = float(stored_at) if isinstance(stored_at, (int, float)) else None
-                stored_windows = record.get("windows") if isinstance(record.get("windows"), dict) else {}
+                stored_windows = object_or_empty(record.get("windows"))
                 changed = any(stored_windows.get(key) != value for key, value in windows.items())
                 if stored_at is None or observed > stored_at or (observed == stored_at and changed):
                     accounts.update_usage("codex", account.name, windows=windows, observed_at=observed,

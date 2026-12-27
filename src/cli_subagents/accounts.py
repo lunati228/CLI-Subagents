@@ -12,6 +12,7 @@ import re
 import time
 from typing import Any, BinaryIO
 
+from cli_subagents.records import object_or_empty
 from cli_subagents.account_names import Records, own_name
 from cli_subagents.config import Account, QuotaPool, RuntimeConfig, account_kind, default_primary, state_dir
 from cli_subagents.plans import account_cap, account_limits, claude_account_id, claude_account_label, claude_caller_id, detect_claude_plan, effective_plan, model_allowed
@@ -161,16 +162,17 @@ def _joined(one: Any, other: Any) -> Any:
     def by(key: str) -> list[dict[str, Any]]:
         return sorted((one, other), key=lambda record: _number(record.get(key)) or 0.0)
 
-    record = {**by("updated")[0], **by("updated")[1]}
+    older, newer = by("updated")
+    record = {**older, **newer}
     before, after = by("observed_at")
     for key in ("windows", "groups"):
         if isinstance(before.get(key), dict) and isinstance(after.get(key), dict):
             record[key] = {**before[key], **after[key]}
     if after.get("observed_at") is not None:
         record["observed_at"] = after["observed_at"]
-    pools = [record.get("pools") if isinstance(record.get("pools"), dict) else {} for record in (one, other)]
-    if any(pools):
-        record["pools"] = {name: _longer_cooldown({}, pools[0].get(name), pools[1].get(name)) for name in {**pools[0], **pools[1]}}
+    left, right = (object_or_empty(item.get("pools")) for item in (one, other))
+    if left or right:
+        record["pools"] = {name: _longer_cooldown({}, left.get(name), right.get(name)) for name in {**left, **right}}
     return _longer_cooldown(record, one, other)
 
 
@@ -270,7 +272,7 @@ def update_usage(runtime: str, account: str, **fields: Any) -> dict[str, Any]:
         elif (isinstance(updates.get("windows"), dict) and isinstance(stored_at, (int, float))
                 and not backfilled):
             # An unstamped incoming window cannot displace a stamped stored one.
-            stored_windows = record.get("windows") if isinstance(record.get("windows"), dict) else {}
+            stored_windows = object_or_empty(record.get("windows"))
             kept = {}
             for key, window in updates["windows"].items():
                 stamp = incoming if isinstance(incoming, (int, float)) else (
@@ -422,9 +424,7 @@ def _clock_reset(match: Any, now: float) -> float | None:
     when = (match.groupdict().get("when") or "").lower()
     if when == "yesterday":
         return None  # a reset stated for yesterday is already past; never read it as today
-    if when == "tomorrow":
-        moment += timedelta(days=1)
-    elif moment.timestamp() < now - 60:
+    if when == "tomorrow" or moment.timestamp() < now - 60:
         moment += timedelta(days=1)
     return moment.timestamp()
 

@@ -14,6 +14,7 @@ import sys
 import tomllib
 from typing import Any, Iterator
 
+from cli_subagents.records import object_or_empty
 from cli_subagents.launch_options import NAME_RE, RUNTIMES
 from cli_subagents.fsutil import file_lock, write_private, write_text
 
@@ -169,7 +170,7 @@ def account_kind(account: Account) -> str:
         settings = None
     kind = "subscription"
     if isinstance(settings, dict):
-        env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
+        env = object_or_empty(settings.get("env"))
         if "openrouter.ai" in str(env.get("ANTHROPIC_BASE_URL") or "").lower():
             kind = "openrouter"
         elif any(str(env.get(key) or "").strip() for key in _API_ENV_KEYS) or settings.get("apiKeyHelper"):

@@ -27,6 +27,7 @@ from typing import Any
 import urllib.request
 import zipfile
 
+from cli_subagents.records import object_or_empty
 from cli_subagents import __version__
 from cli_subagents.config import SandboxSettings, config_path
 from cli_subagents.fsutil import is_link, make_private_dir, read_json, try_lock, unlock, write_json
@@ -737,7 +738,7 @@ def status(settings: SandboxSettings) -> dict[str, Any]:
         problems.append(f"MXC's probe failed: {error}")
         return info
     assert data is not None
-    probes = data.get("probes") if isinstance(data.get("probes"), dict) else {}
+    probes = object_or_empty(data.get("probes"))
     info["probe"] = {
         "tier": data.get("tier"),
         "needsDaclAugmentation": data.get("needsDaclAugmentation"),

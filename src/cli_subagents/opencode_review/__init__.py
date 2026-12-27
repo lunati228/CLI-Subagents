@@ -21,6 +21,7 @@ import secrets
 import time
 from typing import Any, Callable
 
+from cli_subagents.records import object_or_empty
 from cli_subagents.agy_review import hook, paths, rules
 from cli_subagents.agy_review.context import load_context
 from cli_subagents.agy_review import store
@@ -197,7 +198,7 @@ def decide(tool_call: dict[str, Any], payload: dict[str, Any], context: dict[str
     if (verdict.action != "review" or tool_call.get("name") != "run_command" or context.get("sandbox") is not True
             or context.get("access") != "edit"):
         return verdict
-    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    args = object_or_empty(tool_call.get("args"))
     scope = rules.Scope(rule_context, payload)
     cwd, cwd_secret = scope.check(str(args.get("Cwd") or scope.base))
     if cwd_secret or not scope.writable(cwd):
@@ -245,7 +246,7 @@ def run(raw: bytes, context_path: Path, *, on_record: Callable[[dict[str, Any]],
                 store.log_append(Path(context["log"]), record)
 
         def _event_summary() -> str:
-            args = event.get("input") if isinstance(event.get("input"), dict) else {}
+            args = object_or_empty(event.get("input"))
             mapped: dict[str, Any] = {}
             if isinstance(args.get("command"), str):
                 mapped["CommandLine"] = args["command"]

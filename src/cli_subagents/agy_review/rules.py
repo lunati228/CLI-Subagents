@@ -466,9 +466,10 @@ _SENSITIVE_ASSIGN_RE = re.compile(
 )
 # Shell values can join quoted and bare fragments. A comma or closing bracket
 # inside a token is data, unlike the delimiters in a JSON assignment.
+_SENSITIVE_FLAG_NAME = r"(?:password|passwd|pwd|secret|token|api[-_]?key|auth|credential|private[-_]?key)"
+_SENSITIVE_FLAG_SUFFIX = re.compile(_SENSITIVE_FLAG_NAME + r"$", re.IGNORECASE)
 _SENSITIVE_FLAG_RE = re.compile(
-    r"(?i)(-{1,2}[\w-]*(?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?token|refresh[-_]?token"
-    r"|auth|credential|client[-_]?secret|private[-_]?key)[\w-]*)(\s*=\s*|\s+)"
+    rf"(?i)(-{{1,2}}[\w-]*{_SENSITIVE_FLAG_NAME}[\w-]*)(\s*=\s*|\s+)"
     r"""(?:[^\s"'\\`^;&]++|[\\`^][\s\S]?|"(?:[^"\\`]|[\\`][\s\S]?)*+"?|'[^']*+'?)++"""
 )
 _AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]+")
@@ -535,9 +536,9 @@ def _sensitive_param(name: str) -> bool:
 
 def _flag_repl(match: re.Match[str]) -> str:
     name, separator = match[1], match[2]
-    # Keep the existing assignment rule for --name=value. "author" and "tokens"
-    # contain sensitive substrings but are ordinary option names.
-    if "=" in separator and not _sensitive_param(name.lstrip("-")):
+    # For assignments, match a component or a compact suffix like "accesstoken".
+    # Substrings alone also match harmless options like --author and --max-tokens.
+    if "=" in separator and not (_sensitive_param(name.lstrip("-")) or _SENSITIVE_FLAG_SUFFIX.search(name)):
         return match[0]
     return f"{name}{separator}***"
 

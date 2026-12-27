@@ -14,6 +14,14 @@ from cli_subagents.runtimes.base import JobSpec
 
 
 class CommandSummaries(TempHome):
+    def test_compact_sensitive_flag_names_with_equals(self):
+        for name in ("password", "passwd", "pwd", "secret", "token", "apikey", "accesstoken", "refreshtoken",
+                     "auth", "credential", "clientsecret", "privatekey", "accessToken", "PRIVATE_KEY"):
+            with self.subTest(name=name):
+                command = f"show --{name}=prefix,fixture --format short"
+                shown = summarize({"name": "run_command", "args": {"CommandLine": command}})
+                self.assertEqual(shown, f"show --{name}=*** --format short")
+
     def test_keep_non_sensitive_options_and_shell_boundaries(self):
         for command in ("git log --author=Alice", "show --max-tokens=200"):
             with self.subTest(command=command):

@@ -760,6 +760,11 @@ def cmd_jobs(args: argparse.Namespace) -> int:
 
 def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
     """Open an interactive CLI on the account with the most room, with the shared setup."""
+    if args.runtime == "codex":
+        from cli_subagents.runtimes.codex import require_local_command
+
+        require_local_command(extra[:extra.index("--")] if "--" in extra else extra)
+
     from cli_subagents import accounts
     from cli_subagents.config import load_config
     from cli_subagents.fsutil import batch_argument_problem

@@ -257,6 +257,12 @@ def clear_probe_cache() -> None:
         _probe_cache.clear()
 
 
+def require_local_execution(fields: dict[str, Any]) -> None:
+    """Check before a tool or a saved job discards unknown fields."""
+    if fields.get("execution", "local") != "local" or "cloud_env" in fields or "cloud" in fields:
+        raise ValueError("CSA supports local execution only. Cannot verify or recover a hosted turn.")
+
+
 @dataclass
 class JobSpec:
     job_id: str
@@ -301,6 +307,7 @@ class JobSpec:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "JobSpec":
+        require_local_execution(data)
         known = {name for name in cls.__dataclass_fields__}
         return cls(**{key: value for key, value in data.items() if key in known})
 

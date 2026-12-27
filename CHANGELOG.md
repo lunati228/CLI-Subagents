@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.102
+
+- Reject Codex Cloud and remote routing flags in local launch commands. Refuse hosted execution requests and saved jobs instead of silently running them locally.
+
 ## 0.2.101
 
 - Managed Antigravity workers can discover global Claude skills and their references. Native names and manual-only skills retain their precedence.

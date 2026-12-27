@@ -634,6 +634,10 @@ def wait_any(job_ids: list[str], timeout: float, progress=None, *,
 
 def _call(name: str, arguments: dict[str, Any], progress=None, client: str | None = None, *,
           helper_root: str | None = None, cancelled=None) -> Any:
+    if name in ("subagent_start", "subagent_resume", "subagent_message"):
+        from cli_subagents.runtimes.base import require_local_execution
+
+        require_local_execution(arguments)
     if name == "subagent_wait":
         job_ids = arguments.get("job_ids") or ([arguments["job_id"]] if arguments.get("job_id") else [])
         limit = CODEX_MAX_WAIT_SECONDS if _is_codex(client) else MAX_LONG_WAIT_SECONDS

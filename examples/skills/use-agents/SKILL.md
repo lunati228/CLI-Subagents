@@ -11,6 +11,8 @@ What the user says in chat overrides this skill. A tier, model, account or key t
 
 **Work** means anything under `<your-work-folder>` or anything else for an employer. Everything else is a personal project. Write your own definition of work here; the rules below use it to decide which accounts may see the code.
 
+Keep Codex workers on the local PC by default. Never fall back to Cloud. Cloud needs the user's explicit approval for the task, environment and repository (or no repository), including any file transfer. CSA cannot yet verify and recover hosted turns. Stop if the task requires Cloud.
+
 ## 1. When to delegate
 
 - Use subagents where they clearly help: parallel independent work, keeping your context small, or a focused investigation. Do small things yourself.

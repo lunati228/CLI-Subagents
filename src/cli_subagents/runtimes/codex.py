@@ -816,6 +816,12 @@ class CodexParser:
         return AttemptResult(ERROR, message=message, text=self.last_text, **common)
 
 
+def require_local_command(args: list[str]) -> None:
+    for arg in args:
+        if arg.partition("=")[0] in ("--cloud", "--env", "--remote"):
+            raise ValueError("CSA runs Codex locally. Cloud and remote routing flags are unsupported.")
+
+
 class CodexRuntime:
     name = "codex"
     _attempt_account: str | None = None
@@ -824,7 +830,9 @@ class CodexRuntime:
     def find_binary(self, config: RuntimeConfig) -> list[str] | None:
         override = os.environ.get("CLI_SUBAGENTS_CODEX_COMMAND")
         if override:
-            return list(json.loads(override))
+            command = list(json.loads(override))
+            require_local_command(command)
+            return command
         found = None
         if config.binary:
             found = locate_program(config.binary)

@@ -51,7 +51,7 @@ from cli_subagents.fsutil import (
 from cli_subagents import context as shared_context
 from cli_subagents.hosts import NATIVE_SUBAGENTS, detect_host, host_context
 from cli_subagents.runtimes import get_runtime
-from cli_subagents.runtimes.base import ACCESS_LEVELS, CANCELLED, ERROR, LOST, PAUSED, SUCCESS, JobSpec
+from cli_subagents.runtimes.base import ACCESS_LEVELS, CANCELLED, ERROR, LOST, PAUSED, SUCCESS, JobSpec, require_local_execution
 from cli_subagents.worktrees import repository_checkouts
 
 ACTIVE_STATES = ("queued", "starting", "running")
@@ -477,6 +477,7 @@ def _create_job(
             )
         resume_session, resume_account = point
         previous_spec = job_record(_read_record(job_dir(resume_job) / "spec.json"))
+        require_local_execution(previous_spec)
         if access is None:
             access = previous_spec.get("access") or "read"
         strict_pins = strict_pins or bool(previous_spec.get("strict_pins"))

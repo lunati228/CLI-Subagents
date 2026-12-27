@@ -1,6 +1,7 @@
 """Manager-operated Cloud turns. Keep their ledger separate from resumable local workers."""
 
 from argparse import Namespace
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
@@ -12,7 +13,7 @@ import tempfile
 import time
 import uuid
 
-from . import accounts, jobs, limits, model_rules, quota
+from . import accounts, cloud_checkout as checkout_ops, cloud_research, jobs, limits, model_rules, quota
 from .plans import account_cap
 from .cloud_patch import CHUNK, check, decode, origins, repo_base, safe_path, verify
 from .config import default_primary, home, load_config
@@ -45,20 +46,36 @@ def prompt(spec, *, legacy=False):
             "Use only the approved task workspace. No remote writes, publishing, pushes, PRs, "
             "secrets, connections to other services, personal files or helpers. Never change Git refs. "
             "Leave verification and integration to the local manager. Report checks actually run.\n")
+    if spec.get("public_research"):
+        text = text.replace("connections to other services", "connections except the approved public search")
+        return text + ("Public report only. No repository, shell, files, other tools or private data. "
+                       "Use only codex_apps search_service.web_run with system2_search_query (q only), "
+                       "open, find or click on public HTTPS sources.\n") + spec["task"]
     if spec["repo"] == "none":
         return text + "No repository. Return a report only.\n" + spec["task"]
     base = spec["base"]
-    text += (f"Use only the prepared checkout of github.com/{spec['repo']}. "
-             f"Check origin, clean status and git rev-parse HEAD == {base} before work. "
-             "Stop and report any mismatch. Read AGENTS.md and applicable tracked instructions.\n")
-    # Previously approved native turns must still match their original prompt byte for byte.
-    if legacy:
-        checkout = f"""case "$(git remote get-url origin)" in https://github.com/{spec['repo']}|https://github.com/{spec['repo']}.git|git@github.com:{spec['repo']}.git) ;; *) exit 1 ;; esac
+    cd = ""
+    if spec.get("branch"):
+        folder = "/tmp/csa-" + job
+        cd = "cd " + folder + "\n"
+        text = text.replace("Never change Git refs.", "Only the initial clone may create refs.")
+        text = text.replace("connections to other services", "connections except the approved GitHub clone")
+        text += (f"First action: run this exact shell command, unchanged. If it fails, stop. No retries, "
+                 "grants, other clones or ref changes. Use only this clone for the rest of the task. "
+                 f"Read applicable tracked instructions before work, including {json.dumps(sorted(spec['rules']))}.\n"
+                 + checkout_ops.script(spec) + "\n")
+    else:
+        text += (f"Use only the prepared checkout of github.com/{spec['repo']}. "
+                 f"Check origin, clean status and git rev-parse HEAD == {base} before work. "
+                 "Stop and report any mismatch. Read AGENTS.md and applicable tracked instructions.\n")
+        # Previously approved native turns must still match their original prompt byte for byte.
+        if legacy:
+            checkout = f"""case "$(git remote get-url origin)" in https://github.com/{spec['repo']}|https://github.com/{spec['repo']}.git|git@github.com:{spec['repo']}.git) ;; *) exit 1 ;; esac
 test -z "$(git status --porcelain)"
 test "$(git rev-parse HEAD)" = "{base}"
 """
-    else:
-        checkout = f"""origin=$(git remote get-url origin)
+        else:
+            checkout = f"""origin=$(git remote get-url origin)
 origin=$(printf '%s' "$origin" | LC_ALL=C tr 'A-Z' 'a-z')
 case "$origin" in {"|".join(origins(spec["repo"]))}) ;; *) exit 1 ;; esac
 status=$(git status --porcelain)
@@ -66,7 +83,7 @@ test -z "$status"
 head=$(git rev-parse HEAD)
 test "$head" = "{base}"
 """
-    text += f"""Run this as the first shell check at the repo root. Stop on failure.
+        text += f"""Run this as the first shell check at the repo root. Stop on failure.
 set -eu
 {checkout}echo CSA0 {job} {base}
 """
@@ -83,7 +100,7 @@ test -z "$(git ls-files --others --exclude-standard)"'''
 {spec['task']}
 At the repository root, finish with this separate shell call. Keep the patch outside the checkout.
 set -eu
-BASE={base}
+{cd}BASE={base}
 test "$(git rev-parse HEAD)" = "$BASE"
 OUT=/tmp/{job}.patch
 git add -A -- {file_args}
@@ -100,12 +117,19 @@ Keep both files in the VM for recovery. Never include bytes in the final answer.
 
 def prepare(args, *, save=True):
     check(args.account and re.fullmatch(r"[a-zA-Z0-9._-]+", args.account), "Name a CSA account")
-    check(re.fullmatch(r"asenvcfg_[a-zA-Z0-9_-]{1,120}", args.env), "Use a saved environment ID")
+    branch = getattr(args, "branch", None)
+    research = getattr(args, "public_research", False)
+    check(type(research) is bool, "Use a boolean for public_research")
+    check(not research or (args.repo == "none" and args.env == checkout_ops.DEFAULT),
+          "Public research requires the default empty environment and no repository")
+    check(branch is None or (branch and args.repo != "none" and args.env == checkout_ops.DEFAULT),
+          "A branch clone needs a repository and the default environment")
+    options = {"workspace": checkout_ops.catalog_workspace(args.env, args.catalog, args.repo)}
+    if research:
+        options["public_research"] = True
     task = args.task.strip()
     check(task and len(task) <= 8000, "Provide a short, explicit Cloud task")
-    check(not re.search(r"(?i)(?:[a-z]:[\\/]|/users/|/home/|~[/\\]|-----BEGIN .*PRIVATE KEY|"
-                        r"sk-[\w-]{20,}|gh[pousr]_[\w]{20,}|github_pat_|authorization\s*:|"
-                        r"(?:token|password|api[_-]?key)\s*[:=]\s*\S+)", task), "Remove local paths or sensitive text")
+    cloud_research.check_text(task)
     paths = args.path or []
     check(len(paths) <= 32 and all(map(safe_path, paths)) and
           len({s.casefold() for s in paths}) == len(paths), "Specify distinct, safe relative file paths")
@@ -114,10 +138,12 @@ def prepare(args, *, save=True):
         check(not paths and not cwd, "No-repository jobs take no local path or checkout")
         base = None
     else:
-        check(cwd and args.env != "asenvcfg_base", "Use an explicitly prepared repository environment and --cwd")
+        check(cwd and (branch or args.env != checkout_ops.DEFAULT), "Specify --cwd and an explicit --branch for default")
         base = repo_base(cwd, args.repo)
+        if branch:
+            options.update(checkout_ops.branch_pin(cwd, args.repo, branch, base, paths))
     spec = dict(job=jobs.new_job_id(), env=args.env, repo=args.repo, cwd=cwd, base=base, paths=paths,
-                task=task, account=args.account, model=MODEL, effort=EFFORT, created=time.time())
+                task=task, account=args.account, model=MODEL, effort=EFFORT, created=time.time(), **options)
     if save:
         save_plan(spec)
     return preview(spec)
@@ -203,11 +229,14 @@ def dispatch_route(runtime, account):
     check(current != chosen, refusal)
 
 
-def acquire(spec, checked=None):
+def acquire(spec, checked=None, *, native=False):
     config = load_config()
     runtime = config.runtime("codex")
     account = target(runtime, spec["account"])
-    if checked is None:
+    if native:
+        check(account.is_primary and detect_host() == "codex" and accounts.caller_accounts(runtime, [account]),
+              "Reserve only for the current primary Codex login")
+    elif checked is None:
         dispatch_route(runtime, account)
     else:
         check(checked == account, "Account configuration changed during the batch")
@@ -231,14 +260,17 @@ def acquire(spec, checked=None):
 def thread_id(folder):
     events = folder / "events.jsonl"
     if events.exists():
+        ids = []
         with events.open("rb") as stream:
             for line in stream:
                 try:
                     event = json.loads(line)
                     if event.get("type") == "thread.started":
-                        return str(uuid.UUID(event["thread_id"]))
+                        ids.append(str(uuid.UUID(event["thread_id"])))
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue
+        check(len(ids) <= 1, "Ambiguous Cloud thread log")
+        return ids[0] if ids else None
     return None
 
 
@@ -249,7 +281,8 @@ def batch_id(members):
 def make_batch(args):
     """The batch digest binds every task, path, checkout, environment and generated prompt."""
     source = read_json(Path(args.file))
-    check(isinstance(source, dict) and set(source) <= {"repo", "env", "account", "cwd", "tasks"},
+    check(isinstance(source, dict) and set(source) <= {
+        "repo", "env", "account", "cwd", "tasks", "branch", "public_research"},
           "Use one environment, repository, optional checkout and account, and a tasks list")
     tasks = source.get("tasks")
     check(isinstance(tasks, list) and tasks, "Provide one or more tasks")
@@ -268,8 +301,10 @@ def make_batch(args):
         used.update(names)
         plans.append(prepare(Namespace(env=source.get("env", ""), repo=source.get("repo"),
                                        account=source.get("account", "primary"), cwd=source.get("cwd"),
+                                       branch=source.get("branch"), catalog=getattr(args, "catalog", None),
+                                       public_research=source.get("public_research", False),
                                        task=task["task"], path=paths), save=False))
-    check(len({plan["base"] for plan in plans}) == 1, "Base changed while planning")
+    check(len({(plan["base"], plan.get("workspace")) for plan in plans}) == 1, "Base changed while planning")
     members = {plan["job"]: plan["confirm"] for plan in plans}
     check(len(members) == len(plans), "Duplicate job ID. Prepare the batch again.")
     batch = batch_id(members)
@@ -293,7 +328,8 @@ def run_batch(args):
         _, spec, record = load(job)
         check(record.get("batch") == args.job and preview(spec)["confirm"] == confirm, "Batch plan changed")
         if record["state"] == "prepared":
-            todo.append(Namespace(job=job, confirm=confirm, approval=args.approval, batch=args.job))
+            todo.append(Namespace(job=job, confirm=confirm, approval=args.approval, batch=args.job,
+                                  catalog=getattr(args, "catalog", None)))
         else:
             results[job] = status_for(job)
     if todo:
@@ -354,21 +390,57 @@ def cli_completed(folder):
             return False
 
 
+def confirmed(spec, status, confirm):
+    check(spec.get("workspace"), "Prepare a fresh preview with a desktop catalog")
+    result = preview(spec)
+    check(result["confirm"] == confirm and 0 <= time.time() - spec["created"] < 86400,
+          "Expired or changed plan. Prepare again.")
+    if status.get("batch"):
+        check(members_for(status["batch"]).get(spec["job"]) == confirm, "Batch plan changed")
+    if spec["cwd"]:
+        check(repo_base(spec["cwd"], spec["repo"]) == spec["base"], "Local base changed")
+    if spec.get("branch"):
+        pin = checkout_ops.branch_pin(spec["cwd"], spec["repo"], spec["branch"], spec["base"], spec["paths"])
+        check(all(spec.get(key) == value for key, value in pin.items()), "Checkout pin changed")
+    return result
+
+
+def show(args):
+    _, spec, status = load(args.job)
+    return confirmed(spec, status, args.confirm)
+
+
+def workspace_id(binary, env, options):
+    return chatgpt_id(binary, env, options, workspace=True)
+
+
+def preflight(spec, args, account, binary, env):
+    current = checkout_ops.catalog_workspace(spec["env"], args.catalog, spec["repo"])
+    check(current == spec.get("workspace") == workspace_id(binary, env, auth_args(account)),
+          "Cannot verify the selected login and Cloud workspace")
+    if spec.get("branch"):
+        tip = checkout_ops.published_tip(spec["cwd"], spec["repo"], spec["branch"])
+        check(tip == spec["base"], "Stale tracking branch or unpublished local base. Do not push.")
+
+
 def start(args):
+    native = getattr(args, "operation", None) == "reserve"
     check(re.search(r"(?i)\bcloud\b", args.approval) and len(args.approval.split()) >= 3,
           "Supply the owner's explicit Cloud approval in their own words")
     if args.job.startswith("batch-"):
+        check(not native, "Reserve one approved job at a time by job ID")
         return run_batch(args)
     with file_lock(job_dir(args.job) / "submit.lock", timeout=0):
         folder, spec, status = load(args.job)
         check(status["state"] == "prepared", "Already attempted. Check the original Cloud thread.")
-        check(preview(spec)["confirm"] == args.confirm and 0 <= time.time() - spec["created"] < 86400,
-              "Expired or changed plan. Prepare again.")
         batch = status.get("batch")
-        check(batch == getattr(args, "batch", None), "Use the approved batch ID to start this job")
-        if spec["cwd"]:
-            check(repo_base(spec["cwd"], spec["repo"]) == spec["base"], "Local base changed")
-        lease = acquire(spec, getattr(args, "checked", None))
+        if native and batch:
+            check(args.confirm == batch, "Use the approved batch ID with --confirm")
+            args.confirm = members_for(batch)[args.job]
+        else:
+            check(batch == getattr(args, "batch", None), "Use the approved batch ID to start this job")
+        plan = confirmed(spec, status, args.confirm)
+        lease = acquire(spec, getattr(args, "checked", None), native=native)
         try:
             binary = pinned_binary()
             env = environment(lease.account)
@@ -377,14 +449,18 @@ def start(args):
                                       capture_output=True, timeout=30)
                 check(auth.returncode == 0 and b"Logged in using ChatGPT" in auth.stdout + auth.stderr,
                       "ChatGPT subscription login required")
-                wire = prompt(spec)
+                preflight(spec, args, lease.account, binary, env)
+                wire = plan["outgoing"]
                 record = {"state": "unresolved", "started": time.time(), "approval": args.approval,
-                          "confirm": args.confirm, "sent_sha256": digest(wire.encode()),
+                          "confirm": args.confirm, "sent_sha256": digest(wire.encode()), "native": native,
                           "batch": batch, "remote_pending": True}
                 with file_lock(root() / "admit.lock"):
                     check_pending_paths(spec)
                     write_json(folder / "status.json", record)
                     lease.reserve_cloud(args.job)
+                if native:
+                    return {**plan, "binary": binary, "sent_sha256": record["sent_sha256"],
+                            "events_file": str(folder / "events.jsonl")}
                 with (folder / "events.jsonl").open("xb") as events, (folder / "stderr.log").open("xb") as err:
                     command = [binary, "exec", "--cloud", "--ignore-user-config", "--skip-git-repo-check",
                                "--json", *auth_args(lease.account), "--env", spec["env"], "-m", MODEL, "--effort", EFFORT,
@@ -422,10 +498,11 @@ def status_for(job):
             "exit_code": record.get("exit_code"), "folder": str(folder)}
 
 
-def approved_turn(receipt, spec, confirm):
+def approved_turn(receipt, spec, confirm, *, live=False):
     check(len(receipt["turns"]) == 1, "Need one turn with no follow-ups")
     turn = receipt["turns"][0]
-    check(turn["status"] in ("completed", "failed", "interrupted"), "Turn is still active")
+    check(turn["status"] in ("completed", "failed", "interrupted") or (live and turn["status"] == "inProgress"),
+          "Turn is still active or unknown")
     users = [i for i in turn["items"] if i["type"] == "userMessage"]
     check(len(users) == 1 and len(users[0]["content"]) == 1, "Missing or ambiguous user message")
     sent = users[0]["content"][0]
@@ -440,14 +517,22 @@ def approved_turn(receipt, spec, confirm):
     return turn
 
 
-def verified_answer(thread, turn):
+def check_execution(thread, turn, spec):
+    check(not any(i.get("truncated") for i in turn["items"]), "Incomplete action evidence")
+    cloud_research.actions(turn["items"], spec.get("public_research", False))
+    if not spec["paths"]:
+        check(not any(i["type"] == "fileChange" for i in turn["items"]), "File change on report-only job")
+    if spec.get("branch"):
+        checkout_ops.check_first_action(turn["items"], spec)
     check(thread.get("model") == MODEL and thread.get("reasoningEffort") == EFFORT,
           "Astra High unverified. Keep unresolved or discard the terminal turn.")
+
+
+def verified_answer(thread, turn, spec):
+    check_execution(thread, turn, spec)
     check(turn["status"] == "completed" and not turn.get("error"), "Hosted turn failed or was interrupted")
     answers = [i["text"] for i in turn["items"] if i["type"] == "agentMessage" and i.get("phase") == "final_answer"]
     check(len(answers) == 1 and answers[0].strip(), "Missing or ambiguous final answer")
-    check(not any(i["type"] in ("collabAgentToolCall", "modelRerouted", "mcpToolCall") for i in turn["items"]),
-          "Unsupported delegation or model change")
     return answers[0]
 
 
@@ -465,15 +550,19 @@ def export_outputs(turn, spec, patch_file):
         check(item["status"] == "completed" and item["exitCode"] == 0
               and output.get("truncated") is False, "Incomplete export command")
         outputs.append(text.strip())
-    check(outputs and outputs[0] == f"CSA0 {spec['job']} {spec['base']}", "Missing verified checkout evidence")
+    marker = checkout_ops.marker(spec) if spec.get("branch") else f"CSA0 {spec['job']} {spec['base']}"
+    check(outputs and outputs[0] == marker, "Missing verified checkout evidence")
     return outputs
 
 
 def collect(args):
-    with file_lock(job_dir(args.job) / "submit.lock", timeout=0):
+    audit = args.operation == "audit-search"
+    with nullcontext() if audit else file_lock(job_dir(args.job) / "submit.lock", timeout=0):
         folder, spec, record = load(args.job)
         native = args.native_thread
+        pilot = args.operation == "pilot"
         if native:
+            check(not spec.get("workspace"), "Use the original reservation for this job")
             check(record["state"] == "prepared", "Cannot associate an attempted job with another thread")
             check(re.search(r"(?i)\bcloud\b", args.approval or "") and len(args.approval.split()) >= 3,
                   "Supply the owner's explicit approval of the native Cloud run")
@@ -488,25 +577,52 @@ def collect(args):
         thread = receipt["thread"]
         tid = thread["id"]
         check(str(uuid.UUID(tid)) == tid and thread.get("hostId") == "durable", "Not a hosted thread")
-        known = record.get("thread_id") or thread_id(folder)
+        emitted = thread_id(folder)
+        check(not emitted or tid == emitted, "Wrong Cloud thread for the CLI event log")
+        known = record.get("thread_id") or emitted
         check(not known or tid == known, "Wrong Cloud thread")
-        check(thread["status"]["type"] == "idle" and receipt["page"]["hasMore"] is False,
-              "Need a complete, idle thread")
-        if not native and receipt["turns"] == [] and known == tid and args.discard and args.discard.strip():
+        check(receipt["page"]["hasMore"] is False and not receipt["page"].get("nextCursor"),
+              "Need a complete thread")
+        if "environmentConfigId" in thread:
+            check(thread["environmentConfigId"] == spec["env"], "Wrong receipt environment")
+        if "accountId" in thread and spec.get("workspace"):
+            check(thread["accountId"] == spec["workspace"], "Wrong receipt workspace")
+        if pilot:
+            check(record.get("native") and spec.get("branch") and record.get("remote_pending"),
+                  "Pilot requires a reserved native branch job")
+            check(thread["status"]["type"] in ("active", "idle"), "Unknown thread state")
+            turn = approved_turn(receipt, spec, record["confirm"], live=True)
+            check(not record.get("turn") or record["turn"] == turn["id"], "Wrong Cloud turn")
+            check(turn["status"] in ("inProgress", "completed") and not turn.get("error"), "Failed pilot")
+            check_execution(thread, turn, spec)
+            record.update(thread_id=tid, turn=turn["id"])
+            write_json(folder / "status.json", record)
+            return {**status_for(args.job), "checkout": checkout_ops.marker(spec), "model": MODEL, "effort": EFFORT}
+        check(thread["status"]["type"] == "idle", "Need an idle thread")
+        if (not native and not audit and not record.get("turn") and receipt["turns"] == []
+                and known == tid and args.discard and args.discard.strip()):
             write_json(folder / "receipt.json", receipt)
             record.update(state="discarded", remote_pending=False, remote_status="empty",
                           reason=args.discard, collected_at=time.time())
             write_json(folder / "status.json", record)
             return status_for(args.job)
         turn = approved_turn(receipt, spec, record["confirm"])
+        check(not record.get("turn") or record["turn"] == turn["id"], "Wrong Cloud turn")
+        if audit:
+            check(known == tid and spec["repo"] == "none" and spec["env"] == checkout_ops.DEFAULT,
+                  "Only previously bound default reports can be audited")
+            verified_answer(thread, turn, dict(spec, public_research=True))
+            return {"job": args.job, "search_evidence": "compatible", "state": record["state"]}
         if native:
             record.update(state="unresolved")
             write_json(folder / "status.json", record)
         write_json(folder / "receipt.json", receipt)
+        record.update(thread_id=tid, turn=turn["id"], remote_pending=False, remote_status=turn["status"])
+        write_json(folder / "status.json", record)
         if args.discard and args.discard.strip():
             record.update(state="discarded", reason=args.discard)
         else:
-            answer = verified_answer(thread, turn)
+            answer = verified_answer(thread, turn, spec)
             outputs = []
             if spec["repo"] != "none":
                 outputs = export_outputs(turn, spec, args.patch)
@@ -519,7 +635,7 @@ def collect(args):
                 record.update(patch_sha256=digest(clean), files=paths, tree=tree)
             write_text(folder / "result.md", answer)
             record.update(state="review", model=MODEL, effort=EFFORT)
-        record.update(thread_id=tid, remote_pending=False, turn=turn["id"], remote_status=turn["status"], collected_at=time.time())
+        record.update(collected_at=time.time())
         write_json(folder / "status.json", record)
 
         return status_for(args.job)
@@ -538,10 +654,26 @@ def add_parser(sub):
     plan.add_argument("--cwd", help="Local checkout root for base verification")
     plan.add_argument("--path", action="append", help="Exact permitted file. Omit for report only.")
     plan.add_argument("--task", required=True, help="Brief sent as plain text. No local context is added.")
+    plan.add_argument("--branch", help="Clone only this published branch in the default environment")
+    plan.add_argument("--public-research", action="store_true", help="Public web searches only, no checkout")
+    show_plan = operations.add_parser("show", allow_abbrev=False, help="Revalidate the exact local preview")
+    show_plan.add_argument("job")
+    show_plan.add_argument("--confirm", required=True)
+    reserve = operations.add_parser("reserve", allow_abbrev=False, help="Reserve capacity for direct native CLI use only")
+    reserve.add_argument("job")
+    reserve.add_argument("--confirm", required=True, help="Single digest or batch ID")
+    reserve.add_argument("--approval", required=True)
     submit = operations.add_parser("start", allow_abbrev=False, help="Submit once and wait for the CLI")
     submit.add_argument("job")
     submit.add_argument("--confirm", help="Digest of the exact approved preview")
     submit.add_argument("--approval", required=True, help="Owner's own words approving Cloud for this scope")
+    for op in (plan, batch, reserve, submit):
+        op.add_argument("--catalog", help="Fresh trusted Codex desktop environment list")
+    for name in ("pilot", "audit-search"):
+        inspect = operations.add_parser(name, allow_abbrev=False)
+        inspect.add_argument("job")
+        inspect.add_argument("--receipt", required=True)
+        inspect.set_defaults(native_thread=None, discard=None)
     operations.add_parser("status", allow_abbrev=False).add_argument("job")
     receive = operations.add_parser("collect", allow_abbrev=False, help="Verify a trusted local desktop receipt")
     receive.add_argument("job")
@@ -563,7 +695,8 @@ def command(args):
         elif args.operation == "status":
             result = status_for(args.job)
         else:
-            result = {"prepare": prepare, "batch": make_batch, "start": start, "collect": collect}[args.operation](args)
+            result = {"prepare": prepare, "batch": make_batch, "start": start, "collect": collect,
+                      "reserve": start, "show": show, "pilot": collect, "audit-search": collect}[args.operation](args)
     except (OSError, KeyError, TypeError, IndexError, AttributeError, subprocess.SubprocessError) as exc:
         raise ValueError(f"Cloud job remains unverified ({type(exc).__name__}). Check the plan, CLI and receipt.") from exc
     print(json.dumps(result, ensure_ascii=True))

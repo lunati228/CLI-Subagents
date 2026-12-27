@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.108 (unreleased)
+
+- Cloud managers can reserve native slots, check a published branch in the default environment and verify the first checkout before starting more workers. Public search is opt-in for reports without a repository.
+
 ## 0.2.107 (unreleased)
 
 - Command summaries in follow, peek and the live feed mask recognized credential arguments before shortening them. Original event files are unchanged.

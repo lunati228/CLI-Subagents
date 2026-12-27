@@ -1,15 +1,34 @@
 """Compare login identities using the pinned Codex client's public, read-only account method."""
 
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import time
 
 
-def chatgpt_id(binary: str, env: dict[str, str], auth_options: list[str], scratch=None):
+@contextmanager
+def probe_dir(scratch):
+    """Windows can keep an exited child's working directory locked briefly."""
+    temp = tempfile.TemporaryDirectory(dir=scratch)
+    try:
+        yield temp.name
+    finally:
+        for delay in (0.1, 0.4, 1, 2, 4, 8):
+            try:
+                temp.cleanup()
+                break
+            except PermissionError:
+                time.sleep(delay)
+        else:
+            temp.cleanup()
+
+
+def chatgpt_id(binary: str, env: dict[str, str], auth_options: list[str], scratch=None, *, workspace=False):
     """Return only the opaque user ID in memory. Never print account responses."""
-    with tempfile.TemporaryDirectory(dir=scratch) as empty:
+    with probe_dir(scratch) as empty:
         server = subprocess.Popen(
             [binary, "app-server", "--stdio", *auth_options],
             cwd=empty, env={**env, "CODEX_SQLITE_HOME": str(Path(empty) / "db")},
@@ -39,6 +58,9 @@ def chatgpt_id(binary: str, env: dict[str, str], auth_options: list[str], scratc
             if isinstance(result, dict) and (result.get("account") or {}).get("type") == "chatgpt":
                 user = result.get("userId")
                 if isinstance(user, str) and user.strip():
+                    if workspace:
+                        limits = request("account/rateLimits/read", {}, 3)
+                        return limits.get("accountId") if isinstance(limits, dict) else None
                     return user
         except (ValueError, AttributeError, OSError):
             return None

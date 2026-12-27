@@ -1,6 +1,6 @@
 # Codex Cloud for a local manager
 
-Run locally by default. A batch is one list of independent tasks for one saved environment, repository and commit. Choose it for the current request. Never preapprove future work or create standing permission by project. Use `csa cloud` with CSA 0.2.105 or later. The examples below use `csa-cloud`, the separate Windows launcher for installations where the main CSA must stay on an older version. Replace it with `csa cloud` on a standard installation.
+Run locally by default. A batch is one list of independent tasks for one approved environment, repository and commit. Choose it for the current request. Never preapprove future work or create standing permission by project. Use `csa cloud` with CSA 0.2.108 or later. The examples below use `csa-cloud`, the separate Windows launcher for installations where the main CSA must stay on an older version. Replace it with `csa cloud` on a standard installation.
 
 ## Requirements
 
@@ -10,19 +10,39 @@ Submission uses the signed Windows x64 executable from [OpenAI's 0.180.0 package
 
 - Claude managing a Codex job, or Codex targeting a verified different subscription, can use `csa-cloud start`. Same-account dispatch through CSA is refused for both single jobs and batches. If the login folders differ, CSA compares ChatGPT user IDs via the official local app-server. Unknown identity stops the start.
 - Codex on its own account runs the official Codex CLI directly. The desktop sidebar thread tool in the tested version offers local and worktree targets. `spawn_agent` does not select a hosted environment. Use the direct procedure below.
-- All paths need the same owner approval, quota checks and local verification. A direct CLI invocation runs outside CSA's scheduler. Check available capacity yourself and include all active workers. Never use it to bypass a limit or a denied action.
+- All paths need the same owner approval, quota checks and local verification. Reserve capacity for each direct launch. Also count any workers running outside CSA. Never use it to bypass a limit or a denied action.
 
-## Prepare once
+## Choose the environment
 
-1. Confirm the owner permits the scope, repository (or none) and saved environment. Check the environment ID, repository permissions and subscription allowance in Codex desktop. Keep personal connections, secrets, write access and unrelated repos out. Never upload local files, push a branch or grant access to prepare a task.
-2. Keep jobs requiring local hooks, enforceable read-only access or PC resources local. Cloud uses a separate Linux VM. A Claude manager can submit from a shell. A Codex desktop manager on the same subscription needs to collect. A Codex session cannot start a CSA worker on its own seat.
-3. Put one or more briefs in a local JSON file. Use a string for a report or name exact files for edits. Choose separate files for each worker. The manager writes this list for the owner to approve.
+1. Confirm the owner explicitly approves Cloud, the scope, account, environment, repository or none, branch and edit paths. Keep the exact quote local. It must include the word `Cloud` and at least three words. Check it against the conversation. A generic go-ahead fails. A changed scope requires fresh approval.
+2. Prefer the [default environment](https://learn.chatgpt.com/docs/environments/cloud-environments) with an existing GitHub connection. Each worker clones only the named published branch. A local-only base stays local. Never publish a branch, send local files, grant access, change a login or retry a locked environment draft to unblock a worker. No browser session is required for this route.
+3. Check subscription capacity and export the complete environment list from Codex desktop into a private workspace outside any repository. Use the same login for the desktop and target CLI. Refresh after 15 minutes. Keep this file local.
+
+```javascript
+const read = response => JSON.parse(response.content[0].text)
+const {accountId} = read(await tools.mcp__codex_app__get_usage_limits({}))
+let cursor, environments = []
+do {
+  const page = read(await tools.mcp__codex_app__list_cloud_environments({cursor}))
+  environments.push(...page.environments)
+  cursor = page.nextCursor
+} while (cursor)
+const body = JSON.stringify({accountId, environments, capturedAt:Date.now()/1000, nextCursor:null})
+await tools.apply_patch("*** Begin Patch\n*** Add File: work/env-list.json\n+" + body + "\n*** End Patch")
+```
+
+Use the exact ID returned. Keep any workspace prefix. Only identical empty default entries can repeat. The environment must be ready and runnable. For a saved checkout without `branch`, verify the origin and commit are already checked out. Include `github` in the local catalog with the approved repository's numeric `id` and `full_name` from `gh api --hostname github.com repos/OWNER/REPOSITORY --jq '{id,full_name}'` on an existing authorized login. CSA requires that one mount. No-repository reports require zero mounts. A matching workspace and a local preview cannot prove the service will accept a saved ID.
+
+## Prepare a batch or one job
+
+The manager creates the list. Use separate files per worker. Omit paths for reports.
 
 ```json
 {
-  "env": "asenvcfg_EXAMPLE",
+  "env": "asenvcfg_base",
   "repo": "OWNER/REPOSITORY",
-  "cwd": "CHECKOUT",
+  "branch": "dev/sample",
+  "cwd": "CLEAN_CHECKOUT",
   "tasks": [
     "Review input parsing against the committed examples. Report mismatches.",
     {"task": "Fix the documented timeout and add a test.", "paths": ["src/timer.py", "tests/test_timer.py"]}
@@ -30,44 +50,55 @@ Submission uses the signed Windows x64 executable from [OpenAI's 0.180.0 package
 }
 ```
 
-With no checkout use `"repo": "none"`, omit `cwd` and give report tasks only. The default account is primary. A different eligible subscription can be named in the JSON with `account`. Astra High and the configured limits still apply. Preview locally, review the outgoing text and obtain one explicit approval covering the list. A changed scope requires a new preview and approval.
-
 ```text
-csa-cloud batch tasks.json
+csa-cloud batch tasks.json --catalog work/env-list.json
+csa-cloud prepare --env asenvcfg_base --repo OWNER/REPOSITORY --branch dev/sample --cwd CLEAN_CHECKOUT --catalog work/env-list.json --task "Review input parsing"
+csa-cloud show JOB_ID --confirm JOB_DIGEST
 ```
 
-For Claude or a verified different account, launch the approved batch with the ID from the preview.
+Review each outgoing prompt. `show` reconstructs it and checks the original digest. Never send the plan JSON or the approval to the worker. Before dispatch CSA checks a clean checkout, the exact origin tracking branch and GitHub's published tip. The worker must run the printed first command unchanged. It checks origin, branch, commit, tree, clean status and tracked rule files in the edit scopes. Read the receipt to confirm the worker followed applicable instructions. Keep work that needs enforceable read-only permissions, personal skills, local hooks or Windows resources on the PC.
 
-```text
-csa-cloud start BATCH_ID --approval "OWNER'S EXACT CLOUD APPROVAL"
-csa-cloud status BATCH_ID
-csa-cloud pending
-```
-
-Repository tasks require a saved environment with the exact clean checkout. The default empty environment supports reports only. A GitHub connector read does not supply a checkout. The [collector](../src/cli_subagents/cloud.py) rejects MCP tool calls, nested delegation and model reroutes.
-
-The batch ID binds the full preview. Approval text stays local. The manager must check the quote against the conversation. Run start in the background. Exit 3 means inspect the records. The scheduler shares local CSA slots and runs additional tasks as capacity frees. Upgrade all local launchers to 0.2.105 for disconnected Cloud reservations to be recognized across clients. If a limit blocked tasks, repeating the approved start within 24 hours skips all previously attempted jobs. Never retry a disconnected job or automatically switch accounts. Use desktop to interrupt a running worker.
+For public research use `--env asenvcfg_base --repo none --public-research` with the catalog, or set `"public_research": true` on a no-repository batch. Send only public information. Collection accepts only documented search, open, find and click calls through `codex_apps` tool `search_service.web_run`. Review the actual queries and sources locally. These are receipt checks. They cannot prevent a worker from making a call. `audit-search JOB_ID --receipt FILE` checks an older bound public report without changing its outcome or running it again.
 
 ## Direct native dispatch from Codex
 
-Use the approved preview's exact `outgoing` text on stdin. From an empty folder outside Git, use the signed Codex 0.180.0 binary named above or a compatible later CLI. In a separate process use only the selected ChatGPT login with no API key or provider overrides. Keep the emitted thread ID and job ID together. Run once per approved task within the available capacity.
+For the same primary login, reserve one job at a time just before launching it. Supply the batch ID for a batch member or its digest for a single job. Reservation verifies the subscription, workspace, policy and available slots. It records a pending job without starting Codex. Never repeat a reservation or launch on uncertain delivery.
+
+```text
+csa-cloud reserve JOB_ID --confirm BATCH_ID_OR_SINGLE_DIGEST --catalog work/env-list.json --approval "OWNER'S EXACT CLOUD APPROVAL"
+```
+
+From an empty directory outside Git, use the returned signed `binary`, exact `env` and UTF-8 `outgoing` string as stdin. Use the selected ChatGPT login without API keys or provider overrides. Write raw stdout directly to the returned `events_file` and keep stderr separate. Never edit or combine logs. An empty idle thread can be discarded only when its ID matches a unique recorded start and no turn was previously observed. Without evidence of what happened, leave the reservation pending.
 
 ```text
 codex exec --cloud --env ENV_ID --ignore-user-config --skip-git-repo-check --json -m gpt-6.3-astra --effort high -
 ```
 
-The native CLI submits one turn. It does not import patches, schedule a CSA batch, or recover an interrupted stream. Never use a resume prompt just to check the status. Keep a direct task out of `csa-cloud start`. Once it is terminal, use the receipt procedure below with `--native-thread THREAD_UUID --approval "ORIGINAL CLOUD APPROVAL"`. For a single preview outside a batch also supply `--confirm DIGEST`. This links the existing turn to the local review record without a launch.
+In PowerShell 7.4 or later, keep the reservation JSON in `$p` and use native stdout redirection. Check the reservation succeeded before continuing. Use this command once in place of the generic example above.
+
+```powershell
+if ($env:OPENAI_API_KEY -or $env:OPENAI_BASE_URL -or $env:CODEX_API_KEY -or $env:CODEX_HOME) { throw 'Unexpected profile override' }
+if (Test-Path -LiteralPath $p.events_file) { throw 'Check the existing job' }
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$p.outgoing | & $p.binary exec --cloud --env $p.env --ignore-user-config --skip-git-repo-check --json -m $p.model --effort $p.effort - > $p.events_file
+```
+
+Use the first approved branch job as the pilot. Get its `thread.started` ID. If stdout is buffered, use desktop `list_threads` with `mode: "history", hostId: "durable"` and page through candidates. The list may omit the job ID. Read candidate threads and match the exact job in the user message. Never bind by title or time alone. Stop on ambiguity. Read the full live receipt below and run `csa-cloud pilot JOB_ID --receipt FILE`. Only fan out once it verifies the exact prompt, checkout, model and High effort. Each job needs its own reservation. Re-read the complete idle thread before collection. If evidence is missing, keep the job pending. Never send follow-ups to poll.
+
+## Claude or verified different account
+
+Use `csa-cloud start BATCH_ID --catalog work/env-list.json --approval "OWNER'S EXACT CLOUD APPROVAL"` or `start JOB_ID --confirm DIGEST` with the same options. Check one pilot before approving broader work. Exit 3 means inspect `csa-cloud status BATCH_ID` and `csa-cloud pending`. CSA uses available slots. A repeat within 24 hours skips attempted jobs. Never retry a disconnected job or switch accounts. Use desktop to interrupt a running worker.
 
 ## Collect in Codex desktop
 
 Use `status BATCH_ID` for job and thread IDs. The trusted manager reads the actual turn, including every page of tool output. Never accept a receipt provided by a worker. For a batch, run this in the Codex desktop JavaScript tool with its thread IDs. Use a private workspace outside any repository. Only the local receipt goes into `work/`.
 
 ```javascript
-const readAll = async (id,limit=100)=>{
+const readAll = async (id,live=false,limit=100)=>{
  if(!/^[a-f0-9-]{36}$/.test(id))throw Error('Missing thread ID')
  const read=async q=>JSON.parse((await tools.mcp__codex_app__read_thread({threadId:id,includeOutputs:true,maxOutputCharsPerItem:20000,itemLimit:limit,...q})).content[0].text)
  const receipt=await read({includeTurns:true,turnLimit:2})
- if(receipt.thread.id!==id||receipt.thread.status.type!=='idle'||receipt.turns.length>1||receipt.page.hasMore)throw Error('Incomplete or active thread')
+ if(receipt.thread.id!==id||(!live && receipt.thread.status.type!=='idle')||receipt.turns.length>1||receipt.page.hasMore)throw Error('Incomplete or active thread')
  if(!receipt.turns.length)return receipt
  const t=receipt.turns[0],seen=new Set()
  while(t.nextItemCursor){
@@ -82,14 +113,14 @@ const readAll = async (id,limit=100)=>{
  return receipt
 }
 for (const id of ["THREAD_UUID"]) {
-  const receipt = await readAll(id)
-  const file = "work/cloud-" + id + ".json"
+  const receipt = await readAll(id) // use readAll(id,true) for the pilot
+  const file = "work/cloud-" + id + "-" + Date.now() + ".json"
   const body = JSON.stringify(receipt).replace(/[\u2028\u2029]/g, c => "\\u" + c.charCodeAt(0).toString(16))
   text(await tools.apply_patch("*** Begin Patch\n*** Add File: " + file + "\n+" + body + "\n*** End Patch"))
 }
 ```
 
-Run `csa-cloud collect JOB_ID --receipt RECEIPT_FILE` for each job. CSA verifies the job, model, effort, base, allowed files, patch length and digest and replays the result in an isolated Git index. Receipts rely on a trusted local manager. No private API is involved.
+Run `csa-cloud collect JOB_ID --receipt RECEIPT_FILE` for each job. Only for a pre-upgrade direct launch without a reservation, add `--native-thread THREAD_UUID --approval "ORIGINAL CLOUD APPROVAL"` and `--confirm DIGEST` for a single job. CSA verifies the job, model, effort, base, allowed files, patch length and digest and replays the result in an isolated Git index. Receipts rely on a trusted local manager. No private API is involved.
 
 If pages are missing, fetch the same record again. For a truncated chunk, an authorized manager with existing access to the VM may retrieve the original `/tmp/JOB_ID.patch` and pass `--patch FILE` with the complete receipt and manifest. Otherwise keep the result unresolved. A missing effort, wrong model, missing manifest or corrupt patch cannot pass. For a confirmed terminal rejection, append `--discard "reason"`. An empty thread must match the captured thread ID. No turn is resubmitted by collecting or discarding.
 

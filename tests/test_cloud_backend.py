@@ -6,6 +6,10 @@ from hashlib import sha256
 import gzip
 import io
 import threading
+import time
+import shlex
+
+from test_cloud_checkout import shell
 import json
 import os
 from pathlib import Path
@@ -14,7 +18,7 @@ from unittest.mock import patch
 import uuid
 
 from helpers import TempHome
-from cli_subagents import cli, cloud, cloud_patch, jobs, accounts
+from cli_subagents import cli, cloud, cloud_checkout, cloud_patch, jobs, accounts
 from cli_subagents.fsutil import read_json
 
 
@@ -34,8 +38,12 @@ class CloudTests(TempHome):
         self.git_run = subprocess.run
         self.calls = []
         self.failure = None
+        self.catalog()
+        self.enterContext(patch.object(cloud, "workspace_id", return_value=self.workspace))
 
-    def cli(self, *args, code=0):
+    def cli(self, *args, code=0, catalog=True):
+        if catalog and args[0] in ("prepare", "batch", "start") and "--catalog" not in args:
+            args = (*args, "--catalog", str(self.snapshot))
         with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
             rc = cli.main(["cloud", *args])
         self.assertEqual(rc, code, err.getvalue() + out.getvalue())
@@ -169,8 +177,9 @@ class CloudTests(TempHome):
     def test_edit_overlap_scope_and_batch_tamper(self):
         with patch.object(cloud, "repo_base", return_value="a" * 40):
             error = self.batch([{"task": "one", "paths": ["file.txt"]}, {"task": "two", "paths": ["FILE.txt"]}],
-                               repo="example/sample", env="asenvcfg_fake", cwd=str(self.project), code=2)
+                               repo="example/sample", env=self.saved_checkout(), cwd=str(self.project), code=2)
             self.assertIn("same file", error)
+        self.catalog()
         p = self.batch(["one", "two"])
         path = cloud.job_dir(p["jobs"][1]["job"]) / "plan.json"
         path.write_text(json.dumps({**read_json(path), "task": "different"}))
@@ -257,6 +266,11 @@ class CloudTests(TempHome):
 
     def test_native_receipt_import_never_dispatches(self):
         p = self.plan()
+        folder, old, _ = cloud.load(p["job"])
+        old.pop("workspace")
+        (folder / "plan.json").write_text(json.dumps(old))
+        p = cloud.preview(old)
+        self.start(p, code=2)
         receipt = self.evidence(p)
         with patch.dict(os.environ, CODEX_THREAD_ID="active", CODEX_HOME=str(self.codex)), \
                 patch.object(cloud, "pinned_binary", side_effect=AssertionError):
@@ -395,7 +409,7 @@ class CloudTests(TempHome):
                      "commit-tree", tree, "-m", "fixture").decode().strip()
         git("update-ref", "HEAD", commit)
         git("update-ref", "refs/remotes/origin/main", commit)
-        p = self.cli("prepare", "--env", "asenvcfg_sample", "--repo", "example/sample", "--account",
+        p = self.cli("prepare", "--env", self.saved_checkout(), "--repo", "example/sample", "--account",
                      "primary", "--task", "Update the sample", "--cwd", str(self.project), "--path", "label.txt",
                      "--path", "blob.bin")
         self.start(p)
@@ -434,3 +448,294 @@ class CloudTests(TempHome):
         self.assertEqual(git("write-tree").decode().strip(), tree)
         self.assertEqual(git("rev-parse", "HEAD").decode().strip(), commit)
         self.assertTrue((Path(ok["folder"]) / "review.patch").is_file())
+
+
+    def saved_checkout(self):
+        env = "asenvcfg_" + "1" * 32
+        row = dict(environmentConfigId=env, status="ready", runnable=True,
+                   repositories=[dict(repositoryId="github-42")])
+        self.catalog(env, environments=[row], github=dict(full_name="example/sample", id=42))
+        return env
+
+    def catalog(self, env="asenvcfg_base", **kw):
+        self.workspace = getattr(self, "workspace", str(uuid.uuid4()))
+        row = dict(environmentConfigId=env, status="ready", runnable=True, repositories=[])
+        self.snapshot = self.root / "desktop.json"
+        data = dict(accountId=self.workspace, capturedAt=time.time(), environments=[row], nextCursor=None)
+        self.snapshot.write_text(json.dumps({**data, **kw}), encoding="utf-8")
+        return str(self.snapshot)
+
+    def test_workspace_selection_and_runnable_status(self):
+        default = "asenvcfg_base"
+        path = self.catalog()
+        row = read_json(self.snapshot)["environments"][0]
+        self.catalog(environments=[row, row])
+        self.assertEqual(cloud_checkout.catalog_workspace(default, path), self.workspace)
+        for kw in [dict(nextCursor="more"), dict(capturedAt=0), dict(environments=[]),
+                   dict(environments=[dict(row, runnable=False)]),
+                   dict(environments=[row, dict(row, status="draft")]),
+                   dict(environments=[dict(row, repositories=["other"])])]:
+            self.catalog(**kw)
+            with self.assertRaises(ValueError):
+                cloud_checkout.catalog_workspace(default, path)
+        saved = self.workspace + "~asenvcfg_" + "a" * 32
+        self.catalog(saved)
+        for wrong in [saved[:-1], saved + "~x", "~" + saved, saved.upper(), saved[1:],
+                      saved.replace(self.workspace, str(uuid.uuid4())), saved.split("~")[1]]:
+            with self.assertRaises(ValueError):
+                cloud_checkout.catalog_workspace(wrong, path)
+        row = read_json(self.snapshot)["environments"][0]
+        self.catalog(saved, environments=[row, row])
+        with self.assertRaises(ValueError):
+            cloud_checkout.catalog_workspace(saved, path)
+        self.catalog(saved)
+        args = ["prepare", "--env", saved, "--repo", "none", "--task", "Report"]
+        self.cli(*args, code=2, catalog=False)
+        p = self.cli(*args, "--catalog", path)
+        self.assertEqual(p["env"], saved)
+        with patch.object(cloud, "pinned_binary", return_value="pinned-client"), \
+                patch.object(cloud.subprocess, "run", side_effect=self.run_fake), \
+                patch.object(cloud, "workspace_id", side_effect=[str(uuid.uuid4()), self.workspace]):
+            start = ["start", p["job"], "--confirm", p["confirm"], "--approval", "Approved Cloud report",
+                     "--catalog", path]
+            self.assertIn("workspace", self.cli(*start, code=2))
+            self.assertFalse(self.calls)
+            self.cli(*start, code=3)
+            self.assertIn(saved, self.calls[0])
+
+    def reserve(self, p, *, confirm=None, code=0, tip=None):
+        with patch.dict(os.environ, CODEX_THREAD_ID="fixture", CODEX_HOME=str(self.codex)), \
+                patch.object(cloud, "pinned_binary", return_value="pinned-client"), \
+                patch.object(cloud, "chatgpt_id", return_value=self.workspace), \
+                patch.object(cloud_checkout, "published_tip", return_value=tip or p["base"]), \
+                patch.object(cloud.subprocess, "run", side_effect=self.run_fake):
+            result = self.cli("reserve", p["job"], "--confirm", confirm or p["confirm"],
+                              "--approval", "Approved this Cloud scope", "--catalog", str(self.snapshot), code=code)
+            self.assertFalse(self.calls)
+            return result
+
+    def test_public_research_scoped_evidence_and_reservation(self):
+        args = ["prepare", "--env", "asenvcfg_base", "--repo", "none", "--task", "Find public documentation",
+                "--public-research", "--catalog", self.catalog()]
+        p = self.cli(*args)
+        self.cli(*args, "--path", "file", code=2)
+        self.assertEqual(self.cli("show", p["job"], "--confirm", p["confirm"]), p)
+        self.cli("show", p["job"], "--confirm", "other", code=2)
+        self.assertEqual(self.reserve(p)["outgoing"], p["outgoing"])
+        self.reserve(p, code=2)
+        r = self.evidence(p)
+        item = dict(type="mcpToolCall", server="codex_apps", tool="search_service.web_run", status="completed",
+                    arguments=dict(system2_search_query=[dict(q="public manual")], n_tokens=300,
+                                   open=[dict(ref_id="https://example.org/doc"), dict(ref_id="turn1reddit2")],
+                                   find=[dict(ref_id="turn2view1", pattern="test")],
+                                   click=[dict(ref_id="turn2view1", id=2)]))
+        items = r["turns"][0]["items"]
+        items.insert(1, item)
+        for change in [dict(server="elsewhere"), dict(tool="unknown"), dict(type="modelRerouted"),
+                       dict(type="collabAgentToolCall"), dict(status="failed"), dict(truncated=True),
+                       dict(type="commandExecution"), dict(type="fileChange"), dict(type="unknown"),
+                       dict(arguments=dict(open=[dict(ref_id="https://127.0.0.1/")])),
+                       dict(arguments=dict(open=[dict(ref_id="https://user@example.com/")])),
+                       dict(arguments=dict(open=[dict(ref_id="file:///private")])),
+                       dict(arguments=dict(system2_search_query=[dict(q="q", extra=1)])),
+                       dict(arguments=dict(system2_search_query=[dict(q="token=secret")])),
+                       dict(arguments=dict(open=[], mystery=[]))]:
+            items[1] = dict(item, **change)
+            self.collect(p, r, code=2)
+        items[1] = item
+        r["thread"]["reasoningEffort"] = None
+        self.assertIn("High unverified", self.collect(p, r, code=2))
+        r["thread"]["reasoningEffort"] = "high"
+        self.assertEqual(self.collect(p, r)["state"], "review")
+
+    def test_audit_does_not_promote_legacy_search_or_retry(self):
+        p = self.plan()
+        self.start(p)
+        r = self.evidence(p)
+        r["turns"][0]["items"].insert(1, dict(type="mcpToolCall", server="codex_apps",
+            tool="search_service.web_run", status="completed", arguments=dict(system2_search_query=[dict(q="test")])))
+        self.assertIn("MCP", self.collect(p, r, code=2))
+        before = cloud.load(p["job"])[2]
+        result = self.cli("audit-search", p["job"], "--receipt", str(self.receipt))
+        self.assertEqual(result["search_evidence"], "compatible")
+        self.assertEqual(before, cloud.load(p["job"])[2])
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse((cloud.job_dir(p["job"]) / "result.md").exists())
+
+    def test_native_batch_accounts_for_slots_without_starting_clients(self):
+        self.set_caps(2)
+        path = self.root / "list.json"
+        path.write_text(json.dumps(dict(env="asenvcfg_base", repo="none", public_research=True,
+                                        tasks=["one", "two", "three"])))
+        b = self.cli("batch", str(path), "--catalog", self.catalog())
+        first, second, third = b["jobs"]
+        self.reserve(first, code=2)
+        for p in (first, second):
+            self.reserve(p, confirm=b["batch"])
+        self.reserve(third, confirm=b["batch"], code=2)
+        r = self.evidence(first)
+        self.collect(first, r, "--discard", "No search performed")
+        self.reserve(third, confirm=b["batch"])
+        self.assertEqual(len(self.cli("pending")["pending"]), 2)
+
+    def branch_plan(self):
+        def git(*args):
+            return cloud_patch.git(self.project, *args).decode().strip()
+        git("init", "-q", "--object-format=sha1", "-b", "dev/test")
+        git("remote", "add", "origin", "https://github.com/example/sample")
+        (self.project / "src").mkdir()
+        (self.project / "AGENTS.md").write_bytes(b"Read the scoped rules.\n")
+        (self.project / "src/AGENTS.override.md").write_bytes(b"Use local tests.\n")
+        (self.project / "src/data").write_bytes(b"old\n")
+        git("add", ".")
+        commit = git("-c", "user.name=Test", "-c", "user.email=t@example.invalid",
+                     "commit-tree", git("write-tree"), "-m", "fixture")
+        git("update-ref", "HEAD", commit)
+        git("update-ref", "refs/remotes/origin/dev/test", commit)
+        args = ["prepare", "--env", "asenvcfg_base", "--repo", "example/sample", "--task", "Edit sample",
+                "--cwd", str(self.project), "--path", "src/data", "--catalog", self.catalog()]
+        for branch in ["main", "-x", "a;echo", "a..b", "dev/test'"]:
+            self.cli(*args, "--branch=" + branch, code=2)
+        return self.cli(*args, "--branch", "dev/test")
+
+    def test_branch_pilot_then_verified_patch(self):
+        p = self.branch_plan()
+        self.assertEqual(sorted(p["rules"]), ["AGENTS.md", "src/AGENTS.override.md"])
+        self.assertNotIn(str(self.project), p["outgoing"])
+        self.assertIn("Stale", self.reserve(p, tip="b"*40, code=2))
+        (self.project / "extra").write_bytes(b"private")
+        self.reserve(p, code=2)
+        (self.project / "extra").unlink()
+        self.reserve(p)
+        r = self.evidence(p, [cloud_checkout.marker(p)])
+        turn = r["turns"][0]
+        command = turn["items"][1]
+        command["command"] = "/bin/bash -lc " + shlex.quote(cloud_checkout.script(p))
+        r["thread"]["status"]["type"] = "active"
+        turn["status"] = "inProgress"
+        turn["items"].pop()
+
+        def pilot(code):
+            self.receipt.write_text(json.dumps(r))
+            return self.cli("pilot", p["job"], "--receipt", str(self.receipt), code=code)
+        for obj, key, wrong in [(r["page"], "nextCursor", "more"), (turn, "nextItemCursor", "more"), (command, "exitCode", 1),
+                                (command["output"], "truncated", True), (command["output"], "text", "CSA0 wrong"),
+                                (command, "command", "echo forged"), (r["thread"], "reasoningEffort", None)]:
+            old = obj.get(key)
+            obj[key] = wrong
+            pilot(2)
+            obj[key] = old
+        for key in ["environmentConfigId", "accountId"]:
+            r["thread"][key] = "unrelated"
+            pilot(2)
+            del r["thread"][key]
+        turn["items"].insert(1, dict(type="fileChange"))
+        pilot(2)
+        turn["items"].pop(1)
+        self.assertEqual(pilot(0)["thread_id"], self.thread)
+        events = cloud.job_dir(p["job"]) / "events.jsonl"
+        events.write_text(json.dumps(dict(type="thread.started", thread_id=str(uuid.uuid4()))))
+        pilot(2)
+        events.unlink()
+        r["thread"]["id"] = str(uuid.uuid4())
+        pilot(2)
+        r["thread"]["id"] = self.thread
+        self.collect(p, r, code=2)
+        r["thread"]["status"]["type"] = "idle"
+        turn["status"] = "completed"
+        self.collect(p, dict(r, turns=[]), "--discard", "stale", code=2)
+        file = self.project / "src/data"
+        file.write_bytes(b"changed\n")
+        cloud_patch.git(self.project, "add", "src/data")
+        tree = cloud_patch.git(self.project, "write-tree").decode().strip()
+        diff = cloud_patch.git(self.project, "diff", "--cached", "--binary", "--full-index", p["base"])
+        cloud_patch.git(self.project, "read-tree", p["base"])
+        file.write_bytes(b"old\n")
+        packed = gzip.compress(diff)
+        header = f"CSA2 {p['base']} {tree} {len(diff)} {sha256(diff).hexdigest()} {len(packed)}"
+        turn["items"].extend(self.evidence(p, [header, "CSA2-0 " + base64.b64encode(packed).decode()])
+                             ["turns"][0]["items"][1:])
+        ok = self.collect(p, r)
+        self.assertEqual(ok["state"], "review")
+        self.assertEqual(file.read_bytes(), b"old\n")
+
+    def test_actual_single_branch_checkout_script(self):
+        if not shell():
+            self.skipTest("requires a POSIX shell")
+        p = self.branch_plan()
+        script = cloud_checkout.script(p).replace("dest=/tmp/", "dest=./")
+        self.assertIn(cloud_checkout.script(p), p["outgoing"])
+        url = "https://github.com/example/sample.git"
+        # A local repository substitutes for GitHub. All network protocols are disabled.
+        env = dict(os.environ, GIT_ALLOW_PROTOCOL="file", REWRITE="url." + self.project.as_uri() + ".insteadOf=" + url)
+        script = script.replace("git clone ", 'git -c "$REWRITE" clone ')
+        for i, bad in enumerate([p["tree"], p["base"], p["rules"]["AGENTS.md"], None]):
+            folder = self.root / str(i)
+            folder.mkdir()
+            check = script.replace(bad, "b" * 40) if bad else script
+            result = subprocess.run([shell(), "-c", check], cwd=folder, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, not bad, result.stderr)
+            self.assertEqual(result.stdout.strip(), "" if bad else cloud_checkout.marker(p))
+
+    def test_require_scope_for_all_environments(self):
+        for bad in ["asenvcfg_bad-", "asenvcfg_" + "a" * 31, "asenvcfg_a", "asenvcfg_" + "a" * 33]:
+            with self.assertRaises(ValueError):
+                cloud_checkout.environment_id(bad)
+        self.cli("prepare", "--env", "asenvcfg_base", "--repo", "none", "--task", "Check", catalog=False, code=2)
+        env = self.saved_checkout()
+        for repo in ["none", "example/other"]:
+            with self.assertRaises(ValueError):
+                cloud_checkout.catalog_workspace(env, self.snapshot, repo)
+        data = read_json(self.snapshot)
+        data["environments"][0]["repositories"].append(dict(repositoryId="github-43"))
+        self.snapshot.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            cloud_checkout.catalog_workspace(env, self.snapshot, "example/sample")
+        self.assertFalse(cloud_patch.safe_path("src/AGENTS.override.md"))
+
+    def test_empty_native_thread_needs_unambiguous_original_events(self):
+        p = self.plan()
+        result = self.reserve(p)
+        r = self.evidence(p)
+        r["turns"] = []
+        events = Path(result["events_file"])
+        for ids in [[], [str(uuid.uuid4())], [self.thread, self.thread], [self.thread]]:
+            events.write_bytes(b"".join(json.dumps(dict(type="thread.started", thread_id=i)).encode() + b"\n"
+                                        for i in ids))
+            ok = self.collect(p, r, "--discard", "empty", code=0 if ids == [self.thread] else 2)
+        self.assertEqual(ok["state"], "discarded")
+        self.assertFalse(ok["remote_pending"])
+
+    def test_explicit_report_change_and_missing_research(self):
+        p = self.plan()
+        self.start(p)
+        r = self.evidence(p)
+        r["turns"][0]["items"].insert(1, dict(type="fileChange"))
+        self.assertIn("report-only", self.collect(p, r, code=2))
+        self.assertIn("Missing public search", self.cli("audit-search", p["job"], "--receipt", str(self.receipt), code=2))
+
+    def test_published_tip_diagnostics(self):
+        def read(code, stdout=b""):
+            response = subprocess.CompletedProcess([], code, stdout=stdout)
+            with patch.object(cloud_checkout, "git", return_value=b"https://github.com/example/sample.git"), \
+                    patch.object(subprocess, "run", return_value=response):
+                return cloud_checkout.published_tip(self.project, "example/sample", "dev/test")
+        for code, reason in [(2, "Unpublished"), (128, "existing access"), (0, "Ambiguous")]:
+            with self.assertRaisesRegex(ValueError, reason):
+                read(code)
+        self.assertEqual(read(0, b"a" * 40 + b"\trefs/heads/dev/test\n"), "a" * 40)
+
+    def test_identity_probe_retries_only_directory_cleanup(self):
+        from cli_subagents import cloud_identity
+
+        with patch.object(cloud_identity.tempfile, "TemporaryDirectory") as make, \
+                patch.object(cloud_identity.time, "sleep"):
+            temp = make.return_value
+            temp.cleanup.side_effect = [PermissionError(), None]
+            with cloud_identity.probe_dir(None) as folder:
+                self.assertEqual(folder, temp.name)
+            make.assert_called_once()
+            self.assertEqual(temp.cleanup.call_count, 2)
+            temp.cleanup.side_effect = PermissionError()
+            with self.assertRaises(PermissionError), cloud_identity.probe_dir(None):
+                pass

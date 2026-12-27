@@ -26,7 +26,7 @@ def safe_path(name):
     return (len(name) <= 220 and all(
         re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9 _.-]*", p) and p[-1] not in " ."
         and not re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?", p)
-        and p.lower() not in ("agents.md", "claude.md", "claude.local.md", "node_modules")
+        and p.lower() not in ("agents.md", "agents.override.md", "claude.md", "claude.local.md", "node_modules")
         for p in parts))
 
 

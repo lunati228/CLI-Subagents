@@ -1173,6 +1173,11 @@ class Runner:
         if self.pool:
             attempt["pool"] = self.pool.name
         self.attempts.append(attempt)
+
+        def before_start(outcome: str, message: str) -> AttemptResult:
+            attempt.update(ended_at=time.time(), outcome=outcome, message=message)
+            return AttemptResult(outcome, message=message, session_id=session, before_start=True)
+
         self.models.worker_effort = None
         self.models.worker = None  # a previous attempt can't confirm the model of its replacement
         if self.pool:
@@ -1185,8 +1190,7 @@ class Runner:
                 attempt["continued_from"] = owner
             elif self.switching_resume_model:
                 message = f"could not copy the conversation from {owner} to {account.name}"
-                attempt.update(ended_at=time.time(), outcome=ERROR, message=message)
-                return AttemptResult(ERROR, message=message, session_id=session, before_start=True)
+                return before_start(ERROR, message)
             else:
                 claims: list[str] = []
                 if fallback_prompt and fallback_prompt != prompt:
@@ -1219,15 +1223,13 @@ class Runner:
         self.warnings += [note for note in effort_notes if note not in self.warnings]
         if spec.strict_pins and capped != requested:
             message = f"effort is pinned to {requested}, but {account.name} offers only {capped}"
-            attempt.update(ended_at=time.time(), outcome=NO_ACCOUNT, message=message)
-            return AttemptResult(NO_ACCOUNT, message=message, session_id=session, before_start=True)
+            return before_start(NO_ACCOUNT, message)
         if not self.spec.override_model and not self.spec.resume_session:
             # Admission judged one account; a queued or failover lease can lower the effort differently.
             message = model_rules.lowered_problem(self.config.model_rules, self.spec.runtime, spec.model, requested, capped,
                                                   f"{account.name}: {limits.max_effort_source or 'what it offers'}")
             if message:
-                attempt.update(ended_at=time.time(), outcome=NO_ACCOUNT, message=message)
-                return AttemptResult(NO_ACCOUNT, message=message, session_id=session, before_start=True)
+                return before_start(NO_ACCOUNT, message)
         if spec.effort is not None and capped != spec.effort:
             spec = dataclasses.replace(spec, effort=capped)
         if self.spec.runtime == "antigravity" and capped:
@@ -1239,8 +1241,7 @@ class Runner:
                 # next one may, so the run loop must fail over instead of ending.
                 message = (f"model '{spec.model}' runs at fixed effort above this account's cap "
                            f"({capped}, {account.name}) and cannot be rewritten to a safe model id")
-                attempt.update(ended_at=time.time(), outcome=NO_ACCOUNT, message=message)
-                return AttemptResult(NO_ACCOUNT, message=message, session_id=session, before_start=True)
+                return before_start(NO_ACCOUNT, message)
             rewritten = plans.replace_effort_suffix(spec.model, capped)
             if rewritten != spec.model:
                 # Failover/queued leases never passed admission's check: re-verify the
@@ -1249,8 +1250,7 @@ class Runner:
                     # NO_ACCOUNT, not ERROR: fail over to an account that allows it.
                     message = (f"model '{rewritten}' (rewritten from '{spec.model}' for this account's "
                                f"effort cap) is not allowed on account '{account.name}'")
-                    attempt.update(ended_at=time.time(), outcome=NO_ACCOUNT, message=message)
-                    return AttemptResult(NO_ACCOUNT, message=message, session_id=session, before_start=True)
+                    return before_start(NO_ACCOUNT, message)
                 spec = dataclasses.replace(spec, model=rewritten)
         preflight = getattr(self.runtime, "preflight", None)
         blocked = preflight(self.runtime_config, account) if preflight else None
@@ -1275,9 +1275,7 @@ class Runner:
             box = sandbox.for_job(self.config.sandbox, self.runtime, spec.access)
         except Exception as exc:  # MxcError, or anything unexpected: the job never runs unsandboxed
             detail = str(exc) if isinstance(exc, sandbox.SandboxError) else f"{type(exc).__name__}: {exc}"
-            result = AttemptResult(ERROR, message=f"sandbox: {detail}", session_id=session, before_start=True)
-            attempt.update(ended_at=time.time(), outcome=result.outcome, message=result.message)
-            return result
+            return before_start(ERROR, f"sandbox: {detail}")
         if box is not None:
             spec = dataclasses.replace(spec, sandbox=True, sandbox_backend={"name": box.name, "command": box.command, "probe": box.probe})
             attempt["sandbox"] = box.label
@@ -1290,14 +1288,11 @@ class Runner:
                 setup = resources.enter_context(prepare_attempt(self.runtime_config, account, spec))
         except AccountSetupBusy as exc:
             message = f"Antigravity setup for {account.name} is busy: {exc}"
-            attempt.update(ended_at=time.time(), outcome=NO_ACCOUNT, message=message)
-            return AttemptResult(NO_ACCOUNT, message=message, session_id=session, before_start=True)
+            return before_start(NO_ACCOUNT, message)
         except Exception as exc:  # setup problems must not kill the job silently
             message = f"shared setup for {account.name} failed: {type(exc).__name__}: {exc}"
             if prepare_attempt is not None:
-                result = AttemptResult(ERROR, message=message, session_id=session, before_start=True)
-                attempt.update(ended_at=time.time(), outcome=result.outcome, message=message)
-                return result
+                return before_start(ERROR, message)
             setup = {}
             self.warnings.append(message)
         for key in ("conflicts", "warnings"):
@@ -1310,9 +1305,7 @@ class Runner:
                 prompt = required_context(spec.cwd, spec.read_first) + prompt
             launch = self.runtime.launch(self.runtime_config, account, spec, prompt, setup)
         except Exception as exc:
-            result = AttemptResult(ERROR, message=f"could not start the worker: {exc}", session_id=session, before_start=True)
-            attempt.update(ended_at=time.time(), outcome=result.outcome, message=result.message)
-            return result
+            return before_start(ERROR, f"could not start the worker: {exc}")
         attempt["session_id"] = launch.session_id
         for message in launch.warnings:
             if message not in self.warnings:
@@ -1331,9 +1324,7 @@ class Runner:
             if stopped:
                 # Stopped during prep/launch construction: abort before spawning the
                 # worker. The caller releases the lease (run()'s finally).
-                result = AttemptResult(stopped, message=stopped, session_id=session, before_start=True)
-                attempt.update(ended_at=time.time(), outcome=result.outcome, message=result.message)
-                return result
+                return before_start(stopped, stopped)
             try:
                 with worker_process(
                     argv, cwd=self.spec.cwd, env=env, stdin=subprocess.PIPE,
@@ -1369,10 +1360,7 @@ class Runner:
             except OSError as exc:
                 if not attempt["before_start"]:
                     raise
-                result = AttemptResult(ERROR, message=f"could not start the worker: {exc}", session_id=session,
-                                       before_start=True)
-                attempt.update(ended_at=time.time(), outcome=result.outcome, message=result.message)
-                return result
+                return before_start(ERROR, f"could not start the worker: {exc}")
             finally:
                 self.status(child_pid=None, child_started=None)
                 # The worker tree is stopped: run the post-command check of every
@@ -1392,10 +1380,8 @@ class Runner:
         stderr_tail = _read_tail(stderr_path, 4000)
         if sandbox_failure:
             result = AttemptResult(ERROR, message=sandbox_failure, text=parser.last_text, session_id=parser.session_id)
-        elif stop_reason == CANCELLED:
-            result = AttemptResult(CANCELLED, message="cancelled", text=parser.last_text, session_id=parser.session_id)
-        elif stop_reason == PAUSED:
-            result = AttemptResult(PAUSED, message="paused", text=parser.last_text, session_id=parser.session_id)
+        elif stop_reason in (CANCELLED, PAUSED):
+            result = AttemptResult(stop_reason, message=stop_reason, text=parser.last_text, session_id=parser.session_id)
         elif stop_reason == EARLY_STOP and self._early is not None:
             result = dataclasses.replace(
                 self._early, text=self._early.text or parser.last_text, session_id=self._early.session_id or parser.session_id
@@ -1518,9 +1504,7 @@ class Runner:
                                     min(EARLY_DRAIN_SECONDS, max(0.0, remaining)))
                         return EARLY_STOP
             if raw:
-                events.write(raw if raw.endswith(b"\n") else raw + b"\n")
-                events.flush()
-                self._handle_line(raw, parser, account)
+                self._record_line(raw, parser, account, events)
             if self.spec.strict_pins and self.models.pin_error() and process.poll() is None:
                 kill_tree(process.pid)
                 return ERROR
@@ -1560,9 +1544,7 @@ class Runner:
         deadline = time.monotonic() + max(0.0, EARLY_DRAIN_SECONDS if seconds is None else seconds)
         while True:
             for raw in pending:
-                events.write(raw if raw.endswith(b"\n") else raw + b"\n")
-                events.flush()
-                self._handle_line(raw, parser, account)
+                self._record_line(raw, parser, account, events)
             pending = []
             if time.monotonic() >= deadline:
                 # A producer that never pauses would otherwise keep this loop fed past
@@ -1576,6 +1558,11 @@ class Runner:
                 return
             if raw:
                 pending = [raw]
+
+    def _record_line(self, raw: bytes, parser: Any, account: Account, events) -> None:
+        events.write(raw if raw.endswith(b"\n") else raw + b"\n")
+        events.flush()
+        self._handle_line(raw, parser, account)
 
     def _handle_line(self, raw: bytes, parser: Any, account: Account) -> None:
         try:

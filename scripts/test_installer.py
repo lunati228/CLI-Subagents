@@ -31,10 +31,14 @@ class Installer(unittest.TestCase):
         guide = (ROOT / "commands/delegate.md").read_text(encoding="utf-8")
         examples = guide.split("`")[1::2]
         command, = [line for line in examples if line.startswith("csa run ")]
-        pins = next((line for line in examples if line.startswith("--strict-pins")), "")
+        runtime, = [line for line in examples if line == "--runtime codex"]
+        options = [line for line in examples if line.startswith("--") and " " not in line]
+        self.assertEqual(options, ["--account", "--model", "--effort", "--strict-pins"])
+        account, model, effort, pins = options
         args = shlex.split(command.replace("<absolute path of the current project>", ".").replace("<task file>", "task.md"))
-        job = build_parser().parse_args([*args[1:], "--runtime", "codex", "--model", "chosen",
-                                         "--effort", "high", *shlex.split(pins)])
+        job = build_parser().parse_args([*args[1:], *shlex.split(runtime), account, "spare", model, "chosen",
+                                         effort, "high", pins])
+        self.assertEqual((job.runtime, job.account), ("codex", "spare"))
         self.assertEqual((job.command, job.watch, job.access, job.prompt_file), ("run", True, "read", "task.md"))
         self.assertEqual((job.model, job.effort, job.strict_pins), ("chosen", "high", True))
         self.assertIn("strict_pins: true", examples)

@@ -103,7 +103,9 @@ def test_entry_points(files):
         for node in tree.body:
             if node.lineno >= last_class:
                 break
-            if not isinstance(node, ast.If) or ast.unparse(node.test) != "__name__ == '__main__'":
+            if not isinstance(node, ast.If):
+                continue
+            if ast.unparse(node.test) not in ("__name__ == '__main__'", "'__main__' == __name__"):
                 continue
             if any(isinstance(call, ast.Call) and ast.unparse(call.func) == "unittest.main"
                    for call in ast.walk(node)):

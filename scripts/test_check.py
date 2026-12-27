@@ -42,9 +42,10 @@ class RepositoryChecks(unittest.TestCase):
         path = Path("test_direct.py")
         start = 'if __name__ == "__main__":\n    unittest.main()\n'
         case = 'class UpdateTests(unittest.TestCase): pass\n'
-        path.write_text(start + case, encoding="utf-8")
-        self.assertEqual(list(check.test_entry_points({path.name})),
-                         ["test_direct.py:1: move unittest.main() below the last test class"])
+        for guard in (start, 'if "__main__" == __name__:\n    unittest.main()\n'):
+            path.write_text(guard + case, encoding="utf-8")
+            self.assertEqual(list(check.test_entry_points({path.name})),
+                             ["test_direct.py:1: move unittest.main() below the last test class"])
         path.write_text(case + start, encoding="utf-8")
         self.assertEqual(list(check.test_entry_points({path.name})), [])
 

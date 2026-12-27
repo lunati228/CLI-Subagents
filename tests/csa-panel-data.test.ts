@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { AgentInfo } from 'claude-code'
+import type { Account } from '../types'
 
 import {
   activeJob, agentRows, ago, appendLive, appRow, cleanTitle, costSummary, endedJobs, jobControls, modelName, parseFeed,
@@ -150,7 +151,8 @@ test('usage treats the main login as such under any name', () => {
 })
 
 test('usage shows extra subscription seats under the CLI seat with its refresh notes', () => {
-  const seat = (account: string, plan: string, extra: Record<string, unknown>) => ({
+  type Reading = Pick<Account, 'updated_at' | 'checked_at' | 'check_failed'>
+  const seat = (account: string, plan: string, extra: Reading) => ({
     runtime: 'claude', account, plan, state: 'ok', cooldown_until: null, running_jobs: 0, max_jobs: 2,
     source: 'claude /usage', label: account, check_failed: false,
     windows: [

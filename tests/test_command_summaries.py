@@ -14,8 +14,18 @@ from cli_subagents.runtimes.base import JobSpec
 
 
 class CommandSummaries(TempHome):
+    def test_keep_non_sensitive_options_and_shell_boundaries(self):
+        for command in ("git log --author=Alice", "show --max-tokens=200"):
+            with self.subTest(command=command):
+                self.assertEqual(summarize({"name": "run_command", "args": {"CommandLine": command}}), command)
+        for sep in (";", "&&"):
+            with self.subTest(separator=sep):
+                command = f"show --token=a{sep}echo public"
+                shown = summarize({"name": "run_command", "args": {"CommandLine": command}})
+                self.assertEqual(shown, f"show --token=***{sep}echo public")
+
     def test_sensitive_flags_mask_one_whole_argument(self):
-        for value in ("a,fixture", "a]fixture", r'"a\"fixture"', '"a`"fixture"', r'a\ fixture',
+        for value in ('"a;fixture"', '"a&fixture"', "a,fixture", "a]fixture", r'"a\"fixture"', '"a`"fixture"', r'a\ fixture',
                       '"a, fixture"', "'a b'fixture", "a=fixture"):
             for separator in (" ", "="):
                 with self.subTest(value=value, separator=separator):

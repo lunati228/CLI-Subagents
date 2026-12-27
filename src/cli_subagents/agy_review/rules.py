@@ -468,8 +468,8 @@ _SENSITIVE_ASSIGN_RE = re.compile(
 # inside a token is data, unlike the delimiters in a JSON assignment.
 _SENSITIVE_FLAG_RE = re.compile(
     r"(?i)(-{1,2}[\w-]*(?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?token|refresh[-_]?token"
-    r"|auth|credential|client[-_]?secret|private[-_]?key)[\w-]*(?:\s*=\s*|\s+))"
-    r"""(?:[^\s"'\\`^]++|[\\`^][\s\S]?|"(?:[^"\\`]|[\\`][\s\S]?)*+"?|'[^']*+'?)++"""
+    r"|auth|credential|client[-_]?secret|private[-_]?key)[\w-]*)(\s*=\s*|\s+)"
+    r"""(?:[^\s"'\\`^;&]++|[\\`^][\s\S]?|"(?:[^"\\`]|[\\`][\s\S]?)*+"?|'[^']*+'?)++"""
 )
 _AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]+")
 # Any other scheme (Authorization: token abc): the word after it is the credential.
@@ -533,6 +533,15 @@ def _sensitive_param(name: str) -> bool:
     }
 
 
+def _flag_repl(match: re.Match[str]) -> str:
+    name, separator = match[1], match[2]
+    # Keep the existing assignment rule for --name=value. "author" and "tokens"
+    # contain sensitive substrings but are ordinary option names.
+    if "=" in separator and not _sensitive_param(name.lstrip("-")):
+        return match[0]
+    return f"{name}{separator}***"
+
+
 def _redact(text: str) -> str:
     """Credentials out of a summary string before it reaches the log or the live view (GATE-21)."""
 
@@ -551,7 +560,7 @@ def _redact(text: str) -> str:
     text = _SETX_RE.sub(_setx_repl, text)
     text = _ATTACHED_PASSWORD_RE.sub(_attached_password_repl, text)
     # Resolve attached -p values first, then mask whole flags before assignment delimiters split them.
-    text = _SENSITIVE_FLAG_RE.sub(r"\1***", text)
+    text = _SENSITIVE_FLAG_RE.sub(_flag_repl, text)
     return _SENSITIVE_ASSIGN_RE.sub(_assign_repl, text)
 
 

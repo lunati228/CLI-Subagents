@@ -421,7 +421,6 @@ class SharedSetupTests(TempHome):
         self.write_config()
         self.make_primary()
         account, _ = self.prepare()
-        # Remove the skill from the primary by moving it away, then sync again.
         moved = self.root / "moved-alpha"
         (self.primary / "skills" / "alpha").rename(moved)
         _, report = self.prepare()

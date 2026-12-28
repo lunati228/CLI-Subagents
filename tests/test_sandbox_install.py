@@ -141,7 +141,7 @@ class InstallTests(SandboxBase):
 
     def test_hostile_names_never_escape(self):
         self.assert_ok(self.ensure())
-        everything = [path for path in self.root.rglob("*")]
+        everything = list(self.root.rglob("*"))
         self.assertFalse([path for path in everything if "evil" in path.name], everything)
         self.assertFalse((mxc.install_root() / "con.dll").exists())
         # Only the release folder, csa's install and its lock remain.

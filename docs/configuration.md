@@ -73,7 +73,7 @@ On supported Windows, OpenCode `edit` workers' shell commands run in csa's [MXC 
 
 Antigravity and OpenCode `read` and `edit` jobs run behind csa's review gate. Fixed rules settle the clear cases. A chain of reviewers judges the rest: tool-less model calls that each answer with one JSON verdict (see [Safety](gemini.md#safety)).
 
-The reviewers are tried in order. csa asks the next one only when the previous one gave no verdict: a usage limit, a missing login, binary or account, an error, a timeout or an answer that isn't the expected JSON. A verdict ends the chain. A denial is final, and so is an approval rated high or critical risk, which counts as a denial. When no reviewer gives a verdict, the action is denied. Each reviewer gets an even share of the time left for that check: 80 seconds per check for Antigravity (agy gives its hook 90) and 240 seconds per tool call for OpenCode (its plugin waits 300). Each reviewer is also capped at its own `timeout`, 75 seconds by default. The job's `review.jsonl` records which reviewer decided and why the ones before it didn't. The per-job decision cache remembers which reviewer gave each answer.
+The reviewers are tried in order. csa asks the next one only when the previous one gave no verdict: a usage limit, a missing login, binary or account, an error, a timeout, an answer that isn't the expected JSON, or two answers in a row that contradict themselves. A verdict ends the chain. A denial is final, and so is an approval rated high or critical risk, which counts as a denial. When no reviewer gives a verdict, the action is denied. Each reviewer gets an even share of the time left for that check: 80 seconds per check for Antigravity (agy gives its hook 90) and 240 seconds per tool call for OpenCode (its plugin waits 300). Each reviewer is also capped at its own `timeout`, 75 seconds by default. The job's `review.jsonl` records which reviewer decided and why the ones before it didn't. The per-job decision cache remembers which reviewer gave each answer.
 
 The default chain is Claude Haiku at medium effort, then GPT-6 Luna at medium effort on the primary Codex account. If a default reviewer's CLI isn't installed or set up, csa leaves it out without a warning. To add a second Codex account (here one called `spare`) between them, write the chain out: `csa doctor --runtime antigravity` and `--runtime opencode` list each reviewer as ready or skipped, with the reason.
 
@@ -123,6 +123,7 @@ max_depth = 1                # 1 = workers can't start their own subagents; 2 = 
 [claude]
 primary = "~/.claude"        # the shared setup (default: CLAUDE_CONFIG_DIR or ~/.claude)
 include_primary = false      # also run workers on the primary account
+# primary_name = "main-seat" # what the primary account is called (see "Renaming an account")
 failover = "on-limit"        # continue on the next account at a usage limit; "off" to stop
 max_jobs_per_account = 1     # parallel workers per account folder
 connectors = "account"       # "account" keeps each account's claude.ai connectors; "off" hides them
@@ -154,7 +155,7 @@ name = "plus-2"
 home = "~/.cli-subagents/homes/codex/plus-2"
 ```
 
-The `[codex]` section takes the same keys as `[claude]`, but ignores `connectors` and `edit_permission_mode`. `connectors` only applies to Claude. Codex uses its own approval and sandbox flags for each `access` level; see [Codex](codex.md#using-it). `share_parent_mcp` (default `true`) applies to Codex, Antigravity and OpenCode: workers get the parent's MCP servers (see [codex.md](codex.md#what-a-worker-gets-from-a-claude-code-session)); for Antigravity your own Gemini servers win when two have the same name. `web_search` only applies to Codex: `"disabled"`, `"cached"`, `"indexed"` or `"live"`, passed as `-c web_search="<value>"` on new and resumed runs. Leaving it unset preserves Codex's own default (`"cached"`). `windows_sandbox` only applies to Codex: on Windows, read and edit jobs get `-c windows.sandbox="<value>"` unless your Codex `config.toml` already sets `[windows] sandbox`; `"off"` adds nothing. `network_access` only applies to Codex and defaults to `true`: `edit` jobs get `-c sandbox_workspace_write.network_access=true`, so commands in the sandbox can reach the network and open local sockets (test runners such as VSTest need them). Set it to `false` to keep Codex's own default, which blocks both; see [codex.md](codex.md#using-it). `[antigravity]` takes `binary`, `default_model`, `edit_permission_mode` (`accept-edits` by default, or `auto` where the account supports it) and `share_parent_mcp`, `sandbox` and the reviewer chain below, and the account keys further down.
+The `[codex]` section takes the same keys as `[claude]`, but ignores `connectors` and `edit_permission_mode`. `connectors` only applies to Claude. Codex uses its own approval and sandbox flags for each `access` level; see [Codex](codex.md#using-it). `share_parent_mcp` (default `true`) shares the parent's MCP servers with [Codex](codex.md#what-a-worker-gets-from-a-claude-code-session), Antigravity and [OpenCode](opencode.md) workers. OpenCode only inherits them for `full` jobs. Antigravity prefers your Gemini server when names collide. `web_search` only applies to Codex: `"disabled"`, `"cached"`, `"indexed"` or `"live"`, passed as `-c web_search="<value>"` on new and resumed runs. Leaving it unset preserves Codex's own default (`"cached"`). `windows_sandbox` only applies to Codex: on Windows, read and edit jobs get `-c windows.sandbox="<value>"` unless your Codex `config.toml` already sets `[windows] sandbox`; `"off"` adds nothing. `network_access` only applies to Codex and defaults to `true`: `edit` jobs get `-c sandbox_workspace_write.network_access=true`, so commands in the sandbox can reach the network and open local sockets (test runners such as VSTest need them). Set it to `false` to keep Codex's own default, which blocks both; see [codex.md](codex.md#using-it). `[antigravity]` takes `binary`, `default_model`, `edit_permission_mode` (`accept-edits` by default, or `auto` where the account supports it) and `share_parent_mcp`, `sandbox` and the reviewer chain below, and the account keys further down.
 
 ```toml
 [antigravity]
@@ -184,15 +185,28 @@ When every extra account is disabled or explicit-only, workers without an `accou
 
 `auto_continue_with_helpers` (default `true`, every runtime) and `auto_continue_max_turns` (default 20) control what happens when a worker ends a turn successfully while helper jobs it started are still running (queued, starting or running in their stored state). Instead of ending the job, the runner resumes the same job and conversation in place with a fixed message naming the still-running helpers and telling the worker to wait for them with `subagent_wait` and carry on until its task is done. It repeats while any helper is active, at most `auto_continue_max_turns` times for one job (the counter is kept in the job's status, so a runner restart keeps counting); each continue is recorded as a `csa.auto_continue` event and shown by `csa peek`. Automatic continues are separate from follow-up turns: the follow-up cap does not block them, and a worker with an open question to its parent is never auto-continued (the turn ends, and the answer continues it as usual). With no helper active the job ends exactly as before. A job that times out is never auto-continued past its timeout: its result instead carries a note naming the helpers still running, which keep running after the job ends. Set `auto_continue_with_helpers = false` (or `auto_continue_max_turns = 0`) to turn this off.
 
+## Strict pins
+
+For a fixed choice, use `--strict-pins` on `csa run` or `csa start`, or `strict_pins: true` on `subagent_start`. Supply each choice that must stay fixed.
+
+| Choice | On retry or continuation |
+| --- | --- |
+| Account | A named account stays fixed, even with on-limit failover. A model pin alone leaves the account pool available. |
+| Model and effort | A conflicting continuation or a required effort downgrade is refused. A confirmed mismatch stops the worker and withholds its answer. |
+| Access | An omitted resume access inherits the old setting. A requested permission change still goes through the usual checks. |
+| Required documents | The job keeps its [read-first files](hosts.md#what-reaches-a-worker). Relative names resolve in the new working folder. |
+
+Check `model_check` and `effort_check` separately. A request or a missing provider report cannot confirm what ran. Nested jobs inherit strict handling of their own choices. See [pin tests](../tests/test_strict_pins.py) and [continuation tests](../tests/test_worker_context.py).
+
 ## Explicit-only accounts
 
 Set `explicit_only = true` in an account entry to keep it out of automatic selection and failover. This applies to every runtime. The account runs only when a start or a continuation names it: `--account NAME` on `csa run`, `csa start`, `csa message` or `csa resume`, or the MCP `account` field on `subagent_start`, `subagent_message` or `subagent_resume`. It must also be enabled and pass the other limits. With only explicit-only extra accounts and `include_primary = false`, unpinned jobs still fall back to the primary account.
 
-Continuing a job on another account works the same way on every runtime: name the account on the continuation (`csa message <job> --account NAME "<text>"`, `csa resume <job> --account NAME`, or `account` on `subagent_message` / `subagent_resume`) and the conversation carries over. Claude Code and Antigravity transfer the session to the named account. The other runtimes cannot move a session between account folders, so the continuation stays on the job's own account and says so. Onto an explicit-only account requires naming it. A job that started on an explicit-only account moves to a named other account the same way; unnamed, it stays only if it started there, otherwise the continuation is refused with the account it requires named. Naming the caller's own account is allowed for a continuation; fresh starts there are still refused (see the same-account rule in [Claude Code](claude-code.md#choosing-accounts-and-failover)).
+Without a conflicting [strict pin](#strict-pins), name the destination account on the continuation (`csa message <job> --account NAME "<text>"`, `csa resume <job> --account NAME`, or `account` on `subagent_message` / `subagent_resume`) and the conversation carries over. Claude Code and Antigravity try to copy the session to the named account. If the transfer fails, check the job warnings. The runner can start a new session with the original task and available output. A failed transfer during a model switch stops the attempt. The other runtimes cannot move a session between account folders, so the continuation stays on the job's own account and says so. Onto an explicit-only account requires naming it. A job that started on an explicit-only account moves to a named other account the same way; unnamed, it stays only if it started there, otherwise the continuation is refused with the account it requires named. Naming the caller's own account is allowed for a continuation; fresh starts there are still refused (see the same-account rule in [Claude Code](claude-code.md#choosing-accounts-and-failover)).
 
 `csa accounts list`, `subagent_accounts` and the `Room:` line show the flag. It defaults to `false`. `override` does not make an explicit-only account eligible for an unpinned job.
 
-On a usage limit with `failover = "on-limit"`, the next attempt goes to another enabled worker account: never an explicit-only one and never the caller's own account. A fresh job pinned to a regular account does not fail over; a continuation that named its account leases that account first (explicit-only and the caller's own included) and may then fail over the same way. With `failover = "off"` the limited job stops where it is, and its final message names the way on: `csa message <job> --account <name>`.
+On a usage limit with `failover = "on-limit"`, the next attempt goes to another enabled worker account: never an explicit-only one and never the caller's own account. A fresh job pinned to a regular account does not fail over; a continuation that named its account without strict pins leases that account first (explicit-only and the caller's own included) and may then fail over the same way. With `failover = "off"` the limited job stops where it is, and its final message names the way on: `csa message <job> --account <name>`.
 
 ## Account kind, label and pane section
 
@@ -211,6 +225,30 @@ section = "DeepSeek (OpenRouter)"   # the pane shows this key's OpenRouter spend
 | `kind` | How the account is paid for. `subscription` is a plan login whose limits `/usage` reads. `api` is a pay-per-token key: no plan reading, and job costs count as billed. `openrouter` is a key used through OpenRouter: job costs use OpenRouter prices. Unset: csa reads the account folder's `settings.json`; an OpenRouter `ANTHROPIC_BASE_URL` means `openrouter`, any other base URL, API key, auth token or `apiKeyHelper` means `api`, and anything else `subscription`. |
 | `label` | Display name for the account's row. Unset: the account name. |
 | `section` | Heading for the account's OpenRouter key spend (this month, and this week against `openrouter_weekly_cap_usd`) in the pane, shown after the Antigravity rows. Unset: the spend goes under Other accounts. |
+
+## Renaming an account
+
+An account can answer to more than one name. To rename one, give it the new `name` and list the old one in `aliases`:
+
+```toml
+[claude]
+primary_name = "main-seat"         # the primary account; it still answers to "primary"
+# primary_aliases = ["older-name"] # its other earlier names
+
+[[claude.accounts]]
+name = "office"
+aliases = ["work"]
+```
+
+Every place that takes an account name takes an alias too: `--account`, `csa accounts`, `csa message`, the tools, `pick.toml` and `[review]`. csa stores and shows the account's own name. `csa accounts list` shows the aliases.
+
+- Nothing is rewritten and no folder moves. Job folders, usage, cooldowns, weekly starts and spend stored under an old name count for the account that has it as an alias, also when a job that was already running at the rename goes on writing the old one. If both names have a cooldown, the later end holds.
+- An account without a `home` line stays in the folder of its old name, unless a folder with the new name exists. Log in again only if you move the folder yourself.
+- Keep the old name as an alias for as long as you keep its jobs. Without it, csa no longer knows whose cooldowns and jobs those are. Spend is stored by folder and still counts.
+- To undo a rename, swap the two: the old name becomes `name` again and the new one goes into `aliases`, so what was stored in between still counts. For the primary account, remove `primary_name` and put its name into `primary_aliases`.
+- A name or alias used twice within a runtime is a config error. `primary` always means the primary account.
+- An older csa ignores these settings and shows the new name as a new account, so update csa first.
+- `CSA_LIMIT_ACCOUNT` in an `on_limit` command carries the new name.
 
 ## Account spend caps
 
@@ -233,15 +271,44 @@ Both caps apply: a $300 allowance over the previous 24 hours and $500 over the p
 | `spend_since` | Optional ISO UTC date or datetime that excludes costs settled earlier, for example `"2026-10-23"` or `"2026-10-23T14:30:00Z"`. A date starts at midnight UTC; a datetime without an offset is UTC. Other timezone offsets are rejected. Each window also respects this accounting start. Move it forward to start counting anew. |
 | `spend_cap_usd` | Older single-cap form: positive, finite USD cap for accounted spend. Use this with `spend_period` instead of `spend_caps`; combining the two forms is rejected. |
 | `spend_period` | Period for `spend_cap_usd`: `"month"` by default, or `"day"`, `"week"`, `"total"`. Calendar periods use UTC: days start at midnight, weeks on Monday, and months on the first. `"total"` never rolls over. |
+| `soft_spend_caps` | `true` makes this account's caps refuse new starts only: a running job is never stopped, and `override_spend` lets a start through. `false` by default; no effect without caps. See [Soft spend caps](#soft-spend-caps). |
 | `job_budget_usd` | Most one attempt may spend, passed as its `--max-budget-usd`. Without it an attempt reserves the whole remainder, so a second job on the account finds no room until the first settles. With it, several jobs fit under the caps at once, and a job that hits it stops; a follow-up continues the same session with a new reservation. |
 
 csa sums each account's attempt `cost_usd`, including failed attempts, using the time each attempt ends. Costs come from Claude Code's `total_cost_usd`, normally a list-price estimate; managed pricing can change that estimate. A capped attempt that ends without a usable cost consumes its full granted budget, including cancellation, timeout or crash. csa does not guess prices from incomplete token events. Existing job history is imported; records with neither cost nor saved budget also consume allowance conservatively. Set `spend_since` to exclude history you intend to leave outside the allowance. Spend history survives normal job-record cleanup in a separate ledger.
 
 Before starting an attempt, csa subtracts settled spend and running reservations from each cap. It uses the smallest available remainder as the attempt's budget, or `job_budget_usd` when that is smaller. If any window has less than $1 available, the start is refused with the spend, cap and blocking window. For example, $240 spent in 24 hours and $430 in 7 days leaves $60 and $70 respectively, so the next attempt receives $60.
 
-csa reserves that budget under a lock and passes it to Claude as `--max-budget-usd`. The reservation counts against every cap until settlement. Concurrent starts see that reservation and can use only room left under every cap; increasing `max_jobs` or using `override` cannot allocate the same money twice. All running reservations count even as windows advance or `spend_since` changes. A budget stop has outcome `budget` and ends without retry or failover. `when_full = "queue"` and `override` cannot bypass spend checks.
+csa reserves that budget under a lock and passes it to Claude as `--max-budget-usd`. The reservation counts against every cap until settlement. Concurrent starts see that reservation and can use only room left under every cap; increasing `max_jobs` or using an override cannot allocate the same money twice. All running reservations count even as windows advance or `spend_since` changes. A budget stop has outcome `budget` and ends without retry or failover. `when_full = "queue"` and the override options cannot bypass these spend checks; only [soft caps](#soft-spend-caps) let an `override_spend` through.
 
 `csa accounts list`, `subagent_accounts`, `csa doctor` and the `Room:` line show every cap with its spent, reserved and remaining USD. Remaining is the amount available after reservations. `csa accounts reset NAME` clears cooldowns; use `spend_since` to reset spend accounting. A future `spend_since` refuses jobs until that time. Continuing a job that was started by naming an explicit-only account counts as naming it again: a follow-up message to the finished job (`subagent_message`) and a start with `resume_job` but no `account` both run on that account, under its spend caps, cooldowns and other limits. A continuation that names a different account moves the job there where the runtime transfers the session (Claude Code, Antigravity); on the other runtimes it stays on the explicit-only account and the continuation says so. The named account's own limits apply either way.
+
+### Soft spend caps
+
+By default a cap is hard: a job gets the remainder as its budget and stops when it is spent. If your caps are a precaution, for example so an unattended night doesn't cost too much, make them soft:
+
+```toml
+[[claude.accounts]]
+name = "api-key"
+home = "C:/Users/me/.claude-api"
+explicit_only = true
+spend_caps = [{ amount_usd = 50, window = "7d" }]
+soft_spend_caps = true
+```
+
+At or over any of its caps, the account takes no new job, and the refusal says so. Below them a job starts even with a few cents left, and csa passes it no `--max-budget-usd`. It finishes whatever it costs, including its retries, follow-up messages and auto-continue turns on that account. `override_spend=<the user's words>` (`--override-spend`) lets a job start past the cap; the words are recorded as [for any override](#user-authorized-overrides). An `override` given for more parallel jobs doesn't pass a soft cap, whatever it says.
+
+**How far over it can go.** csa learns a job's cost when an attempt ends, so running jobs don't count until then. Every job started below the cap runs to its end, and the account can go over by the full cost of all jobs running at that moment. `max_jobs` limits how many that is. For a tighter bound, also set `job_budget_usd`: running jobs then count with that budget, so jobs started together go over by less than one budget. Overrides, further turns of a running job and Claude's own overshoot come on top. `job_budget_usd` still stops a job that reaches it. It is never set for you.
+
+**What counts as a new start:**
+
+- Continuing a stopped or paused job. It keeps the original job's `override_spend`; without one it is refused at the cap and can continue later. Changing a running job's access, folder or account pauses it first, so at the cap it stays paused.
+- A helper started by a job. The job's own `override_spend` doesn't cover it.
+- Failover. An account at its soft cap is skipped unless the job has an `override_spend`. If no other account is left, the job ends and can be continued.
+- `when_full = "queue"`. A start at the cap is refused at once. If the cap is reached while a job waits for a slot, the job ends with outcome `budget` before its worker starts.
+
+**Attempts without a cost** (cancelled, timed out, crashed) count as the average of the account's attempts with a known cost, at least $1, and never more than the attempt's own budget. Under hard caps they use up their whole budget. The figure can be too low for a long job you cancelled.
+
+Listings and the `Room:` line add `soft cap`, for example `api-key explicit-only [$52.10 / $50.00 7d, $0.00 remaining, soft cap]`, and `csa usage` shows `/ $50.00 soft cap`. If you switch the setting on while jobs run, those jobs keep the budget they started with. A limit set at the provider applies as before.
 
 ### OpenRouter weekly soft cap
 
@@ -256,7 +323,7 @@ openrouter_weekly_cap_usd = 20
 section = "DeepSeek (OpenRouter)"   # optional: its own heading in the status pane
 ```
 
-Before a start on that account, csa asks OpenRouter (`GET /api/v1/key`) how much the key has spent in the current UTC week, Monday to Sunday, and caches the answer for a minute. The figure is the key's total, so use outside csa counts too. At or above the cap, csa refuses the start; `override=<the user's words>` lets one through, as with `max_jobs_by_room`. Running jobs are never stopped. If OpenRouter can't be reached, the job starts with a warning. The `Room:` line shows the spend, for example `deepseek explicit-only [OpenRouter key $7.25 / $20.00 this week, soft cap]`. This setting is for Claude accounts only and never changes the key's own limit on OpenRouter.
+Before a start on that account, csa asks OpenRouter (`GET /api/v1/key`) how much the key has spent in the current UTC week, Monday to Sunday, and caches the answer for a minute. The figure is the key's total, so use outside csa counts too. At or above the cap, csa refuses the start; `override_spend=<the user's words>` lets one through, as for [soft spend caps](#soft-spend-caps). Running jobs are never stopped, and their follow-up turns go on at the cap. If OpenRouter can't be reached, the job starts with a warning. The `Room:` line shows the spend, for example `deepseek explicit-only [OpenRouter key $7.25 / $20.00 this week, soft cap]`. This setting is for Claude accounts only and never changes the key's own limit on OpenRouter.
 
 Jobs on an account whose settings point at OpenRouter record no `cost_usd`. Claude Code's estimate is kept as `claude_code_estimate_usd` on each attempt, and the job summary's `cost_note` gives the key's spend this week from OpenRouter instead. `subagent_accounts` shows that weekly figure as `openrouter_key_week_usd` in place of the estimate-based `spent_usd`.
 
@@ -278,7 +345,9 @@ Plan presets and extra caps are opt-in. By default, each account runs one worker
 | `max_jobs` | an account entry | Most jobs running on that account. Beats the preset. |
 | `max_effort` | an account entry | Highest effort. A higher request is lowered to it and the job gets a warning. |
 | `models` | an account entry | Models this account may run. A job asking for another model skips the account. |
-| `primary_max_jobs`, `primary_max_effort`, `primary_models` | `[<runtime>]` | The same three for the primary account. |
+| `soft_model_limits` | an account entry | `true`: `models` and `max_effort` on this account are your own rules, so `override_model` passes them. `false` by default: they say what the account offers, and nothing passes them. A plan preset is never passed. |
+| `primary_max_jobs`, `primary_max_effort`, `primary_models`, `primary_soft_model_limits` | `[<runtime>]` | The same four for the primary account. |
+| `model_rules` | `[[model_rules]]`, top level | Which model runs at which effort, on every runtime and account ([below](#model-rules)). |
 | `max_jobs` | `[<runtime>]` | Most jobs running on that runtime, over all accounts. |
 | `max_jobs_by_room` | `[<runtime>]` | Optional quota-scaled runtime cap; descending `[percent_left, jobs]` steps (below). |
 | `pools` | `[[<runtime>.pools]]` | Optional model globs, caps, rolling weekly budgets and separate cooldowns (below). |
@@ -317,19 +386,73 @@ The `Room:` line is also in the `subagent_start` and `subagent_accounts` results
 
 `csa accounts`, `subagent_accounts` and `csa doctor` list each account's cap, effort cap and model list, and where each one comes from. Where usage is known, they show each window's percentage used (`usage`) and when it resets (`usage_resets`), in local time with a countdown, for example `"five_hour": "2026-10-18 01:26 (in 4 h 15 min)"`. For Claude accounts they also suggest a plan (read from the account's non-secret `.claude.json` metadata, in this priority: team/enterprise organization markers (`organizationType`/`seatTier`), then a known `subscriptionType`, then `organizationRateLimitTier`, then `userRateLimitTier`). A suggestion is not applied until you set `plan`.
 
-### A user-authorized override
+### Model rules
 
-For one start, `override` holds the user's own words authorizing more parallel jobs, for example `"user asked for 6 Codex agents"`. Empty or whitespace-only values are rejected. Pass it as the `override` field of `subagent_start`, or `--override "..."` on `csa run` and `csa start`:
+Agents sometimes start a model at an effort you wouldn't pick. `[[model_rules]]` says which pairs you want; csa refuses the others before the start and names the right one. The check is the same from every app, and helpers can get a stricter one. Without rules nothing is checked.
+
+```toml
+[[model_rules]]
+models = ["sonnet"]
+efforts = ["medium"]            # one effort: also filled in when a start names none
+instead = "opus at high"        # what a refusal suggests besides the allowed efforts
+
+[[model_rules]]
+models = ["opus"]
+efforts = ["medium", "high"]    # several: a start must name one, or set default = "high"
+
+[[model_rules]]
+models = ["fable"]
+efforts = []                    # never, unless the user asks for it
+
+[[model_rules]]
+models = ["*"]                  # every model no other rule names
+efforts = ["low", "medium", "high"]
+```
+
+| Key | Meaning |
+|---|---|
+| `models` | Globs for model IDs, in any case. A plain word such as `"opus"` stands for the family: the alias and every ID with that word. `"*"` covers the models no other rule names, wherever it stands. Otherwise the first rule that names the model applies. |
+| `efforts` | The efforts it may run at. An empty list: only with the user's words. Left out: any. |
+| `default` | The effort of a start that names none. |
+| `instead` | Text for the refusal: what to use for work this model shouldn't do. |
+| `helpers` | `false`: a job csa started may not start these models itself; the main session and its native subagents may. `true` by default. |
+
+```text
+Your user's model rules don't run sonnet at high. Use effort medium. Or use opus at high. Only if the user asked for exactly this model and effort, start again with override_model=<their words> (flag --override-model).
+```
+
+- With rules, a start must say its model, because csa can't see which one the CLI would choose. An account whose `models` holds one entry, or `default_model`, fills it in.
+- An alias such as `opus` also falls under a rule written for one ID (`claude-opus-5-6`), when no rule names the alias or the family.
+- Antigravity IDs carry their effort: `gemini-4-neon-high` runs at high, and the refusal names the ID to use. For an ID with no effort that `agy` takes none for (`claude-sonnet-4-6`), only a rule without `efforts` lets it start.
+- An account whose effort cap would turn an allowed pair into a refused one is passed over, at the start and on failover.
+- A continued job keeps its model and effort, also when a rule came later. A continuation that changes them is checked, and needs its own `override_model`: the one of the original job covers only the original pair.
+- A job that asks for a model kept from helpers is told to take another one, do the work itself or report that it needs that model. With `models = ["*"]` and `helpers = false`, jobs may start only the models that other rules name.
+- `override_model=<the user's words>` lets the pair of that start through, for example `"user said: opus at max for this"`. `override` and `override_spend` never do. The job's warnings say what was let through. When no account offers the pair, the refusal says that no override lifts it.
+- `models` and `max_effort` on an account are something else: what that account offers. If yours are a preference, for example on a pay-per-token key that could run any model, set `soft_model_limits = true` there. With one entry in `models` and one effort in its rule, a start on that account needs neither `model` nor `effort`.
+
+[`csa pick`](pick.md) adds the same text to a pool whose pair a rule refuses. `pick.toml` says which model to prefer for a tier; the rules say what may start at all, also without `pick.toml`.
+
+### User-authorized overrides
+
+Three options hold the user's own words for one start, one per kind of limit. None lifts another's limit, and csa never searches the words for a meaning: the option decides.
+
+| Option | Flag | Lifts |
+|---|---|---|
+| `override` | `--override` | The number of jobs and the usage ceiling: global, runtime and per-account job caps (including plan presets and `max_jobs_per_account`), `max_jobs_by_room`, `usage_ceiling`, pool `per_account`, `total` and `weekly_jobs`, and `when_full` queueing |
+| `override_spend` | `--override-spend` | Spend caps with [`soft_spend_caps = true`](#soft-spend-caps) and `openrouter_weekly_cap_usd` |
+| `override_model` | `--override-model` | [`[[model_rules]]`](#model-rules), and `models` and `max_effort` of an account with `soft_model_limits = true` |
+
+Nothing lifts the rest: other spend caps, real quota or usage-limit cooldowns (pool cooldowns too), `models` and `max_effort` of other accounts, plan presets, explicit-only selection, the session's own account, login, depth and access. Each refusal names the option that lifts it, or says that none does. A start that meets two limits needs both options.
+
+`subagent_start`, `subagent_message` and `subagent_resume` take them as fields; `csa run`, `csa start`, `csa message` and `csa resume` as flags. Empty or whitespace-only values are rejected.
 
 ```bash
 csa run --runtime codex --override "user asked for 6 Codex agents" "Review the parser"
 ```
 
-Never set override on your own judgment; use it only when the user asked for more jobs in this conversation, or confirmed after you warned them and told them how much of the 5-hour window is left. Otherwise follow the refusal's suggestion or use the home model. Use the reported usage and reset time; if the 5-hour window is unknown, say so.
+Never set one on your own judgment; use it only when the user asked in this conversation for more jobs, for that spending or for exactly that model and effort, or confirmed after you warned them and told them how much of the 5-hour window is left. Otherwise follow the refusal's suggestion or use the home model. Use the reported usage and reset time; if the 5-hour window is unknown, say so.
 
-Override bypasses csa's global, runtime and per-account job caps (including plan presets and `max_jobs_per_account`), `max_jobs_by_room`, `usage_ceiling`, pool `per_account`, `total` and `weekly_jobs`, and `when_full` queueing. Spend caps and explicit-only selection still apply, as do real quota or usage-limit cooldowns, including pool cooldowns. Account `models` and `max_effort`, login requirements, depth limits and access levels still apply too.
-
-Override jobs count toward later starts and keep their normal quota records. The override text is stored in the job's spec and status, and shown by `csa jobs`, the `csa run --follow` header, `subagent_status` and `subagent_result`. A continuation of a stopped job (a follow-up to a finished job or `resume_job`) keeps the original job's override, since the user authorized that work. A follow-up can give a new one: `override` on `subagent_message` or `--override` on `csa message`. Without an override, a continuation is never refused by a job cap (global, runtime, account, pool or `max_jobs_by_room`): it waits in the runner for a free slot, for up to 45 minutes instead of 15. Cooldowns, the usage ceiling, budgets, spend caps and model rules still refuse it, and the refusal says to continue the job later rather than start a new one.
+Override jobs count toward later starts and keep their normal quota records. The words are stored in the job's spec and status, and shown by `csa jobs`, the `csa run --follow` header, `subagent_status` and `subagent_result`. A continuation of a stopped job (a follow-up to a finished job or `resume_job`) keeps the original job's words, since the user authorized that work; its `override_model` only while the model and effort stay the same. A follow-up can give new ones. Jobs stored by an older csa have only `override`, which lifts job caps and the usage ceiling. Without an `override`, a continuation is never refused by a job cap (global, runtime, account, pool or `max_jobs_by_room`): it waits in the runner for a free slot, for up to 45 minutes instead of 15. Cooldowns, the usage ceiling, budgets, spend caps and an account's `models` still refuse it, and the refusal says to continue the job later rather than start a new one.
 
 ### Quota-scaled caps
 
@@ -430,6 +553,15 @@ hook startup. `csa doctor` reports hook installation and any mismatch with the
 mode. See [Claude Code main sessions](sandbox.md#claude-code-main-sessions) for
 the modes, required Claude Code version and command boundary.
 
+## Scratch copies
+
+`folder` under `[scratch]` is the full path of the folder in which [`csa scratch make`](scratch.md) puts its copies. `{parent}` in it stands for the name of the folder that the repository lies in. Without the setting they go to `.worktrees` beside the repository.
+
+```toml
+[scratch]
+folder = "~/copies"
+```
+
 ## Files
 
 | Path | Contents |
@@ -443,6 +575,7 @@ the modes, required Claude Code version and command boundary.
 | `state/<runtime>-usage.json` | Last known usage, cooldowns and last use per account |
 | `state/<runtime>-spend.json` | Durable per-attempt spend and running budget reservations; job retention does not remove this history |
 | `state/leases/` | Lock files for per-account job slots |
+| `state/scratch/` | What `csa scratch` knows about each copy it made |
 | `cache/claude/<account>/` | Generated `settings.json` overlay and MCP config passed to workers |
 
 Job records and generated files contain your prompts, results and MCP server settings. They stay on your machine and are created with owner-only permissions where the OS supports it.

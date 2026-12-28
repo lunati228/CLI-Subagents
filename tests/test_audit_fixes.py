@@ -299,7 +299,7 @@ class EnvironmentTests(unittest.TestCase):
     """Item 9."""
 
     def test_openai_endpoint_and_org_are_removed(self):
-        source = {key: "x" for key in ("OPENAI_BASE_URL", "OPENAI_ORGANIZATION", "OPENAI_PROJECT", "OPENAI_API_BASE")}
+        source = dict.fromkeys(("OPENAI_BASE_URL", "OPENAI_ORGANIZATION", "OPENAI_PROJECT", "OPENAI_API_BASE"), "x")
         self.assertEqual(clean_environment({**source, "PATH": "p"}), {"PATH": "p"})
 
 
@@ -503,10 +503,6 @@ class HostLimitTests(TempHome):
         call.assert_called_once_with(["C:/tools/claude.exe", "--add-dir", "C:/R&D", "--model", "x"], env={"A": "1"})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class HomeOptionTests(unittest.TestCase):
     def test_launch_passthrough_works_with_a_global_home_option(self):
         import os, tempfile
@@ -551,3 +547,7 @@ class HomeOptionTests(unittest.TestCase):
                 self.assertTrue((root / "csa" / "config.toml").exists())
                 self.assertFalse((root / "acct" / "config.toml").exists())
                 self.assertEqual([a.name for a in load_config().runtime("claude").accounts], ["x"])
+
+
+if __name__ == "__main__":
+    unittest.main()

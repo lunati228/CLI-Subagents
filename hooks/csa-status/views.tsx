@@ -4,7 +4,7 @@ import type { Color, Elements, RenderChildren } from 'claude-code'
 
 import type { JobControlVerb, LiveItem } from '../../types'
 import type { AgentRow, CostSummary, Gauge, QuotaRow, QuotaSection, RowResult, SpendRow, Tightest } from './data'
-import { bar, jobControls, percentUsed, spendBar, usd, usedTone } from './data'
+import { bar, detailStatus, jobControls, percentUsed, spendBar, usd, usedTone } from './data'
 
 type Ui = Elements['desktop']
 type Press = () => void | Promise<unknown>
@@ -13,7 +13,6 @@ type Press = () => void | Promise<unknown>
 // between rows, `lg` between sections. The Usage pane keeps its bars aligned by column.
 const PANE_GAUGE_PX = 56
 
-// ---------------------------------------------------------------------------------------------
 // The band: context and session, quota windows, then activity and actions.
 
 export type BandModel = {
@@ -203,9 +202,6 @@ export const spendPane = (ui: Ui, cost: CostSummary, jobs: 'reading' | 'missing'
   )
 }
 
-// ---------------------------------------------------------------------------------------------
-// The Usage pane.
-
 export type SessionFacts = {
   lines: string[]
   git: string | null
@@ -322,7 +318,6 @@ export const usagePane = (ui: Ui, m: {
   )
 }
 
-// ---------------------------------------------------------------------------------------------
 // The Agents pane: one card per piece of work, as the app's own background-task list draws them.
 //
 // Tiers, by weight and colour more than size: the model and effort lead in the band's amber
@@ -571,9 +566,7 @@ export const detailPane = (ui: Ui, m: DetailModel, press: {
 }) => {
   const { Box, Button, Text } = ui
   const model = m.model ?? m.data?.model ?? null
-  // The live feed is the newer of the two reads while it runs; its ending is the newer outcome too.
-  const state = m.live?.state ?? m.data?.state ?? null
-  const outcome = m.live?.outcome ?? m.data?.outcome ?? null
+  const { state, outcome } = detailStatus(m.data, m.live)
   const controls = m.own ? jobControls(state, outcome) : { pause: false, resume: false, cancel: false }
   const showControls = controls.pause || controls.resume || controls.cancel
   const isLive = state === 'running' || state === 'waiting'

@@ -14,7 +14,7 @@ Scope: the Agents pane and the job detail it opens (`hooks/csa-status/views.tsx`
 | Whole pane, one row under the pointer | Live pane with a grey pressed row (screenshot removed on 2026-12-10: it showed the maintainer's own spend or account names) | Finished open, one card under the pointer (screenshot removed on 2026-12-10: it showed the maintainer's own spend or account names) |
 | Job detail | ![Live job detail](screenshots/live-10.png) | ![Detail with model, state and tool calls](screenshots/detail-869.png) |
 
-At 540 CSS px: [running](screenshots/agents-540.png), [Finished open with a card under the pointer](screenshots/agents-expanded-540.png), [All](screenshots/agents-all-540.png), [keyboard focus](screenshots/agents-focus-540.png), [detail while it loads](screenshots/detail-loading-540.png), [detail](screenshots/detail-540.png).
+At 540 CSS px: running ([redacted](../REDACTIONS.md)), Finished open with a card under the pointer ([redacted](../REDACTIONS.md)), All ([redacted](../REDACTIONS.md)), keyboard focus ([redacted](../REDACTIONS.md)), [detail while it loads](screenshots/detail-loading-540.png), [detail](screenshots/detail-540.png).
 
 The live shots are 1086 px wide. At the band-polish scale (1.25) that is 869 CSS px, so the preview renders both 869 px and the 540 px the brief gives. Colours are sampled from `live-12.png`: pane `#191919`, text `#efefef`, muted `#9c9c9c`, success `#53c556`. The amber is the band-polish calibration `#eca82e`.
 

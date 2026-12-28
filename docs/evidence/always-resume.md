@@ -1,4 +1,6 @@
-# Evidence: stopped jobs always continue
+# Evidence from the original resume tests
+
+These tests predate the [removal of relay starts](../research/2026-12-10-remove-relay-start/README.md). For current jobs, check the [delegation rules](../../skills/cli-subagents/SKILL.md) before resuming. Local rules can require a fresh worker.
 
 Claim: on this branch, a stopped CLI Subagents job (usage limit, cap, cancel, timeout, error, or lost because the PC or its runner died) continues as the same worker conversation, and nothing pushes the caller into a fresh job. On `main` it did not: a continuation of an override job was refused at the pool cap, and a Codex job killed mid-run had no session to continue.
 
@@ -28,7 +30,7 @@ python -m unittest discover -s tests -t tests                 # full suite, afte
 | | Before (`main`) | After (branch) |
 |---|---|---|
 | New tests (`test_always_resume`, 15 tests, 17 with subtests) | 0 pass: 5 failures, 12 errors | 15 of 15 pass (19.5 s) |
-| Full suite | not needed for the claim | 1085 of 1086 pass, 6 skipped (1316.7 s); see the note on `test_capacity` |
+| Full suite | not needed for the claim | 1086 ran in 1316.7 s, with 1079 passes, 6 skips and 1 failure (see `test_capacity` below) |
 
 ### Before: raw summary (`main` + new tests)
 

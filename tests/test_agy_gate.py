@@ -80,7 +80,6 @@ class GateJobTests(AgyHome):
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
     def test_edit_job_runs_sandboxed_behind_the_gate(self):
-        secret = self.root / "gemini-home-secret"
         self.tools(
             {"name": "view_file", "args": {"AbsolutePath": str(self.project / "README.md")}},
             {"name": "run_command", "args": {"CommandLine": "npm test", "Cwd": str(self.project)}},

@@ -126,6 +126,90 @@ class SharedContextTests(TempHome):
         manifest = json.loads((self.gemini / "config" / "skills.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["entries"], [{"path": str(self.claude / "skills"), "exclude": ["code-review", "synced"]}])
 
+    def test_manual_skills_stay_in_claude_across_install_refresh_and_account_sync(self):
+        from cli_subagents import codex_context, fsutil, sync
+        from cli_subagents.runtimes.codex import SYNC_PLAN
+
+        source = self.claude / "skills"
+        dest = self.codex / "skills"
+        extra = self.root / "secondary"
+        manifest = context.manifest_file(self.config)
+
+        def write(name, body):
+            path = source / name / "SKILL.md"
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(body.encode("utf-8"))
+
+        def check(manual, automatic):
+            sync.sync(self.codex, extra, SYNC_PLAN, sync.new_report())
+            links = fsutil.read_json(self.codex / codex_context.LINKS)
+            excluded = fsutil.read_json(manifest)["entries"][0].get("exclude", [])
+            for name in manual:
+                self.assertIn(name, excluded)
+                self.assertNotIn(name, links)
+                self.assertTrue((source / name / "SKILL.md").is_file())
+                for folder in (dest, extra / "skills"):
+                    self.assertFalse(os.path.lexists(folder / name), folder / name)
+            for name in automatic:
+                self.assertNotIn(name, excluded)
+                self.assertIn(name, links)
+                for folder in (dest, extra / "skills"):
+                    self.assertTrue((folder / name).samefile(source / name), folder / name)
+
+        manual = "---\nname: by-hand\ndisable-model-invocation: true\n---\n"
+        auto = "---\ndisable-model-invocation: false\n---\n"
+        write("by-hand", manual)
+        write("later", auto)
+        write("comment", "\ufeff---\r\ndisable-model-invocation: True  # manual\r\n---\r\n")
+        write("example", "---\ndescription: |\n  disable-model-invocation: true\n---\n" + manual)
+        write("body", "A guide\n" + manual)
+        context.install(self.config)
+        automatic = {"example", "body", "humanizer"}
+        check({"by-hand", "comment"}, automatic | {"later"})
+        write("later", manual)
+        write("by-hand", auto)
+        context.refresh(self.config, dry_run=True)
+        check({"by-hand", "comment"}, automatic | {"later"})
+        context.refresh(self.config)
+        check({"later", "comment"}, automatic | {"by-hand"})
+        self.assertEqual(context.refresh(self.config), [])
+
+    def test_manual_refresh_preserves_foreign_and_retargeted_links(self):
+        from cli_subagents import fsutil
+
+        source = self.claude / "skills"
+        dest = self.codex / "skills"
+        manual = "---\ndisable-model-invocation: true\n---\n"
+        for name in ("foreign", "retarget", "managed"):
+            (source / name).mkdir()
+            (source / name / "SKILL.md").write_text("automatic", encoding="utf-8")
+        fsutil.make_dir_link(source / "foreign", dest / "foreign", allow_copy=False)
+        context.install(self.config)
+        fsutil.remove_link(dest / "retarget")
+        fsutil.make_dir_link(source / "humanizer", dest / "retarget", allow_copy=False)
+        for name in ("foreign", "retarget", "managed"):
+            (source / name / "SKILL.md").write_text(manual, encoding="utf-8")
+        context.refresh(self.config)
+        self.assertFalse(os.path.lexists(dest / "managed"))
+        self.assertTrue((dest / "foreign").samefile(source / "foreign"))
+        self.assertTrue((dest / "retarget").samefile(source / "humanizer"))
+
+    def test_manual_rule_reaches_upgraded_blocks_and_cross_host_notes(self):
+        old = context.render_block(self.claude).replace(f"version {context.CONTEXT_VERSION};", "version 3;")
+        old = old.replace("disable-model-invocation", "old-marker")
+        for host in context.TARGETS:
+            path = context.target_file(self.config, host)
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("owner text\n" + old, encoding="utf-8")
+        context.refresh(self.config)
+        parent = self._parent(self.project)
+        for host in context.TARGETS:
+            path = context.target_file(self.config, host)
+            self.assertTrue(path.read_text(encoding="utf-8").startswith("owner text\n"))
+            for text in (context.read_block(path), parent_note(parent, host)):
+                self.assertIn("disable-model-invocation: true", text)
+                self.assertIn("explicitly", text)
+
     def test_manifest_that_is_not_an_object_is_left_alone(self):
         manifest = self.gemini / "config" / "skills.json"
         manifest.parent.mkdir(parents=True)

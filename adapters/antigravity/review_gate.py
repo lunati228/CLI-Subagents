@@ -567,10 +567,8 @@ def _path_denial_reason(path: Path, *, writing: bool = False) -> str | None:
     name = path.name.casefold()
     if (
         name in SECRET_FILE_NAMES
-        or name.startswith(".env.")
+        or name.startswith((".env.", "secrets.", "client_secret"))
         or name.endswith(SECRET_FILE_SUFFIXES)
-        or name.startswith("secrets.")
-        or name.startswith("client_secret")
         or ".secrets" in parts
     ):
         return "Action targets a secret-bearing file class."

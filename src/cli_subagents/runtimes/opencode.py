@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,11 +18,11 @@ import re
 import secrets
 import subprocess
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any, Iterator, TypeGuard
 
 from cli_subagents import mcp_translate, messages, opencode_review
 from cli_subagents.agy_review import write_context
-from cli_subagents.config import Account, RuntimeConfig, home, jobs_dir, state_dir
+from cli_subagents.config import Account, RuntimeConfig, home, jobs_dir
 from cli_subagents.fsutil import find_program, locate_program, make_private_dir, no_window_kwargs, python_executable, write_text
 from cli_subagents.runtimes.base import (
     AUTH, ERROR, PARENT_SERVER, STATUS_NOTE, SUCCESS, USAGE_LIMIT, WORKER_TOOLS_NOTE,
@@ -31,6 +30,9 @@ from cli_subagents.runtimes.base import (
     env_fingerprint, parent_server, thinks_aloud,
 )
 from cli_subagents.runtimes.reviewers import OPENCODE_REVIEW_BUDGET, build_chain
+
+if TYPE_CHECKING:
+    from cli_subagents.runtimes.base import OpenCodeDetails
 
 # RT-35: single source in opencode_review (the plugin's fallback default).
 DEFAULT_MODEL = opencode_review.DEFAULT_MODEL
@@ -59,12 +61,15 @@ GATE_NOTE = (
     " CLI Subagents' review gate approves or denies your tool calls: fixed rules first, then reviewer "
     "models for commands and other actions the rules can't settle. If denied, don't repeat "
     "the action; find another way, ask the main session for permission if you need exactly that action "
-    "(its clear yes counts), or say what you couldn't do."
+    "(its clear yes counts), or say what you couldn't do. The reviewer sees your last message, so say in one "
+    "short sentence what an unusual command is for."
 )
 SANDBOX_GATE_NOTE = (
     " Your shell commands run in csa's OS sandbox; OpenCode's own file tools use the review gate. "
-    "Fixed-rule builds and tests have no internet access (host loopback is allowed); reviewed "
-    "commands may use egress. Files outside the workspaces and credential stores are not writable."
+    "Commands approved by a fixed rule have no internet access; ordinary builds and tests can still reach "
+    "servers on this PC. If a command fails only because it needs the network, run it again with the comment "
+    "`# needs-network` and a reviewer decides. Files outside the workspaces and credential stores are not writable, "
+    "and git metadata is read-only."
 )
 # RT-35: the model the plugin will actually select. The plugin resolves, in order: the
 # job/csa-config model, the build agent's model, OpenCode's native default, then csa's
@@ -149,20 +154,13 @@ def _collect_env_refs(value: Any, found: set[str]) -> None:
             _collect_env_refs(item, found)
 
 
-def referenced_provider_env(config: RuntimeConfig) -> set[str]:
-    """Env names the user's OpenCode provider config references as {env:NAME} (RT-29).
+def _user_configs(config: RuntimeConfig, *, allow_env_jsonc: bool) -> Iterator[Any]:
+    """Read host content before user files. Only provider references accept JSONC in the environment."""
 
-    Reuses native_default_model's sources: the host OPENCODE_CONFIG_CONTENT and the
-    user config files under the runtime primary. Only the `provider` subtree is
-    scanned (options/apiKey-style fields), recursively.
-    """
-
-    found: set[str] = set()
-    data_items: list[Any] = []
     content = os.environ.get("OPENCODE_CONFIG_CONTENT")
     if content:
         try:
-            data_items.append(_loads_jsonc(content))
+            yield _loads_jsonc(content) if allow_env_jsonc else json.loads(content)
         except ValueError:
             pass
     for name in ("opencode.json", "opencode.jsonc"):
@@ -171,10 +169,16 @@ def referenced_provider_env(config: RuntimeConfig) -> set[str]:
         except (OSError, UnicodeDecodeError):
             continue
         try:
-            data_items.append(_loads_jsonc(text))
+            yield _loads_jsonc(text)
         except ValueError:
             continue
-    for data in data_items:
+
+
+def referenced_provider_env(config: RuntimeConfig) -> set[str]:
+    """Collect {env:NAME} references only from OpenCode's provider subtree (RT-29)."""
+
+    found: set[str] = set()
+    for data in _user_configs(config, allow_env_jsonc=True):
         if isinstance(data, dict):
             _collect_env_refs(data.get("provider"), found)
     return found
@@ -187,27 +191,11 @@ def native_default_model(config: RuntimeConfig, generated: dict[str, Any] | None
     otherwise the host env copy and the user config files under the runtime primary.
     """
 
-    if generated is not None:
-        model = _configured_model(generated)
-        if model:
-            return model
-    content = os.environ.get("OPENCODE_CONFIG_CONTENT")
-    if content:
-        try:
-            model = _configured_model(json.loads(content))
-        except ValueError:
-            model = None
-        if model:
-            return model
-    for name in ("opencode.json", "opencode.jsonc"):
-        try:
-            text = (config.primary / name).read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeDecodeError):
-            continue
-        try:
-            model = _configured_model(_loads_jsonc(text))
-        except ValueError:
-            continue
+    model = _configured_model(generated)
+    if model:
+        return model
+    for data in _user_configs(config, allow_env_jsonc=False):
+        model = _configured_model(data)
         if model:
             return model
     return None
@@ -411,9 +399,7 @@ def _validated_parent_context(
         path = Path(value)
         roots = roots_for(path)
         if is_trusted_global(value, global_inst):
-            selected = str(path / "**" / "*.md") if _safe_is_dir(path) else str(path)
-            if selected not in instructions:
-                instructions.append(selected)
+            instructions.append(str(path / "**" / "*.md") if _safe_is_dir(path) else str(path))
             read_paths.append(str(path))
             continue
         if _safe_is_dir(path):
@@ -421,28 +407,21 @@ def _validated_parent_context(
             if verified is None:
                 warnings.append(f"skipped project instruction folder outside permitted roots: {value}")
                 continue
-            for item in verified:
-                if item not in instructions:
-                    instructions.append(item)
-                read_paths.append(item)
+            instructions.extend(verified)
+            read_paths.extend(verified)
         elif _safe_resolved(path, roots) is not None:
-            if str(path) not in instructions:
-                instructions.append(str(path))
+            instructions.append(str(path))
             read_paths.append(str(path))
         else:
             warnings.append(f"skipped project instruction outside permitted roots: {value}")
     for value in parent.get("skills") or []:
         path = Path(value)
-        if is_trusted_global(value, global_skills):
-            skills.append(str(path))
-            read_paths.append(str(path))
-            continue
-        if _safe_skill_dir(path, allowed_roots):
+        if is_trusted_global(value, global_skills) or _safe_skill_dir(path, allowed_roots):
             skills.append(str(path))
             read_paths.append(str(path))
         else:
             warnings.append(f"skipped project skill folder outside permitted roots: {value}")
-    return instructions, skills, list(dict.fromkeys(read_paths))
+    return list(dict.fromkeys(instructions)), skills, list(dict.fromkeys(read_paths))
 
 
 def project_context(cwd: str, *, workspaces: list[str] | None = None) -> tuple[list[str], list[str]]:
@@ -490,7 +469,7 @@ def _midnight() -> float:
     return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
-def _numeric(value: Any) -> bool:
+def _numeric(value: object) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
@@ -581,7 +560,7 @@ class OpenCodeParser:
         return str(error.get("message") or (data.get("message") if isinstance(data, dict) else "") or error.get("name") or "OpenCode error")
 
     @staticmethod
-    def _no_route(details: str, common: dict[str, Any]) -> AttemptResult | None:
+    def _no_route(details: str, common: OpenCodeDetails) -> AttemptResult | None:
         """OpenCode's provider.no-route errors for csa's explicit model selection, in plain words."""
 
         variant = VARIANT_UNAVAILABLE_RE.search(details)
@@ -604,20 +583,19 @@ class OpenCodeParser:
         return None
 
     def finish(self, exit_code: int | None, stderr_tail: str) -> AttemptResult:
-        common = {"session_id": self.session_id, "text": self.last_text, "usage": self.usage or None,
+        common: OpenCodeDetails = {"session_id": self.session_id, "text": self.last_text, "usage": self.usage or None,
                   "cost_usd": self.cost_usd if self.num_turns else None, "num_turns": self.num_turns or None}
         if exit_code == 0 and not self.errors and self._events:
             return AttemptResult(SUCCESS, **common)
+        only_cancelled = bool(self.errors) and all(CANCELLED_INPUT_RE.search(self._message(item)) for item in self.errors)
         # The latest step ended the turn with text, so the answer is complete.
-        if self._step_text and self._step_reason == "stop" and self.errors and all(
-                CANCELLED_INPUT_RE.search(self._message(item)) for item in self.errors):
+        if only_cancelled and self._step_text and self._step_reason == "stop":
             return AttemptResult(SUCCESS, message=f"finished; {self._message(self.errors[-1])}", **common)
         # `opencode run` reports only its first failure, so an earlier cancelled form hides the error
         # that really stopped the turn (v2.4.2 and v2.5.1). Judge the one it was retrying instead.
-        hidden = bool(self.errors) and all(CANCELLED_INPUT_RE.search(self._message(item)) for item in self.errors)
-        if hidden and self._retry_error:
+        if only_cancelled and self._retry_error:
             self.errors.append(self._retry_error)
-            hidden = False
+            only_cancelled = False
         error = self.errors[-1] if self.errors else {}
         kind = str(error.get("type") or "")
         details = "\n".join([*(self._message(item) for item in self.errors), stderr_tail]).strip()
@@ -649,7 +627,7 @@ class OpenCodeParser:
         interruption = INTERRUPTION_KINDS.get(kind, "")
         if not interruption and kind in ("unknown", "") and error and CONNECTION_RE.search(self._message(error)):
             interruption = INTERRUPTION_KINDS["provider.transport"]
-        if hidden:
+        if only_cancelled:
             # A resumed run is a new process: it either carries on or reports the real error.
             interruption = "stopped by an error OpenCode did not report"
         return AttemptResult(ERROR, message=f"opencode exited with status {exit_code}: {detail}", interruption=interruption,
@@ -724,11 +702,10 @@ class OpenCodeRuntime:
             # os.environ, so the env fingerprint belongs in the key, conservatively.
             key = ("opencode", "version", tuple(command), env_fingerprint(env))
         except Exception:
-            key = None  # unkeyable config (e.g. a test double): probe uncached, as before
-            command = self.find_binary(config) if key is None else command
+            # An unkeyable config (e.g. a test double) still gets an uncached probe.
+            command = self.find_binary(config)
             if not command:
                 return None
-        if key is None:
             return self._version_probe(command, self.account_env(config, config.primary_account()))
         return cached_probe(key, lambda: self._version_probe(command, env),
                             cacheable=lambda value: value is not None)
@@ -888,10 +865,10 @@ class OpenCodeRuntime:
         # The explicit, unavailable session model prevents any provider request
         # if the plugin fails to load. Its prompt hook selects the real model.
         argv = [*command, "run", "--format", "json", "--standalone", "--thinking", "--agent", WORKER_AGENT, "-m", GATE_MODEL]
-        if not spec.resume_session:
-            argv += ["--title", "CLI Subagents worker"]
         if spec.resume_session:
             argv += ["-s", spec.resume_session]
+        else:
+            argv += ["--title", "CLI Subagents worker"]
         if spec.access == "full":
             argv.append("--auto")
         warnings: list[str] = []
@@ -981,7 +958,7 @@ class OpenCodeRuntime:
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(generated, ensure_ascii=False)
         env["CLI_SUBAGENTS_DEPTH"] = str(spec.depth)
         env["CLI_SUBAGENTS_JOB_ID"] = spec.job_id
-        gate_note = (SANDBOX_GATE_NOTE if spec.sandbox else GATE_NOTE) if spec.access in ("read", "edit") else ""
+        gate_note = (SANDBOX_GATE_NOTE if spec.sandbox else GATE_NOTE) if guarded else ""
         # RT-35: gate on the model the plugin will select, not only the explicit one.
         note = WORKER_NOTE + (STATUS_NOTE if thinks_aloud(effective_model(config, model, generated)) else "") \
             + WORKER_TOOLS_NOTE + gate_note + "]\n\n"

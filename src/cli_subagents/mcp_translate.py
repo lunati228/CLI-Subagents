@@ -35,7 +35,6 @@ headers are never written into the overrides: Codex forwards them by variable na
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import json
 import os
 from pathlib import Path
 import re
@@ -43,7 +42,7 @@ import tomllib
 from typing import Any
 
 from cli_subagents.config import _toml_string
-from cli_subagents.fsutil import read_json, same_path
+from cli_subagents.fsutil import read_json
 
 # Server names that are this tool's own; Codex and Claude runs already handle them.
 SELF_NAMES = {"cli-subagents", "cli_subagents", "csa-parent", "csa_parent"}
@@ -79,7 +78,7 @@ def _norm(path: str) -> str:
     return os.path.normcase(os.path.normpath(path.replace("/", os.sep)))
 
 
-# Collecting ---------------------------------------------------------------
+# Collecting
 
 
 @dataclass
@@ -128,41 +127,30 @@ def is_csa_command(command: str, args: list[str]) -> bool:
     cmd = Path(command).name.lower()
     if cmd in SELF_COMMANDS:
         return True
-    if PYTHON_BIN_RE.fullmatch(cmd):
-        index = 0
-        while index < len(args):
-            token = args[index]
-            if token == "-m":
-                if index + 1 >= len(args):
-                    return False
-                module = args[index + 1]
-                rest = args[index + 2:]
-                if module == "cli_subagents.mcp_server":
-                    return True
-                return module in CSA_MODULES and (not rest or rest[0] == "mcp")
-            if token.startswith("-m") and len(token) > 2:
-                module = token[2:]
-                rest = args[index + 1:]
-                if module == "cli_subagents.mcp_server":
-                    return True
-                return module in CSA_MODULES and (not rest or rest[0] == "mcp")
-            if token in ("-c", "--"):
-                return False
-            if token in PYTHON_OPT_WITH_ARG:
-                index += 2
-                continue
-            if token.startswith("-"):
-                index += 1
-                continue
-            parts = [part.lower() for part in Path(token).parts]
-            return len(parts) >= 2 and parts[-2] == "cli_subagents" and parts[-1] in ("__main__.py", "mcp_server.py")
+    if not PYTHON_BIN_RE.fullmatch(cmd):
+        return False
+    remaining = iter(args)
+    for token in remaining:
+        if token.startswith("-m"):
+            module = token[2:] or next(remaining, "")
+            if module == "cli_subagents.mcp_server":
+                return True
+            return module in CSA_MODULES and next(remaining, "mcp") == "mcp"
+        if token in ("-c", "--"):
+            return False
+        if token in PYTHON_OPT_WITH_ARG:
+            next(remaining, None)
+            continue
+        if token.startswith("-"):
+            continue
+        parts = [part.lower() for part in Path(token).parts]
+        return len(parts) >= 2 and parts[-2] == "cli_subagents" and parts[-1] in ("__main__.py", "mcp_server.py")
     return False
 
 
 def _is_self(name: str, server: dict[str, Any]) -> bool:
     command = str(server.get("command") or "")
-    args = server.get("args")
-    args = [str(item) for item in args] if isinstance(args, list) else []
+    args = _string_list(server.get("args"))
     normalized = _safe_name(name).lower()
     lower = name.lower()
     return (
@@ -332,9 +320,7 @@ def collect_servers(primary: Path, cwd: str, environ: dict[str, str] | None = No
     for layer in [*settings_layers, *project_layers]:
         disabled.update(str(item) for item in layer.get("disabledMcpServers") or [])
 
-    candidates: dict[str, tuple[dict[str, Any], dict[str, str]]] = {}
-    for name, server in _plugin_servers(primary, disabled).items():
-        candidates[name] = server
+    candidates = _plugin_servers(primary, disabled)
     for name, server in user.items():
         if isinstance(server, dict):
             candidates[str(name)] = (server, {})
@@ -472,7 +458,7 @@ def collect_native_servers(host: str, primary: Path, cwd: str, environ: dict[str
     return result
 
 
-# Shared helpers -----------------------------------------------------------
+# Shared helpers
 
 
 def _transport(server: dict[str, Any]) -> str | None:
@@ -539,7 +525,7 @@ def _safe_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", name)
 
 
-# Codex --------------------------------------------------------------------
+# Codex
 
 
 @dataclass
@@ -567,21 +553,20 @@ def to_codex(
     """
 
     out = CodexServers()
-    claimed = {_safe_name(name).lower() for name in taken} | {name.lower() for name in taken} | {
-        _safe_name(name).lower() for name in SELF_NAMES
-    } | {name.lower() for name in SELF_NAMES}
+    reserved = {*taken, *SELF_NAMES}
+    claimed = {name.lower() for name in reserved} | {_safe_name(name).lower() for name in reserved}
     process_env = {key.upper(): value for key, value in base_env.items()}
     arg_vars_map = expanded_arg_vars or {}
     for index, (original, server) in enumerate(servers.items()):
         name = _safe_name(original)
-        skip = _codex_one(out, index, original, name, server, claimed, process_env, arg_vars_map.get(original))
+        skip = _codex_one(out, index, name, server, claimed, process_env, arg_vars_map.get(original))
         if skip:
             out.warnings.append(f"MCP server '{original}' not shared with Codex: {skip}")
     return out
 
 
 def _codex_one(
-    out: CodexServers, index: int, original: str, name: str, server: dict[str, Any],
+    out: CodexServers, index: int, name: str, server: dict[str, Any],
     claimed: set[str], process_env: dict[str, str], expanded_vars: set[str] | None = None,
 ) -> str | None:
     if name.lower() in claimed:
@@ -601,18 +586,17 @@ def _codex_one(
             overrides.append(f"{prefix}.args={_toml(args)}")
         if server.get("cwd"):
             overrides.append(f"{prefix}.cwd={_toml(server['cwd'])}")
-        names: list[str] = []
-        for key, value in _string_map(server.get("env")).items():
-            upper = key.upper()
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or upper.startswith(PROTECTED_ENV_PREFIXES):
-                return f"its env variable {key} can't be passed to a Codex worker"
-            current = {**process_env, **{k.upper(): v for k, v in out.env.items()}, **{k.upper(): v for k, v in env.items()}}
-            if upper in current and current[upper] != value:
-                return f"its env variable {key} clashes with another value in the worker's environment"
-            env[key] = value
-            names.append(key)
-        if names:
-            overrides.append(f"{prefix}.env_vars={_toml(names)}")
+        env = _string_map(server.get("env"))
+        if env:
+            current = {**process_env, **{k.upper(): v for k, v in out.env.items()}}
+            for key, value in env.items():
+                upper = key.upper()
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or upper.startswith(PROTECTED_ENV_PREFIXES):
+                    return f"its env variable {key} can't be passed to a Codex worker"
+                if upper in current and current[upper] != value:
+                    return f"its env variable {key} clashes with another value in the worker's environment"
+                current[upper] = value
+            overrides.append(f"{prefix}.env_vars={_toml(list(env))}")
     elif transport == "http":
         url = str(server.get("url") or "")
         if not url:
@@ -645,7 +629,7 @@ def _codex_one(
     return None
 
 
-# Antigravity --------------------------------------------------------------
+# Antigravity
 
 
 def to_agy(servers: dict[str, dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], list[str]]:
@@ -680,7 +664,7 @@ def to_agy(servers: dict[str, dict[str, Any]]) -> tuple[dict[str, dict[str, Any]
     return result, warnings
 
 
-# OpenCode -----------------------------------------------------------------
+# OpenCode
 
 
 @dataclass

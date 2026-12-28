@@ -1,8 +1,82 @@
 # Changelog
 
-## 0.2.97
+## 0.2.110 (unreleased)
 
 - [Rovo CLI](docs/hosts.md#rovo-cli) can use `csa mcp --host rovo` to point new Claude Code, Codex and Antigravity workers at the checkout's `AGENTS.md` files.
+
+## 0.2.109 (unreleased)
+
+- Managers can delegate approved Codex reports and file changes to a personally billed GitHub Codespace. The new command verifies the remote account, checkout and returned patch separately from local jobs.
+
+## 0.2.108 (unreleased)
+
+- Cloud managers can reserve native slots, check a published branch in the default environment and verify the first checkout before starting more workers. Public search is opt-in for reports without a repository.
+
+## 0.2.107 (unreleased)
+
+- Command summaries in follow, peek and the live feed mask recognized credential arguments before shortening them. Original event files are unchanged.
+- Refreshing a paused job after cancellation in another client now removes the obsolete controls.
+- The delegation command now shows how to keep explicit account, model and effort choices fixed. The OpenCode guide and quick start distinguish guarded jobs from full access.
+- The upgrade check now starts a job through an MCP server loaded from either 0.2.101 or 0.2.106, before and after the server has listed its tools.
+
+## 0.2.106 (unreleased)
+
+- Cloud checkout checks accept the same GitHub origins as the local preview and stop when Git cannot verify a clean checkout. Prepare a fresh preview for unsent repository tasks. Previously submitted native turns can still be collected.
+- [Installation instructions](llms-install.md) now cover all hosts in one place. The quick start checks each runtime without launching paid or quota-consuming jobs.
+
+## 0.2.105
+
+- Route same-account Cloud launches to the native Codex CLI. Verify distinct ChatGPT users across login folders. Keep local collection and recovery available from any manager.
+
+## 0.2.104
+
+- Approve a batch once and run independent Codex Cloud workers within the configured CSA limits. Collect each result separately.
+- Compress patches, check their digest and replay them locally. Large changes can also use the original patch file with the desktop record.
+
+## 0.2.103
+
+- Add a separate, manager-only `csa cloud` workflow. It requires an approved preview and a Codex desktop receipt. Returned patches stay outside the checkout for local review.
+
+## 0.2.102
+
+- Reject Codex Cloud and remote routing flags in local launch commands. Refuse hosted execution requests and saved jobs instead of silently running them locally.
+
+## 0.2.101
+
+- Managed Antigravity workers can discover global Claude skills and their references. Native names and manual-only skills retain their precedence.
+- [Worker context](docs/hosts.md#what-reaches-a-worker) is opt-in. Use `--read-first` for required project documents. Secondary Codex profiles can install their own context hook. A job from another checkout leaves the installed hook alone.
+- `--strict-pins` keeps named choices on retries and continuations. Model and effort evidence are reported separately. Omitted access on a resumed job now inherits its previous access.
+
+## 0.2.100
+
+- `csa pick --pool NAME` limits the suggestions to the named pool. When it cannot take the job, the caller should ask before switching. Local delegation rules also decide when to resume a conversation or start fresh.
+- `csa context --install` leaves manual-only Claude skills out of automatic discovery in Codex and Antigravity. It keeps the original files available for explicit requests and preserves links it does not own.
+- Job summaries distinguish a requested model from the model the worker reported. A confirmed mismatch wakes a waiting caller. The caller still decides whether to cancel the running job. A missing model report leaves the check unverified.
+
+## 0.2.99
+
+- The Usage panel leaves out accounts that are turned off, and `csa usage` no longer lists their spend. Before, an OpenRouter key shared with an account that is on was listed twice.
+- The Usage panel names every Claude seat by its account name; the plan stands beside it. Before, a seat was called just "Pro" or "Max" when no other had that plan.
+- After a change to `config.toml`, the Usage panel no longer shows the stored figures from before it, so a renamed account has its new name at once.
+
+## 0.2.98
+
+- csa now says when a Claude Code or Antigravity job runs on another model than the start named: `csa run --watch` and `csa watch` return at once with a `[csa] WRONG MODEL` line, `csa peek` shows it, and the job carries a warning. The job itself runs on until you cancel it. In 834 recorded jobs every reported model was the one asked for, so it would have said nothing there.
+- Fixed in `csa scratch` on macOS and Linux: landing a file renamed only in its case deleted it on macOS, `--link` refused a folder that is itself a symlink, and a linked folder that someone added to the index was treated as part of the copy.
+
+## 0.2.97
+
+- New: `[[model_rules]]` says which model may run at which effort. A start that breaks a rule is refused with the right pair in the message, from every app and for helpers. A rule with one effort fills it in when a start names none. `helpers = false` keeps a rule's models from jobs csa started: such a job is told to take another model, do the work itself or report back. Without rules nothing changes. [Details](docs/configuration.md#model-rules)
+- New account setting `soft_model_limits = true`: `models` and `max_effort` on that account are your own rules, so `override_model` passes them. Without it they stay hard, as before.
+- One option per limit, each with the user's own words: `override` (`--override`) lifts job caps and the usage ceiling, `override_spend` (`--override-spend`) soft spend caps and `openrouter_weekly_cap_usd`, and `override_model` (`--override-model`) model rules and `soft_model_limits`. None lifts another's limit, so an `override` no longer passes `openrouter_weekly_cap_usd`. Each refusal names the option that lifts it, or says that none does. Stored jobs with only an `override` go on; it lifts their job caps. [Details](docs/configuration.md#user-authorized-overrides)
+- New: `csa pick --tier high --kind debug` says which model and account should take a piece of work, best first, each with its start line for the app that asks. The order is yours, from `~/.cli-subagents/pick.toml`; csa adds which pools have room, judged as a real start judges it, and which account the session is on. It only advises, starts nothing and calls no model. `reserved_for = "main"` keeps a pool for the main session: its native subagents (`--subagent`) then get only the session's own account, through the app, and jobs csa started get nothing of it. `reserved_for = "app"` keeps a pool from those jobs only. Subagents and jobs get `subagent_start` calls instead of `csa run` lines. The start lines leave the access open (`--access '<read|edit>'`) unless the kind or `--access` sets it. [Details](docs/pick.md)
+- New: `csa scratch make`, `diff`, `land` and `remove` handle throwaway copies of a checkout. A copy is a git worktree with your uncommitted and untracked files; `--link node_modules` links ignored folders into it. Landing refuses and changes nothing when a file changed on both sides; removing refuses unsaved work and never touches what a link points to. [Details](docs/scratch.md)
+- New account setting `soft_spend_caps = true`: `spend_caps` and `spend_cap_usd` then only refuse new starts. A running job is never stopped and gets no `--max-budget-usd`, and `override_spend` starts a job past the cap. Without the setting caps stay hard. [Details](docs/configuration.md#soft-spend-caps)
+- New: rename an account without losing its history. `aliases = ["old-name"]` on an account, and `primary_name` with `primary_aliases` for the primary account, keep the old names working wherever csa takes an account name; jobs, usage, cooldowns and spend stored under them still count. [Details](docs/configuration.md#renaming-an-account)
+- The first line of `csa run --watch`, `csa watch` and `csa follow`, `csa peek` and the job card in the Agents pane now say which plan the job's account has and that the job is a separate process, not part of the app: `account work (max-20x plan; separate process, not part of this app)`. API-key and OpenRouter accounts say so instead of a plan. `csa jobs --json` has it as `account_plan`.
+- A running job on an account at its `openrouter_weekly_cap_usd` now takes follow-up messages and auto-continue turns. Before, the next turn was refused and the job ended early.
+- The review gate for Antigravity and OpenCode jobs refuses less harmless work. In OpenCode `edit` jobs with the sandbox, scripts, pipes and chains that only touch the project run without a reviewer and without any network; deletes, changing git commands, logins, agent settings and network use still go to the reviewer. In `read` jobs, files that don't exist and joined or filtered read-only commands pass. The reviewer judges danger only, must name the rule behind a refusal, is asked again when its answer contradicts itself, sees what the worker says it is doing (as untrusted text that permits nothing), and the worker hears what would be acceptable. Of 9,318 logged calls, 711 instead of 3,254 need a model (`docs/evidence/review-gate.md`); with Haiku as the reviewer, 39 of 39 harmless and 39 of 39 dangerous invented actions were judged right (36 and 39 before). A script or command that plainly changes an agent's hooks or settings is refused by rule. How Claude Code and Codex do it: `docs/research/review-gate-intent.md`.
+- Effort `max` now reaches Codex as `max` when the model offers it; before, csa always ran it at `xhigh` without saying so. When the model or an older Codex (below 0.138.0) doesn't offer it, the job runs at the next level down and says why. The first `[csa]` line and `csa peek` now show the effort a job really runs at, also when an account's `max_effort` lowers it. [Details](docs/codex.md#effort-max)
 
 ## 0.2.96
 

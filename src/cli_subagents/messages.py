@@ -72,11 +72,15 @@ def _read(path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def _seen_ids(path: Path) -> set[str]:
+    return set(read_json(path, []) or [])
+
+
 def _take_unseen(job_id: str, log: str, seen_file: str) -> list[dict[str, Any]]:
     folder = channel_dir(job_id)
     seen_path = folder / seen_file
     with file_lock(seen_path.with_suffix(".lock")):
-        seen = set(read_json(seen_path, []) or [])
+        seen = _seen_ids(seen_path)
         fresh = [record for record in _read(folder / log) if record.get("id") not in seen]
         if fresh:
             write_json(seen_path, sorted(seen | {record["id"] for record in fresh}))
@@ -86,7 +90,7 @@ def _take_unseen(job_id: str, log: str, seen_file: str) -> list[dict[str, Any]]:
 def _mark_seen(job_id: str, seen_file: str, ids: set[str]) -> None:
     seen_path = channel_dir(job_id) / seen_file
     with file_lock(seen_path.with_suffix(".lock")):
-        seen = set(read_json(seen_path, []) or [])
+        seen = _seen_ids(seen_path)
         if not ids <= seen:
             write_json(seen_path, sorted(seen | ids))
 
@@ -106,7 +110,7 @@ def _to_worker(text: str, reply_to: str | None) -> dict[str, Any]:
     return {**record, "from_job": sender} if sender else record
 
 
-# Worker side ------------------------------------------------------------------
+# Worker side
 
 
 def post_from_worker(job_id: str, text: str, kind: str = "message") -> dict[str, Any]:
@@ -126,7 +130,7 @@ def unmark_read_for_worker(job_id: str, ids: set[str]) -> None:
         return
     seen_path = channel_dir(job_id) / "inbox-read.json"
     with file_lock(seen_path.with_suffix(".lock")):
-        seen = set(read_json(seen_path, []) or [])
+        seen = _seen_ids(seen_path)
         remaining = seen - ids
         if remaining != seen:
             write_json(seen_path, sorted(remaining))
@@ -159,8 +163,8 @@ def undelivered(job_id: str) -> list[dict[str, Any]]:
     """
 
     folder = channel_dir(job_id)
-    read = set(read_json(folder / "inbox-read.json", []) or [])
-    hinted = set(read_json(folder / "inbox-hooked.json", []) or [])
+    read = _seen_ids(folder / "inbox-read.json")
+    hinted = _seen_ids(folder / "inbox-hooked.json")
     return [{**record, "hinted": record.get("id") in hinted}
             for record in _read(folder / "inbox.jsonl") if record.get("id") not in read]
 
@@ -182,7 +186,7 @@ def queue_for_worker(job_id: str, text: str, reply_to: str | None = None) -> dic
 def take_for_hook(job_id: str) -> list[dict[str, Any]]:
     """Inbox entries the worker's message hook hasn't shown yet (doesn't mark them read)."""
 
-    read = set(read_json(channel_dir(job_id) / "inbox-read.json", []) or [])
+    read = _seen_ids(channel_dir(job_id) / "inbox-read.json")
     return [item for item in _take_unseen(job_id, "inbox.jsonl", "inbox-hooked.json") if item.get("id") not in read]
 
 
@@ -288,7 +292,7 @@ def wait_for_reply(job_id: str, question_id: str, timeout: float) -> dict[str, A
         time.sleep(min(delay, max(0.0, deadline - now)))
 
 
-# Main-session side --------------------------------------------------------------
+# Main-session side
 
 
 def post_to_worker(job_id: str, text: str, reply_to: str | None = None) -> dict[str, Any]:
@@ -304,7 +308,7 @@ def take_for_host(job_id: str) -> list[dict[str, Any]]:
 def delivered(job_id: str) -> set[str]:
     """Outbox entries the main session was already shown (read-only)."""
 
-    return set(read_json(channel_dir(job_id) / "outbox-delivered.json", []) or [])
+    return _seen_ids(channel_dir(job_id) / "outbox-delivered.json")
 
 
 def mark_delivered(job_id: str, ids: set[str]) -> None:
@@ -316,7 +320,7 @@ def mark_delivered(job_id: str, ids: set[str]) -> None:
 
 def has_new_for_host(job_id: str) -> bool:
     folder = channel_dir(job_id)
-    seen = set(read_json(folder / "outbox-delivered.json", []) or [])
+    seen = _seen_ids(folder / "outbox-delivered.json")
     return any(record.get("id") not in seen for record in _read(folder / "outbox.jsonl"))
 
 
@@ -339,7 +343,7 @@ def answers(job_id: str) -> dict[str, str]:
 def followed(job_id: str) -> set[str]:
     """Outbox entries a `csa follow` already printed (its own cursor, beside the host's)."""
 
-    return set(read_json(channel_dir(job_id) / "outbox-followed.json", []) or [])
+    return _seen_ids(channel_dir(job_id) / "outbox-followed.json")
 
 
 def mark_followed(job_id: str, ids: set[str]) -> None:

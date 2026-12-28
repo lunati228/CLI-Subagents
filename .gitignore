@@ -11,6 +11,9 @@ runs/
 *.pem
 *.key
 credentials.json
+auth.json
+/profiles/
+.csa-codespaces/
 .credentials.json
 oauth_creds.json
 /settings.json

@@ -34,7 +34,7 @@ def validate(payload: dict[str, Any]) -> dict[str, Any] | None:
         if isinstance(tool_input, dict) and tool_input.get("command") is None and tool_input.get("ws") is not None:
             return None
         return deny("Monitor runs shell commands, which this guard can't check; use Bash or PowerShell")
-    if payload.get("tool_name") not in ("Bash", "PowerShell"):
+    if tool_name not in ("Bash", "PowerShell"):
         return None
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     if not isinstance(command, str) or not command.strip():
@@ -42,7 +42,7 @@ def validate(payload: dict[str, Any]) -> dict[str, Any] | None:
     # Git Bash still treats backslashes as escapes on Windows. The shared
     # parser permits them there for PowerShell paths; do not let Bash turn a
     # supposed operand such as \\--output=x into an option after validation.
-    if payload["tool_name"] == "Bash" and "\\" in command:
+    if tool_name == "Bash" and "\\" in command:
         return deny("Bash commands must use forward slashes and no backslash escapes")
     cwd = payload.get("cwd", os.getcwd())
     if not isinstance(cwd, str) or not cwd:

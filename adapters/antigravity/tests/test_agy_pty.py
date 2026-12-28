@@ -143,7 +143,7 @@ class AgyPtyTests(unittest.TestCase):
         for timeout in proc.wait_timeouts:
             self.assertIsNotNone(timeout)
             self.assertGreaterEqual(timeout, 0)
-            self.assertLessEqual(timeout, 0.5)
+            self.assertLessEqual(timeout, 0.5 + 1e-6)  # the difference of two clock readings is rounded
 
     def test_conpty_timeout_terminates_and_reaps_within_deadline(self):
         # AGY-20: one deadline covers read, terminate and reap.
@@ -195,7 +195,7 @@ class AgyPtyTests(unittest.TestCase):
         for timeout in proc.wait_timeouts:
             self.assertIsNotNone(timeout)
             self.assertGreaterEqual(timeout, 0)
-            self.assertLessEqual(timeout, 0.3)
+            self.assertLessEqual(timeout, 0.3 + 1e-6)  # the difference of two clock readings is rounded
 
     def test_subprocess_timeout_decodes_streams_independently(self):
         # AGY-21: timeout streams may be bytes/str/None independently.

@@ -115,10 +115,6 @@ class SaveConfigTests(TempFolder):
         self.assertTrue(unrelated.exists())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FlagTests(TempFolder):
     def test_quoted_booleans_are_refused_instead_of_meaning_true(self):
         # bool("false") is True: a quoted value used to keep a disabled account in use.
@@ -309,3 +305,7 @@ class Issue2ConfigTests(TempFolder):
         config = load_config(path)
         self.assertEqual(config.runtime("claude").accounts[0].name, "a")
         self.assertEqual(config.runtime("codex").accounts[0].name, "b")
+
+
+if __name__ == "__main__":
+    unittest.main()

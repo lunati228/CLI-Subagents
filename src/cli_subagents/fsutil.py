@@ -189,6 +189,20 @@ def file_lock(path: Path, timeout: float = 10.0) -> Iterator[None]:
         unlock(handle)
 
 
+def _lock_handle(handle: BinaryIO) -> None:
+    """Prepare byte zero and try the OS lock once, leaving the handle open on contention."""
+
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write(b"\0")
+        handle.flush()
+    handle.seek(0)
+    if os.name == "nt":
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:  # pragma: no cover
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def try_lock(path: Path, timeout: float = 0.0) -> BinaryIO | None:
     """Return an open, locked handle, or None if the lock is held elsewhere."""
 
@@ -197,15 +211,7 @@ def try_lock(path: Path, timeout: float = 0.0) -> BinaryIO | None:
     while True:
         handle = path.open("a+b")
         try:
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:  # pragma: no cover
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock_handle(handle)
             return handle
         except OSError:
             handle.close()
@@ -283,15 +289,8 @@ def progress_file_lock(path: Path, stall_timeout: float = ADMISSION_STALL_TIMEOU
     while True:
         handle = path.open("a+b")
         try:
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:  # pragma: no cover
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock_handle(handle)
+            break
         except OSError:
             token = _read_lock_token(handle)
             handle.close()
@@ -304,19 +303,13 @@ def progress_file_lock(path: Path, stall_timeout: float = ADMISSION_STALL_TIMEOU
                     f"{_lock_holder_pid(seen_token)} for over {stall_timeout:g}s without progress"
                 )
             time.sleep(0.05)
-            continue
-        try:
-            _write_lock_token(handle)
-        except BaseException:
-            unlock(handle)
-            raise
-        break
     try:
+        _write_lock_token(handle)
         yield
     finally:
         unlock(handle)
 
-# Links -----------------------------------------------------------------------
+# Links
 
 
 def is_link(path: Path) -> bool:
@@ -375,6 +368,20 @@ def remove_link(path: Path) -> None:
         os.unlink(path)
 
 
+def _link_record(entry: Path, rel: str) -> bytes:
+    return b"L\0" + rel.encode("utf-8") + b"\0" + (link_target(entry) or "").encode("utf-8") + b"\0"
+
+
+def _file_record(entry: Path, rel: str) -> bytes:
+    file_hash = hashlib.sha256()
+    size = 0
+    with entry.open("rb") as handle:
+        while chunk := handle.read(65536):
+            size += len(chunk)
+            file_hash.update(chunk)
+    return b"F\0" + rel.encode("utf-8") + b"\0" + str(size).encode("ascii") + b"\0" + file_hash.digest()
+
+
 def tree_signature(path: Path, follow_links: bool = False) -> str:
     """Content-verified directory digest covering directory entries, links and file contents.
 
@@ -398,26 +405,17 @@ def tree_signature(path: Path, follow_links: bool = False) -> str:
             rel = entry.relative_to(root).as_posix()
             if is_link(entry):
                 dirs.remove(name)
-                digest.update(b"L\0" + rel.encode("utf-8") + b"\0" + (link_target(entry) or "").encode("utf-8") + b"\0")
+                digest.update(_link_record(entry, rel))
             else:
                 digest.update(b"D\0" + rel.encode("utf-8") + b"\0")
         for name in files:
             entry = folder_path / name
             rel = entry.relative_to(root).as_posix()
             if is_link(entry):
-                digest.update(b"L\0" + rel.encode("utf-8") + b"\0" + (link_target(entry) or "").encode("utf-8") + b"\0")
+                digest.update(_link_record(entry, rel))
                 continue
-            file_hash = hashlib.sha256()
-            size = 0
-            with entry.open("rb") as handle:
-                while chunk := handle.read(65536):
-                    size += len(chunk)
-                    file_hash.update(chunk)
-            digest.update(b"F\0" + rel.encode("utf-8") + b"\0" + str(size).encode("ascii") + b"\0" + file_hash.digest())
+            digest.update(_file_record(entry, rel))
     return "v2:" + digest.hexdigest()
-
-
-# Processes -------------------------------------------------------------------
 
 
 def _deref_tree_digest(root: Path, digest: Any) -> str:
@@ -440,28 +438,23 @@ def _deref_tree_digest(root: Path, digest: Any) -> str:
         subdirs: list[tuple[Path, str, tuple[int, int] | None]] = []
         for entry in dirs:
             rel = f"{prefix}/{entry.name}" if prefix else entry.name
-            identity = dir_identity(Path(entry.path))
+            entry_path = Path(entry.path)
+            identity = dir_identity(entry_path)
             if identity is not None and identity in ancestors:
                 # A loop back to an ancestor has no finite dereferenced copy;
                 # hash the link form so it can never match one.
-                digest.update(b"L\0" + rel.encode("utf-8") + b"\0" + (link_target(Path(entry.path)) or "").encode("utf-8") + b"\0")
+                digest.update(_link_record(entry_path, rel))
                 continue
             digest.update(b"D\0" + rel.encode("utf-8") + b"\0")
-            subdirs.append((Path(entry.path), rel, identity))
+            subdirs.append((entry_path, rel, identity))
         for entry in files:
             entry_path = Path(entry.path)
             rel = f"{prefix}/{entry.name}" if prefix else entry.name
             if is_link(entry_path) and not entry_path.is_file():
                 # Broken (or non-file) link: no content to dereference to.
-                digest.update(b"L\0" + rel.encode("utf-8") + b"\0" + (link_target(entry_path) or "").encode("utf-8") + b"\0")
+                digest.update(_link_record(entry_path, rel))
                 continue
-            file_hash = hashlib.sha256()
-            size = 0
-            with entry_path.open("rb") as handle:
-                while chunk := handle.read(65536):
-                    size += len(chunk)
-                    file_hash.update(chunk)
-            digest.update(b"F\0" + rel.encode("utf-8") + b"\0" + str(size).encode("ascii") + b"\0" + file_hash.digest())
+            digest.update(_file_record(entry_path, rel))
         for subdir, rel, identity in subdirs:
             visit(subdir, rel, ancestors | {identity} if identity is not None else ancestors)
 
@@ -652,6 +645,15 @@ def recorded_process_alive(pid: Any, started: Any) -> bool:
         return False
 
 
+def _program_candidates(name: str, cwd: str | Path | None = None) -> list[str]:
+    base = os.path.join(cwd, name) if cwd is not None else name
+    if os.name != "nt":
+        return [base]
+    extensions = [ext for ext in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
+    has_extension = os.path.splitext(name)[1].lower() in {ext.lower() for ext in extensions}
+    return ([base] if has_extension else []) + [base + ext for ext in extensions]
+
+
 def find_program(name: str, path: str | None = None, cwd: str | Path | None = None) -> str | None:
     """shutil.which() without the current folder or relative PATH entries.
 
@@ -664,25 +666,14 @@ def find_program(name: str, path: str | None = None, cwd: str | Path | None = No
     """
 
     if os.path.dirname(name):
-        if cwd and not os.path.isabs(name):
-            base = os.path.join(cwd, name)
-            if os.name == "nt":
-                extensions = [ext for ext in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
-                has_extension = os.path.splitext(name)[1].lower() in {ext.lower() for ext in extensions}
-                candidates = ([base] if has_extension else []) + [base + ext for ext in extensions]
-            else:
-                candidates = [base]
-            for full in candidates:
-                if os.path.isfile(full) and os.access(full, os.X_OK):
-                    return full
-            return None
-        return shutil.which(name)
-    if os.name == "nt":
-        extensions = [ext for ext in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
-        has_extension = os.path.splitext(name)[1].lower() in {ext.lower() for ext in extensions}
-        candidates = ([name] if has_extension else []) + [name + ext for ext in extensions]
-    else:
-        candidates = [name]
+        if not cwd or os.path.isabs(name):
+            return shutil.which(name)
+        for full in _program_candidates(name, cwd):
+            if os.path.isfile(full) and os.access(full, os.X_OK):
+                return full
+        return None
+
+    candidates = _program_candidates(name)
     for entry in (os.environ.get("PATH", "") if path is None else path).split(os.pathsep):
         folder = entry.strip().strip('"')
         if not folder or not os.path.isabs(folder):

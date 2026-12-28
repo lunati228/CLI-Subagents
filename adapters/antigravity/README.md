@@ -8,8 +8,8 @@ What the core took over, and how it changed:
 |---|---|
 | `review_gate.py`: rules plus a reviewer call, run as a PreToolUse hook | `agy_review/rules.py`, `hook.py`: answers every tool call with `auto_approve` or `deny`, so headless runs don't stop on a refusal |
 | Direct shell commands denied; commands go through `reviewed_exec.cmd` and signed one-use approvals | Commands are judged where they are: read-only ones by rule, edit-job commands run in `agy --sandbox`, and the reviewer judges what wants out of it. No broker, no approval files |
-| `reviewer_client.py`: Gemini in plan mode with the task as context | `agy_review/reviewer.py`: Gemini in plan mode (or Claude Haiku) from a bare folder, seeing the action and the policy but not the task |
-| `review_policy.md` | `agy_review/policy.md`, rewritten for a reviewer without the task |
+| `reviewer_client.py`: Gemini in plan mode with the task as context | `agy_review/reviewer.py`: The configured reviewer sees the policy, action, original task when available, and selected job context. See [reviewer inputs](../../docs/configuration.md#review-gate). |
+| `review_policy.md` | [`agy_review/policy.md`](../../src/cli_subagents/agy_review/policy.md) defines how to weigh the task and the proposed action |
 | `settings_guard.py`: edits your `~/.gemini` settings (trust, write rule, credit overages) | Your `~/.gemini` is never edited; each worker folder gets its own settings |
 | `executor_workspace.py`: a temporary workspace with a hook inside the project | The hook lives in the worker's own folder (`config/hooks.json`) |
 | ConPTY capture (`agy_pty.py`) | Not needed: AGY 1.3.5 and later stream JSON through a pipe |

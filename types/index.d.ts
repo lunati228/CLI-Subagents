@@ -17,6 +17,7 @@ export type Job = {
   started_at: number | null
   heartbeat: string | null
   account?: string | null
+  account_plan?: string | null
   effort?: string | null
   parent_job?: string | null
   continues?: string | null
@@ -38,6 +39,8 @@ export type QuotaWindow = {
 export type Account = {
   runtime: string
   account: string
+  // The runtime's main login, whatever it is called; older feeds leave it out and call it "primary".
+  primary?: boolean
   plan: string | null
   state: string
   cooldown_until: number | null

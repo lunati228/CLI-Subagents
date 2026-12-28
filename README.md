@@ -9,7 +9,7 @@ CLI Subagents manages the subscriptions and integrations you already pay for, so
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 ![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen.svg)
 
-Your main session, in Claude Code, Codex or Antigravity, can start subagents in Claude Code, Codex, Antigravity or OpenCode. Workers use your existing MCP servers and instructions. Accounts in the same CLI share its skills, plugins and settings too. When a pooled account runs out of quota, the work moves to the next one and carries on. OpenCode uses one profile; its free-model IP limit does not trigger account rotation.
+Your main session, in Claude Code, Codex or Antigravity, can start subagents in Claude Code, Codex, Antigravity or OpenCode. Workers use your existing MCP servers and instructions. Accounts in the same CLI share its skills, plugins and settings too. Eligible jobs can move to another account on a usage limit. Use [strict pins](docs/configuration.md#strict-pins) to keep a named account, model or effort. OpenCode uses one profile; its free-model IP limit does not trigger account rotation.
 
 It installs as a plugin in Claude Code, Codex and Antigravity, and works as a plain MCP server in [Rovo CLI](docs/hosts.md#rovo-cli) and other MCP clients.
 
@@ -33,14 +33,14 @@ flowchart LR
 
 - Subagents that feel built in. Start one, keep working, and get the result back when it's done. In Claude Code one background command per job does it: `csa run --watch` starts the job and waits without model calls, then exits with a short summary when the job finishes or asks you something. `csa peek` shows what a job is doing without disturbing it, and `csa message` talks to it directly. In the Claude desktop app, the Agents pane shows each job, and opening one shows its live feed: the worker's thinking, steps and messages as they happen, for every CLI and model that streams them. See [Claude Code](docs/claude-code.md#running-jobs-one-background-command-per-job). Claude Code's hooks also wake an idle session when an MCP-started subagent finishes or asks a question, and list any uncollected results after you resume.
 - Two-way messages. A subagent can send progress notes or ask a question and wait for the answer; you can send it follow-ups while it works, and each message is delivered once.
-- Jobs you can always continue. A job that stopped (usage limit, cancel, timeout, or the PC switched off) keeps its worker conversation and continues where it stopped, with its override, waiting for a free slot when a cap is full. `csa message JOB --watch "<follow-up>"` continues it; `csa peek JOB` first shows whether it, or the newest job of its chain, still runs, and csa refuses to resume a job that does. `csa jobs --resumable` lists those jobs. `csa jobs` lists only the calling session's jobs and their helpers (in the desktop app, across restarts and rewinds); `--all-sessions` shows everyone's. `csa message JOB --access edit --cwd <worktree> "<next phase>"` switches a job's access (up or down), folder or extra folders as it continues; a running job is paused first and keeps its conversation. `csa pause JOB` pauses a running job on its own (it counts against no limit while paused), `csa resume JOB` continues it, and `csa cancel JOB` cancels a paused job for good.
+- Jobs you can always continue. A job that stopped (usage limit, cancel, timeout, or the PC switched off) keeps its worker conversation and continues where it stopped, with its overrides, waiting for a free slot when a cap is full. `csa message JOB --watch "<follow-up>"` continues it; `csa peek JOB` first shows whether it, or the newest job of its chain, still runs, and csa refuses to resume a job that does. `csa jobs --resumable` lists those jobs. `csa jobs` lists only the calling session's jobs and their helpers (in the desktop app, across restarts and rewinds); `--all-sessions` shows everyone's. The machine-readable feed works differently. `csa jobs --json` includes active jobs across sessions. Add `--session ID` to restrict the feed. `csa message JOB --access edit --cwd <worktree> "<next phase>"` switches a job's access (up or down), folder or extra folders as it continues; a running job is paused first and keeps its conversation. `csa pause JOB` pauses a running job on its own (it counts against no limit while paused), `csa resume JOB` continues it, and `csa cancel JOB` cancels a paused job for good.
 - One setup for every account. Your MCP servers, skills, plugins, agents, `CLAUDE.md`, project memory and settings are shared from your normal config folder through links and launch flags, not copied. Only the login differs per account.
 - Automatic account switching. Claude Code and Codex report each account's 5-hour and weekly usage, and new work goes to the account with the most room. If a Claude, Codex or Gemini account hits its limit mid-task, the job continues on the next account (a Claude conversation moves with its transcript). Failover is on by default and can be turned off per CLI.
 - Limits handled for you. Plan presets and extra caps are opt-in. By default, `max_jobs_per_account = 1` runs one worker per account and queues extra jobs. `usage_ceiling = 0.95` blocks new starts on accounts with known usage at or above 95%. Set a plan or extra caps to refuse starts that would go over them, with one line that says what to do instead.
-- Only the user can authorize more parallel jobs with `--override "<their words>"` (`csa run` / `csa start`) or the MCP `override` field. Never set override on your own judgment; use it only when the user asked for more jobs in this conversation, or confirmed after you warned them and told them how much of the 5-hour window is left. It bypasses csa's caps and queueing; real usage-limit cooldowns, model and effort restrictions, login, depth and access still apply. See [configuration](docs/configuration.md#a-user-authorized-override).
+- Only the user can lift a limit for one start, with their own words: `--override "<their words>"` for more parallel jobs or a start past the usage ceiling, `--override-spend` for a soft spend cap, `--override-model` for a model and effort their [model rules](docs/configuration.md#model-rules) refuse (`override`, `override_spend` and `override_model` in the MCP tools). None lifts another's limit. Never set one on your own judgment; use it only when the user asked for it in this conversation, or confirmed after you warned them and told them how much of the 5-hour window is left. Real usage-limit cooldowns, hard spend caps, the models and efforts an account offers, login, depth and access always apply. See [configuration](docs/configuration.md#user-authorized-overrides).
 - Your Claude Code context in sessions you open yourself. `csa setup` adds a short block to Codex's `AGENTS.md` and Antigravity's `GEMINI.md` that points at your `CLAUDE.md` files, rules, skills and project notes, so a Codex or Antigravity session started by hand begins with the same context. Antigravity also reads your Claude skills folder directly. Nothing is copied, and your own text in those files stays as it is. See [Hosts](docs/hosts.md#your-claude-code-context-in-codex-and-antigravity).
 - Optional delegation rules. Preview a template with model tiers with `csa rules`, then choose whether to install it. See [Delegation rules](docs/delegation.md).
-- Mixing CLIs. A Claude Code session can hand a task to Codex, Gemini (through Antigravity) or OpenCode. The subagent gets the parent's MCP servers and instruction-file paths. OpenCode v2 needs no csa setup: it becomes available when `opencode` is on PATH, unless `[opencode] enabled = false` turns it off. It keeps your OpenCode default model, or uses `opencode/deepseek-v4.1-flash-free` when none is set. Free models are for personal projects only; see [OpenCode](docs/opencode.md).
+- Mixing CLIs. A Claude Code session can hand a task to Codex, Gemini (through Antigravity) or OpenCode. Which instruction files and MCP servers reach the worker depends on the [runtime and access level](docs/hosts.md#what-reaches-a-worker). OpenCode v2 needs no csa setup: it becomes available when `opencode` is on PATH, unless `[opencode] enabled = false` turns it off. It keeps your OpenCode default model, or uses `opencode/deepseek-v4.1-flash-free` when none is set. Free models are for personal projects only; see [OpenCode](docs/opencode.md).
 - Safety checks. `read` jobs get read-only tools. Claude and Codex `edit` jobs use their own review modes. Gemini workers run behind csa's fixed rules plus a chain of separate reviewer models (Claude Haiku at medium effort, then GPT-6 Luna at medium effort on the primary Codex account by default), with Antigravity's sandbox for `edit` jobs. On supported Windows, OpenCode `edit` workers' shell commands run in csa's [MXC sandbox](#sandbox); the review gate applies fixed rules, then the reviewer chain. Ordinary builds and tests inside the sandbox can pass the fixed rules; other commands need review. Skipping permissions is an explicit choice per job.
 - Credentials stay with the vendor CLI. Model calls use your own login or provider configuration, including OpenCode's anonymous free models. csa does not copy credentials between runtimes.
 - Nothing to install besides Python 3.11. Pure standard library, with its own small MCP server.
@@ -67,7 +67,8 @@ flowchart LR
    ```bash
    csa accounts add max-2
    csa accounts add plus-2 --runtime codex
-   csa doctor --live
+   csa doctor --runtime claude
+   csa doctor --runtime codex
    ```
 
 `csa setup` can do step 2 for every installed CLI and register account folders that are already logged in; see [For AI agents](#for-ai-agents).
@@ -93,64 +94,7 @@ and register my other account folders: <name>=<folder>, <name>=<folder>.
 Then tell me exactly what I still have to do myself.
 ```
 
-If you're the agent, do this. No slash commands are needed.
-
-1. Install the `csa` command and check it with `csa --version`:
-
-   ```bash
-   pipx install git+https://github.com/lunati228/CLI-Subagents
-   ```
-
-   Without pipx, use `pip install --user git+https://github.com/lunati228/CLI-Subagents` and make sure its scripts folder is on PATH.
-
-2. Run setup. Add one `--account` per extra account folder the user named; folders that are already logged in need no new login:
-
-   ```bash
-   csa setup --dry-run --account max-2=~/.claude-2 --account codex:plus-2=~/.codex-2
-   csa setup --account max-2=~/.claude-2 --account codex:plus-2=~/.codex-2
-   ```
-
-   `csa setup` finds the installed hosts, installs the plugin into each with the host's own terminal commands, registers and syncs the account folders, and ends with a list of what the user still has to do. It skips anything already in place, so running it twice is safe. It never starts a login and never reads credential files. When Claude Code is set up, it also adds the [shared-context block](docs/hosts.md#your-claude-code-context-in-codex-and-antigravity) to Codex's and Antigravity's instruction files; `--no-context` skips that. On Windows it also installs csa's [sandbox](#sandbox) for OpenCode workers, a one-time download of about 540 MB; `--no-sandbox` skips it. Use `--host claude`, `--host codex` or `--host antigravity` to limit it. The runtime of an account folder is guessed from its contents; a `codex:` or `claude:` prefix sets it.
-
-3. Offer the optional [delegation rules](docs/delegation.md) template. It tells the main agent which models to use per tier, keeps work projects with the home vendor, and sets helper limits. Personal projects can try another CLI first and fall back to the home model when there is no room.
-
-   Ask whether the user wants it and which home and try-first models they want for each tier. If they agree, preview and install with their choices; otherwise skip it. For example:
-
-   ```bash
-   csa rules --show --target claude --home-high "Opus 5.5" --try-low "Gemini 4 Hydrogen medium" --try-medium "Astra 6.3 medium"
-   csa rules --install --target claude --home-high "Opus 5.5" --try-low "Gemini 4 Hydrogen medium" --try-medium "Astra 6.3 medium"
-   ```
-
-   Use the user's models and the host they want. Ask for work folders if the user wants to list them with `--work-folder`. Nothing installs these rules without `--install`.
-
-4. Show the user the "Still needed from you" list from the output. Typical items: browser logins for accounts that aren't logged in (`csa accounts login <name>`), restarting the CLI (or `/reload-plugins` in Claude Code) so the plugin loads, and putting `csa` on PATH.
-
-5. Run `csa doctor --runtime <runtime>` for each runtime you set up (`claude`, `codex`, `antigravity`; no model calls). Plain `csa doctor` checks Claude only. Adding `--live` runs one tiny job per account in that runtime and uses a little quota.
-
-If `csa setup` fails for a host, these are the commands it runs, so you can run them yourself:
-
-| Host | Commands |
-|---|---|
-| Claude Code | `claude plugin marketplace add lunati228/CLI-Subagents` then `claude plugin install cli-subagents@cli-subagents` |
-| Codex | `codex plugin marketplace add lunati228/CLI-Subagents` then `codex plugin add cli-subagents@cli-subagents` |
-| Antigravity | `csa setup --host antigravity` writes the local plugin and global MCP config directly |
-
-When the `claude` command can't be found (common with the Claude desktop app) or the plugin commands fail, `csa setup` declares the plugin in Claude Code's `settings.json` instead (`~/.claude/settings.json`, or the one in `$CLAUDE_CONFIG_DIR`). It keeps every other key and saves a backup next to the file. Claude Code installs the plugin on its next start, so the user has to restart it. `csa setup --claude-route settings` takes this route directly. By hand, merge this into the file:
-
-```json
-{
-  "extraKnownMarketplaces": {
-    "cli-subagents": { "source": { "source": "github", "repo": "lunati228/CLI-Subagents" } }
-  },
-  "enabledPlugins": { "cli-subagents@cli-subagents": true }
-}
-```
-
-To update later, run `csa update` (`--dry-run` shows the plan first). It reinstalls `csa` from GitHub with the tool that installed it (pipx, uv or pip), refreshes the host plugins, and lists the restarts. On Windows it prints the package command for you to run because `csa` can't replace itself while running. After updating the package manually, run `csa update --no-package` to refresh the hosts from the new version.
-
-To register an account folder by hand: `csa accounts add <name> --home <folder> --no-login`. This defaults to Claude; add `--runtime codex` or `--runtime antigravity` for those accounts. For a new account, omit `--no-login` to open that runtime's login, which the user completes in the browser.
-
-Never read or copy credential files, and never edit files inside `~/.cli-subagents/homes/`; `csa` manages those folders. More for agents working in this repository is in [AGENTS.md](AGENTS.md).
+Follow the [installation checklist](llms-install.md) for account setup, permissions, optional rules, verification and updates. The [host guide](docs/hosts.md) covers manual installation and MCP-only clients. For repository work, read [AGENTS.md](AGENTS.md).
 
 ## Status
 
@@ -158,6 +102,8 @@ Never read or copy credential files, and never edit files inside `~/.cli-subagen
 |---|---|---|
 | Claude Code (`claude -p`) | Works | [Claude Code](docs/claude-code.md) |
 | Codex (`codex exec`) | Works | [Codex](docs/codex.md) |
+| Codex over SSH (`csa remote`) | Opt-in Linux host or personal GitHub Codespace. Returns reports and reviewable Git patches. | [Remote workers](docs/remote-workers.md) |
+| Codex Cloud (`csa cloud`) | Opt-in on Windows x64. Requires desktop collection and local review. | [Cloud batches](docs/codex-cloud.md) |
 | Antigravity (`agy`, Gemini) | Works; extra accounts at your own risk | [Gemini](docs/gemini.md) |
 | OpenCode v2 (`opencode run`) | First version; fake-CLI tests, live verification pending | [OpenCode](docs/opencode.md) |
 | Cursor, Gemini CLI, Copilot, others | Researched | [CLI comparison](docs/research/cli-permissions-and-headless.md) |
@@ -174,9 +120,9 @@ Your normal config folder (`~/.claude`, `~/.codex`) is the one pool. Each extra 
 - your settings, MCP servers and plugins are passed to the worker as launch flags (`--settings`, `--mcp-config`, `--plugin-dir`), minus anything that would pick a different login;
 - for Codex, your `config.toml` is written into the account folder, which keeps its own trust and notice tables.
 
-OpenCode workers keep your existing OpenCode profile and XDG directories. csa supplies the parent's MCP servers, instruction files, access rules and review plugin through generated config. OpenCode plugins remain OpenCode's own; csa does not translate plugins between CLIs.
+OpenCode workers keep your existing OpenCode profile and XDG directories. csa supplies instruction files and access rules through generated config. The review gate limits `read` and `edit` jobs to the `csa-parent` channel. Only `full` jobs can inherit other parent MCP servers. OpenCode plugins remain OpenCode's own; csa does not translate plugins between CLIs.
 
-Nothing in your own folders is moved or rewritten. One limit: tools built into the Claude desktop app itself (its browser or terminal panes, for example) belong to the app, not to your config, so CLI workers can't have them. Everything in your config folders and plugins is shared. `csa doctor --live` starts a tiny job on each account and compares exactly what each one loaded.
+Nothing in your own folders is moved or rewritten. One limit: tools built into the Claude desktop app itself (its browser or terminal panes, for example) belong to the app, not to your config, so CLI workers can't have them. See [what reaches a worker](docs/hosts.md#what-reaches-a-worker) for profile, permission and context limits. `csa doctor --live` starts a tiny job on each account and compares exactly what each one loaded.
 
 ## Sandbox
 
@@ -218,6 +164,8 @@ docs/                   Guides, design and research
 | [Codex](docs/codex.md), [Gemini](docs/gemini.md) and [OpenCode](docs/opencode.md) | The other subagent CLIs |
 | [Configuration](docs/configuration.md) | `config.toml`, files, environment |
 | [Sandbox](docs/sandbox.md) | The Windows sandbox for workers: what it allows, setup, limits |
+| [Picking a pool](docs/pick.md) | `csa pick`: your order of models and accounts per tier and kind of work, with room and start lines |
+| [Throwaway copies](docs/scratch.md) | `csa scratch`: a copy of your checkout for an agent, with uncommitted files; compare, land or remove it |
 | [Delegation rules](docs/delegation.md) | Optional model tiers, work folders and helper limits |
 | [Design](docs/design.md) | Architecture, decisions and what was verified |
 | [Research](docs/research/) | CLI comparison, prior art, multi-account tools, provider terms |
@@ -230,7 +178,7 @@ Issues and pull requests are welcome. Run the tests before sending a change:
 python -m unittest discover -s tests -t tests
 ```
 
-Set `PYTHONPATH` to `src` (or install with `pip install -e .`) first. New runtime adapters should keep the vendor's binary unmodified, leave authentication to it, and default to its safer permission mode.
+Set `PYTHONPATH` to `src:tests` on POSIX or `src;tests` on Windows first. See the [verification skill](.agents/skills/verify-csa/SKILL.md) for isolated CLI and MCP checks. New runtime adapters should keep the vendor's binary unmodified, leave authentication to it, and default to its safer permission mode.
 
 ## License and credit
 

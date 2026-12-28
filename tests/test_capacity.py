@@ -197,7 +197,7 @@ class CapacityRunnerTests(TempHome):
 
     def test_config_defaults_round_trip_and_validation(self):
         config = load_config()
-        for name, runtime in config.runtimes.items():
+        for runtime in config.runtimes.values():
             self.assertEqual((runtime.capacity_retries, runtime.capacity_retry_seconds), (3, 30))
             runtime.capacity_retries, runtime.capacity_retry_seconds = 2, 7
         save_config(config)

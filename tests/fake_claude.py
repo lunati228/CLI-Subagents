@@ -60,7 +60,8 @@ def main():
         return 3
 
     emit({
-        "type": "system", "subtype": "init", "session_id": session, "model": "claude-haiku-5-5",
+        "type": "system", "subtype": "init", "session_id": session,
+        "model": os.environ.get("FAKE_CLAUDE_MODEL") or (argv[argv.index("--model") + 1] if "--model" in argv else "claude-haiku-5-5"),
         "permissionMode": argv[argv.index("--permission-mode") + 1] if "--permission-mode" in argv else "default",
         "claude_code_version": "9.9.9", "apiKeySource": "none",
         "mcp_servers": [{"name": "shared-server", "status": "connected", "source": "user"}],

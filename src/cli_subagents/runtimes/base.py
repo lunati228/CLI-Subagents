@@ -6,16 +6,18 @@ from dataclasses import asdict, dataclass, field
 import copy
 import hashlib
 import os
+from pathlib import Path
 import re
+import sys
 import threading
 import time
-from typing import Any, Callable, Hashable, Protocol, TypeVar
+from typing import Any, Callable, Hashable, NotRequired, Protocol, TypedDict, TypeVar
 
 from cli_subagents.config import Account, RuntimeConfig
+from cli_subagents.launch_options import ACCESS_LEVELS as ACCESS_LEVELS, require_local_execution
 
 # Antigravity model names end in their reasoning effort; peek and cost accounting strip it.
 EFFORT_SUFFIX_RE = re.compile(r"-(minimal|low|medium|high|xhigh|max)$")
-ACCESS_LEVELS = ("read", "edit", "full")
 
 # Outcomes a finished attempt can have.
 SUCCESS = "success"
@@ -55,20 +57,21 @@ KEEP_ENV = {"CLAUDE_CODE_GIT_BASH_PATH", "CLI_SUBAGENTS_HOME"}
 PARENT_SERVER = "csa-parent"
 
 
+def _mcp_server(*args: str, **env: str) -> dict[str, Any]:
+    from cli_subagents.config import home
+
+    package_root = Path(__file__).resolve().parents[2]
+    return {
+        "command": sys.executable,
+        "args": ["-I", str(package_root / "cli_subagents" / "__main__.py"), "mcp", *args],
+        "env": {"PYTHONPATH": str(package_root), "CLI_SUBAGENTS_HOME": str(home()), **env},
+    }
+
+
 def parent_server(job_id: str) -> dict[str, Any]:
     """MCP server entry that gives a worker message_parent, ask_parent and check_parent_messages."""
 
-    import sys
-    from pathlib import Path
-
-    from cli_subagents.config import home
-
-    package_root = str(Path(__file__).resolve().parents[2])
-    return {
-        "command": sys.executable,
-        "args": ["-I", str(Path(package_root) / "cli_subagents" / "__main__.py"), "mcp", "--worker", job_id],
-        "env": {"PYTHONPATH": package_root, "CLI_SUBAGENTS_HOME": str(home())},
-    }
+    return _mcp_server("--worker", job_id)
 
 
 def delegate_server(job_id: str, depth: int, host: str) -> dict[str, Any]:
@@ -80,22 +83,7 @@ def delegate_server(job_id: str, depth: int, host: str) -> dict[str, Any]:
     everything the server says.
     """
 
-    import sys
-    from pathlib import Path
-
-    from cli_subagents.config import home
-
-    package_root = str(Path(__file__).resolve().parents[2])
-    return {
-        "command": sys.executable,
-        "args": ["-I", str(Path(package_root) / "cli_subagents" / "__main__.py"), "mcp", "--host", host, "--neutral"],
-        "env": {
-            "PYTHONPATH": package_root,
-            "CLI_SUBAGENTS_HOME": str(home()),
-            "CLI_SUBAGENTS_DEPTH": str(depth),
-            "CLI_SUBAGENTS_JOB_ID": job_id,
-        },
-    }
+    return _mcp_server("--host", host, "--neutral", CLI_SUBAGENTS_DEPTH=str(depth), CLI_SUBAGENTS_JOB_ID=job_id)
 
 
 WORKER_TOOLS_NOTE = (
@@ -276,7 +264,10 @@ class JobSpec:
     depth: int = 1
     can_delegate: bool = False  # depth < max_depth: the worker keeps csa's tools and may start helpers
     created: float = 0.0
-    override: str | None = None  # user's words authorizing this start to exceed csa's caps
+    # The user's own words for this start, one field per kind of limit (constants.OVERRIDES).
+    override: str | None = None  # the number of jobs and the usage ceiling
+    override_spend: str | None = None  # soft spend caps
+    override_model: str | None = None  # model rules and soft model limits
     max_budget_usd: float | None = None  # internal: granted per-attempt reservation, never caller-controlled
     sandbox: bool = False  # internal: shell commands use csa's sandbox (set by the runner)
     sandbox_backend: dict[str, Any] | None = None
@@ -290,13 +281,20 @@ class JobSpec:
     # host CLI's own session or thread id. Helpers have none: their root job's owner counts.
     owner_session: str | None = None
     title: str | None = None  # original task, inherited by continuations
+    strict_pins: bool = False
+    read_first: list[str] = field(default_factory=list)
+
+    @classmethod
+    def probe(cls, runtime: str, cwd: str | None = None) -> "JobSpec":
+        return cls(job_id="probe", runtime=runtime, prompt="", cwd=str(Path(cwd or os.getcwd()).resolve()))
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "JobSpec":
-        known = {name for name in cls.__dataclass_fields__}
+        require_local_execution(data)
+        known = set(cls.__dataclass_fields__)
         return cls(**{key: value for key, value in data.items() if key in known})
 
 
@@ -308,6 +306,19 @@ class Launch:
     session_id: str | None
     warnings: list[str] = field(default_factory=list)
 
+
+class AttemptDetails(TypedDict):
+    """Fields a parser carries across success, refusal and retry outcomes."""
+
+    session_id: str | None
+    usage: dict[str, Any] | None
+    cost_usd: NotRequired[float | None]
+    num_turns: NotRequired[int | None]
+    messages_seen: NotRequired[int]
+
+
+class OpenCodeDetails(AttemptDetails):
+    text: str
 
 
 @dataclass
@@ -345,6 +356,9 @@ class Parser(Protocol):
 
 class Runtime(Protocol):
     name: str
+
+    def account_env(self, config: RuntimeConfig, account: Account) -> dict[str, str]:
+        ...
 
     def find_binary(self, config: RuntimeConfig) -> list[str] | None:
         ...

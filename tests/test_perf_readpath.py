@@ -77,7 +77,7 @@ class ListJobsGoldenTests(JobFiles):
         rows = jobs.list_jobs(limit=20)
         self.assertEqual([set(r) for r in rows],
                          [{"job_id", "runtime", "state", "outcome", "account", "created_at", "cwd",
-                           "override", "continues", "model", "task", "resumable", "continued_by"}] * 7)
+                           "override", "override_spend", "override_model", "continues", "model", "task", "resumable", "continued_by"}] * 7)
         self.assertEqual(self._tuples(rows), [
             (lone, "done", "error", "a1", 1006, "claude-haiku-5-5", "task", True, None, None),
             (act, "running", None, "a1", 1005, "claude-haiku-5-5", "task", False, None, None),

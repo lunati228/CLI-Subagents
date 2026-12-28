@@ -25,6 +25,8 @@ READ_TOOLS = {"view_file", "list_dir", "find_by_name", "grep_search", "read_file
               "view_code_item", "codebase_search", "search_files"}
 WRITE_TOOLS = {"write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file", "notebook_edit",
                "write_file", "edit_file", "create_file", "delete_file", "mkdir"}
+# Read tools that open many files when they are given a folder. The others show one file, or list the folder.
+SEARCH_TOOLS = {"grep_search", "codebase_search", "search_files", "read_many_files"}
 COMMAND_TOOLS = {"run_command"}
 # Tools that only touch agy's own UI state, wait, ask, search the web or look at an already open page.
 SAFE_TOOLS = {
@@ -47,6 +49,8 @@ class Verdict:
     reason: str
     quiet: bool = False  # routine approval: logged, not shown in the live view
     why: str = ""  # for the reviewer: why the rules couldn't decide
+    offline: bool = False  # the approval holds only for a sandboxed run without any network
+    risky: bool = False  # a review because the action looks dangerous, not only because it is unknown
 
 
 def approve(reason: str, quiet: bool = False) -> Verdict:
@@ -57,8 +61,8 @@ def deny(reason: str) -> Verdict:
     return Verdict("deny", reason)
 
 
-def review(why: str) -> Verdict:
-    return Verdict("review", "", why=why)
+def review(why: str, *, risky: bool = False) -> Verdict:
+    return Verdict("review", "", why=why, risky=risky)
 
 
 class Scope:
@@ -103,6 +107,8 @@ class Scope:
         self.gitdirs = paths.gitdir_roots(listed)
         self.access = str(context.get("access") or "read")
         self.sandbox = context.get("sandbox") is True
+        # csa's own sandbox denies every secret file it finds in the workspace, however a command names it.
+        self.secrets_hidden = context.get("secrets_hidden") is True
         self.trusted_mcp = {str(item) for item in context.get("trusted_mcp_servers") or []}
         self.base = self.workspaces[0] if self.workspaces else os.getcwd()
 
@@ -180,9 +186,14 @@ def _truthy(value: Any) -> bool:
     return value is True or (isinstance(value, str) and value.strip().strip('"').lower() == "true")
 
 
+def _tool_args(tool_call: dict[str, Any]) -> dict[str, Any]:
+    args = tool_call.get("args")
+    return args if isinstance(args, dict) else {}
+
+
 def decide(tool_call: dict[str, Any], payload: dict[str, Any], context: dict[str, Any]) -> Verdict:
     name = str(tool_call.get("name") or "")
-    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    args = _tool_args(tool_call)
     scope = Scope(context, payload)
 
     if name in PERMISSION_TOOLS:
@@ -241,19 +252,17 @@ def _read(name: str, args: dict[str, Any], scope: Scope) -> Verdict:
     targets = path_args(args)
     if not targets:
         return review(f"{name} without a recognised path")
+    resolved = {value: scope.check(value)[0] for value in targets}
+    if not all(scope.readable(path) for path in resolved.values()):
+        return review("it reads outside the workspace")
     if scope.access == "read" and name not in ("list_dir", "find_by_name"):
-        for value in targets:
-            resolved, _reason = scope.check(value)
-            if commands.GLOB_CHARS & set(value) or not os.path.isfile(resolved):
+        for value, path in resolved.items():
+            if os.path.isfile(path):
+                continue
+            # A missing file has nothing to read, and a one-file tool only lists a folder.
+            if commands.GLOB_CHARS & set(value) or name in SEARCH_TOOLS:
                 return review("a broad content read can reach unchecked key or secrets files; name individual files")
-    outside = []
-    for value in targets:
-        resolved, _reason = scope.check(value)
-        if not scope.readable(resolved):
-            outside.append(resolved)
-    if not outside:
-        return approve("read inside the workspace or the shared setup", quiet=True)
-    return review("it reads outside the workspace")
+    return approve("read inside the workspace or the shared setup", quiet=True)
 
 
 def _write(name: str, args: dict[str, Any], scope: Scope) -> Verdict:
@@ -312,7 +321,7 @@ def _command_line(line: str, args: dict[str, Any], scope: Scope) -> Verdict:
     cwd, cwd_reason = scope.check(cwd_value)
     if cwd_reason:
         return deny(f"the working folder is off limits: {cwd_reason}")
-    reason = commands.denial(line)
+    reason, review_reason = commands.command_reasons(line)
     if reason:
         return deny(f"this command is not allowed: {reason}")
     tagged = commands.path_candidates(line)
@@ -347,19 +356,23 @@ def _command_line(line: str, args: dict[str, Any], scope: Scope) -> Verdict:
     hard_del = commands.hard_delete_denial(line, cwd=cwd, homes=scope.homes)
     if hard_del:
         return deny(f"this command is not allowed: {hard_del}")
+    setup = commands.agent_setup_write(_without_folders(line, scope.artifacts))
+    if setup:
+        return deny(f"this command is not allowed: {setup}")
+    flagged = (review_reason
+               or commands.delete_review(line, cwd=cwd, inside_workspace=scope.deletable)
+               or commands.suspicious(line))
     if broad_read and (scope.access == "read" or not sandboxed):
-        return review(broad_read)
+        return review(f"the command looks risky: {flagged}", risky=True) if flagged else review(broad_read)
     # A wildcard that matches a secret file (cat .en*) is not plainly safe: the reviewer decides.
     # Expansion itself is bounded (visited entries and seconds); a truncated expansion proves
     # nothing about the files it never reached, so it is suspicious too.
-    expanded, truncated = commands.path_words_ex(line, cwd)
+    expanded, truncated = commands.expand_path_words(named, cwd)
     wildcard_secret = any(scope.check(match, base=cwd)[1] for match in expanded
                           if match not in named and paths.network_kind(match) is None)
-    wildcard_reason = ("a wildcard expansion was too large to check fully" if truncated else
+    wildcard_reason = ("a wildcard expansion was too large to check fully" if truncated and not scope.secrets_hidden else
                        "a wildcard in it matches a key or secrets file" if wildcard_secret else None)
-    suspicious = (commands.review_reason(line)
-                  or commands.delete_review(line, cwd=cwd, inside_workspace=scope.deletable)
-                  or commands.suspicious(line)
+    suspicious = (flagged
                   or wildcard_reason
                   or ("it contains text that looks like a Windows network path or device path (\\\\server\\share)" if share_like else None)
                   or short_name)
@@ -372,11 +385,11 @@ def _command_line(line: str, args: dict[str, Any], scope: Scope) -> Verdict:
         return secret is None and scope.short_name(value, base=cwd) is None and scope.readable(resolved)
 
     if not scope.readable(cwd):
-        return review("the command runs outside the workspace")
+        return review("the command runs outside the workspace", risky=bool(suspicious))
     if share_like:
-        return review(f"the command looks risky: {suspicious}")
+        return review(f"the command looks risky: {suspicious}", risky=True)
     if _bypass(args) and scope.sandbox:
-        return review("the agent asks to run this command outside the sandbox")
+        return review("the agent asks to run this command outside the sandbox", risky=bool(suspicious))
     # Broad reads were already classified above (GATE-28), before any expansion: outside agy's
     # sandbox nothing else would stop a recursive search from printing secret files.
     if not suspicious and commands.read_only(line, cwd=cwd, path_ok=path_ok, workspaces=scope.workspaces):
@@ -386,17 +399,17 @@ def _command_line(line: str, args: dict[str, Any], scope: Scope) -> Verdict:
     # reason to auto-approve arbitrary code in a read job, even when it builds
     # a protected path dynamically so touches_protected cannot see it.
     if scope.access == "read":
-        return review("the command isn't plainly read-only and this is a read-only job")
+        return review("the command isn't plainly read-only and this is a read-only job", risky=bool(suspicious))
     if sandboxed and scope.access == "edit" and not suspicious:
         if not scope.writable(cwd):
             return review("the command runs outside the workspace")
         if any(paths.inside(wp, ws) or paths.inside(ws, wp) for wp in scope.write_protected for ws in scope.workspaces):
             return review("a write-protected host folder overlaps the workspace, which the sandbox doesn't protect")
         if commands.touches_protected(_without_folders(line, scope.artifacts)):
-            return review("the command names git internals, hooks or agent settings, which the sandbox doesn't protect")
+            return review("the command names git internals, hooks or agent settings, which the sandbox doesn't protect", risky=True)
         return approve("runs in agy's sandbox (no network, writes only to the workspace and temp folders)")
     if suspicious:
-        return review(f"the command looks risky: {suspicious}")
+        return review(f"the command looks risky: {suspicious}", risky=True)
     return review("the command isn't plainly read-only" + ("" if scope.access == "edit" else " and this is a read-only job"))
 
 
@@ -451,9 +464,13 @@ _SENSITIVE_ASSIGN_RE = re.compile(
     r"(?i)(\$env:|\$)?(\\?[\"']?)([A-Za-z_][A-Za-z0-9_-]*)(\2)(\s*[:=]\s*)"
     r"(\\\"[^\"]*\"|\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
 )
+# Shell values can join quoted and bare fragments. A comma or closing bracket
+# inside a token is data, unlike the delimiters in a JSON assignment.
+_SENSITIVE_FLAG_NAME = r"(?:password|passwd|pwd|secret|token|api[-_]?key|auth|credential|private[-_]?key)"
+_SENSITIVE_FLAG_SUFFIX = re.compile(_SENSITIVE_FLAG_NAME + r"$", re.IGNORECASE)
 _SENSITIVE_FLAG_RE = re.compile(
-    r"(?i)(-{1,2}[\w-]*(?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?token|refresh[-_]?token"
-    r"|auth|credential|client[-_]?secret|private[-_]?key)[\w-]*\s+)(\"[^\"]*\"|'[^']*'|[^\s\"',;&\]]+)"
+    rf"(?i)(-{{1,2}}[\w-]*{_SENSITIVE_FLAG_NAME}[\w-]*)(\s*=\s*|\s+)"
+    r"""(?:[^\s"'\\`^;&]++|[\\`^][\s\S]?|"(?:[^"\\`]|[\\`][\s\S]?)*+"?|'[^']*+'?)++"""
 )
 _AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]+")
 # Any other scheme (Authorization: token abc): the word after it is the credential.
@@ -517,7 +534,28 @@ def _sensitive_param(name: str) -> bool:
     }
 
 
+def _flag_repl(match: re.Match[str]) -> str:
+    name, separator = match[1], match[2]
+    # For assignments, match a component or a compact suffix like "accesstoken".
+    # Substrings alone also match harmless options like --author and --max-tokens.
+    if "=" in separator and not (_sensitive_param(name.lstrip("-")) or _SENSITIVE_FLAG_SUFFIX.search(name)):
+        return match[0]
+    return f"{name}{separator}***"
+
+
+# Job listings scan every tool event. URL and assignment rules require ':' or
+# '=', password switches use -p, and only auth schemes, setx and named flags
+# can match the remaining text.
+_REDACTION_MARKER = re.compile(r"[:=]|-p|\b(?:Bearer|Basic|setx)\b", re.IGNORECASE)
+
+
 def _redact(text: str) -> str:
+    if not _REDACTION_MARKER.search(text) and not _SENSITIVE_FLAG_RE.search(text):
+        return text
+    return _redact_values(text)
+
+
+def _redact_values(text: str) -> str:
     """Credentials out of a summary string before it reaches the log or the live view (GATE-21)."""
 
     text = _URL_USERINFO_RE.sub(r"\1***@", text)
@@ -534,9 +572,9 @@ def _redact(text: str) -> str:
     text = _SETX_PASSWORD_RE.sub(r"\1***", text)
     text = _SETX_RE.sub(_setx_repl, text)
     text = _ATTACHED_PASSWORD_RE.sub(_attached_password_repl, text)
-    text = _SENSITIVE_ASSIGN_RE.sub(_assign_repl, text)
-    text = _SENSITIVE_FLAG_RE.sub(r"\1***", text)
-    return text
+    # Resolve attached -p values first, then mask whole flags before assignment delimiters split them.
+    text = _SENSITIVE_FLAG_RE.sub(_flag_repl, text)
+    return _SENSITIVE_ASSIGN_RE.sub(_assign_repl, text)
 
 
 def _quoted(raw: str) -> tuple[str, str]:
@@ -607,8 +645,8 @@ def _setx_repl(match: re.Match[str]) -> str:
 def summarize(tool_call: dict[str, Any], limit: int = 160) -> str:
     """A short one-line description of the call for the log and the live view."""
 
-    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
-    for key in ("CommandLine", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "SearchDirectory", "Url", "URL"):
+    args = _tool_args(tool_call)
+    for key in ("CommandLine", "AbsolutePath", "TargetFile", "Path", "DirectoryPath", "SearchPath", "SearchDirectory", "Url", "URL"):
         value = args.get(key)
         if isinstance(value, str) and value.strip():
             text = _redact(" ".join(value.split()))

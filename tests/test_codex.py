@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -9,9 +10,11 @@ from unittest.mock import patch
 
 from helpers import TempHome
 
-from cli_subagents import jobs
+from cli_subagents import jobs, peek
 from cli_subagents.config import Account, RuntimeConfig, load_config
+from cli_subagents.follow import Follower
 from cli_subagents.runtimes.codex import CodexParser, CodexRuntime, reasoning_summary_args, self_server_overrides
+from cli_subagents.watch import Watcher
 
 FAKE_CODEX = Path(__file__).with_name("fake_codex.py")
 
@@ -309,7 +312,99 @@ class CodexJobTests(TempHome):
         self.assertEqual((status["outcome"], status["account"]), ("success", "primary"), status)
         argv = self.records()[-1]["argv"]
         self.assertIn("mcp_servers.cli-subagents.enabled=false", argv)
-        self.assertIn("model_reasoning_effort=xhigh", argv)
+
+    def write_models(self, home, **levels):
+        """A `models_cache.json` as Codex keeps it: one entry per model with the efforts it offers."""
+
+        home.mkdir(parents=True, exist_ok=True)
+        models = [{"slug": slug, "supported_reasoning_levels": [{"effort": level, "description": ""} for level in offered]}
+                  for slug, offered in levels.items()]
+        (home / "models_cache.json").write_text(json.dumps({"models": models}), encoding="utf-8")
+
+    def run_max(self, **options):
+        """Run one job at effort max. Returns its status, the effort Codex got and the two first lines."""
+
+        started = jobs.create_job(runtime="codex", prompt="t", cwd=str(self.project), effort="max", **options)
+        job_id = started["job_id"]
+        firsts = []
+        for viewer in (lambda out: Follower(job_id, None, 1, out), lambda out: Watcher(job_id, out=out)):
+            out = io.StringIO()
+            follower = viewer(out)
+            follower.status = started  # as the start left it, before the runner wrote anything
+            follower.header() if isinstance(follower, Follower) else follower.start_line()
+            firsts.append(out.getvalue().splitlines()[0])
+        status = jobs.wait_for(job_id, 60)
+        self.assertEqual(status["outcome"], "success", status)
+        sent = [arg.split("=", 1)[1] for arg in self.records()[-1]["argv"] if arg.startswith("model_reasoning_effort=")]
+        self.assertEqual(len(sent), 1, sent)
+        # Everything csa shows names the effort that ran, before and after the runner settled it.
+        self.assertEqual(status["attempts"][-1]["effective_effort"], sent[0])
+        shown = peek.snapshot(job_id)
+        self.assertEqual(shown["effort"], sent[0])
+        self.assertIn(f"(effort {sent[0]})", peek.render(shown))
+        for line in firsts:
+            self.assertIn(f"· effort {sent[0]} ·", line)
+        return status, sent[0], firsts
+
+    def test_max_reaches_codex_as_max_when_the_model_offers_it(self):
+        self.use_primary_only()
+        self.write_models(self.primary, **{"gpt-test": ["low", "high", "xhigh", "max", "ultra"]})
+        for options in ({"model": "gpt-test"}, {}):  # named by the job, or by the user's Codex config
+            with self.subTest(options=options):
+                status, sent, firsts = self.run_max(**options)
+                self.assertEqual(sent, "max")
+                self.assertFalse([note for note in status["warnings"] if "effort" in note], status["warnings"])
+                self.assertFalse([line for line in firsts if "lowered" in line], firsts)
+
+    def test_max_is_lowered_out_loud_when_the_model_does_not_offer_it(self):
+        self.use_primary_only()
+        for offered, expected in ((["low", "medium", "high", "xhigh"], "xhigh"), (["low", "medium", "high"], "high")):
+            with self.subTest(offered=offered):
+                self.write_models(self.primary, **{"gpt-test": offered, "gpt-other": ["max"]})
+                status, sent, firsts = self.run_max(model="gpt-test")
+                self.assertEqual(sent, expected)
+                note = f"effort lowered from max to {expected} (gpt-test offers {', '.join(offered)})"
+                self.assertIn(note, status["warnings"])
+                self.assertIn(note, peek.render(peek.snapshot(status["job_id"])))
+                for line in firsts:
+                    self.assertIn(note, line)
+                # A continuation asks for max again: the model may offer it by then.
+                self.assertEqual(jobs.read_spec(status["job_id"]).effort, "max")
+
+    def test_max_is_lowered_out_loud_on_a_codex_that_does_not_know_it(self):
+        self.use_primary_only()
+        self.write_models(self.primary, **{"gpt-test": ["low", "high", "xhigh", "max"]})
+        for version, expected in (("0.137.0", "xhigh"), ("0.138.0", "max")):
+            with self.subTest(version=version), patch.dict(os.environ, {"FAKE_CODEX_VERSION": f"codex-cli {version}"}):
+                status, sent, _ = self.run_max(model="gpt-test")
+                self.assertEqual(sent, expected)
+                self.assertEqual(any("Codex 0.137.0 is too old for max" in note for note in status["warnings"]),
+                                 expected == "xhigh", status["warnings"])
+
+    def test_max_runs_as_xhigh_and_says_so_without_a_model_list(self):
+        self.use_primary_only()
+        for text in (None, "not json", "[]", '{"models": 3}', '{"models": [7, {"slug": "gpt-test"}]}',
+                     '{"models": [{"slug": "gpt-test", "supported_reasoning_levels": ["max"]}]}'):
+            with self.subTest(text=text):
+                if text is not None:
+                    (self.primary / "models_cache.json").write_text(text, encoding="utf-8")
+                status, sent, _ = self.run_max(model="gpt-test")
+                self.assertEqual(sent, "xhigh")
+                self.assertIn("effort lowered from max to xhigh (could not read which efforts Codex offers for gpt-test)",
+                              status["warnings"])
+
+    def test_max_follows_the_account_that_runs_the_job(self):
+        self.write_models(self.primary, **{"gpt-test": ["high", "xhigh", "max"]})
+        self.write_models(self.root / "codex" / "c2", **{"gpt-test": ["high", "xhigh"]})
+        # c1 has no list of its own yet, so the primary's counts.
+        self.assertEqual(self.run_max(account="c1", model="gpt-test")[1], "max")
+        self.assertEqual(self.run_max(account="c2", model="gpt-test")[1], "xhigh")
+        with patch.dict(os.environ, {"FAKE_CODEX_LIMITED": "c1"}):
+            job = jobs.create_job(runtime="codex", prompt="t", cwd=str(self.project), effort="max", model="gpt-test")
+            status = jobs.wait_for(job["job_id"], 60)
+        self.assertEqual([(item["account"], item["effective_effort"]) for item in status["attempts"]],
+                         [("c1", "max"), ("c2", "xhigh")])
+        self.assertEqual(peek.snapshot(job["job_id"])["effort"], "xhigh")
 
     def test_unparseable_config_fails_the_run(self):
         self.use_primary_only()

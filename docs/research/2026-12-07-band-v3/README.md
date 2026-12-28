@@ -51,11 +51,11 @@ The harness compiles the installed original hook and passes the same session, li
 
 The revised band measures **three 120 px tracks** at 691, 700, 1000 and 1400 device px. Each track is 96 CSS px, exactly twice the 5-hour track in the supplied live crop. The capture also checks 400, 435, 465, 483 and 2000 px. The row count stays at three, and tracks shorten below 38 reported cells after optional details have dropped out. The Playwright check found no clipped text or horizontal overflow in these csa fixtures and checked keyboard focus for Spend, Agents and Usage at 700 px.
 
-- [Live csa 0.2.63 and revised fixture at 691 px](screenshots/before-after.png). The after render uses the supplied percentages, cache hit, turn duration, age, prompt count and cost. It supplies 284k / 400k as the fixture token figures for 71%.
-- [Spend at 480 px](screenshots/spend.png). Haiku has two labeled amounts on one row. Missing costs appear next to their model or beneath its priced amount.
+- Live csa 0.2.63 and revised fixture at 691 px ([redacted](../REDACTIONS.md)). The after render uses the supplied percentages, cache hit, turn duration, age, prompt count and cost. It supplies 284k / 400k as the fixture token figures for 71%.
+- Spend at 480 px ([redacted](../REDACTIONS.md)). Haiku has two labeled amounts on one row. Missing costs appear next to their model or beneath its priced amount.
 - [Continued job](screenshots/agents-continued.png) and [details from clicking its title](screenshots/agents-detail.png). The 582 × 271 px live crop set the preview width. Playwright rounded the saved image to 583 px. The fixture job has a long title, no viewer and a manager-message heartbeat. The title fits in two lines and its actual mod handler opens the fixture detail view.
 
-[Original live band crop](screenshots/before-live.png) · [Measured browser geometry](layout.json)
+Original live band crop ([redacted](../REDACTIONS.md)) · [Measured browser geometry](layout.json)
 
 ## Checks
 

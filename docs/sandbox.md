@@ -17,8 +17,8 @@ It never falls back to running an enabled command without containment.
 
 An integration authorizes the original agent action and calls that launcher.
 OpenCode's `shell.create.before` integration covers tools and direct shell
-routes. Fixed-rule commands get loopback-only networking; reviewed commands get
-egress. The gate and reviewers stay on the host. A private one-use request keeps
+routes. Ordinary builds, tests and plain reads get loopback-only networking, other
+commands a fixed rule approves get no network, and reviewed commands get egress. The gate and reviewers stay on the host. A private one-use request keeps
 the authorization, command and network class together across the shell boundary;
 the original command is data, encoded for the inner PowerShell process.
 
@@ -84,8 +84,8 @@ to contained commands. Host timeout cleanup uses absolute Windows system tools.
 
 | Network class | Behavior |
 |---|---|
-| `none` | No egress or host loopback. |
-| `loopback` | No internet or LAN egress; host loopback is allowed for local test servers. Fixed-rule commands, including ordinary builds and tests, use this class. |
+| `none` | No egress or host loopback; a command can still talk to servers it starts itself. Scripts, pipes and chains that pass the fixed rules only because the sandbox contains them use this class. |
+| `loopback` | No internet or LAN egress; host loopback is allowed for local test servers. Ordinary builds and tests and plainly read-only commands use this class. |
 | `egress` | Internet egress and host loopback; requires fresh reviewer approval for each invocation. |
 | `proxy` | Reserved; currently rejected. |
 

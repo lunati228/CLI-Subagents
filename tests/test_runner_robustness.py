@@ -295,7 +295,6 @@ class InboxFinalizationTests(RobustnessBase):
         self.assertIn(note[0], result)
 
     def test_follow_up_queued_before_a_failure_is_reported(self):
-        from cli_subagents.runtimes.base import ERROR
 
         sent, status, result = self.run_queueing([AttemptResult(ERROR, message="worker crashed", session_id="s1")],
                                                  hook=True)
@@ -758,7 +757,6 @@ class CoreHardeningTests(RobustnessBase):
         t1.parent.mkdir(parents=True, exist_ok=True)
         t1.write_text('{"turn":1}\n', encoding="utf-8")
 
-        # Job 1 finished on a1.
         job1 = jobs.create_job(runtime="claude", prompt="turn 1", cwd=str(self.project), start=False)["job_id"]
         jobs.update_status(job1, state="done", outcome=SUCCESS, account="a1", session_id=sess,
                            attempts=[{"account": "a1", "session_id": sess, "before_start": False, "outcome": SUCCESS}])
@@ -770,7 +768,6 @@ class CoreHardeningTests(RobustnessBase):
 
         def fake_launch_2(cfg, acct, spec, prompt, setup):
             self.assertEqual(acct.name, "a2")
-            # Append turn 2 to a2's copied transcript.
             with t2.open("a", encoding="utf-8") as fh:
                 fh.write('{"turn":2}\n')
             raise RuntimeError("stop-after-turn2")

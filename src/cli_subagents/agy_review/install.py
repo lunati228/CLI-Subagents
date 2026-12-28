@@ -119,22 +119,14 @@ def gated_settings(user_settings: Any, read_folders: Iterable[str | Path] = ()) 
     data = copy.deepcopy(user_settings) if isinstance(user_settings, dict) else {}
     data["toolPermission"] = TOOL_PERMISSION
     rules = _read_allow_rules(read_folders)
-    if rules:
-        # Malformed user permissions are preserved verbatim (as before this parameter existed):
-        # destroying a value we don't understand could drop rules the user relies on. Only a dict
-        # `permissions` with an absent or list `allow` can take the new rules; anything else is
-        # left exactly as the user wrote it and simply gets none.
-        permissions = data.get("permissions")
-        if permissions is None and "permissions" not in data:
-            permissions = {}
-            data["permissions"] = permissions
-        if isinstance(permissions, dict):
-            allow = permissions.get("allow")
-            if allow is None and "allow" not in permissions:
-                allow = []
-                permissions["allow"] = allow
-            if isinstance(allow, list):
-                for rule in rules:
-                    if rule not in allow:
-                        allow.append(rule)
+    if not rules:
+        return data
+    # Keep explicit nulls and malformed values. Overwriting them could discard user rules.
+    permissions = data.setdefault("permissions", {})
+    if isinstance(permissions, dict):
+        allow = permissions.setdefault("allow", [])
+        if isinstance(allow, list):
+            for rule in rules:
+                if rule not in allow:
+                    allow.append(rule)
     return data

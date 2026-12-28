@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+from typing import overload
 
 from cli_subagents.config import Account, RuntimeConfig
 from cli_subagents.fsutil import read_json, same_path
@@ -81,6 +82,7 @@ class Limits:
     max_effort_source: str | None = None
     models: list[str] | None = None
     models_source: str | None = None
+    soft: bool = False  # the user's own models and max_effort, which override_model passes
 
     def describe(self) -> dict[str, object]:
         data: dict[str, object] = {"max_jobs": self.max_jobs, "max_jobs_from": self.max_jobs_source}
@@ -88,6 +90,8 @@ class Limits:
             data.update(max_effort=self.max_effort, max_effort_from=self.max_effort_source)
         if self.models:
             data.update(models=self.models, models_from=self.models_source)
+        if self.soft:
+            data["soft_model_limits"] = True
         return data
 
 
@@ -230,7 +234,10 @@ def effective_plan(runtime: RuntimeConfig, account: Account) -> tuple[str | None
     return plan, False
 
 
-def account_limits(runtime: RuntimeConfig, account: Account) -> Limits:
+def account_limits(runtime: RuntimeConfig, account: Account, *, lifted: bool = False) -> Limits:
+    """`lifted`: the start has an `override_model`, which passes an account's own `models` and `max_effort`
+    when it says they are the user's rules (`soft_model_limits`), and never what its plan offers."""
+
     plan, auto = effective_plan(runtime, account)
     preset = preset_for(runtime.runtime, plan)
     label = f"plan preset {plan}" + (" (auto-detected)" if auto else "")
@@ -240,12 +247,16 @@ def account_limits(runtime: RuntimeConfig, account: Account) -> Limits:
         jobs, jobs_source = preset.max_jobs, label
     else:
         jobs, jobs_source = runtime.max_jobs_per_account, "max_jobs_per_account"
-    limits = Limits(jobs, jobs_source)
-    if account.max_effort:
+    limits = Limits(jobs, jobs_source, soft=account.soft_model_limits)
+    own = not (lifted and account.soft_model_limits)
+    if account.max_effort and own:
         limits.max_effort, limits.max_effort_source = account.max_effort, "max_effort"
     elif preset and preset.max_effort:
         limits.max_effort, limits.max_effort_source = preset.max_effort, label
-    if account.models:
+        if account.max_effort and cap_effort(account.max_effort, limits) != account.max_effort:
+            # The user set a higher cap than the preset's: lifting their rule must not lower it.
+            limits.max_effort, limits.max_effort_source = account.max_effort, "max_effort"
+    if account.models and own:
         limits.models, limits.models_source = list(account.models), "models"
     elif preset and preset.models:
         limits.models, limits.models_source = list(preset.models), label
@@ -269,6 +280,14 @@ def effort_suffix(model: str | None) -> str | None:
 # Only these suffix levels are known to exist as model ids; rewriting to minimal/xhigh
 # could name a model that does not exist, so those caps refuse suffixed models instead.
 REWRITABLE_EFFORTS = ("low", "medium", "high")
+
+
+@overload
+def replace_effort_suffix(model: str, effort: str | None) -> str: ...
+
+
+@overload
+def replace_effort_suffix(model: None, effort: str | None) -> None: ...
 
 
 def replace_effort_suffix(model: str | None, effort: str | None) -> str | None:
@@ -300,24 +319,20 @@ def normalize_model(runtime: str, model: str | None, effort: str | None = None) 
     effort (an explicit effort argument still wins) so account effort caps can apply (ACCT-6).
     """
 
-    if runtime == "antigravity":
-        raw = (model or "").strip()
-        if not raw:
-            return None, (effort.strip() if isinstance(effort, str) and effort.strip() else effort)
-        eff = effort.strip() if isinstance(effort, str) and effort.strip() else None
-        return raw, (eff or effort_suffix(raw))
-    if runtime != "opencode":
+    if runtime not in ("opencode", "antigravity"):
         return model, effort
+
     raw = (model or "").strip()
+    explicit = effort.strip() if isinstance(effort, str) else None
     if not raw:
-        return None, (effort.strip() if isinstance(effort, str) and effort.strip() else effort)
+        return None, explicit or effort
+    if runtime == "antigravity":
+        return raw, explicit or effort_suffix(raw)
+
     base, mark, variant = raw.partition("#")
     if mark and not variant.strip():
-        return raw, (effort.strip() if isinstance(effort, str) and effort.strip() else effort)
-    base = base.strip() or None
-    parsed_variant = variant.strip() or None if mark else None
-    eff = effort.strip() if isinstance(effort, str) and effort.strip() else None
-    return base, (eff or parsed_variant)
+        return raw, explicit or effort
+    return base.strip() or None, explicit or variant.strip() or None
 
 
 def model_allowed(runtime: RuntimeConfig, limits: Limits, model: str | None) -> bool:

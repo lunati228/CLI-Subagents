@@ -98,8 +98,6 @@ class AgyHelperTests(AgyHome):
     def call(self, tool, arguments, server=DELEGATE_SERVER):
         return {"name": "call_mcp_tool", "args": {"ServerName": server, "ToolName": tool, "Arguments": arguments}}
 
-    # Setup ----------------------------------------------------------------
-
     def test_without_room_for_helpers_the_worker_gets_no_helper_tools(self):
         self.configure(max_depth=1)
         status, servers = self.servers_of(access="edit")
@@ -166,7 +164,7 @@ class AgyHelperTests(AgyHome):
         with AntigravityRuntime().prepare_attempt(config, config.primary_account(), spec) as report:
             self.assertTrue(report["can_delegate"])
 
-    # Real calls through the gate -------------------------------------------
+    # Real calls through the gate
 
     def test_helper_tools_pass_the_gate_without_a_reviewer_and_run_one_level_down(self):
         self.configure()

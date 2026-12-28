@@ -62,7 +62,7 @@ The approval reviewer blocked the same command with `--dangerously-bypass-hook-t
 
 ## Live after-runs with the released hook (0.2.82)
 
-Run on 2026-12-12 on DESKTOP-4SSJMVR (Windows 11), csa 0.2.82 (`fbe41ca`) installed, codex-cli 0.177.3, after the user approved the hook with `/hooks` (no trust bypass). Same prompt (same SHA-256) and command as the baseline, minus `--dangerously-bypass-hook-trust`. An earlier attempt with that flag was refused, so no trust setting was bypassed.
+Run on 2026-12-12 on Windows 11, csa 0.2.82 (`fbe41ca`) installed, codex-cli 0.177.3, after the user approved the hook with `/hooks` (no trust bypass). Same prompt (same SHA-256) and command as the baseline, minus `--dangerously-bypass-hook-trust`. An earlier attempt with that flag was refused, so no trust setting was bypassed.
 
 The compaction run resumed run 1 with `codex exec resume <thread> -c model_auto_compact_token_limit=20000` and the prompt "Forget your earlier answer. Again: on which weekday does the weekly limit of the Claude account that csa uses reset? One line, and say where you found it. Read only; no delegation." The low limit forces auto-compaction; its rollout file has 50 records, compactions at records 22 and 38, and the hook's context ("Claude Code files for this session") at 11 (startup), 28-29 and 44 (after each compaction). Its input tokens are high because the forced limit compacted twice in one turn; that number is not representative of normal use.
 

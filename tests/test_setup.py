@@ -734,10 +734,6 @@ class AccountTests(SetupBase):
         self.assertIsNotNone(final.find("extra"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class UpdateTests(SetupBase):
     def run_update(self, *args, info=("pip-user", None)):
         method, argv = info
@@ -904,3 +900,7 @@ class UpdateTests(SetupBase):
     def test_a_checkout_is_never_reinstalled(self):
         # The tests run from src/ in this repository, so this must say "checkout" and run nothing.
         self.assertEqual(setup._install_info(), ("checkout", None))
+
+
+if __name__ == "__main__":
+    unittest.main()

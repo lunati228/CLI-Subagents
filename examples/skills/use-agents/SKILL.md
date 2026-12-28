@@ -11,6 +11,8 @@ What the user says in chat overrides this skill. A tier, model, account or key t
 
 **Work** means anything under `<your-work-folder>` or anything else for an employer. Everything else is a personal project. Write your own definition of work here; the rules below use it to decide which accounts may see the code.
 
+Keep Codex workers on the local PC by default. Never fall back to Cloud. Prepare [one batch](../../../docs/codex-cloud.md) of independent tasks with disjoint edits. Get explicit permission for that scope, environment and repository (or none). On the same Codex account use the official `codex exec --cloud` directly, with the same approval and quota limits. Claude or a different verified subscription can use `csa cloud start`. The manager checks the desktop record and returned patch, runs the required local tests and handles integration. Keep unverified work unresolved.
+
 ## 1. When to delegate
 
 - Use subagents where they clearly help: parallel independent work, keeping your context small, or a focused investigation. Do small things yourself.

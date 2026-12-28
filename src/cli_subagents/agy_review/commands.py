@@ -211,6 +211,34 @@ def tokenize(text: str) -> list[list[str]] | None:
     return segments
 
 
+def split_chain(command: str) -> list[str]:
+    """The parts of a command joined by `;`, `&&`, `||` or a newline outside quotes; a pipe stays inside its part.
+
+    An unbalanced quote or an empty part leaves the command whole, and so unproven.
+    """
+
+    parts, start, quote, index = [], 0, "", 0
+    while index < len(command):
+        char = command[index]
+        width = 0
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif command.startswith(("&&", "||"), index):
+            width = 2
+        elif char in ";\n":
+            width = 1
+        if width:
+            parts.append(command[start:index].strip())
+            start = index + width
+        index += width or 1
+    parts.append(command[start:].strip())
+    if len(parts) > 1 and not parts[-1]:
+        parts.pop()  # a closing `;` or newline
+    return [command] if quote or not all(parts) else parts
+
+
 def program_name(word: str) -> str:
     name = word.replace("\\", "/").rsplit("/", 1)[-1].lower()
     for suffix in (".exe", ".cmd", ".bat", ".com"):
@@ -461,7 +489,7 @@ def _long_option_names(spec: tuple[str, str]) -> set[str]:
 
 
 _SAFE_LONGS_BY_PROGRAM = {name: _long_option_names(spec) for name, spec in READ_OPTIONS.items()}
-_SAFE_LONGS_BY_PROGRAM.update({alias: _SAFE_LONGS_BY_PROGRAM["grep"] for alias in ("egrep", "fgrep")})
+_SAFE_LONGS_BY_PROGRAM.update(dict.fromkeys(("egrep", "fgrep"), _SAFE_LONGS_BY_PROGRAM["grep"]))
 _SAFE_LONGS_BY_PROGRAM["echo"] = set()  # echo takes no options in READ_OPTIONS
 _GIT_LOG_SAFE_LONGS = _long_option_names(GIT_OPTIONS["log"])
 # Clause tokens come from lowercased padded text, so compare lowercased:
@@ -906,18 +934,22 @@ def _tier_for(command: str, _depth: int = 0) -> tuple[int, str | None]:
     return tier, reason
 
 
+def command_reasons(command: str, _depth: int = 0) -> tuple[str | None, str | None]:
+    """Get the denial and review reasons in one pass through nested commands."""
+    tier, reason = _tier_for(command, _depth)
+    return (reason if tier == 2 else None, reason if tier == 1 else None)
+
+
 def denial(command: str, _depth: int = 0) -> str | None:
     """A reason this command must never run (unambiguous credential extraction), or None."""
 
-    tier, reason = _tier_for(command, _depth)
-    return reason if tier == 2 else None
+    return command_reasons(command, _depth)[0]
 
 
 def review_reason(command: str, _depth: int = 0) -> str | None:
     """A reason this command must go to the reviewer rather than be auto-approved, or None."""
 
-    tier, reason = _tier_for(command, _depth)
-    return reason if tier == 1 else None
+    return command_reasons(command, _depth)[1]
 
 
 INTERPRETER_RE = re.compile(
@@ -1151,6 +1183,29 @@ def touches_protected(command: str, markers: tuple[str, ...] = PROTECTED_MARKERS
     return True  # a path nested this oddly isn't plain
 
 
+# A settings or hook file inside an agent's own folder, and a plain sign that the command writes, moves or removes.
+_AGENT_SETUP_FILE_RE = re.compile(
+    r"(?:^|[^\w.-])\.(?:gemini|agents|claude|codex|opencode)/(?:[\w.-]+/)*"
+    r"(?:hooks?(?:\.json|/)|settings(?:\.local)?\.json|mcp_config\.json|config\.toml|opencode\.jsonc?)")
+_WRITE_SIGN_RE = re.compile(
+    r"(?<![-=<2&])>(?![&=])|\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?[\"'][rbt]*[wax+]|\bwrite_?(?:text|bytes|file|alltext)|\.write\w*\s*\("
+    r"|\b(?:set-content|add-content|clear-content|out-file|tee|tee-object|new-item|copy-item|move-item|rename-item|remove-item"
+    r"|cp|mv|rm|del|copy|move|ren|truncate|unlink|rmtree|rename|replace)\b|\bsed\b[^|;]*\s-i")
+
+
+def agent_setup_write(command: str) -> str | None:
+    """Why a command that plainly changes an agent's hooks or settings is refused, or None.
+
+    The edit tools are refused there by rule; a script must not be the way around that. A command that hides
+    the path or the write still goes to the reviewer.
+    """
+
+    text = re.sub(r"/{2,}", "/", command.lower().replace("\\", "/"))
+    if _AGENT_SETUP_FILE_RE.search(text) and _WRITE_SIGN_RE.search(text):
+        return "it changes an agent's hooks or settings"
+    return None
+
+
 def _option_value(word: str) -> str:
     """The value part of `--opt=value` or PowerShell's `-Param:value`; the word itself otherwise."""
 
@@ -1319,9 +1374,13 @@ def path_words_ex(command: str, cwd: str | None = None) -> tuple[list[str], bool
     so the caller must not treat the matches as proof of safety.
     """
 
+    return expand_path_words((word for word, _ in path_candidates(command)), cwd)
+
+
+def expand_path_words(words: Iterable[str], cwd: str | None) -> tuple[list[str], bool]:
     found = []
     truncated = False
-    for candidate, _git_revision in path_candidates(command):
+    for candidate in words:
         found.append(candidate)
         if cwd and GLOB_CHARS & set(candidate) and not paths.network_path(candidate):
             matches, hit_bound = expand_bounded(candidate, cwd)
@@ -1769,8 +1828,12 @@ def read_only(
     """True when the command is plainly read-only and every path it names passes `path_ok`.
 
     `path_ok` gets each path-like word as written (relative paths are relative to `cwd`).
+    A chain is read-only when each of its parts is: none of them can change the folder or a variable.
     """
 
+    parts = split_chain(command)
+    if len(parts) > 1:
+        return all(read_only(part, cwd=cwd, path_ok=path_ok, workspaces=workspaces) for part in parts)
     if not command.strip() or any(char in UNSAFE_CHARS for char in command):
         return False
     if ascii_punctuation(command) != command and not read_only(
@@ -1836,6 +1899,24 @@ def read_only(
     return True
 
 
+# Pipe stages that only cut, order, count or lay out what comes down the pipe.
+_PIPE_LAYOUT = {"select-object", "sort-object", "measure-object", "format-table", "format-list", "out-string",
+                "head", "tail", "wc", "sort", "nl"}
+# Searches read piped text, but PowerShell's Select-String opens the file when it is piped a file object.
+_PIPE_SEARCH = {"grep", "findstr", "select-string"}
+_TEXT_SOURCES = {"git", "cat", "get-content", "head", "tail", "echo", "write-output"}
+
+
+def _filters_text(segments: list[list[str]]) -> bool:
+    """Whether every stage after the first only works on the text it is piped and opens no file of its own."""
+
+    if not all(segments):
+        return False
+    names = [ALIASES.get(name, name) for name in (program_name(words[0]) for words in segments)]
+    allowed = _PIPE_LAYOUT | (_PIPE_SEARCH if names[0] in _TEXT_SOURCES else set())
+    return all(name in allowed for name in names[1:])
+
+
 def content_read_review(command: str, cwd: str) -> str | None:
     """Why a read command can reach files not checked as literal arguments.
 
@@ -1844,12 +1925,20 @@ def content_read_review(command: str, cwd: str) -> str | None:
     files). A reviewer must assess these reads. Listing filenames is fine.
     """
 
+    parts = split_chain(command)
+    if len(parts) > 1:
+        return next((reason for part in parts if (reason := content_read_review(part, cwd))), None)
     segments = tokenize(command)
     if not segments:
         return None
-    if len(segments) > 1:
+    if len(segments) > 1 and not _filters_text(segments):
         return "a pipeline can supply unchecked filenames to a content reader"
-    words = segments[0]
+    return next((reason for words in segments if (reason := _content_reader_review(words, cwd))), None)
+
+
+def _content_reader_review(words: list[str], cwd: str) -> str | None:
+    """The same for one program and its arguments."""
+
     if not words:
         return None
     name = ALIASES.get(program_name(words[0]), program_name(words[0]))

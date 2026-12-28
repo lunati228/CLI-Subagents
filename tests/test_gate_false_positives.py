@@ -94,7 +94,9 @@ class FalsePositiveCommandTests(TempCase):
         self.assertEqual(verdict.action, "approve", verdict.reason)
         # The rest of the agent's home is still agent settings.
         settings = self.agent_home / ".gemini" / "antigravity-cli" / "settings.json"
-        self.assertEqual(self.cmd(f"python {script} > {settings}").action, "review")
+        self.assertEqual(self.cmd(f"python {script} > {settings}").action, "deny")
+        # A file of the same name in the scratch folder is the worker's own.
+        self.assertNotEqual(self.cmd(f"python {script} > {script.with_name('settings.json')}").action, "deny")
 
     def test_shares_and_url_spellings_that_reach_a_server_stay_refused(self) -> None:
         for line in (r"Get-Content \\fileserver.invalid\share\x.txt", "curl smb://attacker.invalid/share/x",

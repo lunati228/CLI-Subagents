@@ -12,13 +12,13 @@ import heapq
 import math
 import os
 import re
-import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
+from cli_subagents.records import object_or_empty
 from cli_subagents import accounts, plans, quota, spend
-from cli_subagents.config import Account, Config, RuntimeConfig, account_kind, state_dir
+from cli_subagents.config import Account, Config, RuntimeConfig, account_kind, config_path, state_dir
 from cli_subagents.fsutil import file_lock, read_json, try_lock, unlock, write_json
 from cli_subagents.limits import NAMES
 
@@ -186,7 +186,7 @@ def refresh_codex(config: Config) -> None:
                 observed = before.st_mtime
                 stored_at = record.get("observed_at")
                 stored_at = float(stored_at) if isinstance(stored_at, (int, float)) else None
-                stored_windows = record.get("windows") if isinstance(record.get("windows"), dict) else {}
+                stored_windows = object_or_empty(record.get("windows"))
                 changed = any(stored_windows.get(key) != value for key, value in windows.items())
                 if stored_at is None or observed > stored_at or (observed == stored_at and changed):
                     accounts.update_usage("codex", account.name, windows=windows, observed_at=observed,
@@ -362,6 +362,8 @@ def _spend_row(account: Account, period: str, used: float | None, cap: float | N
            "used_usd": used, "cap_usd": cap, "over_cap": used is not None and cap is not None and used >= cap}
     if source:
         row["source"] = source
+    elif account.soft_spend_caps:
+        row["soft"] = True
     if section:
         row["section"] = section
     return row
@@ -451,7 +453,7 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
                         row["reset_passed"] = True
                     windows.append(row)
             label = "OpenCode free" if name == "opencode" else account.label or account.name
-            if account.is_primary:
+            if account.is_primary and account.name == "primary":
                 label = PRIMARY_LABELS.get(name, label)
             row = {
                 "runtime": name, "account": account.name, "plan": plan, "state": state,
@@ -462,12 +464,16 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
                 "updated_at": observed_at if windows else None,
                 "windows": windows,
             }
+            if account.is_primary:
+                row["primary"] = True  # the main login, whatever it's called
             if plan_seat or (name == "claude" and account.is_primary) or name == "antigravity":
                 row.update(checked_at=checked_at, check_failed=bool(reading.get("check_failed")),
                            check_error=reading.get("check_error") or None,
                            usage_stale=bool(reading.get("check_failed"))
                            or (observed_at is not None and now - observed_at > STALE_AFTER_SECONDS))
             rows.append(row)
+            if not account.enabled:
+                continue  # turned off: its key's spend may well be another account's too
             if spend.configured(account):
                 summary = spend_reads[(name, account.name)].result()
                 caps.extend(_spend_row(account, cap["spend_period"], cap["spent_usd"], cap["spend_cap_usd"])
@@ -480,6 +486,11 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
 
 
 def _read_snapshot(path: Path) -> dict[str, Any] | None:
+    try:
+        if config_path().stat().st_mtime > path.stat().st_mtime:
+            return None  # it may name accounts that were renamed or removed since
+    except OSError:
+        pass
     try:
         data = read_json(path)
     except OSError:
@@ -566,7 +577,7 @@ def render(snapshot: dict[str, Any]) -> str:
     for cap in snapshot["spend"]:
         used = cap["used_usd"]
         detail = f"${used:.2f} used" if used is not None else "spend unknown"
-        limit = "" if cap["cap_usd"] is None else f" / ${cap['cap_usd']:.2f} cap"
+        limit = "" if cap["cap_usd"] is None else f" / ${cap['cap_usd']:.2f} {'soft ' if cap.get('soft') else ''}cap"
         lines.append(f"{cap['account']}  {cap['period']}  {detail}{limit}")
     return "\n".join(lines)
 

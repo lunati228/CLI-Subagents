@@ -12,7 +12,7 @@ The plugin's MCP tools appear as `mcp__plugin_cli-subagents_cli-subagents__subag
 
 ## Waiting
 
-Don't poll. A background `csa run --watch` or `csa message --watch` exits when the job finishes, fails, is cancelled or asks you something, and Claude Code tells you then. Background commands have no time limit in an interactive session; in a `-p` run they stop after 30 minutes, so add `--max-wait 1700` there and watch again after STILL RUNNING. Claude Code stops background commands when it exits; the jobs keep running, so after a restart run `csa watch <JOB>` again (`csa jobs` lists them).
+Don't poll. A background `csa run --watch` or `csa message --watch` exits when the job finishes, fails, is cancelled or asks you something, and Claude Code tells you then. It also exits, once, when another model runs than you asked for (`WRONG MODEL`); the job runs on until you cancel it. Background commands have no time limit in an interactive session; in a `-p` run they stop after 30 minutes, so add `--max-wait 1700` there and watch again after STILL RUNNING. Claude Code stops background commands when it exits; the jobs keep running, so after a restart run `csa watch <JOB>` again (`csa jobs` lists them).
 
 For jobs started with `subagent_start`, a plugin hook wakes an idle session when the job finishes or asks a question, and `subagent_wait` may run up to an hour in the background. After a resume or compact, a hook lists finished jobs whose result nobody collected; read one with `csa result <JOB>` or `subagent_result`. Each result is delivered once.
 
@@ -22,7 +22,7 @@ csa starts the worker detached, so it survives a restart of Claude Code. Stoppin
 
 ## Continuing a job after a restart
 
-A worker runs detached, so it keeps running when Claude Code restarts; when the PC is switched off, it stops and `csa jobs` shows the job as `lost`. Either way the job keeps its conversation. Find it with `csa jobs --resumable`, then `csa peek <JOB>`: if it, or the newest job of its chain, still runs, run `csa watch <JOB>` in the background; if it stopped, continue it with `csa message <JOB> --watch "<follow-up>"`. Never start a new job for the same work.
+A worker runs detached, so it keeps running when Claude Code restarts; when the PC is switched off, it stops and `csa jobs` shows the job as `lost`. Either way the job keeps its conversation. Find it with `csa jobs --resumable`, then `csa peek <JOB>`: if it, or the newest job of its chain, still runs, run `csa watch <JOB>` in the background; if it stopped and local rules allow continuing, use `csa message <JOB> --watch "<follow-up>"`. Follow local handoff rules if a fresh worker is required.
 
 ## Where the shared setup lives
 

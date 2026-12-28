@@ -11,7 +11,7 @@ import time
 from unittest.mock import patch
 
 from helpers import TempHome
-from cli_subagents import accounts, cli, jobs, limits, tools
+from cli_subagents import accounts, cli, constants, jobs, limits, tools
 from cli_subagents.config import QuotaPool, load_config, save_config
 from cli_subagents.follow import follow
 from cli_subagents.fsutil import unlock, write_json, write_text
@@ -167,8 +167,9 @@ class OverrideTests(TempHome):
             with self.subTest(value=value):
                 with self.assertRaisesRegex(ValueError, "override must be a non-empty string"):
                     jobs.create_job(runtime="codex", cwd=str(self.project), prompt="x", override=value, start=False)
-                with self.assertRaisesRegex(tools.ToolError, "override must be a non-empty string"):
-                    tools.call("subagent_start", {"runtime": "codex", "cwd": str(self.project), "prompt": "x", "override": value})
+                for name in constants.OVERRIDES:
+                    with self.assertRaisesRegex(tools.ToolError, f"{name} must be a non-empty string"):
+                        tools.call("subagent_start", {"runtime": "codex", "cwd": str(self.project), "prompt": "x", name: value})
         self.assertFalse(jobs.jobs_dir().exists())
 
     def test_depth_and_access_validation_still_apply(self):
@@ -323,13 +324,53 @@ class OverrideTests(TempHome):
             tools.call("subagent_message", {"job_id": status["job_id"], "text": "continue", "override": "more words"})
             self.assertEqual(create.call_args.kwargs.get("override"), "more words")
 
+    def test_the_three_options_reach_a_start_a_message_and_a_resume_from_the_cli_and_the_tools(self):
+        words = {"override": "four more", "override_spend": "over the cap", "override_model": "opus at max"}
+        flags = [part for name, text in words.items() for part in ("--" + name.replace("_", "-"), text)]
+        def given(call):
+            return {name: call.call_args.kwargs.get(name) for name in words}
+        for command in ("start", "run"):
+            args = cli.build_parser().parse_args([command, *flags, "x", "--cwd", str(self.project)])
+            with patch.object(jobs, "create_job", return_value={"job_id": "j"}) as create:
+                cli._start(args)
+            self.assertEqual(given(create), words, command)
+        stopped = jobs.create_job(runtime="codex", prompt="x", cwd=str(self.project), start=False)["job_id"]
+        jobs.update_status(stopped, state="done", session_id="s", account="primary")
+        for start in (lambda: cli.main(["message", stopped, *flags, "go on"]),
+                      lambda: cli.main(["resume", stopped, *flags]),
+                      lambda: tools.call("subagent_message", {"job_id": stopped, "text": "go on", **words}),
+                      lambda: tools.call("subagent_resume", {"job_id": stopped, **words}),
+                      lambda: tools.call("subagent_start", {"prompt": "x", "cwd": str(self.project), **words})):
+            with patch.object(jobs, "create_job", return_value={"job_id": stopped}) as create, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                start()
+            self.assertEqual(given(create), words)
+        for name in ("subagent_start", "subagent_message", "subagent_resume"):
+            schema = next(item for item in tools.DEFINITIONS if item["name"] == name)["inputSchema"]["properties"]
+            for option in words:
+                self.assertIn("Lifts no other limit", schema[option]["description"])
+
+    def test_all_three_are_stored_and_shown(self):
+        words = {"override": "four more", "override_spend": "over the cap", "override_model": "opus at max"}
+        with patch.object(jobs, "spawn_detached", return_value=os.getpid()):
+            status = tools.call("subagent_start", {"runtime": "codex", "prompt": "x", "cwd": str(self.project), **words})
+        self.records_to_close.append(status["job_id"])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            cli.cmd_jobs(argparse.Namespace(limit=20))
+        follow(status["job_id"], max_wait=0, out=(header := io.StringIO()))
+        for name, text in words.items():
+            self.assertEqual((status[name], jobs.list_jobs()[0][name]), (text, text))
+            self.assertIn(f'{name}="{text}"', output.getvalue())
+            self.assertIn(f'{name}="{text}"', header.getvalue().splitlines()[0])
+
     def test_schema_and_all_relays_document_user_authorization(self):
         schema = next(item for item in tools.DEFINITIONS if item["name"] == "subagent_start")["inputSchema"]
         override = schema["properties"]["override"]
         self.assertEqual((override["type"], override["minLength"], override["pattern"]), ("string", 1, r"\S"))
         # 0.2.58: relays only view jobs; the manager starts them, so the skill carries the override rule.
         skill = (HERE.parent / "skills" / "cli-subagents" / "SKILL.md").read_text(encoding="utf-8")
-        for text in ('--override "user asked for 6 Codex agents"', "Never set override on your own judgment",
+        for text in ('--override "user asked for 6 Codex agents"', "Never set override, override_spend or override_model on your own judgment", "`override_spend`", "`override_model`",
                      "how much of the 5-hour window is left"):
             self.assertIn(text, skill)
         for path in (HERE.parent / "agents").glob("cli-subagents-*.md"):

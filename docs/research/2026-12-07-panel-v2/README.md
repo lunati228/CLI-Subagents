@@ -76,12 +76,12 @@ After, rendered from fixture data (dark theme approximation of the desktop rende
 
 | Page | Screenshot |
 |---|---|
-| Band at 1400, 1000, 760 and 460 px | [band.png](screenshots/band.png) |
-| Band with the cost card open | [band-cost.png](screenshots/band-cost.png) |
-| Usage at 480 px | [usage.png](screenshots/usage.png) |
-| Agents, this session | [agents.png](screenshots/agents.png) |
-| Agents, finished expanded | [agents-finished.png](screenshots/agents-finished.png) |
-| Agents, all sessions | [agents-all.png](screenshots/agents-all.png) |
+| Band at 1400, 1000, 760 and 460 px | band.png ([redacted](../REDACTIONS.md)) |
+| Band with the cost card open | band-cost.png ([redacted](../REDACTIONS.md)) |
+| Usage at 480 px | usage.png ([redacted](../REDACTIONS.md)) |
+| Agents, this session | agents.png ([redacted](../REDACTIONS.md)) |
+| Agents, finished expanded | agents-finished.png ([redacted](../REDACTIONS.md)) |
+| Agents, all sessions | agents-all.png ([redacted](../REDACTIONS.md)) |
 | A csa job's details | [detail.png](screenshots/detail.png) |
 
 The pages come from the mod's own hooks: `preview/render.mjs` runs `register()` against a stand-in engine with the fixtures in `preview/fixtures.mjs` and draws Box, Text, Button and Svg as HTML. Spacing steps and widths approximate the desktop renderer; they are not the app's exact metrics.

@@ -1,8 +1,9 @@
 import { expect, test } from 'claude-code/testing'
 import type { AgentInfo } from 'claude-code'
+import type { Account } from '../types'
 
 import {
-  activeJob, agentRows, ago, appendLive, appRow, cleanTitle, costSummary, endedJobs, jobControls, modelName, parseFeed,
+  activeJob, agentRows, ago, appendLive, appRow, cleanTitle, costSummary, detailStatus, endedJobs, jobControls, modelName, parseFeed,
   parseJobs, parsePeek, parseUsage, sessionJobs, tidyLine, usageView,
 } from '../hooks/csa-status/data'
 import { fullUsage, job, now, peek, usage } from './csa-panel-fixtures'
@@ -90,6 +91,16 @@ test('continuations use the newest run and total the chain duration and cost', (
   })
 })
 
+test('a job card names the account, its plan and that the job is a separate process', () => {
+  const meta = (extra: Record<string, unknown>) => agentRows([], [{ ...job, ...extra }], now * 1000).running[0]!.meta
+  const parsed = parseJobs({ jobs: [{ ...job, account_plan: 'max-20x plan' }] })
+  expect(parsed).not.toBe(null)
+  expect(meta({ account: 'work', account_plan: 'max-20x plan' }))
+    .toBe('DeepSeek V4.1 Flash (free) max · OpenCode (work, max-20x plan), separate process')
+  expect(meta({ account: 'primary', account_plan: null })).toBe('DeepSeek V4.1 Flash (free) max · OpenCode (primary), separate process')
+  expect(meta({})).toBe('DeepSeek V4.1 Flash (free) max · OpenCode (free)')
+})
+
 test('usage hides key-only accounts and treats a passed timestamped reset as refreshing', () => {
   const feed = {
     accounts: [
@@ -131,8 +142,17 @@ test('usage puts important pools first and leaves muted pools out of the closest
   expect(untimestamped.tightest).toBe(null)
 })
 
+test('usage treats the main login as such under any name', () => {
+  const rename = (account: Record<string, unknown>) => account.account === 'primary'
+    ? { ...account, account: 'main-seat', primary: true } : account
+  const plain = usageView(parseUsage(fullUsage)!, [], now * 1000)
+  const renamed = usageView(parseUsage({ ...fullUsage, accounts: fullUsage.accounts.map(rename) })!, [], now * 1000)
+  expect(JSON.stringify(renamed).replaceAll('main-seat', 'primary')).toBe(JSON.stringify(plain))
+})
+
 test('usage shows extra subscription seats under the CLI seat with its refresh notes', () => {
-  const seat = (account: string, plan: string, extra: Record<string, unknown>) => ({
+  type Reading = Pick<Account, 'updated_at' | 'checked_at' | 'check_failed'>
+  const seat = (account: string, plan: string, extra: Reading) => ({
     runtime: 'claude', account, plan, state: 'ok', cooldown_until: null, running_jobs: 0, max_jobs: 2,
     source: 'claude /usage', label: account, check_failed: false,
     windows: [
@@ -148,11 +168,11 @@ test('usage shows extra subscription seats under the CLI seat with its refresh n
     seat('teamseat', 'team', { checked_at: now - 4000, updated_at: now - 4000 }),
   ], spend: [] }, [], now * 1000)
   const claude = view.sections.find(section => section.key === 'claude')!
-  // Right under the CLI seat (and its nested Fable row), named by plan unless another seat has the same one.
+  // Right under the CLI seat (and its nested Fable row), each under its own name.
   expect(claude.items.map(item => item.kind === 'row' ? item.name : item.label))
-    .toEqual(['This app', 'CLI seat', 'Fable', 'Pro', 'maxseat', 'Team'])
-  const pro = claude.items.find(item => item.kind === 'row' && item.name === 'Pro')!
-  expect(pro.kind === 'row' && pro.plan).toBe(null)
+    .toEqual(['This app', 'CLI seat', 'Fable', 'personal', 'maxseat', 'teamseat'])
+  const pro = claude.items.find(item => item.kind === 'row' && item.name === 'personal')!
+  expect(pro.kind === 'row' && pro.plan).toBe('Pro')
   expect(pro.kind === 'row' && pro.five).toEqual({ left: 80, reset: '2h' })
   expect(pro.kind === 'row' && pro.week?.left).toBe(40)
   expect(pro.kind === 'row' && pro.note).toContain('checked <1m ago')
@@ -161,11 +181,21 @@ test('usage shows extra subscription seats under the CLI seat with its refresh n
   expect(expired.kind === 'row' && expired.plan).toBe('Max')
   expect(expired.kind === 'row' && expired.note).toContain('refresh failed')
   expect(expired.kind === 'row' && expired.five).toBeNull()
-  const stale = claude.items.find(item => item.kind === 'row' && item.name === 'Team')!
+  const stale = claude.items.find(item => item.kind === 'row' && item.name === 'teamseat')!
   expect(stale.kind === 'row' && stale.note).toContain('figures expired')
   expect(stale.kind === 'row' && stale.five).toBeNull()
   // The extra seats are not filed under Other accounts.
   expect(view.sections.find(section => section.key === 'other')?.items ?? []).toEqual([])
+})
+
+test('usage leaves out an account that is turned off, but not a main login', () => {
+  const off = (account: string, extra: Record<string, unknown> = {}) => ({
+    runtime: 'claude', account, plan: null, state: 'disabled', cooldown_until: null, running_jobs: 0, max_jobs: 2,
+    source: null, label: account, updated_at: null, windows: [], ...extra,
+  })
+  const view = usageView({ accounts: [off('trial'), off('main', { primary: true, checked_at: null })], spend: [] }, [], now * 1000)
+  const names = view.sections.flatMap(section => section.items).map(item => item.kind === 'row' ? item.name : item.label)
+  expect(names).toEqual(['This app', 'main'])
 })
 
 test('spend over its cap stands out, and app windows convert percent used', () => {
@@ -249,6 +279,17 @@ test('a csa job counts as active while queued, running or waiting on an answer, 
   // included, and `waiting` for one with an open question.
   for (const state of ['queued', 'running', 'waiting']) expect(activeJob({ ...job, state })).toBe(true)
   for (const state of ['done', 'failed', 'cancelled', 'paused']) expect(activeJob({ ...job, state })).toBe(false)
+})
+
+test('refresh after cancellation retires controls even when the feed stopped at pause', () => {
+  const paused = { state: 'paused', outcome: 'paused' }
+  const cancelled = { state: 'done', outcome: 'cancelled' }
+  const fresh = detailStatus(cancelled, paused)
+  expect(fresh).toEqual(cancelled)
+  expect(jobControls(fresh.state, fresh.outcome)).toEqual({ pause: false, resume: false, cancel: false })
+  expect(detailStatus({ state: 'running', outcome: null }, paused)).toEqual(paused)
+  expect(detailStatus(paused, cancelled)).toEqual(cancelled)
+  expect(detailStatus(null, paused)).toEqual(paused)
 })
 
 test('controls follow the job\'s state: pause and cancel while it runs, resume a paused, usage-limited or errored job, none once cancelled or done', () => {

@@ -17,7 +17,8 @@ from pathlib import Path
 import shutil
 from typing import Any, Callable, Iterable
 
-from cli_subagents.config import DEFAULT_REVIEWERS, ReviewerEntry, RuntimeConfig, load_config
+from cli_subagents.account_names import own_name
+from cli_subagents.config import DEFAULT_REVIEWERS, Account, ReviewerEntry, RuntimeConfig, load_config
 from cli_subagents.fsutil import make_private_dir
 
 REVIEW_TIMEOUT = 75  # seconds for one reviewer call, before the chain's time budget cuts it
@@ -60,7 +61,7 @@ def _canonical_command(command: list[str]) -> list[str]:
     return result
 
 
-def _find_account(config: Any, entry: ReviewerEntry, provider: str) -> Any:
+def _find_account(config: RuntimeConfig, entry: ReviewerEntry, provider: str) -> Account:
     """The named reviewer account, or Unavailable when unknown or disabled (RT-27).
 
     Mirrors RuntimeConfig.worker_accounts(): a disabled account is never selected,
@@ -78,9 +79,15 @@ def _find_account(config: Any, entry: ReviewerEntry, provider: str) -> Any:
     return account
 
 
+def _own_account(entry: ReviewerEntry) -> str | None:
+    """The entry's account under its own name; its runtime is the entry's CLI."""
+
+    return own_name(entry.provider, entry.account)
+
+
 def label(entry: ReviewerEntry) -> str:
     text = entry.provider + (f" {entry.model}" if entry.model else "")
-    return text + (f" (account {entry.account})" if entry.account else "")
+    return text + (f" (account {_own_account(entry)})" if entry.account else "")
 
 
 def _claude(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unset_env: Iterable[str],
@@ -112,13 +119,13 @@ def _agy(entry: ReviewerEntry, base: dict[str, Any], *, own: OwnAgy | None, dry:
          warnings: list[str]) -> dict[str, Any]:
     model = {"model": entry.model} if entry.model else {}
     if entry.account is None and own is not None:
-        command, folder = own
-        if not command:
+        own_command, own_home = own
+        if not own_command:
             raise Unavailable("the agy CLI isn't installed")
-        if not dry and not folder:
+        if not dry and not own_home:
             raise Unavailable("its reviewer folder could not be prepared")
-        env = {"HOME": folder, "USERPROFILE": folder} if folder else {}
-        return {} if dry else {**base, **model, "command": _canonical_command(command), "env": env}
+        env = {"HOME": own_home, "USERPROFILE": own_home} if own_home else {}
+        return {} if dry else {**base, **model, "command": _canonical_command(own_command), "env": env}
     from cli_subagents.runtimes.antigravity import AntigravityRuntime, GOOGLE_LOGIN_ENV, SSH_ENV, XDG_ENV, file_login_env
 
     agy_config = load_config().runtime("antigravity")
@@ -140,8 +147,8 @@ def _agy(entry: ReviewerEntry, base: dict[str, Any], *, own: OwnAgy | None, dry:
 
 
 def _codex(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unset_env: Iterable[str],
-           dry: bool) -> dict[str, Any]:
-    from cli_subagents.runtimes.codex import CodexRuntime, codex_effort
+           dry: bool, warnings: list[str]) -> dict[str, Any]:
+    from cli_subagents.runtimes.codex import CodexRuntime
 
     codex_config = load_config().runtime("codex")
     account = _find_account(codex_config, entry, "Codex account")
@@ -149,18 +156,21 @@ def _codex(entry: ReviewerEntry, base: dict[str, Any], *, home: str | None, unse
     command = runtime.find_binary(codex_config)
     if not command:
         raise Unavailable("the codex CLI isn't installed")
-    if not Path(account.home).expanduser().is_dir():
+    codex_home = Path(account.home).expanduser()
+    if not codex_home.is_dir():
         raise Unavailable(f"its folder {account.home} doesn't exist")
     if dry:
         return {}
-    env = {"CODEX_HOME": str(Path(account.home).expanduser())}
+    env = {"CODEX_HOME": str(codex_home)}
     if home:
         env.update(HOME=home, USERPROFILE=home)
     result = {**base, "command": _canonical_command(command), "args": runtime._auth_args(account), "env": env}
     if entry.model:
         result["model"] = entry.model
     if entry.effort:
-        result["effort"] = codex_effort(entry.effort)  # RT-31: Codex has no "max", only "xhigh"
+        result["effort"], note = runtime.fit_effort(codex_config, account, entry.effort, entry.model)  # RT-31
+        if note:
+            warnings.append(f"reviewer {label(entry)}: {note}")
     unset = [key for key in unset_env if key != "CODEX_HOME"]
     if unset:
         result["unset_env"] = unset
@@ -174,7 +184,7 @@ def _resolve(entry: ReviewerEntry, base: dict[str, Any], *, own_agy: OwnAgy | No
     if entry.kind == "agy":
         return _agy(entry, base, own=own_agy, dry=dry, warnings=warnings)
     if entry.kind == "codex":
-        return _codex(entry, base, home=home, unset_env=unset_env, dry=dry)
+        return _codex(entry, base, home=home, unset_env=unset_env, dry=dry, warnings=warnings)
     raise Unavailable(f"{entry.kind} can't be a reviewer")
 
 
@@ -193,7 +203,7 @@ def build_chain(config: RuntimeConfig, job: Path, warnings: list[str], *, own_ag
     for entry in entries:
         base = {"kind": entry.kind, "timeout": entry.timeout or REVIEW_TIMEOUT, "work_dir": str(work)}
         if entry.account:
-            base["account"] = entry.account
+            base["account"] = _own_account(entry)
         try:
             chain.append(_resolve(entry, base, own_agy=own_agy, home=home, unset_env=unset, dry=False, warnings=warnings))
         except (Unavailable, OSError) as exc:

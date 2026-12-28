@@ -8,23 +8,18 @@ import locale
 import math
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cli_subagents import __version__
-from cli_subagents.constants import DEFAULT_MAX_WAIT
+from cli_subagents.constants import DEFAULT_MAX_WAIT, OVERRIDES
+from cli_subagents.launch_options import ACCESS_LEVELS, NAME_RE, RUNTIMES
 from cli_subagents.errors import ToolError
 
-# Parser choices and the account-name pattern, valued here so building the parser (and printing
-# --version) does not import config or the runtime adapters. Same values as cli_subagents.config
-# (RUNTIMES, NAME_RE) and cli_subagents.runtimes.base.ACCESS_LEVELS; command functions import the
-# real modules when they run.
-RUNTIMES = ("claude", "codex", "antigravity", "opencode")
-ACCESS_LEVELS = ("read", "edit", "full")
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+if TYPE_CHECKING:
+    from cli_subagents.config import Account
 
 
 def _print(value: Any) -> None:
@@ -60,29 +55,41 @@ def _read_file(path: str) -> str:
         raise ValueError(f"cannot read {path}: {exc}") from None
 
 
-def _job_arguments(parser: argparse.ArgumentParser, *, optional_prompt: bool = False) -> None:
-    parser.add_argument("prompt", nargs="?" if optional_prompt else None, help="The task. Use '-' to read it from stdin.")
+def _override_arguments(parser: argparse.ArgumentParser, when: str) -> None:
+    for name, lifts in OVERRIDES.items():
+        parser.add_argument("--" + name.replace("_", "-"), metavar="USER_WORDS",
+                            help=f"The user's own words {lifts}. Lifts no other limit. {when}")
+
+
+def _overrides(args: argparse.Namespace) -> dict[str, str]:
+    return {name: words for name in OVERRIDES if (words := getattr(args, name, None)) is not None}
+
+
+def _job_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("prompt", nargs="?", help="The task. Use '-' to read it from stdin.")
     parser.add_argument("--runtime", default="claude", choices=RUNTIMES)
     parser.add_argument("--account")
     parser.add_argument("--cwd", default=os.getcwd())
     parser.add_argument("--model")
     parser.add_argument("--effort")
+    parser.add_argument("--strict-pins", action="store_true",
+                        help="Keep a named account, model and effort across attempts and continuations. "
+                             "Refuse a downgrade or a confirmed mismatch.")
     parser.add_argument(
         "--allow-same-account", metavar="USER_WORDS",
         help="No longer starts anything: a seat signed in to the calling session's own account is always "
         "refused, because it is not a separate seat. Accepted so older callers keep working.",
     )
-    parser.add_argument(
-        "--override", metavar="USER_WORDS",
-        help="The user's own words authorizing more parallel jobs. Bypass csa's caps and queueing only; "
-        "never set this on your own judgment. Use only when the user asked for more jobs in this conversation "
-        "or confirmed after a warning explaining how much of the 5-hour window is left.",
-    )
+    _override_arguments(
+        parser, "Never set this on your own judgment: only when the user asked for it in this conversation, or confirmed "
+        "after a warning explaining how much of the 5-hour window is left.")
     parser.add_argument("--access", choices=ACCESS_LEVELS)
     parser.add_argument("--max-turns", type=int)
     parser.add_argument("--timeout", type=int, default=1800, help="Seconds (default 1800).")
     parser.add_argument("--add-dir", action="append", default=[])
     parser.add_argument("--resume-job")
+    parser.add_argument("--read-first", action="append", metavar="PATH",
+                        help="Supply a project Markdown file relative to --cwd before work. Repeat for more files.")
     parser.add_argument("--prompt-file", metavar="PATH",
                         help="Read the task from this UTF-8 file (kept as is) instead of the prompt argument.")
 
@@ -97,7 +104,6 @@ def _start(args: argparse.Namespace) -> dict[str, Any]:
     if args.prompt is None:
         raise ValueError("a prompt or --prompt-file is required")
     prompt = _read_stdin() if args.prompt == "-" else args.prompt
-    access = args.access or "edit"
     return jobs.create_job(
         runtime=args.runtime,
         prompt=prompt,
@@ -105,17 +111,16 @@ def _start(args: argparse.Namespace) -> dict[str, Any]:
         account=args.account,
         model=args.model,
         effort=args.effort,
-        override=args.override,
+        strict_pins=args.strict_pins,
+        **_overrides(args),
         allow_same_account=getattr(args, "allow_same_account", None),
-        access=access,
+        access=args.access,
         max_turns=args.max_turns,
         timeout_seconds=args.timeout,
         add_dirs=[str(Path(item).resolve()) for item in args.add_dir],
         resume_job=args.resume_job,
+        read_first=args.read_first,
     )
-
-
-# Accounts --------------------------------------------------------------------
 
 
 def cmd_accounts(args: argparse.Namespace) -> int:
@@ -123,6 +128,7 @@ def cmd_accounts(args: argparse.Namespace) -> int:
     from cli_subagents.config import config_lock, homes_dir, load_config, save_config
     from cli_subagents.fsutil import make_private_dir
     from cli_subagents.runtimes import get_runtime
+    from cli_subagents.runtimes.base import JobSpec
 
     config = load_config()
     runtime_config = config.runtime(args.runtime)
@@ -135,19 +141,23 @@ def cmd_accounts(args: argparse.Namespace) -> int:
 
     if action == "reset":
         # The primary account can cool down too, so 'primary' is a valid name here.
-        if not args.name or runtime_config.find(args.name) is None:
+        selected = runtime_config.find(args.name) if args.name else None
+        if selected is None:
             print(f"No {args.runtime} account named '{args.name or ''}'. See: csa accounts list")
             return 1
-        cleared = accounts.clear_cooldown(args.runtime, args.name)
-        print(f"{args.runtime} account '{args.name}': " + ("cooldown cleared" if cleared else "had no cooldown"))
+        name = selected.name
+        cleared = accounts.clear_cooldown(args.runtime, name)
+        print(f"{args.runtime} account '{name}': " + ("cooldown cleared" if cleared else "had no cooldown"))
         return 0
 
     if args.runtime == "opencode":
         print("OpenCode uses your existing profile; manage login with opencode auth login. Extra csa accounts are not supported yet.")
         return 2
 
-    if not args.name or not NAME_RE.match(args.name) or args.name == "primary":
-        print("Give the account a short name: letters, digits, dot, dash or underscore ('primary' is reserved).")
+    named = runtime_config.find(args.name) if args.name else None
+    if not args.name or not NAME_RE.match(args.name) or args.name == "primary" or (named is not None and named.is_primary):
+        reserved = "'primary'" if named is None or named.name == "primary" else f"'primary', here '{named.name}',"
+        print(f"Give the account a short name: letters, digits, dot, dash or underscore ({reserved} is reserved).")
         return 2
 
     if action == "add":
@@ -169,9 +179,9 @@ def cmd_accounts(args: argparse.Namespace) -> int:
             make_private_dir(home)
             save_config(config)
         print(f"Added {args.runtime} account '{args.name}' with folder {home}")
-        if getattr(runtime, "add_note", None):
-            print(runtime.add_note)
-        report = runtime.prepare(runtime_config, account, _probe_spec(args.runtime))
+        if note := getattr(runtime, "add_note", None):
+            print(note)
+        report = runtime.prepare(runtime_config, account, JobSpec.probe(args.runtime))
         _print_setup(report)
         if args.no_login:
             print(f"Log in later with: csa accounts login {args.name} --runtime {args.runtime}")
@@ -182,38 +192,31 @@ def cmd_accounts(args: argparse.Namespace) -> int:
         with config_lock():
             config = load_config()
             runtime_config = config.runtime(args.runtime)
-            account = runtime_config.find(args.name)
-            if account is None:
+            current = runtime_config.find(args.name)
+            if current is None:
                 print(f"No {args.runtime} account named '{args.name}'. See: csa accounts list")
                 return 1
             if action == "remove":
-                runtime_config.accounts = [item for item in runtime_config.accounts if item.name != args.name]
+                runtime_config.accounts = [item for item in runtime_config.accounts if item is not current]
                 save_config(config)
-                print(f"Removed '{args.name}' from the config. Its folder was left as is: {account.home}")
+                print(f"Removed '{current.name}' from the config. Its folder was left as is: {current.home}")
                 return 0
-            account.enabled = action == "enable"
+            current.enabled = action == "enable"
             save_config(config)
-            print(f"{args.name}: {'enabled' if account.enabled else 'disabled'}")
+            print(f"{current.name}: {'enabled' if current.enabled else 'disabled'}")
             return 0
 
-    account = runtime_config.find(args.name)
-    if account is None:
+    if named is None:
         print(f"No {args.runtime} account named '{args.name}'. See: csa accounts list")
         return 1
 
     if action == "login":
-        return _login(runtime_config, runtime, account)
+        return _login(runtime_config, runtime, named)
     if action == "sync":
-        _print_setup(runtime.prepare(runtime_config, account, _probe_spec(args.runtime, args.cwd)))
+        _print_setup(runtime.prepare(runtime_config, named, JobSpec.probe(args.runtime, args.cwd)))
         return 0
     print(f"Unknown action: {action}")
     return 2
-
-
-def _probe_spec(runtime: str, cwd: str | None = None) -> JobSpec:
-    from cli_subagents.runtimes.base import JobSpec
-
-    return JobSpec(job_id="probe", runtime=runtime, prompt="", cwd=str(Path(cwd or os.getcwd()).resolve()))
 
 
 def _print_setup(report: dict[str, Any]) -> None:
@@ -238,9 +241,6 @@ def _login(runtime_config, runtime, account: Account) -> int:
     return subprocess.call(argv, env=env, cwd=cwd)
 
 
-# Setup -----------------------------------------------------------------------
-
-
 def cmd_setup(args: argparse.Namespace) -> int:
     from cli_subagents import setup
     from cli_subagents.config import load_config
@@ -263,9 +263,6 @@ def cmd_update(args: argparse.Namespace) -> int:
     print()
     print(setup.format_report(report, "update"))
     return code
-
-
-# Doctor ----------------------------------------------------------------------
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -321,6 +318,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             text += f", effort up to {shown['max_effort']} ({shown.get('max_effort_from')})"
         if shown.get("models"):
             text += f", models {', '.join(shown['models'])} ({shown.get('models_from')})"
+        if shown.get("soft_model_limits"):
+            text += ", your own model rules (override_model passes them)"
         if shown.get("suggested_plan"):
             text += f"; suggested plan {shown['suggested_plan']}"
         if entry.get("explicit_only"):
@@ -341,8 +340,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             problems += 1
             flag = "" if args.runtime == "claude" else f" --runtime {args.runtime}"
             how = f"run: csa accounts login {entry['name']}{flag}"
-            if entry["name"] == "primary" and args.runtime in ("claude", "codex", "antigravity", "opencode"):
-                # 'primary' is reserved, so `csa accounts login primary` would be refused;
+            if entry["name"] == runtime_config.primary_name and args.runtime in ("claude", "codex", "antigravity", "opencode"):
+                # The main login is reserved, so `csa accounts login primary` would be refused;
                 # sign in with the host CLI itself instead (the same hints setup uses).
                 how = setup.primary_login_hint(args.runtime)
             print(f"Problem: account '{entry['name']}' is not logged in. To fix it, {how}")
@@ -405,7 +404,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if problems else 0
 
 
-# Jobs ------------------------------------------------------------------------
+# Jobs
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -427,6 +426,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"Started {status['job_id']}", file=sys.stderr)
     status = jobs.wait_for(status["job_id"], _sync_wait_seconds(status["job_id"]))
     result = jobs.read_result(status["job_id"], 1_000_000)
+    if result.get("model_check") == "mismatch":
+        print(json.dumps(tools.summarize(result), indent=2, default=str), file=sys.stderr)
+        if result.get("state") == "done":
+            jobs.claim_delivery(status["job_id"])
+        return 1
     if result.get("result_truncated"):
         print(f"[csa] result truncated (result_truncated=true): showing the first "
               f"{len(result.get('result') or '')} characters; the full result is at {result.get('result_path')}")
@@ -573,10 +577,7 @@ def _message(args: argparse.Namespace) -> int:
         if args.text is None:
             raise ValueError("message text is required")
         text = _read_stdin() if args.text == "-" else args.text
-    override = args.override
-    arguments = {"job_id": args.job_id, "text": text, "reply_to": args.reply_to}
-    if override:
-        arguments["override"] = override
+    arguments = {"job_id": args.job_id, "text": text, "reply_to": args.reply_to, **_overrides(args)}
     if args.no_add_dir and args.add_dir:
         raise ValueError("--no-add-dir cannot be combined with --add-dir")
     if args.access:
@@ -672,12 +673,11 @@ def cmd_resume(args: argparse.Namespace) -> int:
     text = " ".join(args.text or []).strip() or None
     if text == "-":
         text = _read_stdin()
-    result = tools.resume_job(args.job_id, text, override=args.override or None,
-                              account=getattr(args, "account", None) or None)
+    result = tools.resume_job(args.job_id, text, account=getattr(args, "account", None) or None, **_overrides(args))
     if args.watch:
         from cli_subagents.watch import watch
 
-        new_job = result.get("new_job")
+        new_job = result["new_job"]
         print(f"[csa] job {args.job_id} resumed as job {new_job['job_id']}")
         # Only an account switch gets a second line; a plain resume announces nothing extra.
         if result.get("note") or "account" in (result.get("changed") or {}):
@@ -719,7 +719,7 @@ def cmd_jobs(args: argparse.Namespace) -> int:
               "`csa jobs --all-sessions` lists every session's.")
     for job in listed:
         created = time.strftime("%m-%d %H:%M", time.localtime(job.get("created_at") or 0))
-        override = f"  override={json.dumps(job['override'], ensure_ascii=False)}" if job.get("override") else ""
+        override = "".join(f"  {name}={json.dumps(job[name], ensure_ascii=False)}" for name in OVERRIDES if job.get(name))
         chain = ""
         if job.get("continues"):
             chain += f"  continues {job['continues']}"
@@ -732,19 +732,22 @@ def cmd_jobs(args: argparse.Namespace) -> int:
               f"{job.get('account') or '-'}{override}{chain}{task}")
     if getattr(args, "resumable", False) and listed:
         print("Continue one with `csa message <job> --watch <text>` (in the background) after `csa peek <job>` "
-              "shows it stopped. Never start a new job for the same work.")
+              "shows it stopped, unless local rules require a fresh worker.")
     return 0
-
-
-# Interactive launcher --------------------------------------------------------
 
 
 def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
     """Open an interactive CLI on the account with the most room, with the shared setup."""
+    if args.runtime == "codex":
+        from cli_subagents.runtimes.codex import require_local_command
+
+        require_local_command(extra[:extra.index("--")] if "--" in extra else extra)
+
     from cli_subagents import accounts
     from cli_subagents.config import load_config
     from cli_subagents.fsutil import batch_argument_problem
     from cli_subagents.runtimes import get_runtime
+    from cli_subagents.runtimes.base import JobSpec
 
     config = load_config()
     runtime_config = config.runtime(args.runtime)
@@ -763,7 +766,7 @@ def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
             print(f"Every {args.runtime} account is cooling down after a usage limit.")
             return 1
         account = ranked[0]
-    setup = runtime.prepare(runtime_config, account, _probe_spec(args.runtime))
+    setup = runtime.prepare(runtime_config, account, JobSpec.probe(args.runtime))
     argv, env = runtime.interactive(runtime_config, account, setup)
     full_argv = [*argv, *extra]
     # The same guard workers get in fsutil.worker_process: a .cmd/.bat shim runs through
@@ -778,7 +781,7 @@ def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
     return subprocess.call(full_argv, env=env)
 
 
-# Entry point -----------------------------------------------------------------
+# Entry point
 
 
 def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
@@ -787,14 +790,23 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     parser.add_argument("--home", dest="csa_home", help="Use this folder instead of ~/.cli-subagents (sets CLI_SUBAGENTS_HOME).")
     sub = parser.add_subparsers(dest="command", required=True)
     if full_commands:
-        from cli_subagents import context, rules
+        from cli_subagents import cloud, codespace, context, pick, rules, scratch
 
+        cloud.add_parser(sub)
+        codespace.add_parser(sub)
+
+        pick.add_parser(sub)
+        scratch.add_parser(sub)
         rules.add_parser(sub)
         context.add_parser(sub)
     else:
-        # Same names and help lines as rules.add_parser / context.add_parser, without importing
+        # Same names and help lines as pick, scratch, rules and context .add_parser, without importing
         # those modules (they pull in config and fsutil). parse_args asks for the full parsers
-        # whenever the command actually is rules or context, so their options parse as before.
+        # whenever the command actually is one of them, so their options parse as before.
+        sub.add_parser("remote", aliases=["codespace"], help="Delegate via SSH or GitHub Codespaces.")
+        sub.add_parser("cloud", help="Prepare, submit or reconcile an explicitly approved Codex Cloud turn.")
+        sub.add_parser("pick", help="Advise which pool should take a piece of work, and how to start it.")
+        sub.add_parser("scratch", help="Make, compare, land and remove a throwaway copy of a checkout.")
         sub.add_parser("rules", help="Show, install or remove optional delegation rules.")
         sub.add_parser("context", help="Show, install or remove the shared-context block in Codex's and Antigravity's instruction files.")
 
@@ -865,8 +877,10 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     doctor.add_argument("--cwd", default=os.getcwd())
 
     for name, help_text in (("run", "Run a task and print the result."), ("start", "Start a task in the background.")):
-        _job_arguments(sub.add_parser(name, help=help_text), optional_prompt=True)  # or --prompt-file
+        _job_arguments(sub.add_parser(name, help=help_text))  # or --prompt-file
     run_parser = sub.choices["run"]
+    run_parser.description = ("A completed run with a confirmed model mismatch exits 1 and withholds the final "
+                              "answer. This also applies to watch and follow. A warning does not cancel a running job.")
     run_parser.add_argument(
         "--follow", action="store_true",
         help="Print the worker's steps as they happen, then the result (see csa follow).",
@@ -903,9 +917,7 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     resume_parser.add_argument("--account", metavar="NAME",
                                help="Continue on this account instead of the job's own, keeping the conversation "
                                "where the runtime supports moving it (Claude/Antigravity).")
-    resume_parser.add_argument("--override", metavar="USER_WORDS",
-                               help="The user's own words authorizing this start beyond csa's caps "
-                               "(replaces the original job's override). Never on your own judgment.")
+    _override_arguments(resume_parser, "Replaces the original job's. Never on your own judgment.")
     resume_parser.add_argument("--watch", action="store_true",
                                help="Then wait for the resumed job like `csa watch` (run the command in the background).")
     resume_parser.add_argument("--every", type=float, default=300,
@@ -927,11 +939,8 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     message.add_argument("job_id")
     message.add_argument("text", nargs="?", help="The message. Use '-' to read it from stdin.")
     message.add_argument("--reply-to")
-    message.add_argument(
-        "--override", metavar="USER_WORDS",
-        help="Only when the message continues a stopped job: the user's own words authorizing it beyond csa's "
-        "caps (replaces the original job's override). Never on your own judgment.",
-    )
+    _override_arguments(message, "Only when the message continues a stopped job; replaces the original job's. "
+                        "Never on your own judgment.")
     message.add_argument("--follow", action="store_true",
                          help="Follow the running job or its new continuation, with an authenticated header and status.")
     message.add_argument("--from", dest="from_offset", type=int, metavar="OFFSET",
@@ -956,7 +965,8 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
         "watch", help="Wait quietly for a job; exit when it ends or asks something (run it in the background).",
         description="The heartbeat for a manager: no model calls, one short neutral line every --every seconds, "
         "and an exit with a short summary and the next command when the job finishes, fails, is cancelled or "
-        "asks the manager a question. Run it as a background task; it never exits early while the job runs.",
+        "asks the manager a question. A model mismatch returns a warning while the job runs. "
+        "After completion it rejects the answer and exits 1.",
     )
     watch_parser.add_argument("job_id")
     watch_parser.add_argument("--max-wait", type=float,
@@ -1013,13 +1023,13 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
 
     hook = sub.add_parser("hook", help="Claude Code hook commands (see hooks/hooks.json).")
     hook.add_argument(
-        "action", choices=("await", "pending", "inbox", "claude-sandbox",
+        "action", choices=("await", "pending", "inbox", "read-first", "claude-sandbox",
                            "claude-sandbox-start", "claude-sandbox-end"),
         help="await: wake the main session when a job finishes or asks something. "
         "pending: list uncollected results at session start. inbox: a worker's follow-ups. "
         "claude-sandbox/start/end: opt-in main-session PowerShell containment.",
     )
-    hook.add_argument("job_id", nargs="?", help="The worker's job (inbox only).")
+    hook.add_argument("job_id", nargs="?", help="The worker's job (inbox and read-first).")
 
     runner = sub.add_parser("_runner", help=argparse.SUPPRESS)
     runner.add_argument("job_id")
@@ -1030,7 +1040,7 @@ def _prescan(argv: list[str]) -> tuple[str | None, str | None]:
     """The first of --version/-h/--help before the subcommand, and the subcommand token.
 
     Mirrors argparse's order well enough to answer --version (and to know whether the full
-    rules/context parsers are needed) before the parser exists: global options come first,
+    pick/rules/context parsers are needed) before the parser exists: global options come first,
     `--home` takes the next token as its value, and `--` ends option scanning. Long options
     may be abbreviated to any unique prefix (`--ver`, `--he`, `--hom`), as argparse allows;
     an ambiguous prefix (`--h`) or an explicit value on --help/--version is an error in
@@ -1091,7 +1101,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         # what the parser's subcommands pull in) just to print the version.
         print(f"cli-subagents {__version__}")
         raise SystemExit(0)
-    parser = build_parser(full_commands=subcommand in ("rules", "context"))
+    parser = build_parser(full_commands=subcommand in ("pick", "scratch", "rules", "context", "cloud", "codespace", "remote"))
     args, unknown = parser.parse_known_args(argv)
     # Python 3.11's argparse fills `message`'s optional text before later options, so in
     # `csa message JOB --follow -` the trailing text comes back unparsed. Take it back here.
@@ -1134,6 +1144,18 @@ def _rules_command(args: argparse.Namespace) -> int:
     return rules.command(args)
 
 
+def _pick_command(args: argparse.Namespace) -> int:
+    from cli_subagents import pick
+
+    return pick.command(args)
+
+
+def _scratch_command(args: argparse.Namespace) -> int:
+    from cli_subagents import scratch
+
+    return scratch.command(args)
+
+
 def _context_command(args: argparse.Namespace) -> int:
     from cli_subagents import context
 
@@ -1163,6 +1185,14 @@ def main(argv: list[str] | None = None) -> int:
 
         return run_hook(args.action, args.job_id)
     try:
+        if args.command in ("codespace", "remote"):
+            from cli_subagents.codespace import command
+
+            return command(args)
+        if args.command == "cloud":
+            from cli_subagents.cloud import command
+
+            return command(args)
         if args.command == "mcp":
             from cli_subagents.mcp_server import main as serve
 
@@ -1172,6 +1202,8 @@ def main(argv: list[str] | None = None) -> int:
 
             return run_job(args.job_id)
         handlers = {
+            "pick": _pick_command,
+            "scratch": _scratch_command,
             "rules": _rules_command,
             "context": _context_command,
             "accounts": cmd_accounts,

@@ -84,7 +84,7 @@ class CodexContextTests(TempHome):
         self.write(self.codex / "config.toml", "project_root_markers = []")
         self.assertIn("outer policy", self.hook(payload))
         self.write(self.repo / "AGENTS.override.md", "override")
-        self.assertIn("inner policy", self.hook(payload))
+        self.assertNotIn("inner policy", self.hook(payload))  # never reintroduce a shadowed AGENTS.md
 
     def test_imports_are_relative_or_home_based_and_one_level_only(self):
         self.write(self.repo / ".claude/CLAUDE.md", "@../rules.md\n@~/personal.md\n@CLAUDE.md\n@absent.md")
@@ -145,15 +145,27 @@ class CodexContextTests(TempHome):
         self.assertIn("hooks.json", " ".join(lines))
         self.assertFalse(any(self.codex.iterdir()))
         block = context.render_block(self.claude)
-        for part in ("version 3;", "after every compaction", "parent folder", "SessionStart"):
+        for part in (f"version {context.CONTEXT_VERSION};", "after every compaction", "parent folder", "SessionStart"):
             self.assertIn(part, block)
-        self.write(self.agents, block.replace("version 3;", "version 2;"))
+        self.write(self.agents, block.replace(f"version {context.CONTEXT_VERSION};", "version 2;"))
         context.refresh_quietly(self.config)
         self.assertTrue(self.hooks.exists())
         for invalid in ("{", '{"hooks":{"SessionStart":{}}}'):
             self.write(self.hooks, invalid)
             context.refresh_quietly(self.config)
             self.assertEqual(self.hooks.read_text(), invalid)
+
+    def test_job_from_another_install_cannot_repoint_trusted_hook(self):
+        from unittest.mock import patch
+        from cli_subagents import codex_context
+
+        context.install(self.config)
+        original = self.hooks.read_bytes()
+        with patch.object(codex_context, "__file__", str(self.root / "other-install/codex_context.py")):
+            context.refresh_quietly(self.config)
+            self.assertTrue(self.hooks.read_bytes() == original)
+            context.install(self.config, ("codex",))
+            self.assertIn("other-install", self.hooks.read_text())
 
     def test_native_skill_links_never_claim_existing_or_replaced_paths(self):
         source = self.claude / "skills"

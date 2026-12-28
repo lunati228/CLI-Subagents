@@ -1,6 +1,6 @@
 # Jobs list hid an active job behind the finished limit
 
-Date: 2026-12-11. Machine: DESKTOP-4SSJMVR (Windows 11). Code: worktree
+Date: 2026-12-11. Windows 11. Code: worktree
 `CLI-Subagents-jobs-list-active` at commit `5c92e77` plus the fix described
 below (uncommitted in this worktree). No commit/push was made by this task.
 

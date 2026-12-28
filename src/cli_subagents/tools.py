@@ -11,6 +11,8 @@ import time
 import types
 from typing import Any
 
+from cli_subagents.constants import OVERRIDES
+from cli_subagents.launch_options import ACCESS_LEVELS, require_local_execution
 from cli_subagents.errors import ToolError  # noqa: F401  (re-exported)
 
 
@@ -24,12 +26,6 @@ def offered_runtimes(*args: Any, **kwargs: Any):
     from cli_subagents.runtimes import offered_runtimes as _offered_runtimes
 
     return _offered_runtimes(*args, **kwargs)
-
-
-def _access_levels():
-    from cli_subagents.runtimes.base import ACCESS_LEVELS
-
-    return ACCESS_LEVELS
 
 
 class _LazyModule(types.ModuleType):
@@ -64,13 +60,11 @@ class _LazyModule(types.ModuleType):
 
 
 def __getattr__(name: str):
-    # PEP 562: keep the old tools.RUNTIMES / tools.ACCESS_LEVELS exports lazy.
+    # PEP 562: keep the old tools.RUNTIMES export lazy.
     if name == "RUNTIMES":
         from cli_subagents.runtimes import AVAILABLE
 
         return AVAILABLE
-    if name == "ACCESS_LEVELS":
-        return _access_levels()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -80,6 +74,7 @@ limits = _LazyModule("cli_subagents.limits")
 messages = _LazyModule("cli_subagents.messages")
 plans = _LazyModule("cli_subagents.plans")
 quota = _LazyModule("cli_subagents.quota")
+ran_model = _LazyModule("cli_subagents.ran_model")
 spend = _LazyModule("cli_subagents.spend")
 usage_view = _LazyModule("cli_subagents.usage_view")
 
@@ -116,7 +111,23 @@ WAIT = {
     "maximum": MAX_WAIT_SECONDS,
     "description": "Wait up to this many seconds for the job to finish before returning.",
 }
-DEFINITIONS = [
+ON_START = ("Never set it on your own judgment: only when the user asked for it in this conversation, or confirmed after you "
+            "warned them and told them how much of the 5-hour window is left.")
+ON_CONTINUE = ("Only when continuing a stopped job; replaces the original job's. Same rules as on subagent_start; "
+               "never on your own judgment.")
+
+
+def _overrides(when: str) -> dict[str, Any]:
+    return {name: {"type": "string", "minLength": 1, "pattern": "\\S",
+                   "description": f"The user's own words {lifts}. Lifts no other limit. {when}"}
+            for name, lifts in OVERRIDES.items()}
+
+
+def _words(arguments: dict[str, Any]) -> dict[str, Any]:
+    return {name: arguments[name] for name in OVERRIDES if arguments.get(name) is not None}
+
+
+DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "subagent_start",
         "description": (
@@ -136,26 +147,23 @@ DEFINITIONS = [
                 "account": {"type": "string", "description": "Run on this account only. Omit to let the pool pick."},
                 "model": {"type": "string", "description": "Model alias or ID, e.g. 'sonnet', 'opus', 'haiku'."},
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
+                "strict_pins": {"type": "boolean", "description": "Set true for explicit user choices. Keep a "
+                                "named account, model and effort through retries and continuations. Refuse downgrades."},
                 "allow_same_account": {
                     "type": "string", "minLength": 1, "pattern": "\\S",
                     "description": "No longer starts anything: a seat signed in to the calling session's own "
                     "account is always refused, because it is not a separate seat. Accepted for older callers.",
                 },
-                "override": {
-                    "type": "string", "minLength": 1, "pattern": "\\S",
-                    "description": "The user's own words authorizing more parallel jobs, e.g. 'user asked for 6 Codex agents'. "
-                    "Bypasses only csa's caps and queueing, never cooldowns, model or effort restrictions, login, depth or access. "
-                    "Never set this on your own judgment. Use it only when the user asked for more jobs in this conversation "
-                    "or confirmed after you warned them and told them how much of the 5-hour window is left.",
-                },
+                **_overrides(ON_START),
                 "access": {
                     "type": "string",
-                    "default": "edit",
-                    "description": "read: no edits (read-only tools and commands only). edit: edits with the CLI's own safety checks (auto mode). full: skip all permission checks; only when the user asked for it.",
+                    "description": "Default: edit for a new job, previous access on resume. read: no edits (read-only tools and commands only). edit: edits with the CLI's own safety checks (auto mode). full: skip all permission checks; only when the user asked for it.",
                 },
                 "max_turns": {"type": "integer", "minimum": 1},
                 "timeout_seconds": {"type": "integer", "minimum": 30, "maximum": 21600, "default": 1800},
                 "add_dirs": {"type": "array", "items": {"type": "string"}, "description": "Extra absolute folders the subagent may use."},
+                "read_first": {"type": "array", "items": {"type": "string"},
+                               "description": "Required project Markdown files relative to cwd. Retained on resume."},
                 "resume_job": {"type": "string", "description": "Continue the session of an earlier job. With account, the continuation can move to another account keeping the conversation where the runtime supports it (Claude/Antigravity)."},
                 "wait_seconds": WAIT,
             },
@@ -165,7 +173,7 @@ DEFINITIONS = [
     {
         "name": "subagent_wait",
         "description": (
-            "Wait until one of the given jobs finishes, or a subagent sends a message or question, then "
+            "Wait until a job finishes, reports a wrong model, or sends a message or question, then "
             "return what happened. In Claude Code a long wait moves to the background on its own and you "
             "get a notification when it returns, so call this after starting jobs instead of polling."
         ),
@@ -183,8 +191,8 @@ DEFINITIONS = [
             "Send a message to a subagent. While it runs: a follow-up or an answer to its question "
             "(set reply_to to the question's id). After it stopped for any reason (finished, usage limit, cancel, "
             "timeout, error, or lost when the PC or its runner died): continues the same worker conversation as a "
-            "new job and returns that job. Always continue a stopped job this way; never start a new job for the "
-            "same work. A continuation keeps the original job's override and waits for a free slot when a cap is full. "
+            "new job and returns that job. Use a fresh worker instead when local rules require one. "
+            "A continuation keeps the original job's overrides and waits for a free slot when a cap is full. "
             "To switch the job's access, folder, extra folders or account, pass access, cwd, add_dirs or account: a stopped job "
             "continues with the new values; a running job first pauses (its worker stops, its conversation is kept), "
             "then continues with them. The worker is told what changed."
@@ -194,12 +202,7 @@ DEFINITIONS = [
                 "job_id": JOB_ID,
                 "text": {"type": "string"},
                 "reply_to": {"type": "string", "description": "Id of the question you are answering."},
-                "override": {
-                    "type": "string", "minLength": 1, "pattern": "\\S",
-                    "description": "Only when continuing a stopped job: the user's own words authorizing it beyond "
-                    "csa's caps, replacing the original job's override. Same rules as on subagent_start; "
-                    "never on your own judgment.",
-                },
+                **_overrides(ON_CONTINUE),
                 "access": {
                     "type": "string",
                     "description": "Continue with this access instead of the job's own (up or down). Same rules as "
@@ -219,7 +222,9 @@ DEFINITIONS = [
     {
         "name": "subagent_status",
         "description": (
-            "State and progress of a job; it also hands you the job's new messages once. Use wait_seconds instead "
+            "State and progress, requested_model, worker.model when reported, and model_check (match, mismatch "
+            "or unverified). Check effort_check separately when effort matters. Also hands you the job's new messages "
+            "once. Use wait_seconds instead "
             "of polling in a tight loop. For a closer look that changes nothing, use subagent_peek."
         ),
         "inputSchema": _schema({"job_id": JOB_ID, "wait_seconds": WAIT}, ["job_id"]),
@@ -275,11 +280,7 @@ DEFINITIONS = [
             "text": {"type": "string", "description": "Optional follow-up for the resumed worker."},
             "account": {"type": "string", "description": "Continue on this account instead of the job's own, "
                         "keeping the conversation where the runtime supports moving it (Claude/Antigravity)."},
-            "override": {
-                "type": "string", "minLength": 1, "pattern": "\\S",
-                "description": "Only when the user authorized this start beyond csa's caps, replacing the original "
-                "job's override. Same rules as on subagent_start; never on your own judgment.",
-            },
+            **_overrides(ON_CONTINUE),
         }, ["job_id"]),
     },
     {
@@ -342,7 +343,7 @@ def definitions(worker_job: str | None = None, *, neutral: bool = False) -> list
             runtime["enum"] = offered
         access = properties.get("access")
         if access and "enum" not in access:
-            access["enum"] = list(_access_levels())
+            access["enum"] = list(ACCESS_LEVELS)
         if neutral:
             # A worker has no use for advice on starting jobs from Claude Code's Bash tool.
             definition["description"] = _CLAUDE_CODE_ADVICE.sub("", definition["description"]).strip()
@@ -435,20 +436,27 @@ def summarize(status: dict[str, Any], *, helper_root: str | None = None) -> dict
 
     keys = (
         "job_id", "runtime", "state", "outcome", "message", "account", "session_id",
-        "cwd", "progress", "cost_usd", "cost_note", "warnings", "override", "continues",
+        "cwd", "progress", "cost_usd", "cost_note", "warnings", *OVERRIDES, "continues",
+        "requested_model", "mismatched_model", "strict_pins", "requested_effort", "worker_effort", "effort_check",
     )
     summary = {key: status.get(key) for key in keys if status.get(key) not in (None, [], {})}
     if "continues" in summary and not jobs.job_visible(summary["continues"], helper_root):
         del summary["continues"]
-    if hint := resume_hint(status):
+    if status.get("model_check") == "mismatch":
+        summary["note"] = "Wrong model. Don't use this result. Tell your user."
+    elif hint := resume_hint(status):
         summary["resume"] = hint
     notes = [*(status.get("warnings") or []), *(status.get("limit_notes") or [])]
+    if status.get("effort_note") and not status.get("attempts"):  # the runner's warnings have it from then on
+        notes.append(status["effort_note"])
     if notes:
         summary["warnings"] = notes
     init = status.get("init") or {}
-    if init:
+    model = ran_model.model_id(status.get("worker_model", init.get("model")))
+    summary["model_check"] = status.get("model_check", "unverified")
+    if init or model:
         summary["worker"] = {
-            "model": init.get("model"),
+            "model": model,
             "permission_mode": init.get("permission_mode"),
             "mcp_servers": len(init.get("mcp_servers") or []),
             "plugins": len(init.get("plugins") or []),
@@ -569,7 +577,10 @@ def wait_any(job_ids: list[str], timeout: float, progress=None, *,
             break
         statuses = {job_id: jobs.read_status(job_id) for job_id in ids}
         done = [job_id for job_id in ids if statuses[job_id].get("state") in ("done", "paused")]
-        talking = [job_id for job_id in ids if messages.has_new_for_host(job_id)]
+        # Wake once per job independently of the CLI watcher's own notification.
+        wrong = {job_id for job_id in ids if statuses[job_id].get("model_check") == "mismatch"
+                 and job_id not in done and not (jobs.job_dir(job_id) / "wrong-model-wait-shown").exists()}
+        talking = [job_id for job_id in ids if job_id in wrong or messages.has_new_for_host(job_id)]
         if done or talking or time.monotonic() >= deadline:
             break
         signature = (
@@ -603,6 +614,11 @@ def wait_any(job_ids: list[str], timeout: float, progress=None, *,
             report["finished"].append(_result(job_id, 20000, helper_root=helper_root, **extra))
         elif job_id in talking:
             report["updates"].append(summarize(jobs.read_status(job_id), helper_root=helper_root))
+            if job_id in wrong:
+                try:
+                    (jobs.job_dir(job_id) / "wrong-model-wait-shown").touch(exist_ok=False)
+                except OSError:
+                    pass  # a warning may repeat if the folder became unwritable
         else:
             report["still_running"].append(job_id)
     if not done and not talking:
@@ -612,6 +628,8 @@ def wait_any(job_ids: list[str], timeout: float, progress=None, *,
 
 def _call(name: str, arguments: dict[str, Any], progress=None, client: str | None = None, *,
           host: str | None = None, helper_root: str | None = None, cancelled=None) -> Any:
+    if name in ("subagent_start", "subagent_resume", "subagent_message"):
+        require_local_execution(arguments)
     if name == "subagent_wait":
         job_ids = arguments.get("job_ids") or ([arguments["job_id"]] if arguments.get("job_id") else [])
         limit = CODEX_MAX_WAIT_SECONDS if _is_codex(client) else MAX_LONG_WAIT_SECONDS
@@ -622,7 +640,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
         add_dirs = arguments.get("add_dirs")
         return continue_job(
             _job_id(arguments), str(arguments.get("text") or ""), reply_to=arguments.get("reply_to") or None,
-            override=arguments.get("override"), host=host or detect_host(client), helper_root=helper_root,
+            host=host or detect_host(client), helper_root=helper_root, **_words(arguments),
             access=arguments.get("access") or None, cwd=arguments.get("cwd") or None,
             add_dirs=None if add_dirs is None else list(add_dirs), account=arguments.get("account") or None,
         )
@@ -637,13 +655,15 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
             account=arguments.get("account"),
             model=arguments.get("model"),
             effort=arguments.get("effort"),
-            override=arguments.get("override"),
+            strict_pins=arguments.get("strict_pins", False),
+            **_words(arguments),
             allow_same_account=arguments.get("allow_same_account"),
-            access=str(arguments.get("access") or "edit"),
+            access=arguments.get("access"),
             max_turns=arguments.get("max_turns"),
             timeout_seconds=int(arguments.get("timeout_seconds") or 1800),
             add_dirs=list(arguments.get("add_dirs") or []),
             resume_job=earlier_job,
+            read_first=arguments.get("read_first"),
             host=host or detect_host(client),
             helper_root=helper_root,
         )
@@ -675,8 +695,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
         return summarize(jobs.pause(_job_id(arguments, helper_root)), helper_root=helper_root)
     if name == "subagent_resume":
         return resume_job(_job_id(arguments, helper_root), arguments.get("text") or None,
-                          override=arguments.get("override") or None, helper_root=helper_root,
-                          account=arguments.get("account") or None)
+                          helper_root=helper_root, account=arguments.get("account") or None, **_words(arguments))
     if name == "subagent_list":
         owner = None if helper_root is not None or arguments.get("all_sessions") else jobs.caller_owner()
         listed = jobs.list_jobs(int(arguments.get("limit") or 20), resumable_only=bool(arguments.get("resumable_only")),
@@ -688,7 +707,9 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
         return reply
     if name == "subagent_accounts":
         selected = arguments.get("runtime")
-        reports = {"runtimes": [account_report(runtime) for runtime in offered_runtimes() if not selected or runtime == selected]}
+        reports: dict[str, Any] = {
+            "runtimes": [account_report(runtime) for runtime in offered_runtimes() if not selected or runtime == selected]
+        }
         if room := room_note(model=arguments.get("model") or None, model_runtime=selected or None):
             reports["room"] = room
         return reports
@@ -696,6 +717,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
 
 
 def continue_job(job_id: str, text: str, *, reply_to: str | None = None, override: str | None = None,
+                 override_spend: str | None = None, override_model: str | None = None,
                  timeout_seconds: int | None = None, host: str | None = None,
                  model: str | None = None, helper_root: str | None = None, access: str | None = None,
                  cwd: str | None = None, add_dirs: list[str] | None = None,
@@ -703,7 +725,7 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
     """Deliver a message to a running job, or continue a stopped job's conversation as a new job.
 
     The continuation keeps everything the original job was started with (runtime, folder,
-    account pin, model, effort, access) and its override. A stopped Antigravity job can take an explicit model.
+    account pin, model, effort, access) and its overrides. A stopped Antigravity job can take an explicit model.
     `access`, `cwd`, `add_dirs` and `account` replace the job's own values, checked as for a new job; a job that
     still runs is paused first (its worker stops, its conversation is kept), then continued with them.
     Naming an account counts as a change even when it is the conversation's current owner.
@@ -714,8 +736,13 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
     if model is not None and (status.get("runtime") != "antigravity" or status.get("state") in jobs.ACTIVE_STATES):
         raise ValueError("a model change requires a stopped Antigravity job")
     spec = jobs.read_spec(target)
-    if account is not None and load_config().runtime(spec.runtime).find(account) is None:
-        raise ValueError(f"no {spec.runtime} account named '{account}'")
+    if account is not None:
+        named = load_config().runtime(spec.runtime).find(account)
+        if named is None:
+            raise ValueError(f"no {spec.runtime} account named '{account}'")
+        account = named.name
+    if spec.strict_pins and account and spec.account and account != spec.account:
+        raise ValueError(f"account is pinned to {spec.account}")
     point = jobs.resume_point(target)
     owner = (point[1] if point else None) or status.get("account") or spec.account or spec.resume_account
     if account is not None and point is not None and not owner \
@@ -723,6 +750,8 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
         raise ValueError(f"job {target} has a conversation but no record of which account holds it, "
                          f"so it cannot be continued on '{account}'")
     transfer_notice = jobs.transfer_session_notice(spec.runtime, account, owner)
+    if transfer_notice and spec.strict_pins:
+        raise ValueError(f"cannot honor the pinned account: {transfer_notice}")
     effective_account = (owner or account) if transfer_notice else account
     changed = _switch(spec, access, cwd, add_dirs, effective_account) \
         if (access, cwd, add_dirs, account) != (None, None, None, None) else {}
@@ -755,7 +784,8 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
             runtime=spec.runtime, prompt=text, cwd=changed.get("cwd", spec.cwd),
             account=account if account is not None else spec.account,
             model=model if spec.runtime == "antigravity" else spec.model, effort=spec.effort,
-            override=override, access=changed.get("access", spec.access), max_turns=spec.max_turns,
+            override=override, override_spend=override_spend, override_model=override_model,
+            access=changed.get("access", spec.access), max_turns=spec.max_turns,
             timeout_seconds=int(timeout_seconds or spec.timeout_seconds),
             add_dirs=changed.get("add_dirs", spec.add_dirs), resume_job=target, host=host, helper_root=helper_root,
         )
@@ -782,6 +812,7 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
 
 
 def resume_job(job_id: str, text: str | None = None, *, override: str | None = None,
+               override_spend: str | None = None, override_model: str | None = None,
                host: str | None = None, helper_root: str | None = None,
                account: str | None = None) -> dict[str, Any]:
     """Continue a stopped job's conversation as a new job, with an optional follow-up text.
@@ -799,7 +830,8 @@ def resume_job(job_id: str, text: str | None = None, *, override: str | None = N
     if jobs.worker_alive(status):
         raise ValueError(jobs.still_running(target, f"its worker process {status.get('child_pid')} is still alive"))
     reply = continue_job(target, text or "Continue the task from where you stopped.",
-                         override=override, host=host, helper_root=helper_root, account=account)
+                         override=override, override_spend=override_spend, override_model=override_model,
+                         host=host, helper_root=helper_root, account=account)
     jobs.claim_delivery(target)  # the caller resumed it: no SessionStart pending listing for the old job
     return reply
 
@@ -847,7 +879,7 @@ def _switch_note(spec: Any, changed: dict[str, Any]) -> str:
                           for label, value in _changes(changed))
     sentence = f"[csa] {joined[0].upper()}{joined[1:]}"
     old, new = spec.access, changed.get("access", spec.access)
-    levels = _access_levels()
+    levels = ACCESS_LEVELS
     if levels.index(new) > levels.index(old):
         sentence += f"; earlier {'read-only' if old == 'read' else 'permission'} limits no longer apply"
     elif levels.index(new) < levels.index(old):
@@ -871,7 +903,7 @@ def resume_hint(status: dict[str, Any]) -> str | None:
     return (f"Continue job {job_id} (it keeps its conversation): `csa resume {job_id}`, or "
             f"`csa message {job_id} --watch \"<follow-up>\"` in the background, or subagent_message. "
             f"Peek first (`csa peek {job_id}`, subagent_peek): a job that still runs "
-            "is watched or messaged, never resumed. Never start a new job for the same work.")
+            "is watched or messaged, never resumed. If local rules require a fresh worker, follow them instead.")
 
 
 def _call_worker(job_id: str, name: str, arguments: dict[str, Any], progress=None, *, cancelled=None) -> Any:
@@ -924,7 +956,7 @@ def _result(job_id: str, max_chars: int, *, helper_root: str | None = None, canc
     data = jobs.read_result(job_id, max(500, min(MAX_RESULT_CHARS, max_chars)))
     summary = summarize(data, helper_root=helper_root)
     if data.get("state") not in ("done", "paused"):
-        summary["note"] = "The job is still running; this is not a final result."
+        summary.setdefault("note", "The job is still running; this is not a final result.")
     elif not _was_cancelled(cancelled):
         jobs.claim_delivery(job_id)  # the model has the result now: the wake-up hook stays silent
     summary["result"] = data.get("result")
@@ -991,6 +1023,8 @@ def account_report(runtime_name: str) -> dict[str, Any]:
             "name": account.name, "home": str(account.home), "enabled": account.enabled,
             "explicit_only": account.explicit_only,
         }
+        if account.aliases:
+            entry["aliases"] = account.aliases
         if openrouter.api_key(account) and not spend.configured(account):
             # The ledger here would hold Claude Code's estimates, which are far off for OpenRouter models.
             entry["openrouter_key_week_usd"] = openrouter.weekly_usage(account, now)

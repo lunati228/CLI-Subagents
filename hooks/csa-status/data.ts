@@ -9,7 +9,6 @@ const WINDOW_LABELS: Record<string, string> = { '5h': '5-hour', five_hour: '5-ho
 
 export const windowLabel = (name: string) => WINDOW_LABELS[name] ?? name.replace(/_/g, ' ')
 
-// ---------------------------------------------------------------------------------------------
 // Reading the csa JSON feeds. Fields newer csa releases add are optional, so an older feed still
 // parses; a field that is present must have the right shape.
 
@@ -32,7 +31,7 @@ const isJob = (row: unknown): row is Job =>
   text(row.runtime) && nullableText(row.model) &&
   text(row.state) && text(row.title) && text(row.cwd) && nullableText(row.session_id) &&
   nullableNumber(row.started_at) && nullableText(row.heartbeat) &&
-  optional(row.account, nullableText) && optional(row.effort, nullableText) &&
+  optional(row.account, nullableText) && optional(row.account_plan, nullableText) && optional(row.effort, nullableText) &&
   optional(row.continues, nullableText) && optional(row.continued_by, nullableText) &&
   optional(row.chain_context, v => typeof v === 'boolean') &&
   optional(row.parent_job, nullableText) && optional(row.outcome, nullableText) &&
@@ -49,7 +48,7 @@ const isAccount = (row: unknown): row is Account =>
   optional(row.checked_at, nullableNumber) && optional(row.check_failed, v => typeof v === 'boolean') &&
   optional(row.max_jobs, nullableNumber) &&
   arrayOf(row.windows, isWindow) && optional(row.label, nullableText) && optional(row.provider, nullableText) &&
-  optional(row.kind, nullableText)
+  optional(row.kind, nullableText) && optional(row.primary, v => typeof v === 'boolean')
 
 const isSpend = (row: unknown): row is Spend =>
   record(row) && text(row.account) && text(row.period) && nullableNumber(row.used_usd) && nullableNumber(row.cap_usd) &&
@@ -69,11 +68,12 @@ const present = (value: unknown) => text(value) && value.trim() ? value : null
 
 export const parsePeek = (payload: unknown, id: string): Peek | null => {
   if (!record(payload) || payload.job_id !== id || !text(payload.state) || !Array.isArray(payload.tool_calls)) return null
+  const now = present(payload.now)
   return {
     state: payload.state,
     outcome: present(payload.outcome),
     model: present(payload.worker_model) ?? present(payload.model),
-    now: present(payload.now) && tidyLine(payload.now as string),
+    now: now && tidyLine(now),
     message: present(payload.message),
     tools: payload.tool_calls.filter(record).map(call => {
       const status = present(call.status)
@@ -104,25 +104,27 @@ export const parseFeed = (payload: unknown, id: string): LiveRead | null => {
     outcome: present(payload.outcome),
     heartbeat: present(payload.heartbeat),
     skipped: number(payload.skipped) ? payload.skipped : 0,
-    items: payload.items.flatMap((item): LiveItem[] => record(item) && present(item.text)
-      ? [{ kind: LIVE_KINDS.includes(item.kind as LiveKind) ? item.kind as LiveKind : 'notice', text: item.text as string }]
-      : []),
+    items: payload.items.flatMap((item): LiveItem[] => {
+      if (!record(item)) return []
+      const body = present(item.text)
+      if (!body) return []
+      const kind = LIVE_KINDS.find(candidate => candidate === item.kind) ?? 'notice'
+      return [{ kind, text: body }]
+    }),
   }
 }
 
 // A read added to what the view keeps: a reset starts over, and items `--limit` left out are named.
 export const appendLive = (live: Live | null, read: LiveRead): Live => {
-  const kept = read.reset || !live ? [] : live.items
-  let next = read.reset || !live ? 0 : live.next
+  const reset = read.reset || !live
+  const kept = reset ? [] : live.items
+  let next = reset ? 0 : live.next
   const fresh: LiveItem[] = read.skipped > 0
     ? [{ kind: 'notice', text: `${read.skipped} earlier item${read.skipped === 1 ? '' : 's'} not shown` }, ...read.items]
     : read.items
   const items = [...kept, ...fresh.map(item => ({ ...item, n: next++ }))].slice(-LIVE_KEPT)
   return { cursor: read.cursor, running: read.running, state: read.state, outcome: read.outcome, heartbeat: read.heartbeat, items, next }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Text a person reads: titles, heartbeats, model names, durations.
 
 const capital = (word: string) => word.charAt(0).toUpperCase() + word.slice(1)
 
@@ -174,9 +176,6 @@ export const ago = (ms: number) => {
 }
 
 export const usd = (value: number) => `$${value.toFixed(2)}`
-
-// ---------------------------------------------------------------------------------------------
-// Which jobs belong to this session.
 
 const isWindowsPath = (path: string) => /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/])/i.test(path)
 const comparablePath = (path: string) => isWindowsPath(path)
@@ -238,7 +237,6 @@ export const endedJobs = (before: Job[] | null, after: Job[]) => {
   return after.filter(job => active.has(job.job_id) && !activeJob(job) && !job.parent_job && !job.chain_context)
 }
 
-// ---------------------------------------------------------------------------------------------
 // The Agents pane: one row per piece of work, a native agent or a csa job (with its continuations).
 
 export type RowOpen = { kind: 'view'; agentId: string } | { kind: 'peek'; jobId: string } | null
@@ -271,9 +269,8 @@ const effortText = (effort: string | null | undefined) => effort && effort !== '
 
 // The feed names success, cancelled and usage_limit; every other ending reaches it as `failed`,
 // without its reason (peek.py `_job_row`), which `csa peek` keeps.
-const jobOutcome = (job: Job): { status: string; result: RowResult } => {
+const inactiveJobOutcome = (job: Job): { status: string; result: RowResult } => {
   const outcome = job.outcome ?? (job.state === 'done' ? 'success' : job.state)
-  const active = job.state === 'queued' || job.state === 'running' || job.state === 'waiting' || job.state === 'starting'
   // The state wins over the outcome: the two can disagree when a stale outcome is read beside a
   // fresher state, and a stale `paused` must not resurrect a cancelled, active, done, failed or
   // successful job. A failed state with a `usage_limit` outcome still reads as a limit below:
@@ -283,10 +280,18 @@ const jobOutcome = (job: Job): { status: string; result: RowResult } => {
   if (job.state === 'success') return { status: 'done', result: 'done' }
   if (outcome === 'success' || outcome === 'done') return { status: 'done', result: 'done' }
   if (job.state === 'done' && outcome === 'paused') return { status: 'done', result: 'done' }
-  if (!active && job.state !== 'failed' && outcome === 'paused') return { status: 'paused', result: 'paused' }
+  if (job.state !== 'starting' && job.state !== 'failed' && outcome === 'paused') return { status: 'paused', result: 'paused' }
   if (outcome === 'cancelled') return { status: 'cancelled', result: 'cancelled' }
   if (outcome === 'usage_limit') return { status: 'hit usage limit', result: 'limit' }
   return { status: 'failed', result: 'failed' }
+}
+
+type JobStatus = { state: string; outcome: string | null }
+
+export const detailStatus = (data: JobStatus | null, live: JobStatus | null) => {
+  // A paused feed stops polling. Only a fresh peek sees a later cancellation from another client.
+  if (data?.state === 'cancelled' || (data?.state === 'done' && data.outcome === 'cancelled')) return data
+  return { state: live?.state ?? data?.state ?? null, outcome: live?.outcome ?? data?.outcome ?? null }
 }
 
 // Which controls a job's detail offers. The state decides first, because the detail reads the
@@ -301,11 +306,8 @@ export const jobControls = (state: string | null | undefined, outcome?: string |
   if (state === 'queued' || state === 'running' || state === 'waiting' || state === 'starting')
     return { pause: true, resume: false, cancel: true }
   if (state === 'paused') return { pause: false, resume: true, cancel: true }
-  if (state === 'cancelled' || state === 'success') return { pause: false, resume: false, cancel: false }
-  if (state === 'done')
-    return outcome && outcome !== 'paused' && outcome !== 'cancelled' && outcome !== 'success' && outcome !== 'done'
-      ? { pause: false, resume: true, cancel: false }
-      : { pause: false, resume: false, cancel: false }
+  if (state === 'cancelled' || state === 'success' || (state === 'done' && outcome === 'paused'))
+    return { pause: false, resume: false, cancel: false }
   if (state === 'failed') return { pause: false, resume: true, cancel: false }
   if (outcome === 'paused') return { pause: false, resume: true, cancel: true }
   if (outcome && outcome !== 'cancelled' && outcome !== 'success' && outcome !== 'done')
@@ -331,7 +333,11 @@ export const jobRow = (job: Job, now: number, chain = [job]): AgentRow => {
   const id = job.runtime === 'antigravity' && job.effort && job.model?.endsWith(suffix)
     ? job.model.slice(0, -suffix.length) : job.model
   const model = `${modelName(id) ?? runtimeName(job.runtime)}${effortText(job.effort)}`
-  const where = job.account && job.account !== 'primary' ? `${runtimeName(job.runtime)} (${job.account})` : runtimeName(job.runtime)
+  // A feed with `account_plan` says whose quota the job uses and that, unlike the native agents
+  // beside it, it isn't part of this app. Older feeds only name an extra account.
+  const where = job.account && job.account_plan !== undefined
+    ? `${runtimeName(job.runtime)} (${[job.account, job.account_plan].filter(Boolean).join(', ')}), separate process`
+    : job.account && job.account !== 'primary' ? `${runtimeName(job.runtime)} (${job.account})` : runtimeName(job.runtime)
   const title = cleanTitle(job.title) ?? `${runtimeName(job.runtime)} job`
   const continuation = chain.length > 1 ? continuationNote(chain) : undefined
   const open: RowOpen = { kind: 'peek', jobId: job.job_id }
@@ -344,7 +350,7 @@ export const jobRow = (job: Job, now: number, chain = [job]): AgentRow => {
       line: heartbeatLine(job), continuation, open, sortAt: startedMs ?? now,
     }
   }
-  const { status, result } = jobOutcome(job)
+  const { status, result } = inactiveJobOutcome(job)
   const took = !continuation && job.duration_seconds != null ? ` · ${ago(job.duration_seconds * 1000)}` : ''
   const ended = startedMs !== null && job.duration_seconds != null ? startedMs + job.duration_seconds * 1000 : startedMs ?? 0
   return { key: `job-${job.job_id}`, title, meta: `${model} · ${where}${took}`, status, tone: undefined, result, line: null, continuation, open, sortAt: ended }
@@ -409,7 +415,6 @@ export const agentRows = (native: AgentInfo[], jobs: Job[], now: number) => {
 
 export const workflowActive = (runs: WorkflowRun[]) => runs.reduce((total, run) => total + Object.keys(run.active).length, 0)
 
-// ---------------------------------------------------------------------------------------------
 // The Usage pane: one compact row per account (or per model group) with the 5-hour
 // and weekly windows side by side. Keep the feed's percent left for comparisons.
 
@@ -440,7 +445,8 @@ const planBadge = (plan: string | null | undefined) => {
   return plan.split(/[\s_-]+/).map(word => PLAN_WORDS[word.toLowerCase()] ?? word).join(' ')
 }
 
-const accountName = (account: Account) => present(account.label) ?? (account.account === 'primary'
+const isPrimary = (account: Account) => account.primary === true || account.account === 'primary'
+const accountName = (account: Account) => present(account.label) ?? (isPrimary(account)
   ? account.runtime === 'claude' ? 'CLI seat' : account.runtime === 'codex' ? 'Main' : 'primary'
   : account.account)
 
@@ -491,25 +497,25 @@ export const appRow = (limits: Limit[], nowMs: number): QuotaRow => {
 
 export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) => {
   const now = nowMs / 1000
-  const spendAccounts = new Set(usage?.spend.map(item => item.account) ?? [])
+  const spend = usage?.spend ?? []
+  const spendAccounts = new Set(spend.map(item => item.account))
   // An account's `section` in config gives its OpenRouter key figures a section of their own, after Neon.
-  const keySections = [...new Set((usage?.spend ?? []).map(item => present(item.section)).filter(Boolean) as string[])]
+  const keySections = [...new Set(spend.map(item => present(item.section)).filter(text))]
   const order = [
     ...USAGE_PRIORITY.slice(0, 3),
     ...keySections.map(title => ({ key: `key:${title}`, title, muted: false })),
     ...USAGE_PRIORITY.slice(3),
   ]
-  const sections: QuotaSection[] = order.map(section => ({ ...section, items: [] as QuotaSection['items'] }))
+  const sections: QuotaSection[] = order.map(section => ({ ...section, items: [] }))
   const add = (key: string, item: QuotaRow | SpendRow) =>
     sections.find(section => section.key === key)!.items.push(item)
   add('claude', appRow(limits, nowMs))
-  const plans = (usage?.accounts ?? []).filter(account => (account.provider ?? account.runtime) === 'claude'
-    && (account.account === 'primary' || account.checked_at !== undefined)).map(account => planBadge(account.plan))
   for (const account of usage?.accounts ?? []) {
+    if (account.state === 'disabled' && !isPrimary(account)) continue
     const provider = account.provider ?? account.runtime
     // A seat csa read with /usage carries checked_at (possibly null); the primary is one even in
     // older feeds that predate the field.
-    const planSeat = provider === 'claude' && (account.account === 'primary' || account.checked_at !== undefined)
+    const planSeat = provider === 'claude' && (isPrimary(account) || account.checked_at !== undefined)
     const spendOnly = (account.kind != null && account.kind !== 'subscription') || account.windows.length === 0
     if (!planSeat && provider === 'claude' && spendOnly && spendAccounts.has(account.account)) continue
     if (provider === 'opencode') continue
@@ -528,14 +534,10 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
       const lastReading = fresh && account.check_failed ? `figures from ${ago((now - account.updated_at!) * 1000)} ago` : null
       const note = [checked, account.check_failed ? 'refresh failed' : observed && !fresh ? 'figures expired' : status.note, lastReading]
         .filter(Boolean).join(' · ') || null
-      // Seats after the CLI seat are named by their plan ("Pro", "Max") while no other seat has that plan.
-      const byPlan = account.account !== 'primary' && plan !== null && plans.filter(other => other === plan).length === 1
-      const seatName = byPlan ? plan : name
-      add('claude', row(seatName, fresh ? account.windows.filter(w => w.group === null) : [],
-        { note, ...(byPlan ? { plan: null } : {}) }))
+      add('claude', row(name, fresh ? account.windows.filter(w => w.group === null) : [], { note }))
       const fable = fresh ? account.windows.filter(w => w.group === 'Fable') : []
       if (fable.length) add('claude', row('Fable', fable, { plan: null, nested: true, note: null, noteTone: undefined }))
-    } else if (provider === 'codex' && account.account === 'primary' && plan !== 'Free') {
+    } else if (provider === 'codex' && isPrimary(account) && plan !== 'Free') {
       const capacity = account.max_jobs == null ? null : `up to ${account.max_jobs} jobs`
       add('codex', row(name, account.windows, {
         note: [capacity, status.note].filter(Boolean).join(' · ') || null, summaryName: `Codex ${name}`,
@@ -555,7 +557,6 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
     }
   }
 
-  const spend = usage?.spend ?? []
   for (const item of spend) {
     const section = present(item.section)
     const isOver = item.over_cap ?? (item.used_usd !== null && item.cap_usd !== null && item.used_usd > item.cap_usd)
@@ -587,7 +588,6 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
   return { sections: sections.filter(section => section.items.length > 0), tightest }
 }
 
-// ---------------------------------------------------------------------------------------------
 // What the chat cost: this session's own figure and every csa job it started, by model.
 
 type PricedKind = Exclude<CostKind, 'none'>
@@ -648,7 +648,6 @@ export const costSummary = (sessionUsd: number | null, mainModel: string | null,
   return { total: combinedCost(sessionUsd, jobs), models: ordered.map(({ subtotal, ...cost }) => cost) }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Bars: SVG in px, shared by the band and panes. Fill grows with usage.
 
 const CALM = '#5b8fd9'

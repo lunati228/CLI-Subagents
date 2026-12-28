@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass
 import glob
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -45,6 +46,7 @@ from cli_subagents.fsutil import (
     temp_sibling,
     tree_signature,
     write_json,
+    write_private,
 )
 
 MANIFEST = ".cli-subagents-managed.json"
@@ -92,7 +94,12 @@ def _inside(target: Path, relative: str) -> bool:
         return False
 
 
-def sync(primary: Path, target: Path, plan: SyncPlan, report: dict[str, Any]) -> None:
+def sync(primary: Path, target: Path, plan: SyncPlan, report: dict[str, Any], *,
+         generated: dict[str, bytes | None] | None = None) -> None:
+    """A generated file replaces a source file. None withdraws only an unchanged managed file."""
+    generated = generated or {}
+    if not all(_valid_name(name) for name in generated):
+        raise ValueError("generated files must have a plain top-level name")
     if is_link(target):
         report["conflicts"].append("the account folder itself is a link; not syncing into it")
         return
@@ -111,10 +118,11 @@ def sync(primary: Path, target: Path, plan: SyncPlan, report: dict[str, Any]) ->
     items: dict[str, dict[str, Any]] = {
         key: value
         for key, value in (raw_items or {}).items()
-        if isinstance(key, str) and isinstance(value, dict) and _valid_key(key, plan)
+        if isinstance(key, str) and isinstance(value, dict)
+        and (value.get("kind") == "generated" if key in generated else _valid_key(key, plan))
     }
 
-    desired: dict[str, Path] = {}
+    desired: dict[str, Path | bytes] = {}
     per_entry = list(plan.folders)
     for folder in plan.whole:
         source = primary / folder
@@ -138,8 +146,9 @@ def sync(primary: Path, target: Path, plan: SyncPlan, report: dict[str, Any]) ->
                 continue
             desired[f"{folder}/{entry.name}"] = entry
     for name in plan.files:
-        if (primary / name).is_file():
+        if name not in generated and (primary / name).is_file():
             desired[name] = primary / name
+    desired.update((name, data) for name, data in generated.items() if data is not None)
 
     for relative in sorted(set(items) - set(desired), key=len, reverse=True):
         info = items[relative]
@@ -163,14 +172,16 @@ def sync(primary: Path, target: Path, plan: SyncPlan, report: dict[str, Any]) ->
             report["conflicts"].append(f"{relative}: its folder in the account is a link or outside it; left alone")
             continue
         try:
-            if source.is_dir():
+            if isinstance(source, bytes):
+                _sync_generated(target / relative, relative, source, items, report)
+            elif source.is_dir():
                 _sync_dir(source, target / relative, relative, items, report, save_manifest)
             else:
                 _sync_file(source, target / relative, relative, items, report)
         except OSError as exc:
             report["warnings"].append(f"could not sync {relative}: {exc}")
 
-    write_json(manifest_path, {"version": 2, "primary": str(primary), "items": items})
+    save_manifest()
 
 
 def fallback_copies(target: Path) -> list[str]:
@@ -250,6 +261,8 @@ def _removal_conflict(target: Path, relative: str, info: dict[str, Any]) -> str 
     destination = target / relative
     kind = info.get("kind")
     if is_link(destination):
+        if kind == "generated":
+            return "account has its own link, left in place"
         return None if _is_managed_link(destination, info) else "account has its own link, left in place"
     if not destination.exists():
         return None
@@ -264,7 +277,9 @@ def _removal_conflict(target: Path, relative: str, info: dict[str, Any]) -> str 
             st is not None and st.st_nlink > 1 and _matches_identity(destination, info)
         )
         return None if unchanged else "edited in the account folder, left in place"
-    if kind == "copy" and destination.is_file():
+    if kind == "generated" and not _matches_identity(destination, info):
+        return "replaced in the account folder, left in place"
+    if kind in ("copy", "generated") and destination.is_file():
         return None if sha256_file(destination) == info.get("sha256") else "edited in the account folder, left in place"
     if kind == "copydir" and destination.is_dir():
         return None if _copydir_unchanged(destination, info) else "changed in the account folder, left in place"
@@ -488,26 +503,36 @@ def _sync_dir(source: Path, destination: Path, relative: str, items: dict, repor
         remove_link(destination)
     elif destination.exists():
         if info and info.get("kind") == "copydir" and destination.is_dir():
-            if not _copydir_unchanged(destination, info):
-                matching = _matching_signatures(source, destination)
-                if matching is None:
-                    report["conflicts"].append(f"{relative}: changed in the account folder, left in place")
-                    return
-                items[relative] = {"kind": "copydir", "source": str(source),
-                                   "signature": matching[0], "source_signature": matching[1]}
+            if _copydir_unchanged(destination, info):
+                signature = tree_signature(source)
+                if signature != info.get("source_signature"):
+                    _refresh_copydir(source, destination, relative, items, report, signature, save_manifest)
                 return
-            signature = tree_signature(source)
-            if signature != info.get("source_signature"):
-                _refresh_copydir(source, destination, relative, items, report, signature, save_manifest)
-            return
+            conflict = "changed in the account folder"
+        else:
+            conflict = "account has its own copy"
         matching = _matching_signatures(source, destination)
-        if matching is not None:
+        if matching is None:
+            report["conflicts"].append(f"{relative}: {conflict}, left in place")
+        else:
             items[relative] = {"kind": "copydir", "source": str(source),
                                "signature": matching[0], "source_signature": matching[1]}
-            return
-        report["conflicts"].append(f"{relative}: account has its own copy, left in place")
         return
     _place_new_dir(source, destination, relative, items, report, save_manifest)
+
+
+def _sync_generated(path: Path, name: str, data: bytes, items: dict, report: dict) -> None:
+    digest = hashlib.sha256(data).hexdigest()
+    info = items.get(name, {})
+    if os.path.lexists(path):
+        if not info or _removal_conflict(path.parent, name, info):
+            report["conflicts"].append(f"{name}: account has its own version, left in place")
+            return
+        if digest == info["sha256"]:
+            return
+    write_private(path, data)
+    items[name] = {"kind": "generated", "sha256": digest, **_file_identity(path)}
+    report["copied"].append(name)
 
 
 def _same_file(left: Path, right: Path) -> bool:

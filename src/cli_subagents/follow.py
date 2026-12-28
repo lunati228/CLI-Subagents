@@ -32,9 +32,11 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Iterator, TextIO
 
-from cli_subagents import identity, jobs, messages
+from cli_subagents.records import object_or_empty
+from cli_subagents import identity, jobs, messages, ran_model
+from cli_subagents.accounts import account_text
 from cli_subagents.config import load_config
-from cli_subagents.constants import DEFAULT_MAX_WAIT
+from cli_subagents.constants import DEFAULT_MAX_WAIT, OVERRIDES
 from cli_subagents.fsutil import read_json, write_json
 from cli_subagents.runtimes.base import PAUSED, SUCCESS
 
@@ -56,7 +58,7 @@ _DISPLAY_ESCAPES = {
 _DISPLAY_ESCAPES.update({0x2028: "\\u2028", 0x2029: "\\u2029"})
 
 
-# Formatting helpers ------------------------------------------------------------
+# Formatting helpers
 
 
 def block(prefix: str, text: Any) -> list[str]:
@@ -150,7 +152,7 @@ def duration(seconds: float) -> str:
     return f"{rest}s"
 
 
-# Describers: one per runtime -----------------------------------------------------
+# Describers: one per runtime
 
 
 class Describer:
@@ -191,6 +193,22 @@ class Describer:
 # Claude Code: `claude -p --output-format stream-json --verbose`
 
 _PATH_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookRead"}
+def _display_argument(value: Any) -> str:
+    # Mask before clipping. A cut through a quoted value can hide its closing delimiter.
+    from cli_subagents.agy_review.rules import _redact
+
+    return _redact(str(value or ""))
+
+
+def _first_text_field(data: Any, keys: tuple[str, ...]) -> str:
+    if isinstance(data, dict):
+        for key in keys:
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return ""
+
+
 _GENERIC_KEYS = ("command", "file_path", "path", "pattern", "url", "query", "description", "skill", "prompt", "name")
 
 
@@ -216,8 +234,8 @@ def claude_tool_summary(name: str, data: Any) -> str:
     elif name == "TodoWrite" and isinstance(data.get("todos"), list):
         value = plural(len(data["todos"]), "item")
     else:
-        value = next((data[key] for key in _GENERIC_KEYS if isinstance(data.get(key), str) and data[key].strip()), "")
-    return short(value)
+        value = _first_text_field(data, _GENERIC_KEYS)
+    return short(_display_argument(value))
 
 
 def _tool_result_text(content: Any) -> str:
@@ -328,7 +346,7 @@ class CodexDescriber(Describer):
             if item_type in CODEX_TOOL_ITEMS:
                 self.tool_calls += 1
             if item_type == "command_execution":
-                return block("$ ", item.get("command") or "")
+                return block("$ ", _display_argument(item.get("command")))
             if item_type == "mcp_tool_call":
                 return [f"tool: {item.get('server') or '?'}/{item.get('tool') or '?'}"]
             if item_type == "todo_list":
@@ -438,20 +456,21 @@ class AntigravityDescriber(Describer):
         tool = step.get("tool_name")
         if isinstance(tool, str) and tool:
             # agy 1.3.6: step_type "tool", the name and some parameters under tool_info
-            params = (step.get("tool_info") or {}).get("parameters") if isinstance(step.get("tool_info"), dict) else None
-            params = params if isinstance(params, dict) else {}
+            info = object_or_empty(step.get("tool_info"))
+            params = object_or_empty(info.get("parameters"))
             if params.get("ServerName") and params.get("ToolName"):
                 detail = f"{params['ServerName']}/{params['ToolName']}"
             else:
-                detail = next((params[key] for key in _AGY_PARAMS if isinstance(params.get(key), str) and params[key].strip()), "")
-            return lines + [f"tool: {tool}" + (f" · {short(detail)}" if detail else "")]
-        detail = next((step[key] for key in _AGY_FIELDS if isinstance(step.get(key), str) and step[key].strip()), "")
-        return lines + [f"step: {step_type}" + (f" · {short(detail)}" if detail else "")]
+                detail = _first_text_field(params, _AGY_PARAMS)
+            return lines + [f"tool: {tool}" + (f" · {short(_display_argument(detail))}" if detail else "")]
+        detail = _first_text_field(step, _AGY_FIELDS)
+        return lines + [f"step: {step_type}" + (f" · {short(_display_argument(detail))}" if detail else "")]
 
 
 # OpenCode: `opencode run --format json` (finished parts, not text deltas)
 
-_OPENCODE_SUMMARY_KEYS = ("command", "filePath", "file_path", "path", "pattern", "query", "url", "description")
+_OPENCODE_ACTIVITY_KEYS = ("command", "filePath", "file_path", "path", "pattern", "query", "url")
+_OPENCODE_SUMMARY_KEYS = (*_OPENCODE_ACTIVITY_KEYS, "description")
 
 
 class OpenCodeDescriber(Describer):
@@ -508,11 +527,9 @@ class OpenCodeDescriber(Describer):
                 self._tools.add(key)
             self.tool_calls += 1
             name = short(part.get("tool") or "tool", 80)
-            data = state.get("input")
             # Never dump input objects, environment variables or tool output bodies.
-            summary = next((data[key] for key in _OPENCODE_SUMMARY_KEYS
-                            if isinstance(data.get(key), str) and data[key].strip()), "") if isinstance(data, dict) else ""
-            lines = [f"tool: {name}" + (f" · {short(summary)}" if summary else "")]
+            summary = _first_text_field(state.get("input"), _OPENCODE_SUMMARY_KEYS)
+            lines = [f"tool: {name}" + (f" · {short(_display_argument(summary))}" if summary else "")]
             if state.get("status") == "error":
                 error = state.get("error")
                 if isinstance(error, dict):
@@ -554,7 +571,7 @@ def describer_for(runtime: str) -> Describer:
     return DESCRIBERS.get(runtime, Describer)()
 
 
-# Model names and progress -------------------------------------------------------
+# Model names and progress
 
 # Short friendly names for worker models, used wherever a follow names the model.
 _MODEL_NAMES = (("deepseek", "DeepSeek"), ("sol", "Codex"), ("luna", "Codex"), ("gpt", "Codex"), ("codex", "Codex"),
@@ -712,11 +729,9 @@ class Activity:
             if call_id in self._seen:
                 return
             self._seen.add(call_id)
-        data = state.get("input") if isinstance(state.get("input"), dict) else {}
-        detail = next((data[key] for key in _OPENCODE_SUMMARY_KEYS if key != "description"
-                       and isinstance(data.get(key), str) and data[key].strip()), "")
-        self.add(str(part.get("tool") or "tool"), detail, call_id or "-")
-        metadata = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+        detail = _first_text_field(state.get("input"), _OPENCODE_ACTIVITY_KEYS)
+        self.add(str(part.get("tool") or "tool"), _display_argument(detail), call_id or "-")
+        metadata = object_or_empty(state.get("metadata"))
         output = state.get("output") if isinstance(state.get("output"), str) else str(metadata.get("output") or "")
         self.result(call_id or "-", state.get("status") == "error", output, metadata.get("exit"))
 
@@ -809,7 +824,7 @@ class Activity:
         return f"{name}: {doing}"
 
 
-# The review gate's log (Antigravity) ------------------------------------------------
+# The review gate's log (Antigravity)
 
 REVIEW_LOG = "review.jsonl"
 REVIEW_FOLLOWED = "review-followed.json"
@@ -850,7 +865,7 @@ def review_line(record: dict[str, Any]) -> str:
     return f"review: {verb} {what} ({how})"
 
 
-# Reading events.jsonl -------------------------------------------------------------
+# Reading events.jsonl
 
 
 def iter_lines(path: Path, start: int = 0, final: bool = False) -> Iterator[tuple[int, bytes]]:
@@ -898,10 +913,9 @@ def decode(raw: bytes) -> dict[str, Any] | None:
     return event if isinstance(event, dict) else None
 
 
-# Following -------------------------------------------------------------------------
-
-
 class Follower:
+    wrong_model: str | None = None  # the line about another model than asked for, once it was shown
+
     def __init__(self, job_id: str, start: int | None, max_wait: float, out: TextIO | None = None) -> None:
         self.job_id = job_id
         self.spec = jobs.read_spec(job_id)
@@ -920,8 +934,6 @@ class Follower:
         self.queued_shown = False
         self.review_replay = start is None
         self.status: dict[str, Any] = {}
-
-    # Output
 
     def emit(self, *lines: str) -> None:
         stream = self.out or sys.stdout
@@ -944,8 +956,6 @@ class Follower:
         # A shell comment preserves the existing CLI arguments.
         return f"{text} # csa-token {self.token}"
 
-    # Steps
-
     def header(self) -> None:
         spec, status = self.spec, self.status
         attempts = status.get("attempts") or []
@@ -957,14 +967,15 @@ class Follower:
             except Exception:  # the header never fails over a config problem
                 model = None
         parts = ["CLI Subagents", RUNTIME_LABELS.get(spec.runtime, spec.runtime), f"model {model or 'default'}"]
-        if spec.effort:
-            parts.append(f"effort {spec.effort}")
+        if effort := status.get("assigned_effort") or spec.effort:
+            parts.append(f"effort {effort}")
         parts.append(f"access {spec.access}")
-        if spec.override:
-            parts.append(f"override={json.dumps(spec.override, ensure_ascii=False)}")
+        parts += [f"{key}={json.dumps(words, ensure_ascii=False)}" for key in OVERRIDES if (words := getattr(spec, key))]
         if account:
-            parts.append(f"account {account}")
+            parts.append(account_text(spec.runtime, account))
             self.announced = account
+        if status.get("effort_note"):
+            parts.append(status["effort_note"])
         self.control(" · ".join(parts))
         if not self.replay:
             return  # the room note belongs to a job's first call only
@@ -988,13 +999,15 @@ class Follower:
         for offset, raw in iter_lines(self.events, 0):
             if offset >= self.position:
                 break
-            self._feed(offset, raw)
+            event = decode(raw)
+            self._feed(offset, event)
+            if not self.wrong_model and event:
+                self.wrong_model = ran_model.problem(self.spec.model, ran_model.reported(event))
         self.describer.drop_pending()  # everything before the offset was printed already
         attempts = self.status.get("attempts") or []
         self.reported = min(self.inits, len(attempts))
 
-    def _feed(self, offset: int, raw: bytes) -> list[str]:
-        event = decode(raw)
+    def _feed(self, offset: int, event: dict[str, Any] | None) -> list[str]:
         if event is None:
             return []
         try:
@@ -1067,9 +1080,14 @@ class Follower:
                 if decision:
                     self.control(decision["message"])
                     continue
-            output = self._feed(offset, raw)
+            output = self._feed(offset, event)
             if output:
                 self.emit_worker(*output)
+            ran = ran_model.reported(event) if event else None
+            if not self.wrong_model and ran and (wrong := ran_model.problem(self.spec.model, ran)):
+                self.wrong_model = wrong
+                if not final:
+                    self.control(wrong)
 
     def resume_offset(self) -> int:
         pending = self.describer.pending_offset
@@ -1130,8 +1148,6 @@ class Follower:
             except OSError:
                 pass
 
-    # End markers
-
     def elapsed(self) -> float:
         status = self.status
         started = status.get("started_at") or status.get("created_at") or self.spec.created
@@ -1150,6 +1166,14 @@ class Follower:
         self.review_lines()
         self.worker_messages(done=True)
         status = self.status
+        wrong = ran_model.problem(self.spec.model, status.get("mismatched_model"), stopped=True) or self.wrong_model
+        if wrong:
+            self.emit(RESULT_RULE)
+            self.emit_worker("Result rejected. Don't use this worker's output.")
+            self.emit(RESULT_END_RULE)
+            self.control(f"FAILED · {wrong}")
+            jobs.claim_delivery(self.job_id)
+            return 1
         result = jobs.read_result(self.job_id, 10_000_000)
         text = str(result.get("result") or "")
         outcome = status.get("outcome") or "error"
@@ -1218,8 +1242,6 @@ class Follower:
         self.control(f"QUESTION from the worker (id {question_id})")
         messages.mark_followed(self.job_id, {question_id})  # after the frame is written+flushed
         return 0
-
-    # Main loop
 
     def run(self) -> int:
         self.status = jobs.read_status(self.job_id)

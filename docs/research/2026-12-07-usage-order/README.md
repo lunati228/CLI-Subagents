@@ -68,8 +68,8 @@ The old press handler started the same CLI command as the background timer. It c
 
 ## Preview and checks
 
-- [Usage at 480 device pixels](screenshots/usage-480.png)
-- [Refresh in progress at 480 device pixels](screenshots/usage-refreshing-480.png)
+- Usage at 480 device pixels ([redacted](../REDACTIONS.md))
+- Refresh in progress at 480 device pixels ([redacted](../REDACTIONS.md))
 - [Test and layout output](checks.txt)
 
 The fixture uses the band-v3 preview's Desktop sizing and palette. Playwright checks the section order, lack of horizontal overflow, the full CLI week and Fable figure, the monthly line and weekly overage, and the available or busy Refresh action. It renders the shipped view functions.

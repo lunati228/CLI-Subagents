@@ -119,6 +119,17 @@ def _registered_checkout(common: Path, entry: Path) -> Path | None:
     return checkout
 
 
+def _verified_main(common: Path, linked: bool) -> Path | None:
+    """Map a linked checkout to the main checkout only if its metadata points back to the same repository."""
+
+    if not linked or common.name.lower() != ".git":
+        return None
+    main = _real_dir(common.parent)
+    if main is None or _common_dir(main) != (common, False):
+        return None
+    return main
+
+
 def repository_checkouts(root: Path) -> list[Path]:
     """Every checkout of the repository whose checkout root is `root` (resolved), `root` included.
 
@@ -133,10 +144,9 @@ def repository_checkouts(root: Path) -> list[Path]:
         return []
     common, linked = found
     checkouts = [root]
-    if linked and common.name.lower() == ".git":
-        main = _real_dir(common.parent)
-        if main is not None and _common_dir(main) == (common, False):
-            checkouts.append(main)
+    main = _verified_main(common, linked)
+    if main is not None:
+        checkouts.append(main)
     worktrees = common / "worktrees"
     if _real_dir(worktrees) == worktrees:
         try:
@@ -168,11 +178,7 @@ def main_checkout(folder: Path) -> Path | None:
         except OSError:
             return None
         found = _common_dir(candidate)
-        if found is not None:
-            common, linked = found
-            if linked and common.name.lower() == ".git":
-                main = _real_dir(common.parent)
-                if main is not None and _common_dir(main) == (common, False):
-                    return main
-        return candidate
+        if found is None:
+            return candidate
+        return _verified_main(*found) or candidate
     return None

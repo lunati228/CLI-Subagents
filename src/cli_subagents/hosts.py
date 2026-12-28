@@ -48,8 +48,7 @@ def detect_host(client_name: str | None = None, env: dict[str, str] | None = Non
 
 
 def _inside_resolved(path: Path, root: Path) -> bool:
-    p = os.path.normcase(os.path.normpath(str(path)))
-    r = os.path.normcase(os.path.normpath(str(root)))
+    p, r = _key(path), _key(root)
     return p == r or p.startswith(r.rstrip("\\/") + os.sep)
 
 
@@ -148,36 +147,46 @@ def host_context(host: str, cwd: str, env: dict[str, str] | None = None) -> dict
         memory = str(found) if found is not None else None
     elif host == "codex":
         codex_home = Path(env.get("CODEX_HOME") or home / ".codex")
-        global_instructions = [codex_home / "AGENTS.md"]
-        global_skills = [codex_home / "skills"]
+        override = codex_home / "AGENTS.override.md"
+        global_instructions = [override if override.is_file() else codex_home / "AGENTS.md"]
+        global_skills = [codex_home / "skills", home / ".agents/skills"]
         project_skills = [project / ".agents" / "skills", project / ".codex" / "skills"]
     elif host == "antigravity":
-        global_instructions = [home / ".gemini" / "GEMINI.md"]
-        global_skills = [home / ".gemini" / "antigravity-cli" / "skills"]
+        global_instructions = [home / ".gemini" / name for name in
+                               ("GEMINI.md", "AGENTS.md", "config/GEMINI.md", "config/AGENTS.md", "config/rules")]
+        global_skills = [home / name for name in (".gemini/config/skills", ".gemini/antigravity-cli/skills",
+                                                  ".gemini/skills", ".agents/skills")]
         project_skills = [project / ".agents" / "skills"]
     g_inst = _existing(global_instructions)
     g_skills = _existing(global_skills)
     global_keys = {_key(item) for item in [*g_inst, *g_skills]}
     user_home = _key(home)
     p_inst: list[str] = []
-    if names:
-        for folder in _project_folders(project, host):
-            if host == "rovo":
-                # Only shared project instructions, never user memory, local notes or links.
-                instructions = folder / "AGENTS.md"
-                try:
-                    if _key(folder) == user_home or instructions.is_symlink() or not instructions.is_file():
-                        continue
-                except OSError:
+    folders = _project_folders(project, host) if names else []
+    for folder in folders:
+        if host == "rovo":
+            # Only shared project instructions, never user memory, local notes or links.
+            instructions = folder / "AGENTS.md"
+            try:
+                if _key(folder) == user_home or instructions.is_symlink() or not instructions.is_file():
                     continue
-            # A .claude folder with a projects/ folder (the home folder's, say) is a Claude Code config
-            # folder holding a global setup, not a project's.
-            config_folder = _key(folder) == user_home or os.path.isdir(folder / ".claude" / "projects")
-            wanted = [name for name in names if not (config_folder and name.startswith(".claude/"))]
-            for item in _existing([folder / name for name in wanted], root=folder):
-                if _key(item) not in global_keys and item not in p_inst:
-                    p_inst.append(item)
-    p_skills = _existing(project_skills, root=project)
+            except OSError:
+                continue
+        # A .claude folder with a projects/ folder (the home folder's, say) is a Claude Code config
+        # folder holding a global setup, not a project's.
+        config_folder = _key(folder) == user_home or os.path.isdir(folder / ".claude" / "projects")
+        wanted = [name for name in names if not (config_folder and name.startswith(".claude/"))]
+        if host == "codex" and (folder / "AGENTS.override.md").is_file():
+            wanted = ["AGENTS.override.md"]
+        for item in _existing([folder / name for name in wanted], root=folder):
+            if _key(item) not in global_keys and item not in p_inst:
+                p_inst.append(item)
+    p_skills = []
+    for folder in folders:
+        if _key(folder) == user_home:
+            continue
+        paths = [folder / item.relative_to(project) for item in project_skills]
+        p_skills.extend(_existing(paths, root=folder))
     return {
         "host": host,
         "instructions": [*g_inst, *p_inst],
@@ -223,7 +232,9 @@ def parent_note(parent: dict[str, Any] | None, runtime: str, global_file: Path |
         )
     if skills:
         lines.append(
-            "Skill folders (each skill is a folder with a SKILL.md; use one when its description fits your task): "
+            "Skill folders (each skill is a folder with a SKILL.md). Skip skills marked `disable-model-invocation: true` "
+            "when listing or matching skills. Read and use one only when the user or a plan they approved explicitly "
+            "names it. Use other skills when their descriptions fit your task: "
             + ", ".join(skills)
         )
     if memory:

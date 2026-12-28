@@ -443,7 +443,6 @@ class CrossAccountResumeTests(AgyHome):
         config = self.cap_opus()
         seed(self.folder("a1"))
         os.environ["FAKE_AGY_SCENARIO"] = "third_party_quota"
-        before = time.time()
         status = self.run_job(model=OPUS)
         self.assertEqual(status["outcome"], "usage_limit", status)
         self.assertEqual([attempt["account"] for attempt in status["attempts"]], ["a1", "a2"])
@@ -451,10 +450,13 @@ class CrossAccountResumeTests(AgyHome):
         self.assertEqual(status["attempts"][1].get("continued_from"), "a1")
         self.assertEqual(jobs.resume_point(status["job_id"]), (SESSION, "a2"))
         usage = accounts.load_usage("antigravity")
-        for account in ("a1", "a2"):
-            record = usage[account]
+        duration = (147 * 60 + 42) * 60
+        for attempt in status["attempts"]:
+            record = usage[attempt["account"]]
             self.assertIsNone(accounts.cooldown_until(record))
-            self.assertAlmostEqual(accounts.pool_cooldown_until(record, "opus"), before + (147 * 60 + 42) * 60, delta=10)
+            reset = accounts.pool_cooldown_until(record, "opus")
+            self.assertGreaterEqual(reset, attempt["started_at"] + duration)
+            self.assertLessEqual(reset, attempt["ended_at"] + duration)
         self.assertIsNone(accounts.pool_cooldown_until(usage.get("primary"), "opus"))
         with self.assertRaisesRegex(limits.LimitError, "usage limit until"):
             limits.admit(config, "antigravity", model=OPUS)

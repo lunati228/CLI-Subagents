@@ -87,22 +87,28 @@ class ChainFailureTests(OpenCodeHome):
 
 
 class CodexReviewerEffortTests(OpenCodeHome):
-    def test_codex_argv_maps_max_to_xhigh_and_leaves_others(self):
-        argv = reviewer.codex_argv({"command": ["codex"], "effort": "max"})
-        self.assertIn('model_reasoning_effort="xhigh"', argv)
-        self.assertNotIn('model_reasoning_effort="max"', argv)
-        self.assertFalse(any('="max"' in arg for arg in argv), argv)
-        for effort in ("minimal", "low", "medium", "high", "xhigh"):
+    def test_codex_argv_passes_the_effort_on(self):
+        for effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
             self.assertIn(f'model_reasoning_effort="{effort}"',
                           reviewer.codex_argv({"command": ["codex"], "effort": effort}))
         self.assertIn('model_reasoning_effort="low"', reviewer.codex_argv({"command": ["codex"]}))
 
-    def test_build_chain_maps_max_to_xhigh(self):
-        (self.root / "parent-codex").mkdir(exist_ok=True)
+    def test_build_chain_sends_max_only_when_the_model_offers_it(self):
+        home = self.root / "parent-codex"
+        home.mkdir(exist_ok=True)
         self.config.reviewers = [E("codex", "gpt-6-luna", "primary", None, "max")]
-        chain = chain_setup.build_chain(self.config, self.home / "jobs" / "b6-rt31", [])
-        self.assertEqual(len(chain), 1)
-        self.assertEqual(chain[0]["effort"], "xhigh")
+        for offered, expected in ((["low", "xhigh", "max"], "max"), (["low", "xhigh"], "xhigh"), (None, "xhigh")):
+            with self.subTest(offered=offered):
+                (home / "models_cache.json").unlink(missing_ok=True)
+                if offered:
+                    (home / "models_cache.json").write_text(json.dumps({"models": [{
+                        "slug": "gpt-6-luna", "supported_reasoning_levels": [{"effort": level} for level in offered],
+                    }]}), encoding="utf-8")
+                warnings: list[str] = []
+                chain = chain_setup.build_chain(self.config, self.home / "jobs" / "b6-rt31", warnings)
+                self.assertEqual([entry["effort"] for entry in chain], [expected])
+                self.assertEqual(any("effort lowered from max to xhigh" in warning for warning in warnings),
+                                 expected != "max", warnings)
 
 
 class OpenCodeEnvRefTests(OpenCodeHome):

@@ -19,15 +19,15 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import tomllib
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from cli_subagents import accounts as pool, sync
 from cli_subagents.hosts import parent_note
 from cli_subagents.config import Account, RuntimeConfig, state_dir
 from cli_subagents import mcp_translate
-from cli_subagents.fsutil import copy_exclusive, file_lock, find_program, is_link, locate_program, no_window_kwargs, same_path, write_text
+from cli_subagents.plans import EFFORTS
+from cli_subagents.fsutil import copy_exclusive, file_lock, find_program, is_link, locate_program, same_path, write_text
 from cli_subagents.runtimes.base import (
     DELEGATE_NOTE,
     WORKER_TOOLS_NOTE,
@@ -40,20 +40,67 @@ from cli_subagents.runtimes.base import (
     JobSpec,
     Launch,
     apply_proxy_env,
-    cached_probe,
     clean_environment,
     effective_proxy,
-    env_fingerprint,
 )
+from cli_subagents.runtimes.probes import RuntimeProbes
+
+if TYPE_CHECKING:
+    from cli_subagents.runtimes.base import AttemptDetails
 
 SYNC_PLAN = sync.SyncPlan(folders=("skills", "plugins"), files=("AGENTS.md",))  # entries linked, file hard-linked
 FILE_AUTH = "cli_auth_credentials_store=file"
 
 
-def codex_effort(effort: str) -> str:
-    """Codex has no "max"; its highest level is "xhigh" (shared by workers and reviewers, RT-31)."""
+# Codex 0.138.0 was the first version to take an effort it has no name for, "max" included; older ones
+# refuse the config (openai/codex, ReasoningEffort in codex-rs/protocol/src/openai_models.rs).
+MAX_EFFORT_SINCE = (0, 138, 0)
 
-    return "xhigh" if effort == "max" else effort
+
+def _optional_config(path: Path) -> dict[str, Any]:
+    """Ignore unreadable settings for optional overrides (RT-21). MCP enforcement must fail closed."""
+
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return {}
+
+
+def configured_model(files: list[Path]) -> str | None:
+    """The `model` these config.toml files set, the last one winning; None when a profile may set another."""
+
+    model = None
+    for path in files:
+        data = _optional_config(path)
+        if "profile" in data:
+            return None
+        model = data.get("model", model)
+    return model if isinstance(model, str) else None
+
+
+def offered_efforts(homes: list[Path], model: str) -> list[str] | None:
+    """The efforts Codex's own model list offers for `model`, from the first home whose list has it.
+
+    Codex keeps the list it fetched in `models_cache.json`. None: no readable list names the model's efforts.
+    """
+
+    for home in homes:
+        try:
+            data = json.loads((home / "models_cache.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        models = data.get("models") if isinstance(data, dict) else None
+        for entry in models if isinstance(models, list) else []:
+            if not isinstance(entry, dict) or entry.get("slug") != model:
+                continue
+            levels = entry.get("supported_reasoning_levels")
+            efforts = [str(level["effort"]) for level in (levels if isinstance(levels, list) else [])
+                       if isinstance(level, dict) and level.get("effort")]
+            if efforts:
+                return efforts
+    return None
+
+
 # RT-17: native spawning features, as named in the reviewer's CODEX_OFF_FEATURES
 # (agy_review/reviewer.py). Only these two: the reviewer's full list also turns
 # off shell/tools, which a worker needs.
@@ -82,12 +129,28 @@ STORAGE_RE = re.compile(
     re.IGNORECASE,
 )
 
-
-def _without_storage_errors(text: str) -> str:
-    return "\n".join(line for line in text.splitlines() if not STORAGE_RE.search(line))
 CAPACITY_RE = re.compile(r"selected model is at capacity|\bserver(?:[ _]is)?[ _]overloaded\b", re.IGNORECASE)
 AUTH_RE = re.compile(r"not logged in|\b401\b|unauthorized|log ?in again|token (has )?expired|refresh token", re.IGNORECASE)
 TOOL_ITEMS = {"command_execution", "file_change", "mcp_tool_call", "web_search"}
+
+
+def _without_storage_errors(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not STORAGE_RE.search(line))
+
+
+def _failure_outcome(terminal: str, stderr: str, diagnostics: str, *, failed_turn: bool) -> str:
+    # RT-25/L3: a turn.failed diagnosis wins even over stderr auth. A retry
+    # quota without a failed turn must yield to stderr auth instead.
+    if AUTH_RE.search(terminal):
+        return AUTH
+    if failed_turn and LIMIT_RE.search(_without_storage_errors(terminal)):
+        return USAGE_LIMIT
+    if AUTH_RE.search(_without_storage_errors(stderr)):
+        return AUTH
+    # With no terminal diagnosis, include earlier retry events as a fallback.
+    if LIMIT_RE.search(_without_storage_errors(diagnostics)):
+        return USAGE_LIMIT
+    return AUTH if AUTH_RE.search(diagnostics) else ERROR
 
 
 ROLLOUT_TAIL_BYTES = 4_000_000
@@ -127,10 +190,15 @@ def last_rate_limits(path: Path) -> dict[str, Any] | None:
     return None
 
 
-def usage_windows(limits: dict[str, Any]) -> dict[str, dict[str, float | None]]:
+class UsageWindow(TypedDict):
+    utilization: float
+    resets_at: float | None
+
+
+def usage_windows(limits: dict[str, Any]) -> dict[str, UsageWindow]:
     """Codex's primary/secondary windows as the pool stores them: utilization 0..1 and reset epoch seconds."""
 
-    windows: dict[str, dict[str, float | None]] = {}
+    windows: dict[str, UsageWindow] = {}
     for key in ("primary", "secondary"):
         window = limits.get(key)
         if not isinstance(window, dict) or not isinstance(window.get("used_percent"), (int, float)):
@@ -173,11 +241,7 @@ def is_project_trusted(home: Path, project_dir: Path) -> bool:
     cfg = home / "config.toml"
     if not cfg.is_file():
         return False
-    try:
-        data = tomllib.loads(cfg.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return False
-    projects = data.get("projects")
+    projects = _optional_config(cfg).get("projects")
     if not isinstance(projects, dict):
         return False
     target = _norm_project_key(project_dir)
@@ -282,10 +346,7 @@ def configured_server_names(files: list[Path]) -> set[str]:
 
     names: set[str] = set()
     for path in files:
-        try:
-            servers = tomllib.loads(path.read_text(encoding="utf-8-sig")).get("mcp_servers")
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-            continue
+        servers = _optional_config(path).get("mcp_servers")
         if isinstance(servers, dict):
             names.update(str(name) for name in servers)
     return names
@@ -329,11 +390,7 @@ def reasoning_summary_args(config: RuntimeConfig, files: list[Path]) -> list[str
     profile = None
     profiles: dict[str, Any] = {}
     for path in files:
-        try:
-            # RT-21: a malformed (e.g. untrusted) project file must not abort the launch here.
-            data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-            continue
+        data = _optional_config(path)
         if "model_reasoning_summary" in data:
             return []
         profile = data.get("profile", profile)
@@ -348,11 +405,7 @@ def reasoning_summary_args(config: RuntimeConfig, files: list[Path]) -> list[str
 def configured_windows_sandbox(home: Path) -> str | None:
     """The `[windows] sandbox` value in the account home's config.toml, or None when it sets none."""
 
-    try:
-        data = tomllib.loads((home / "config.toml").read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return None
-    table = data.get("windows")
+    table = _optional_config(home / "config.toml").get("windows")
     value = table.get("sandbox") if isinstance(table, dict) else None
     return str(value) if value is not None else None
 
@@ -503,8 +556,7 @@ def _toml_blocks(text: str) -> list[tuple[tuple[str, ...] | None, bool, str]]:
     in_string: str | None = None  # an open multi-line string's delimiter
     for line in text.splitlines(keepends=True):
         match = None if in_string else TABLE_HEADER_RE.match(line)
-        path = _key_path(match.group(2)) if match else None
-        if path is not None:
+        if match and (path := _key_path(match.group(2))) is not None:
             blocks.append((name, array, "".join(lines)))
             name, array, lines = path, bool(match.group(1)), []
         lines.append(line)
@@ -522,12 +574,7 @@ def _owned_entries(data: dict[str, Any]) -> list[tuple[tuple[str, ...], Any]]:
 
     entries: list[tuple[tuple[str, ...], Any]] = []
     for prefix in ACCOUNT_TABLES:
-        node: Any = data
-        for part in prefix:
-            if not isinstance(node, dict) or part not in node:
-                node = None
-                break
-            node = node[part]
+        _, node = _get_path(data, prefix)
         if isinstance(node, dict):
             for key, value in node.items():
                 entries.append(((*prefix, key), value))
@@ -610,9 +657,7 @@ def merge_config(primary: str, account: str) -> str:
 
     owned = _owned_entries(account_data) if account_data is not None else []
     kept = [(name, array, text) for name, array, text in _toml_blocks(account) if _account_owned(name)]
-    if account_data is not None and not owned:
-        return primary
-    if not kept and not owned:
+    if not owned and (account_data is not None or not kept):
         return primary
     own = {name for name, _array, _text in kept}
     parts = [text for name, _array, text in _toml_blocks(primary) if not (_account_owned(name) and name in own)]
@@ -633,17 +678,10 @@ def merge_config(primary: str, account: str) -> str:
                 return merged
             merged_data = None
         if merged_data is None or not all(_get_path(merged_data, path) == (True, val) for path, val in owned):
-            def _clone(obj: Any) -> Any:
-                if isinstance(obj, dict):
-                    return {k: _clone(v) for k, v in obj.items()}
-                if isinstance(obj, list):
-                    return [_clone(v) for v in obj]
-                return obj
-
-            rebuilt = _clone(primary_data)
+            # Both trees were parsed locally. Rebuild directly in the primary tree.
             for path, value in owned:
-                _set_path(rebuilt, path, _clone(value))
-            merged = _dump_toml(rebuilt)
+                _set_path(primary_data, path, value)
+            merged = _dump_toml(primary_data)
             verified = tomllib.loads(merged)
             if not all(_get_path(verified, path) == (True, val) for path, val in owned):
                 raise ValueError("merged Codex config could not preserve account-owned settings")
@@ -732,51 +770,40 @@ class CodexParser:
         return result
 
     def _finish(self, exit_code: int | None, stderr_tail: str) -> AttemptResult:
-        common = {"session_id": self.session_id, "usage": self.usage}
+        common: AttemptDetails = {"session_id": self.session_id, "usage": self.usage}
         if self.completed and not self.failures and exit_code == 0:
             # A finished turn is a success; errors Codex recovered from stay warnings in progress.
             return AttemptResult(SUCCESS, text=self.last_text, **common)
         # A completed turn can be followed by a fatal CLI failure. Keep earlier
         # recovered errors as warnings, but classify later errors and stderr.
-        sources = [*self.failures, *self.error_events[self._completed_error_count:], stderr_tail]
+        errors = self.error_events[self._completed_error_count:]
+        sources = [*self.failures, *errors, stderr_tail]
         haystack = "\n".join(part for part in sources if part)
         details = "\n".join(part for part in (haystack, *self.error_events, *self.error_items, stderr_tail) if part)
         message = next((line.strip() for line in details.splitlines() if line.strip()), "")[:300]
-        terminal = self.failures[-1:] or self.error_events[self._completed_error_count:][-1:]
-        terminal_text = "\n".join(terminal)
-        if CAPACITY_RE.search("\n".join([*terminal, stderr_tail])):
+        terminal_events = self.failures or errors
+        terminal = terminal_events[-1] if terminal_events else ""
+        if CAPACITY_RE.search(f"{terminal}\n{stderr_tail}"):
             return AttemptResult(ERROR, message=message or "model at capacity", text=self.last_text,
                                  error_text=details[-4000:], at_capacity=True, **common)
-        # RT-25: the terminal failure carries the diagnosis; earlier retry diagnostics
-        # (recovered error events still in `haystack`) only count as a fallback below.
-        # Terminal auth may live only in stderr; storage lines are stripped first (RT-26).
-        # L3: a turn.failed usage-limit diagnosis beats a stderr 401. Only the
-        # turn.failed text pre-empts stderr auth, so a retry quota that merely
-        # fell back into `terminal_text` still loses to a stderr-only 401.
-        failure_text = "\n".join(self.failures[-1:])
-        if AUTH_RE.search(failure_text):
+        outcome = _failure_outcome(terminal, stderr_tail, haystack, failed_turn=bool(self.failures))
+        if outcome == AUTH:
             return AttemptResult(AUTH, message=message or "authentication failed", text=self.last_text, **common)
-        if LIMIT_RE.search(_without_storage_errors(failure_text)):
+        if outcome == USAGE_LIMIT:
             return AttemptResult(
                 USAGE_LIMIT, message=message or "usage limit reached", text=self.last_text, error_text=details[-4000:], **common
             )
-        if AUTH_RE.search(terminal_text) or AUTH_RE.search(_without_storage_errors(stderr_tail)):
-            return AttemptResult(AUTH, message=message or "authentication failed", text=self.last_text, **common)
-        if LIMIT_RE.search(_without_storage_errors(terminal_text)):
-            return AttemptResult(
-                USAGE_LIMIT, message=message or "usage limit reached", text=self.last_text, error_text=details[-4000:], **common
-            )
-        if LIMIT_RE.search(_without_storage_errors(haystack)):
-            return AttemptResult(
-                USAGE_LIMIT, message=message or "usage limit reached", text=self.last_text, error_text=details[-4000:], **common
-            )
-        if AUTH_RE.search(haystack):
-            return AttemptResult(AUTH, message=message or "authentication failed", text=self.last_text, **common)
         message = f"codex exited with status {exit_code}" + (f": {message}" if message else "")
         return AttemptResult(ERROR, message=message, text=self.last_text, **common)
 
 
-class CodexRuntime:
+def require_local_command(args: list[str]) -> None:
+    for arg in args:
+        if arg.partition("=")[0] in ("--cloud", "--env", "--remote"):
+            raise ValueError("CSA runs Codex locally. Use codex exec --cloud directly on your own approved login or csa cloud for another eligible account.")
+
+
+class CodexRuntime(RuntimeProbes):
     name = "codex"
     _attempt_account: str | None = None
     _attempt_home: Path | None = None
@@ -784,7 +811,9 @@ class CodexRuntime:
     def find_binary(self, config: RuntimeConfig) -> list[str] | None:
         override = os.environ.get("CLI_SUBAGENTS_CODEX_COMMAND")
         if override:
-            return list(json.loads(override))
+            command = list(json.loads(override))
+            require_local_command(command)
+            return command
         found = None
         if config.binary:
             found = locate_program(config.binary)
@@ -815,78 +844,21 @@ class CodexRuntime:
     def _auth_args(self, account: Account) -> list[str]:
         return [] if account.is_primary else ["-c", FILE_AUTH]
 
-    def _run_quiet_streams(
-        self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None
-    ) -> tuple[int, str, str]:
-        """Run quietly, keeping stdout and stderr separate (RT-32)."""
-
-        command = self.find_binary(config)
-        if not command:
-            return 127, "codex binary not found", ""
-        try:
-            completed = subprocess.run(
-                [*command, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=60, env=env, stdin=subprocess.DEVNULL, **no_window_kwargs(),
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return 1, f"{type(exc).__name__}: {exc}", ""
-        return completed.returncode, completed.stdout or "", completed.stderr or ""
-
-    def _run_quiet(self, config: RuntimeConfig, args: list[str], env: dict[str, str] | None = None) -> tuple[int, str]:
-        code, stdout, stderr = self._run_quiet_streams(config, args, env)
-        return code, stdout + stderr
-
-    def version(self, config: RuntimeConfig) -> str | None:
-        try:
-            command = self.find_binary(config)
-            env = clean_environment()
-            key = ("codex", "version", tuple(command), env_fingerprint(env)) if command else None
-        except Exception:
-            key = None  # unkeyable config (e.g. a test double): probe uncached, as before
-        if key is None:
-            code, output = self._run_quiet(config, ["--version"], env=clean_environment())
-            return output.strip().splitlines()[0] if code == 0 and output.strip() else None
-
-        def probe() -> str | None:
-            code, output = self._run_quiet(config, ["--version"], env=env)
-            return output.strip().splitlines()[0] if code == 0 and output.strip() else None
-
-        return cached_probe(key, probe, cacheable=lambda value: value is not None)
-
-    def auth_status(self, config: RuntimeConfig, account: Account) -> dict[str, Any]:
-        """`codex login status` for one account. Makes no model request."""
-
-        try:
-            command = self.find_binary(config)
-            env = self.account_env(config, account)
-            # The env carries CODEX_HOME for a non-default home; home/is_primary are
-            # keyed too (is_primary also picks the `login status` args), conservatively.
-            key = (("codex", "auth", tuple(command), env_fingerprint(env),
-                    str(account.home), account.is_primary) if command else None)
-        except Exception:
-            key = None  # unkeyable config (e.g. a test double): probe uncached, as before
-        if key is None:
-            return self._auth_status_probe(config, account)
-        return cached_probe(key, lambda: self._auth_status_probe(config, account),
-                            cacheable=lambda value: bool(value.get("loggedIn")))
-
     def _auth_status_probe(self, config: RuntimeConfig, account: Account) -> dict[str, Any]:
         code, stdout, stderr = self._run_quiet_streams(
             config, ["login", "status", *self._auth_args(account)], env=self.account_env(config, account))
         # RT-32: find the complete status line within stdout (a warning may precede it);
         # stderr is searched line-wise too, but never glued onto stdout's first line.
-        lines = [line.strip() for line in (stdout or "").splitlines() if line.strip()]
-        logged_in = code == 0 and any(line.lower().startswith("logged in") for line in lines)
-        if not logged_in and code == 0:
-            logged_in = any(line.strip().lower().startswith("logged in")
-                            for line in (stderr or "").splitlines() if line.strip())
-        combined = (stdout or "") + (stderr or "")
+        lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+        stderr_lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+        logged_in = code == 0 and any(line.lower().startswith("logged in") for line in (*lines, *stderr_lines))
+        combined = (stdout + stderr).lower()
         method = None
-        if "chatgpt" in combined.lower():
+        if "chatgpt" in combined:
             method = "chatgpt"
-        elif "api key" in combined.lower():
+        elif "api key" in combined:
             method = "api_key"
-        detail_lines = lines or [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+        detail_lines = lines or stderr_lines
         return {"loggedIn": logged_in, "authMethod": method, "detail": detail_lines[-1][:200] if detail_lines else None}
 
     def login_command(self, config: RuntimeConfig, account: Account) -> tuple[list[str], dict[str, str]]:
@@ -895,7 +867,7 @@ class CodexRuntime:
             raise RuntimeError("codex binary not found; install Codex or set [codex] binary")
         return [*command, "login", *self._auth_args(account)], self.account_env(config, account)
 
-    # Shared setup ---------------------------------------------------------
+    # Shared setup
 
     def prepare(self, config: RuntimeConfig, account: Account, spec: JobSpec) -> dict[str, Any]:
         report = sync.new_report()
@@ -957,7 +929,7 @@ class CodexRuntime:
         write_text(marker, "config.toml is generated from the primary setup on every run\n")
         report["copied"].append("config.toml")
 
-    # Launch ---------------------------------------------------------------
+    # Launch
 
     def _access_args(self, access: str, resume: bool) -> list[str]:
         if access == "full":
@@ -967,6 +939,36 @@ class CodexRuntime:
         if resume:
             return ["-c", "sandbox_mode=workspace-write", "-c", "approval_policy=on-request", "-c", "approvals_reviewer=auto_review"]
         return ["--approve-for-me"]
+
+    def fit_effort(
+        self, config: RuntimeConfig, account: Account, effort: str, model: str | None, cwd: str | None = None
+    ) -> tuple[str, str | None]:
+        """The effort to send Codex, and a note when it is lower than the one asked for.
+
+        Only "max" depends on the model and the Codex version. Codex itself lowers an effort the model
+        doesn't offer without a word, so csa picks the level here and says so. When the model's efforts
+        can't be read, "max" runs as "xhigh". `cwd`: also look the model up in the job's Codex config.
+        """
+
+        if effort != "max":
+            return effort, None
+        if not model and cwd:
+            # The primary's config.toml, not the account's copy: that is only brought up to date at launch.
+            own = account.home / "config.toml"
+            files = [path for path in config_files(account.home, cwd, trusted_only=True) if path != own]
+            model = configured_model([config.primary / "config.toml", *files])
+        offered = offered_efforts([account.home, config.primary], model) if model else None
+        if offered is None:
+            return "xhigh", ("effort lowered from max to xhigh (could not read which efforts Codex offers for "
+                             f"{model or 'its default model'})")
+        reason = f"{model} offers {', '.join(offered)}"
+        if "max" in offered:
+            version = re.search(r"(\d+)\.(\d+)\.(\d+)", self.version(config) or "")
+            if version is None or tuple(map(int, version.groups())) >= MAX_EFFORT_SINCE:
+                return effort, None
+            reason = f"Codex {version.group()} is too old for max, update it to {'.'.join(map(str, MAX_EFFORT_SINCE))} or newer"
+        lowered = next((level for level in reversed(EFFORTS) if level != "max" and level in offered), "xhigh")
+        return lowered, f"effort lowered from max to {lowered} ({reason})"
 
     def launch(
         self, config: RuntimeConfig, account: Account, spec: JobSpec, prompt: str, setup: dict[str, Any]
@@ -1005,7 +1007,7 @@ class CodexRuntime:
         if model:
             argv += ["-m", model]
         if spec.effort:
-            argv += ["-c", f"model_reasoning_effort={codex_effort(spec.effort)}"]
+            argv += ["-c", f"model_reasoning_effort={spec.effort}"]
         if config.web_search is not None:
             argv += ["-c", f"web_search={_toml_value(config.web_search)}"]  # RT-33
         argv += reasoning_summary_args(config, files)
@@ -1033,7 +1035,22 @@ class CodexRuntime:
         env["CLI_SUBAGENTS_DEPTH"] = str(spec.depth)
         env["CLI_SUBAGENTS_JOB_ID"] = spec.job_id
         note = WORKER_NOTE.rstrip("]\n") + WORKER_TOOLS_NOTE + (DELEGATE_NOTE if spec.can_delegate else "") + "]\n\n"
-        return Launch(argv=argv, env=env, stdin=note + ("" if spec.resume_session else parent_note(spec.parent, "codex", account.home / "AGENTS.md")) + prompt, session_id=spec.resume_session, warnings=warnings)
+        if spec.read_first:
+            env["CLI_SUBAGENTS_READ_FIRST"] = "1"
+        instructions = account.home / "AGENTS.md"
+        if config.worker_context and (account.home / "AGENTS.override.md").is_file():
+            warnings.append("Worker context skipped: AGENTS.override.md takes precedence in this Codex home.")
+        elif config.worker_context:
+            from cli_subagents import codex_context, context
+
+            cwd = Path(spec.cwd)
+            body = context.worker_context(cwd, config.primary / "AGENTS.md", instructions,
+                                          codex_context._native_agents(cwd, account.home), warnings)
+            if body:
+                env["CLI_SUBAGENTS_WORKER_CONTEXT"] = "1"
+                note += body + "\n\nEnd of shared context.\n\n"
+        note += parent_note(spec.parent, "codex", instructions)
+        return Launch(argv=argv, env=env, stdin=note + prompt, session_id=spec.resume_session, warnings=warnings)
 
     def interactive(self, config: RuntimeConfig, account: Account, setup: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
         command = self.find_binary(config)

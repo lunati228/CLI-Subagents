@@ -152,7 +152,6 @@ test('a workflow run shows each active agent in the pane and counts spawns and a
   expect(text).toContain('Workflow · 1 active')
   expect(text).toContain('1/3 done · 1 failed')
 
-  // The last agent answers: the run row goes.
   await agentAnswer($, 'w1')
   expect(await viewText($, 'csa-agents')).not.toContain('Workflow ·')
 
@@ -275,7 +274,6 @@ test('server tools of the main loop are counted per turn', async ($, on) => {
   expect(first).toContain('advisor ×2')
   expect(await bandText($)).not.toContain('web search')
 
-  // A new turn counts afresh.
   await drainStep($, 't2')
   await completeTurn($, 't2')
   const second = await viewText($, 'csa-quota')
@@ -1480,7 +1478,6 @@ test('an identical jobs poll does not redraw the pane, a changed poll does, and 
   expect(sessionCalls()).toBe(readsAtBaseline + 2)
   expect(renders - baseline).toBe(0)
   expect(await paneText(pane)).not.toContain('Updating…')
-  // A changed payload updates once and redraws.
   w.activeJob = { ...job, title: 'Changed parser title' }
   await clock.advance(10_000)
   expect(sessionCalls()).toBe(readsAtBaseline + 3)

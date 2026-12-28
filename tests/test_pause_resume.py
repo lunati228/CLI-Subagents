@@ -53,8 +53,6 @@ class PauseResumeTests(TempHome):
         self.unavailable.stop()
         super().tearDown()
 
-    # Helpers -----------------------------------------------------------------
-
     def make_record(self, state="done", outcome="error", session="thread-1"):
         """A job record that never ran a runner (start=False), shaped as given."""
 
@@ -86,7 +84,7 @@ class PauseResumeTests(TempHome):
         self.assertEqual(jobs.read_status(job_id).get("session_id"), "thread-codex")
         return job_id
 
-    # Pause and resume a real running job --------------------------------------
+    # Pause and resume a real running job
 
     def test_pause_running_job_then_resume_it(self):
         job = self.running_fake()
@@ -130,7 +128,7 @@ class PauseResumeTests(TempHome):
         self.assertIsNone(cancelled.get("paused_at"))  # no stale pause anchor for elapsed times
         self.assertFalse((jobs.job_dir(job) / "pause").exists())
 
-    # Refusals and no-ops -------------------------------------------------------
+    # Refusals and no-ops
 
     def test_pause_queued_job_without_a_session_refuses(self):
         job = jobs.create_job(runtime="codex", prompt="map the area", cwd=str(self.project), start=False)["job_id"]
@@ -171,8 +169,6 @@ class PauseResumeTests(TempHome):
         finally:
             sleeper.kill()
             sleeper.wait()
-
-    # Resume --------------------------------------------------------------------
 
     def test_resume_defaults_the_follow_up_text(self):
         old = self.paused_record()
@@ -268,7 +264,7 @@ class PauseResumeTests(TempHome):
         finally:
             lease.release()
 
-    # Feeds and watch -------------------------------------------------------------
+    # Feeds and watch
 
     def test_watch_reports_a_paused_job_with_how_to_resume(self):
         job = self.paused_record()

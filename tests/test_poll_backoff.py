@@ -99,8 +99,7 @@ def run_follow(clock, read_status, *, max_wait=60.0, on_read_events=None):
     with patch.object(follow_module.time, "monotonic", clock.monotonic), \
          patch.object(follow_module.time, "sleep", clock.sleep), \
          patch.object(jobs, "read_status", read_status):
-        code = follower.run()
-    return code
+        return follower.run()
 
 
 def run_wait_for(clock, read_status, seconds):

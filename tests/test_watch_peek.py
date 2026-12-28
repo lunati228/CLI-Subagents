@@ -306,6 +306,22 @@ class PeekTests(JobFiles):
         self.assertIn("Now: Haiku: running tests (3 steps so far)", text)
         self.assertIn("Open question", text)
 
+    def test_the_first_line_peek_and_the_feed_say_plan_and_separate_process(self):
+        path = self.home / "config.toml"
+        path.write_text('[claude]\nplan = "max-20x"\n', encoding="utf-8")
+        job = self.make_job(state="running", account="primary")
+        said = "account primary (max-20x plan; separate process, not part of this app)"
+        self.assertIn(said, peek.peek(job))
+        out = io.StringIO()
+        watch_module.watch(job, max_wait=0.01, out=out)
+        self.assertIn(said, out.getvalue().splitlines()[0])
+        for config, plan in (('[claude]\n', None), ('[[claude.accounts]]\nname = "key"\nkind = "api"\n', "API key"),
+                             ('[[claude.accounts]]\nname = "key"\nkind = "openrouter"\n', "OpenRouter")):
+            path.write_text(config, encoding="utf-8")
+            jobs.update_status(job, account="key" if plan else "primary")
+            row = next(row for row in peek.job_feed(None)["jobs"] if row["job_id"] == job)
+            self.assertEqual(row["account_plan"], plan)
+
     def test_peek_names_the_newest_job_of_the_chain(self):
         old = self.make_job(events=self.events())
         self.finish(old, "", outcome="usage_limit")

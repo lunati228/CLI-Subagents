@@ -670,13 +670,10 @@ class QuotaTests(TempHome):
         oc.primary_models = ["opencode/deepseek-v4.1-flash-free"]
         oc.primary_max_effort = "high"
         save_config(config)
-        # Pool matching must match both spellings identically.
         self.assertEqual(quota.pool_for(oc, "opencode/deepseek-v4.1-flash-free").name, "free-deepseek")
         self.assertEqual(quota.pool_for(oc, "opencode/deepseek-v4.1-flash-free#max").name, "free-deepseek")
-        # Allowlist matching must treat both spellings identically.
         lim = plans.account_limits(oc, oc.primary_account())
         self.assertTrue(plans.model_allowed(oc, lim, "opencode/deepseek-v4.1-flash-free#max"))
-        # Job persistence normalizes model#variant into model + effort and records the pool.
         with patch("cli_subagents.runtimes.opencode.OpenCodeRuntime.find_binary", return_value=["opencode"]):
             job = jobs.create_job(runtime="opencode", prompt="x", cwd=str(self.project),
                                   model="opencode/deepseek-v4.1-flash-free#max", start=False)

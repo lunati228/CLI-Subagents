@@ -17,13 +17,16 @@ import threading
 import time
 from typing import Any
 
-from cli_subagents import accounts, limits, messages, openrouter, plans, quota, sandbox, spend
-from cli_subagents.config import OPT_IN_FAILOVER, Account, RuntimeConfig, load_config, state_dir
+from cli_subagents import accounts, limits, messages, model_rules, openrouter, plans, quota, ran_model, sandbox, spend
+from cli_subagents import limit_hook
+from cli_subagents.config import OPT_IN_FAILOVER, Account, RuntimeConfig, load_config
 from cli_subagents.fsutil import (
-    file_lock, kill_tree, open_private, process_start_time, read_json, unlock,
-    worker_process, write_json, write_text,
+    kill_tree, open_private, process_start_time, read_json, unlock,
+    worker_process, write_text,
 )
 from cli_subagents.hosts import detect_host
+from cli_subagents.job_logs import read_from as _read_from, read_tail as _read_tail
+from cli_subagents.limit_hook import split_on_limit_command as split_on_limit_command, strip_proxy_userinfo as strip_proxy_userinfo
 from cli_subagents.jobs import active_children, job_dir, mark_pending, read_spec, record_continuation, update_status
 from cli_subagents.runtimes import get_runtime
 from cli_subagents.runtimes.base import (
@@ -39,9 +42,6 @@ from cli_subagents.runtimes.base import (
     AccountSetupBusy,
     AttemptResult,
     JobSpec,
-    apply_proxy_env,
-    clean_environment,
-    effective_proxy,
 )
 
 QUEUE_TIMEOUT_SECONDS = 15 * 60
@@ -67,8 +67,6 @@ FINAL_STATUS_RETRY_SECONDS = 5.0
 # One on_limit run may write at most this much combined stdout+stderr (its log files are
 # checked while it runs; exceeding it ends the hook as failed). Only the tail is read back.
 ON_LIMIT_OUTPUT_CAP_BYTES = 16 * 1024 * 1024
-ON_LIMIT_OUTPUT_TAIL_BYTES = 64 * 1024  # bound on the tail read back for the last output line
-ON_LIMIT_POLL_SECONDS = 0.1  # wait slice between output-size checks of a running hook
 
 CONTINUE_NOTE = "Continue where you stopped."
 CAPACITY_CONTINUE_NOTE = CONTINUE_NOTE
@@ -86,89 +84,13 @@ def handoff_prompt(original: str, previous: AttemptResult) -> str:
     return f"{original}\n\n{note}"
 
 
-def split_on_limit_command(command: str) -> list[str]:
-    """Split an `on_limit` command for shell-less execution, with a small tokenizer.
-
-    Whitespace separates words except inside '...' or "..." spans, and the quote
-    characters themselves are removed, so `"C:\\a b\\tool.exe"` is one token and
-    `--msg="hello world"` stays one token (`--msg=hello world`). Inside double
-    quotes, `\\"` is a literal quote and `\\\\` a literal backslash; every other
-    backslash is literal, so Windows paths survive. Single quotes are literal
-    inside double quotes and vice versa; a single quote starts a span only at a
-    word's start or after `=`, so `don't` stays one word. An unterminated quote
-    raises ValueError. No shell features: no pipes, chaining, redirection or
-    variable expansion.
-    """
-
-    tokens: list[str] = []
-    current = ""
-    started = False
-    quote: str | None = None
-    index = 0
-    while index < len(command):
-        char = command[index]
-        if quote == "'":
-            if char == "'":
-                quote = None
-            else:
-                current += char
-            index += 1
-            continue
-        if quote == '"':
-            if char == '"':
-                quote = None
-                index += 1
-                continue
-            if char == "\\" and index + 1 < len(command) and command[index + 1] in "\"\\":
-                current += command[index + 1]
-                index += 2
-                continue
-            current += char
-            index += 1
-            continue
-        if char.isspace():
-            if started:
-                tokens.append(current)
-                current = ""
-                started = False
-            index += 1
-            continue
-        if char == '"':
-            quote = '"'
-            started = True
-        elif char == "'" and (not started or current.endswith("=")):
-            quote = "'"
-            started = True
-        else:
-            current += char
-            started = True
-        index += 1
-    if quote is not None:
-        raise ValueError(f"unterminated quote in on_limit command: {command!r}")
-    if started:
-        tokens.append(current)
-    return tokens
-
-
-def strip_proxy_userinfo(value: str) -> str:
-    """A proxy URL with any userinfo removed (`scheme://host:port` only)."""
-
-    if "://" in value:
-        scheme, rest = value.split("://", 1)
-        if "@" in rest:
-            return f"{scheme}://{rest.rsplit('@', 1)[1]}"
-        return value
-    if "@" in value:
-        return value.rsplit("@", 1)[1]
-    return value
-
-
 class Runner:
     def __init__(self, job_id: str) -> None:
         self.job_id = job_id
         self.started = process_start_time(os.getpid())
         self.folder = job_dir(job_id)
         self.spec: JobSpec = read_spec(job_id)
+        self.models = ran_model.ModelReport(self.spec.model, requested_effort=self.spec.effort)
         self.config = load_config()
         self.runtime_config: RuntimeConfig = self.config.runtime(self.spec.runtime)
         self.runtime = get_runtime(self.spec.runtime)
@@ -212,8 +134,6 @@ class Runner:
         self._fallback_parts: tuple[bool, bool] = (False, False)
         self._fallback_rich = False  # a composed continuation fallback, preserved across hops
 
-    # Helpers ---------------------------------------------------------------
-
     def cancelled(self) -> bool:
         return (self.folder / "cancel").exists()
 
@@ -238,7 +158,7 @@ class Runner:
         if getattr(self, "on_limit_retries_used", 0):
             fields.setdefault("on_limit_retries_used", self.on_limit_retries_used)
         update_status(self.job_id, runner_pid=os.getpid(), runner_started=self.started, attempts=self.attempts,
-                      warnings=self.warnings, **fields)
+                      warnings=self.warnings, **self.models.fields(), **fields)
 
     def status(self, **fields: Any) -> bool:
         """Best-effort heartbeat or progress write: a locked or busy status file must not end the job."""
@@ -420,8 +340,6 @@ class Runner:
             self.status(auto_continue_turns=self.auto_continues, auto_continue_helpers=helpers)
             events.write((json.dumps({"type": "csa.auto_continue", **record}) + "\n").encode())
 
-    # Main loop -------------------------------------------------------------
-
     def run(self) -> int:
         self.status(state="starting", started_at=time.time())
         continues = (read_json(self.folder / "status.json", {}) or {}).get("continues")
@@ -436,13 +354,8 @@ class Runner:
         # The conversation to continue and the account folder that holds it.
         session = self.spec.resume_session
         owner = self.spec.resume_account
-        # A pin from naming the account on a fresh start stands. A pin a resume
-        # carries (onto the origin account, an explicit-only one, or the caller's
-        # own) leases first, then may fail over to a worker account on a limit;
-        # targets come only from worker_accounts(), never an explicit-only one.
-        resume_pinned = bool(session and self.spec.account)
         failover = self.runtime_config.failover == "on-limit" and (
-            not self.spec.account or resume_pinned)
+            not self.spec.account or (session is not None and not self.spec.strict_pins))
         pin = self.spec.account
         # Fresh caller check, here as well as at creation: the caller's own account
         # is never a failover target. The first attempt's pinned target is exempt
@@ -670,171 +583,11 @@ class Runner:
         return (command.strip() if isinstance(command, str) else None), int(timeout), int(retries)
 
     def _run_on_limit_hook(self, account: Account, result: AttemptResult) -> tuple[bool, dict[str, Any]]:
-        """Run the configured command for a usage-limited attempt, at most once per account
-        until it next succeeds. Returns (should_resume, info for the attempt record).
-
-        Jobs limited together share the work: while one holds the per-(runtime, account)
-        lock in the state folder, another waits; when it gets the lock and the recorded
-        last success is after its own attempt started, it resumes without running the
-        command again.
-        """
-
-        def info(exit_code, output, skipped, detail):
-            return {"exit_code": exit_code, "output": output, "skipped": skipped, "detail": detail}
-
-        def last_line(out: Any, err: Any) -> str:
-            def text(value: Any) -> str:
-                if isinstance(value, bytes):
-                    return value.decode("utf-8", errors="replace")
-                return str(value or "")
-
-            lines = [line.strip() for line in f"{text(out)}\n{text(err)}".splitlines() if line.strip()]
-            return lines[-1] if lines else ""
-
-        command, timeout, _retries = self._on_limit_settings(account)
-        if not command:
-            return False, info(None, "", False, "on_limit is not configured")
-        attempt = self.attempts[-1] if self.attempts else {}
-        try:
-            started_at = float(attempt.get("started_at") or attempt.get("attempted_at") or time.time())
-        except (TypeError, ValueError):
-            started_at = time.time()
-        stamp = state_dir() / f"on-limit-{self.spec.runtime}-{account.name}.json"
-        env = clean_environment()
-        apply_proxy_env(env, effective_proxy(self.runtime_config, account))
-        # The hook is not the worker: its last output line is recorded in the job log, so a
-        # hook that echoes its environment must not persist proxy credentials there. Workers
-        # keep the configured proxy URL as-is (above); only this copy loses the userinfo.
-        for key in list(env):
-            if key.upper() in ("HTTP_PROXY", "HTTPS_PROXY"):
-                env[key] = strip_proxy_userinfo(env[key])
-        env.update({
-            "CSA_LIMIT_RUNTIME": self.spec.runtime,
-            "CSA_LIMIT_ACCOUNT": account.name,
-            "CSA_LIMIT_MODEL": self.spec.model or self.runtime_config.default_model or "",
-            "CSA_LIMIT_JOB": self.job_id,
-            "CSA_LIMIT_AT": str(int(started_at)),
-            "CSA_LIMIT_MESSAGE": result.message or "",
-            "CSA_LIMIT_KIND": "usage_limit" if result.outcome == USAGE_LIMIT else "error",
-        })
-        if result.resets_at:
-            env["CSA_LIMIT_RESETS_AT"] = str(int(result.resets_at))
-        lock_path = stamp.with_suffix(".lock")
-        # Acquire the dedupe lock in short slices: after each failed slice the success stamp
-        # is re-checked, so a waiter whose attempt started before a success recorded meanwhile
-        # resumes without running the hook again (and without the lock). The total wait is
-        # bounded generously (each prior run can take up to the hook timeout); on expiry the
-        # hook counts as failed and the job follows the usual usage-limit path.
-        wait_bound = timeout + 60 + _retries * timeout
-        wait_deadline = time.monotonic() + wait_bound
-
-        def already_succeeded() -> bool:
-            saved = read_json(stamp, {}) or {}
-            succeeded_at = saved.get("succeeded_at") if isinstance(saved, dict) else None
-            return (isinstance(succeeded_at, (int, float)) and not isinstance(succeeded_at, bool)
-                    and succeeded_at > started_at)
-
-        lock_stack = ExitStack()
-        try:
-            while True:
-                if already_succeeded():
-                    return True, info(None, "", True,
-                                      "on_limit already succeeded after this attempt started")
-                if time.monotonic() >= wait_deadline:
-                    return False, info(None, "", False,
-                                       f"could not acquire the on_limit lock within {wait_bound} seconds")
-                try:
-                    lock_stack.enter_context(file_lock(lock_path, timeout=2.0))
-                    break
-                except TimeoutError:
-                    continue
-            saved = read_json(stamp, {}) or {}
-            succeeded_at = saved.get("succeeded_at") if isinstance(saved, dict) else None
-            if (isinstance(succeeded_at, (int, float)) and not isinstance(succeeded_at, bool)
-                    and succeeded_at > started_at):
-                return True, info(None, "", True, "on_limit already succeeded after this attempt started")
-            try:
-                argv = split_on_limit_command(command)
-            except ValueError as exc:
-                return False, info(None, "", False, f"could not parse the on_limit command: {exc}")
-            if not argv:
-                return False, info(None, "", False, "on_limit command is empty")
-            # Synchronous containment: stdout/stderr go to files in the job folder, not
-            # pipes, and we wait on the process itself in slices. A helper the hook spawns
-            # that inherits stdout therefore cannot delay exit detection (a pipe would stay
-            # open until the helper exits). Leaving worker_process ends the hook's whole
-            # tree: when the hook exits or times out, helpers it left running end too. The
-            # slices also bound how much a spewing hook can write before it is ended.
-            out_path = self.folder / "on-limit.stdout.log"
-            err_path = self.folder / "on-limit.stderr.log"
-
-            def output_size() -> int:
-                total = 0
-                for path in (out_path, err_path):
-                    try:
-                        total += os.path.getsize(path)
-                    except OSError:
-                        pass
-                return total
-
-            try:
-                with open_private(out_path, append=False) as out_handle, \
-                        open_private(err_path, append=False) as err_handle, \
-                        worker_process(
-                            argv, cwd=self.spec.cwd, env=env, stdin=subprocess.DEVNULL,
-                            stdout=out_handle, stderr=err_handle,
-                        ) as process:
-                    timed_out = False
-                    over_cap = False
-                    deadline = time.monotonic() + timeout
-                    while process.poll() is None:
-                        try:
-                            process.wait(timeout=min(ON_LIMIT_POLL_SECONDS,
-                                                      max(0.0, deadline - time.monotonic())))
-                            break
-                        except subprocess.TimeoutExpired:
-                            pass
-                        if process.poll() is not None:
-                            break
-                        if time.monotonic() >= deadline:
-                            timed_out = True
-                            break
-                        if output_size() > ON_LIMIT_OUTPUT_CAP_BYTES:
-                            over_cap = True
-                            break
-                    if not timed_out and not over_cap and output_size() > ON_LIMIT_OUTPUT_CAP_BYTES:
-                        over_cap = True  # exited fast, but already over the cap
-            except OSError as exc:
-                return False, info(None, "", False, f"could not start: {exc}")
-
-            def tail(path: Any) -> str:
-                try:
-                    return _read_tail(path, ON_LIMIT_OUTPUT_TAIL_BYTES // 4)
-                except OSError:
-                    return ""
-
-            line = last_line(tail(out_path), tail(err_path))
-            if over_cap:
-                detail = f"output exceeded the cap of {ON_LIMIT_OUTPUT_CAP_BYTES} bytes"
-                if line:
-                    detail += f": {line}"
-                return False, info(None, line, False, detail)
-            if timed_out:
-                detail = f"timed out after {timeout} seconds" + (f": {line}" if line else "")
-                return False, info(None, line, False, detail)
-            if process.returncode != 0:
-                detail = f"exit code {process.returncode}" + (f": {line}" if line else "")
-                return False, info(process.returncode, line, False, detail)
-            try:
-                write_json(stamp, {"succeeded_at": time.time(), "runtime": self.spec.runtime,
-                                   "account": account.name})
-            except OSError:
-                pass  # the hook succeeded; a lost stamp only costs a later re-run
-            return True, info(0, line, False, "exit code 0")
-        except (OSError, TimeoutError) as exc:
-            return False, info(None, "", False, f"could not run; {exc}")
-        finally:
-            lock_stack.close()
+        return limit_hook.run(
+            account, result, self._on_limit_settings(account), spec=self.spec, runtime=self.runtime_config,
+            job_id=self.job_id, folder=self.folder, attempt=self.attempts[-1] if self.attempts else {},
+            output_cap=ON_LIMIT_OUTPUT_CAP_BYTES,
+        )
 
     def _attempt_with_capacity_retries(
         self, lease: accounts.Lease, prompt: str, session: str | None,
@@ -1007,7 +760,6 @@ class Runner:
             return self._with_rotation_hint("the job ran out of time before an account was free")
         workers = self.runtime_config.worker_accounts()
         if len(workers) <= 1 and not self.config.max_jobs and not self.runtime_config.max_jobs:
-            # One account: its job slots stayed taken by other jobs; another account doesn't exist.
             slots = self.runtime_config.max_jobs_per_account
             return (f"{limits.NAMES.get(self.spec.runtime, self.spec.runtime)}'s {slots} job slot"
                     f"{'s' if slots != 1 else ''} stayed taken by other jobs for {self.queue_seconds // 60} "
@@ -1062,11 +814,18 @@ class Runner:
             return None, ("quota", reset), ""
         return None, None, f"{owner} resets after cache expires"
 
+    def _started_on(self) -> set[str]:
+        """Accounts this job's worker already ran on: soft spend caps no longer apply to it there."""
+
+        return {attempt["account"] for attempt in self.attempts if not attempt.get("before_start")}
+
     def _wait_for_account(self, excluded: set[str], prefer: str | None = None,
                           pinned: str | None = None, cache_owner: str | None = None) -> accounts.Lease | None:
         queued_since = time.time()
         last_wait: tuple[str, float] | None = None
-        selection = dict(model=self.spec.model, job_id=self.job_id, override=self.spec.override)
+        selection = dict(model=self.spec.model, job_id=self.job_id, override=self.spec.override,
+                         override_spend=self.spec.override_spend, override_model=self.spec.override_model,
+                         started_on=self._started_on())
         while True:
             if self._stop_outcome():
                 return None
@@ -1141,7 +900,8 @@ class Runner:
     ) -> AttemptResult:
         index = len(self.attempts)
         try:
-            budget = spend.reserve(self.runtime_config, lease.account, self.job_id, index)
+            budget = spend.reserve(self.runtime_config, lease.account, self.job_id, index,
+                                   passes_soft=bool(self.spec.override_spend) or lease.account.name in self._started_on())
         except spend.SpendLimitError as exc:
             return AttemptResult(BUDGET, message=str(exc), before_start=True)
         try:
@@ -1172,6 +932,13 @@ class Runner:
         if self.pool:
             attempt["pool"] = self.pool.name
         self.attempts.append(attempt)
+
+        def before_start(outcome: str, message: str) -> AttemptResult:
+            attempt.update(ended_at=time.time(), outcome=outcome, message=message)
+            return AttemptResult(outcome, message=message, session_id=session, before_start=True)
+
+        self.models.worker_effort = None
+        self.models.worker = None  # a previous attempt can't confirm the model of its replacement
         if self.pool:
             self.status(account=account.name, assigned_account=account.name, pool=self.pool.name)
         if session and owner and owner != account.name:
@@ -1182,8 +949,7 @@ class Runner:
                 attempt["continued_from"] = owner
             elif self.switching_resume_model:
                 message = f"could not copy the conversation from {owner} to {account.name}"
-                attempt.update(ended_at=time.time(), outcome=ERROR, message=message)
-                return AttemptResult(ERROR, message=message, session_id=session, before_start=True)
+                return before_start(ERROR, message)
             else:
                 claims: list[str] = []
                 if fallback_prompt and fallback_prompt != prompt:
@@ -1199,14 +965,30 @@ class Runner:
                     self.warnings.append(f"could not move the session from {owner}; starting a new one")
                 session, prompt = None, fallback_prompt or prompt
         spec = dataclasses.replace(self.spec, resume_session=session, max_budget_usd=budget)
-        limits = plans.account_limits(self.runtime_config, account)
+        limits = plans.account_limits(self.runtime_config, account, lifted=bool(self.spec.override_model))
         requested = spec.effort or (plans.effort_suffix(spec.model) if self.spec.runtime == "antigravity" else None)
         capped = plans.cap_effort(requested, limits)
+        effort_notes = []
         if capped != requested:
             # The account's effort cap holds on failover too, not only at admission.
             note = f"effort lowered from {requested} to {capped} ({account.name}: {limits.max_effort_source})"
-            if note not in self.warnings:
-                self.warnings.append(note)
+            effort_notes.append(note)
+        fit_effort = getattr(self.runtime, "fit_effort", None)
+        if fit_effort and capped:
+            capped, note = fit_effort(self.runtime_config, account, capped,
+                                      spec.model or self.runtime_config.default_model, spec.cwd)
+            if note:
+                effort_notes.append(note)
+        self.warnings += [note for note in effort_notes if note not in self.warnings]
+        if spec.strict_pins and capped != requested:
+            message = f"effort is pinned to {requested}, but {account.name} offers only {capped}"
+            return before_start(NO_ACCOUNT, message)
+        if not self.spec.override_model and not self.spec.resume_session:
+            # Admission judged one account; a queued or failover lease can lower the effort differently.
+            message = model_rules.lowered_problem(self.config.model_rules, self.spec.runtime, spec.model, requested, capped,
+                                                  f"{account.name}: {limits.max_effort_source or 'what it offers'}")
+            if message:
+                return before_start(NO_ACCOUNT, message)
         if spec.effort is not None and capped != spec.effort:
             spec = dataclasses.replace(spec, effort=capped)
         if self.spec.runtime == "antigravity" and capped:
@@ -1218,8 +1000,7 @@ class Runner:
                 # next one may, so the run loop must fail over instead of ending.
                 message = (f"model '{spec.model}' runs at fixed effort above this account's cap "
                            f"({capped}, {account.name}) and cannot be rewritten to a safe model id")
-                attempt.update(ended_at=time.time(), outcome=NO_ACCOUNT, message=message)
-                return AttemptResult(NO_ACCOUNT, message=message, session_id=session, before_start=True)
+                return before_start(NO_ACCOUNT, message)
             rewritten = plans.replace_effort_suffix(spec.model, capped)
             if rewritten != spec.model:
                 # Failover/queued leases never passed admission's check: re-verify the
@@ -1228,8 +1009,7 @@ class Runner:
                     # NO_ACCOUNT, not ERROR: fail over to an account that allows it.
                     message = (f"model '{rewritten}' (rewritten from '{spec.model}' for this account's "
                                f"effort cap) is not allowed on account '{account.name}'")
-                    attempt.update(ended_at=time.time(), outcome=NO_ACCOUNT, message=message)
-                    return AttemptResult(NO_ACCOUNT, message=message, session_id=session, before_start=True)
+                    return before_start(NO_ACCOUNT, message)
                 spec = dataclasses.replace(spec, model=rewritten)
         preflight = getattr(self.runtime, "preflight", None)
         blocked = preflight(self.runtime_config, account) if preflight else None
@@ -1254,9 +1034,7 @@ class Runner:
             box = sandbox.for_job(self.config.sandbox, self.runtime, spec.access)
         except Exception as exc:  # MxcError, or anything unexpected: the job never runs unsandboxed
             detail = str(exc) if isinstance(exc, sandbox.SandboxError) else f"{type(exc).__name__}: {exc}"
-            result = AttemptResult(ERROR, message=f"sandbox: {detail}", session_id=session, before_start=True)
-            attempt.update(ended_at=time.time(), outcome=result.outcome, message=result.message)
-            return result
+            return before_start(ERROR, f"sandbox: {detail}")
         if box is not None:
             spec = dataclasses.replace(spec, sandbox=True, sandbox_backend={"name": box.name, "command": box.command, "probe": box.probe})
             attempt["sandbox"] = box.label
@@ -1269,14 +1047,11 @@ class Runner:
                 setup = resources.enter_context(prepare_attempt(self.runtime_config, account, spec))
         except AccountSetupBusy as exc:
             message = f"Antigravity setup for {account.name} is busy: {exc}"
-            attempt.update(ended_at=time.time(), outcome=NO_ACCOUNT, message=message)
-            return AttemptResult(NO_ACCOUNT, message=message, session_id=session, before_start=True)
+            return before_start(NO_ACCOUNT, message)
         except Exception as exc:  # setup problems must not kill the job silently
             message = f"shared setup for {account.name} failed: {type(exc).__name__}: {exc}"
             if prepare_attempt is not None:
-                result = AttemptResult(ERROR, message=message, session_id=session, before_start=True)
-                attempt.update(ended_at=time.time(), outcome=result.outcome, message=message)
-                return result
+                return before_start(ERROR, message)
             setup = {}
             self.warnings.append(message)
         for key in ("conflicts", "warnings"):
@@ -1284,11 +1059,12 @@ class Runner:
                 if message not in self.warnings:
                     self.warnings.append(message)
         try:
+            if spec.read_first and spec.runtime != "antigravity":
+                from cli_subagents.context import required_context
+                prompt = required_context(spec.cwd, spec.read_first) + prompt
             launch = self.runtime.launch(self.runtime_config, account, spec, prompt, setup)
         except Exception as exc:
-            result = AttemptResult(ERROR, message=f"could not start the worker: {exc}", session_id=session, before_start=True)
-            attempt.update(ended_at=time.time(), outcome=result.outcome, message=result.message)
-            return result
+            return before_start(ERROR, f"could not start the worker: {exc}")
         attempt["session_id"] = launch.session_id
         for message in launch.warnings:
             if message not in self.warnings:
@@ -1307,9 +1083,7 @@ class Runner:
             if stopped:
                 # Stopped during prep/launch construction: abort before spawning the
                 # worker. The caller releases the lease (run()'s finally).
-                result = AttemptResult(stopped, message=stopped, session_id=session, before_start=True)
-                attempt.update(ended_at=time.time(), outcome=result.outcome, message=result.message)
-                return result
+                return before_start(stopped, stopped)
             try:
                 with worker_process(
                     argv, cwd=self.spec.cwd, env=env, stdin=subprocess.PIPE,
@@ -1328,6 +1102,7 @@ class Runner:
                         self.warnings.append(f"could not record the worker in its account slot: {exc}")
                     self.status(
                         state="running", account=account.name, child_pid=process.pid, child_started=started,
+                        assigned_effort=spec.effort, effort_note="; ".join(effort_notes) or None,
                         session_id=launch.session_id, message=None,
                     )
                     pump_started = time.monotonic()
@@ -1344,10 +1119,7 @@ class Runner:
             except OSError as exc:
                 if not attempt["before_start"]:
                     raise
-                result = AttemptResult(ERROR, message=f"could not start the worker: {exc}", session_id=session,
-                                       before_start=True)
-                attempt.update(ended_at=time.time(), outcome=result.outcome, message=result.message)
-                return result
+                return before_start(ERROR, f"could not start the worker: {exc}")
             finally:
                 self.status(child_pid=None, child_started=None)
                 # The worker tree is stopped: run the post-command check of every
@@ -1367,10 +1139,8 @@ class Runner:
         stderr_tail = _read_tail(stderr_path, 4000)
         if sandbox_failure:
             result = AttemptResult(ERROR, message=sandbox_failure, text=parser.last_text, session_id=parser.session_id)
-        elif stop_reason == CANCELLED:
-            result = AttemptResult(CANCELLED, message="cancelled", text=parser.last_text, session_id=parser.session_id)
-        elif stop_reason == PAUSED:
-            result = AttemptResult(PAUSED, message="paused", text=parser.last_text, session_id=parser.session_id)
+        elif stop_reason in (CANCELLED, PAUSED):
+            result = AttemptResult(stop_reason, message=stop_reason, text=parser.last_text, session_id=parser.session_id)
         elif stop_reason == EARLY_STOP and self._early is not None:
             result = dataclasses.replace(
                 self._early, text=self._early.text or parser.last_text, session_id=self._early.session_id or parser.session_id
@@ -1398,6 +1168,8 @@ class Runner:
                 result.cost_usd, result.usage = reported.cost_usd, reported.usage
             except Exception:
                 pass
+        if self.spec.strict_pins and (error := self.models.pin_error()):
+            result = dataclasses.replace(result, outcome=ERROR, message=error, text="", at_capacity=False, interruption="")
         if result.outcome == CANCELLED and self._stop_outcome() == PAUSED:
             result = dataclasses.replace(result, outcome=PAUSED, message="paused")
         attempt.update(
@@ -1491,9 +1263,10 @@ class Runner:
                                     min(EARLY_DRAIN_SECONDS, max(0.0, remaining)))
                         return EARLY_STOP
             if raw:
-                events.write(raw if raw.endswith(b"\n") else raw + b"\n")
-                events.flush()
-                self._handle_line(raw, parser, account)
+                self._record_line(raw, parser, account, events)
+            if self.spec.strict_pins and self.models.pin_error() and process.poll() is None:
+                kill_tree(process.pid)
+                return ERROR
             if process.poll() is not None:
                 # The worker exited, whatever stdout is doing (a descendant can inherit
                 # the pipe and keep it busy). Polling is independent of stdout traffic:
@@ -1530,9 +1303,7 @@ class Runner:
         deadline = time.monotonic() + max(0.0, EARLY_DRAIN_SECONDS if seconds is None else seconds)
         while True:
             for raw in pending:
-                events.write(raw if raw.endswith(b"\n") else raw + b"\n")
-                events.flush()
-                self._handle_line(raw, parser, account)
+                self._record_line(raw, parser, account, events)
             pending = []
             if time.monotonic() >= deadline:
                 # A producer that never pauses would otherwise keep this loop fed past
@@ -1547,6 +1318,11 @@ class Runner:
             if raw:
                 pending = [raw]
 
+    def _record_line(self, raw: bytes, parser: Any, account: Account, events) -> None:
+        events.write(raw if raw.endswith(b"\n") else raw + b"\n")
+        events.flush()
+        self._handle_line(raw, parser, account)
+
     def _handle_line(self, raw: bytes, parser: Any, account: Account) -> None:
         try:
             event = json.loads(raw.decode("utf-8", errors="replace"))
@@ -1555,38 +1331,14 @@ class Runner:
             usage = parser.feed(event)
             if usage:
                 accounts.record_rate_limit_event(self.spec.runtime, account.name, usage)
+            if self.models.observe(event):
+                wrong = ran_model.problem(self.spec.model, self.models.mismatch)
+                if wrong and wrong not in self.warnings:
+                    self.warnings.append(wrong)
+                self.status()
         except Exception:
             # One malformed event must not end the job or orphan the worker.
             return
-
-
-def _read_tail(path: Any, max_chars: int) -> str:
-    """The last `max_chars` characters of a file, read from the end without loading it all."""
-
-    if max_chars <= 0:
-        return ""  # [-0:] would be the whole text, not an empty tail
-    try:
-        size = os.path.getsize(path)
-        # A UTF-8 character is at most 4 bytes; the extra 4 cover a character cut at the boundary.
-        start = max(0, size - (max_chars * 4 + 4))
-        with open(path, "rb") as handle:
-            handle.seek(start)
-            data = handle.read()
-    except OSError:
-        return ""
-    return data.decode("utf-8", errors="replace")[-max_chars:]
-
-
-def _read_from(path: Any, offset: int) -> tuple[int, str]:
-    """New text in a file from `offset` on, and the new offset."""
-
-    try:
-        with open(path, "rb") as handle:
-            handle.seek(offset)
-            data = handle.read(1_000_000)
-    except OSError:
-        return offset, ""
-    return offset + len(data), data.decode("utf-8", errors="replace")
 
 
 def main(job_id: str) -> int:

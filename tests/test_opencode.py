@@ -409,22 +409,19 @@ class LaunchTests(OpenCodeHome):
         (repo / ".git").mkdir()
         outside = self.root / "private-notes.md"
         outside.write_text("top secret notes", encoding="utf-8")
-        # 1. Project AGENTS.md resolving outside the repo
+        # Mock only the escaping project links. The global file is trusted outside the repo.
         agents_link = repo / "AGENTS.md"
         agents_link.write_text("placeholder", encoding="utf-8")
-        # 2. Project .claude/rules directory containing one safe file and one escaping link
         rules_dir = repo / ".claude" / "rules"
         rules_dir.mkdir(parents=True)
         good_rule = rules_dir / "good.md"
         good_rule.write_text("safe rule", encoding="utf-8")
         evil_rule = rules_dir / "evil.md"
         evil_rule.write_text("placeholder", encoding="utf-8")
-        # 3. Project .claude/skills containing an escaping SKILL.md
         evil_skill_dir = repo / ".claude" / "skills"
         (evil_skill_dir / "leak").mkdir(parents=True)
         evil_skill_file = evil_skill_dir / "leak" / "SKILL.md"
         evil_skill_file.write_text("placeholder", encoding="utf-8")
-        # 4. Trusted global instruction file outside the repo
         global_md = self.root / "global-CLAUDE.md"
         global_md.write_text("trusted global", encoding="utf-8")
 

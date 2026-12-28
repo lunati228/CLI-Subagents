@@ -24,7 +24,9 @@ import time
 import zlib
 from typing import Any
 
+from cli_subagents.records import object_or_empty
 from cli_subagents import jobs, messages
+from cli_subagents.account_names import job_record
 from cli_subagents.follow import MESSAGE_CHARS, decode, describer_for, display_text, model_name
 from cli_subagents.fsutil import read_json
 from cli_subagents.identity import clean
@@ -63,7 +65,7 @@ def decode_cursor(cursor: str | None) -> dict[str, Any] | None:
 
 
 def _model(status: dict, spec: dict, runtime: str) -> str | None:
-    init = status.get("init") if isinstance(status.get("init"), dict) else {}
+    init = object_or_empty(status.get("init"))
     model = clean(init.get("model")) or spec.get("model")
     if not model:
         try:
@@ -76,7 +78,9 @@ def _model(status: dict, spec: dict, runtime: str) -> str | None:
 
 
 def _restore(runtime: str, describer: Any, activity: PanelActivity, state: dict[str, Any]) -> None:
-    seen = state.get("s") if isinstance(state.get("s"), list) else []
+    seen = state.get("s")
+    if not isinstance(seen, list):
+        seen = []
     if runtime == "antigravity":
         describer._seen = {index for index in seen if type(index) is int}
     elif runtime == "opencode":
@@ -146,7 +150,7 @@ def feed(job_id: str, cursor: str | None, *, limit: int = DEFAULT_LIMIT) -> dict
         raise ValueError(f"unknown job: {job_id}")
     previous = decode_cursor(cursor)
     spec = read_json(folder / "spec.json", {})
-    spec = spec if isinstance(spec, dict) else {}
+    spec = job_record(spec) if isinstance(spec, dict) else {}
     status = jobs.load_status(folder, repair=False) or {}
     if not status and not spec:
         raise ValueError(f"unknown job: {job_id}")

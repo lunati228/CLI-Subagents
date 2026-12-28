@@ -15,7 +15,6 @@ Nothing here enables MXC telemetry or runs `--telemetry-consent`.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -28,6 +27,7 @@ from typing import Any
 import urllib.request
 import zipfile
 
+from cli_subagents.records import object_or_empty
 from cli_subagents import __version__
 from cli_subagents.config import SandboxSettings, config_path
 from cli_subagents.fsutil import is_link, make_private_dir, read_json, try_lock, unlock, write_json
@@ -143,9 +143,6 @@ def _signature_check(paths: list[Path]) -> tuple[bool, list[str]]:
     return not problems, problems
 
 
-# Checking an install -----------------------------------------------------------
-
-
 def check_install(folder: Path, signatures: bool = True, arch: str | None = None) -> dict[str, Any]:
     """Whether `folder` holds exactly the files csa installed from the pinned release.
 
@@ -221,7 +218,7 @@ def check_install(folder: Path, signatures: bool = True, arch: str | None = None
     return result
 
 
-# Downloading -----------------------------------------------------------------
+# Downloading
 
 
 def _check_space(folder: Path) -> None:
@@ -297,9 +294,6 @@ def _obtain(report: Any) -> Path:
             part.unlink()
     report.done.append(f"Sandbox: downloaded {mxc.ASSET_NAME} ({_mb(mxc.ASSET_SIZE)}); size and SHA-256 match the pinned release.")
     return path
-
-
-# Extracting ------------------------------------------------------------------
 
 
 def extract(zip_path: Path, staging: Path, arch: str) -> list[dict[str, Any]]:
@@ -487,9 +481,6 @@ def _cleanup(report: Any, dry_run: bool, protect: list[Path]) -> None:
             pass
 
 
-# Probe -----------------------------------------------------------------------
-
-
 def _probe(executable: Path) -> tuple[dict[str, Any] | None, str | None]:
     try:
         return mxc.probe(mxc.launcher(executable)), None
@@ -517,7 +508,7 @@ def _report_probe(executable: Path, report: Any, dry_run: bool = False) -> None:
                         "paths and host loopback; OpenCode edit workers' shell commands run inside it.")
 
 
-# setup / update --------------------------------------------------------------
+# setup / update
 
 
 def ensure(settings: SandboxSettings, report: Any, dry_run: bool = False) -> None:
@@ -651,7 +642,7 @@ def _install(report: Any, dry_run: bool, arch: str) -> None:
         unlock(lock)
 
 
-# doctor ----------------------------------------------------------------------
+# doctor
 
 
 def verify_executable(settings: SandboxSettings) -> dict[str, Any]:
@@ -747,7 +738,7 @@ def status(settings: SandboxSettings) -> dict[str, Any]:
         problems.append(f"MXC's probe failed: {error}")
         return info
     assert data is not None
-    probes = data.get("probes") if isinstance(data.get("probes"), dict) else {}
+    probes = object_or_empty(data.get("probes"))
     info["probe"] = {
         "tier": data.get("tier"),
         "needsDaclAugmentation": data.get("needsDaclAugmentation"),

@@ -7,7 +7,6 @@ import json
 import math
 import os
 from pathlib import Path
-import secrets
 import shlex
 import sys
 from typing import Any
@@ -18,12 +17,14 @@ if not __package__:
 from cli_subagents import opencode_review
 from cli_subagents.agy_review.context import load_context
 from cli_subagents.agy_review.paths import inside_any, network_path
-from cli_subagents.fsutil import make_private_dir, python_executable, write_json
+from cli_subagents.fsutil import make_private_dir, python_executable
 from cli_subagents.sandbox import add_shims, policy
 from cli_subagents.sandbox.launcher import recover
 from cli_subagents.sandbox.model import Command, Network, Policy, PolicyError
 
-from cli_subagents.sandbox.integrations.command import ENV_NAMES, host_discovery_env, literal, powershell, powershell_command
+from cli_subagents.sandbox.integrations.command import (
+    ENV_NAMES, host_discovery_env, powershell, powershell_command, powershell_wrapper, write_request,
+)
 
 
 def prepare(event: dict[str, Any], context_path: Path) -> dict[str, str]:
@@ -53,7 +54,11 @@ def prepare(event: dict[str, Any], context_path: Path) -> dict[str, str]:
                                  context_path, on_record=records.append)
     if answer.get("decision") != "auto_approve" or not records:
         raise PolicyError(answer.get("reason") or "shell command denied")
-    network = Network.EGRESS if records[-1].get("source") in ("reviewer", "cache") else Network.LOOPBACK
+    network = Network.LOOPBACK
+    if records[-1].get("source") in ("reviewer", "cache"):
+        network = Network.EGRESS
+    elif records[-1].get("offline"):
+        network = Network.NONE  # the rule approved it only without a network
     raw_env = event.get("env")
     if not isinstance(raw_env, dict):
         raise PolicyError("shell environment must be an object")
@@ -87,12 +92,9 @@ def prepare(event: dict[str, Any], context_path: Path) -> dict[str, str]:
         protected_names=policy._unique([*base_policy.protected_names, *fresh.protected_names]),
         workspace_ids=base_policy.workspace_ids or fresh.workspace_ids,
     )
-    request = folder / ("command-" + secrets.token_hex(16) + ".json")
-    write_json(request, {"version": 1, "policy": effective_policy.to_dict(), "command": command.to_dict(),
-                         "backend": settings["backend"]})
+    request = write_request(folder, effective_policy, command, settings["backend"])
     launcher = Path(__file__).resolve().parents[1] / "__main__.py"
-    wrapper = (f"& {literal(python_executable())} '-I' {literal(str(launcher))} '--request' {literal(str(request))} "
-               "'--parent-pid' $PID; exit $LASTEXITCODE")
+    wrapper = powershell_wrapper(launcher, request)
     if os.name == "nt":
         return {"shell": powershell(), "command": wrapper, "approved": True}
     # Do not exec (SBX-25): after exec $$ would be the launcher's own PID, so it

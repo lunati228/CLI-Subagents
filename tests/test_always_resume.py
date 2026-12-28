@@ -1,4 +1,4 @@
-"""A stopped job always continues as the same worker conversation, never as a fresh job.
+"""A continuation keeps the stopped conversation. Local rules decide whether to reuse it.
 
 Covers the 2026-11-21 incident: continuations of override jobs were refused at the pool
 cap, so the manager started fresh jobs that re-read everything. Fake CLIs only.
@@ -51,8 +51,6 @@ class ResumeTests(TempHome):
         self.unavailable.stop()
         super().tearDown()
 
-    # Helpers -----------------------------------------------------------------
-
     def occupy_slot(self):
         """A running Codex job that holds the account's one slot."""
 
@@ -90,8 +88,6 @@ class ResumeTests(TempHome):
         self.records_to_close.append(new_job)
         return new_job
 
-    # 1. Override on continuations -------------------------------------------
-
     def test_continuation_keeps_the_original_override_at_a_full_cap(self):
         job = self.stopped_job(override=WORDS)
         self.full_cap()
@@ -128,8 +124,6 @@ class ResumeTests(TempHome):
             cli._message(args)
         self.assertEqual(call.call_args.args[1]["override"], NEW_WORDS)
 
-    # 2. A continuation refused only by a cap waits instead -------------------
-
     def test_continuation_without_override_queues_at_a_full_cap(self):
         job = self.stopped_job()
         self.full_cap()
@@ -140,7 +134,7 @@ class ResumeTests(TempHome):
         self.assertIsNone(spec.override)
         self.assertEqual(spec.resume_session, "thread-primary")
 
-    def test_continuation_refusal_says_continue_later_never_fresh(self):
+    def test_continuation_refusal_keeps_command_and_respects_local_rules(self):
         self.runtime.pools = [QuotaPool("sol", ["gpt-*"], weekly_jobs=1)]
         save_config(self.config)
         job = self.stopped_job()
@@ -149,7 +143,7 @@ class ResumeTests(TempHome):
             self.message({"job_id": job, "text": "continue"})
         text = str(caught.exception)
         self.assertIn(f"csa message {job}", text)
-        self.assertIn("never start a new job", text)
+        self.assertIn("local rules require a fresh worker", text)
 
     def test_continuation_that_never_ran_keeps_the_session_for_the_next_try(self):
         job = self.stopped_job()
@@ -159,8 +153,6 @@ class ResumeTests(TempHome):
         again = jobs.create_job(runtime="codex", prompt="continue", cwd=str(self.project),
                                 resume_job=status["job_id"], start=False)
         self.assertEqual(jobs.read_spec(again["job_id"]).resume_session, "thread-primary")
-
-    # 3. Resuming stopped jobs -------------------------------------------------
 
     def test_list_marks_resumable_jobs_and_their_continuations(self):
         job = self.stopped_job()
@@ -175,8 +167,6 @@ class ResumeTests(TempHome):
             cli.main(["jobs", "--resumable"])
         lines = output.getvalue()
         self.assertNotIn(job, lines)  # already continued: resume the newest job of the chain
-
-    # 4. The PC was switched off mid-job --------------------------------------
 
     def test_killed_runner_leaves_a_continuable_codex_job(self):
         os.environ["FAKE_CODEX_SCENARIO"] = "success_pause"  # the worker keeps running after its turn
@@ -262,14 +252,36 @@ class ResumeTests(TempHome):
             jobs.create_job(runtime="codex", prompt="go", cwd=str(self.project), resume_job=status["job_id"], start=False)
         self.assertIn("never started", str(caught.exception))
 
-    # 5. Docs say: continue, never start fresh --------------------------------
+    def test_local_rules_can_require_a_fresh_worker(self):
+        from cli_subagents import peek, watch
 
-    def test_shipped_docs_say_to_continue_not_restart(self):
+        job = self.stopped_job()
+        status = jobs.read_status(job)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            cli.main(["jobs", "--resumable"])
+        live = {"running": False, "state": "done"}
+        watcher = watch.Watcher(job)
+        lines = []
+        with patch.object(watcher, "emit", side_effect=lambda *v: lines.extend(v)):
+            watcher.finished()
+        for hint in (output.getvalue(), tools.resume_hint(status), peek.verdict(job, live, status, {}), " ".join(lines)):
+            with self.subTest(hint=hint):
+                self.assertIn("csa message", hint)
+                self.assertIn("local rules", hint)
+                self.assertIn("fresh worker", hint)
+        message = next(tool for tool in tools.DEFINITIONS if tool["name"] == "subagent_message")
+        self.assertIn("local rules", message["description"])
+        self.assertIn("fresh worker", message["description"])
+
+    def test_shipped_docs_explain_continuations_and_local_rules(self):
         root = HERE.parent
         skill = (root / "skills" / "cli-subagents" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("csa message <JOB> --watch", skill, "SKILL.md does not document how to continue")
         self.assertIn("Peek first", skill, "SKILL.md does not say to peek before resuming")
-        self.assertTrue("never start a new job for the same work" in skill.lower(), "SKILL.md lacks the rule")
+        self.assertIn("Check local delegation rules before resuming", skill)
+        self.assertIn("If they require a fresh worker", skill)
+        self.assertIn("when recovering an interrupted session, continue it", skill)
         for path in (root / "agents").glob("cli-subagents-*.md"):
             with self.subTest(path=path.name):  # viewers: the manager continues jobs, never a relay
                 self.assertIn("Never start, message, answer, resume or cancel a job", path.read_text(encoding="utf-8"))

@@ -21,6 +21,7 @@ import subprocess
 import sys
 from typing import Any
 
+from cli_subagents.records import object_or_empty
 from cli_subagents.config import home
 from cli_subagents.fsutil import no_window_kwargs
 from cli_subagents.sandbox.model import SandboxError
@@ -180,7 +181,7 @@ def probe_problems(data: dict[str, Any], *, deny: bool = True, enumerate: bool =
         problems.append(f"MXC reports isolation tier '{tier}', csa requires '{REQUIRED_TIER}'")
     if data.get("needsDaclAugmentation"):
         problems.append("MXC would have to change file permissions (DACLs) on this host, which csa never allows")
-    probes = data.get("probes") if isinstance(data.get("probes"), dict) else {}
+    probes = object_or_empty(data.get("probes"))
     if deny and not probes.get("baseContainerSupportsDenyPaths"):
         problems.append("this Windows build's process container can't enforce denied paths")
     if enumerate and not probes.get("baseContainerSupportsEnumeratePaths"):

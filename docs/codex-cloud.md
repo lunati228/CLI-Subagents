@@ -116,15 +116,33 @@ const readAll = async (id,live=false,limit=12)=>{
  for(const i of t.items)if(i.type==='reasoning')Object.keys(i).forEach(k=>{if(k!=='type')delete i[k]})
  return receipt
 }
+const blockers = ({thread,turns})=>{
+ const issues=[]
+ const first=turns[0]?.items.find(i=>!['userMessage','agentMessage','reasoning'].includes(i.type))
+ if(first?.type==='commandExecution' && first.exitCode===128){
+   if(first.output?.truncated!==true && first.output?.text?.trim()==='Command denied by sandbox')
+     issues.push('First command reported a sandbox denial (128). Stop fan-out. Do not retry.')
+   else issues.push('First command exited 128. Check the original receipt for the cause.')
+ }
+ if(thread.reasoningEffort==null)issues.push('Missing reasoningEffort. High is unverified.')
+ else if(thread.reasoningEffort!=='high')issues.push('Recorded effort is not High.')
+ if(thread.model!=='gpt-6.3-astra')issues.push('Missing or unexpected Astra model.')
+ if(!first && thread.status.type==='active')issues.push('No action visible yet. Wait for the original turn.')
+ return issues
+}
 for (const id of ["THREAD_UUID"]) {
   const receipt = await readAll(id) // use readAll(id,true) for the pilot
   const file = "work/cloud-" + id + "-" + Date.now() + ".json"
+  const issues = blockers(receipt)
+  if(issues.length)text({file,hold:issues})
   const body = JSON.stringify(receipt).replace(/[\u2028\u2029]/g, c => "\\u" + c.charCodeAt(0).toString(16))
   text(await tools.apply_patch("*** Begin Patch\n*** Add File: " + file + "\n+" + body + "\n*** End Patch"))
 }
 ```
 
-Run `csa-cloud collect JOB_ID --receipt RECEIPT_FILE` for each job. Only for a pre-upgrade direct launch without a reservation, add `--native-thread THREAD_UUID --approval "ORIGINAL CLOUD APPROVAL"` and `--confirm DIGEST` for a single job. CSA verifies the job, model, effort, base, allowed files, patch length and digest and replays the result in an isolated Git index. Receipts rely on a trusted local manager. No private API is involved.
+The reader prints a `hold` notice for each file with visible blockers. It preserves the receipt, reports simultaneous problems separately and never prints the command or its output in the notice. Silence does not prove a valid checkout. Only CSA can verify the approved job.
+
+Run `csa-cloud collect JOB_ID --receipt RECEIPT_FILE` for a complete idle receipt without blockers. Only for a pre-upgrade direct launch without a reservation, add `--native-thread THREAD_UUID --approval "ORIGINAL CLOUD APPROVAL"` and `--confirm DIGEST` for a single job. CSA verifies the job, model, effort, base, allowed files, patch length and digest and replays the result in an isolated Git index. Receipts rely on a trusted local manager. No private API is involved.
 
 ### When evidence is missing
 

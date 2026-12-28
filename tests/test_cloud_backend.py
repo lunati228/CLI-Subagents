@@ -618,6 +618,9 @@ class CloudTests(TempHome):
         def pilot(code):
             self.receipt.write_text(json.dumps(r))
             return self.cli("pilot", p["job"], "--receipt", str(self.receipt), code=code)
+        turn["items"].remove(command)
+        pilot(2)
+        turn["items"].append(command)
         for obj, key, wrong in [(r["page"], "nextCursor", "more"), (turn, "nextItemCursor", "more"), (command, "exitCode", 1),
                                 (command["output"], "truncated", True), (command["output"], "text", "CSA0 wrong"),
                                 (command, "command", "echo forged"), (r["thread"], "reasoningEffort", None)]:
@@ -655,9 +658,30 @@ class CloudTests(TempHome):
         header = f"CSA2 {p['base']} {tree} {len(diff)} {sha256(diff).hexdigest()} {len(packed)}"
         turn["items"].extend(self.evidence(p, [header, "CSA2-0 " + base64.b64encode(packed).decode()])
                              ["turns"][0]["items"][1:])
+        # A partial page must leave the original reservation available for a fresh read.
+        turn["items"][1] = {"type": "commandExecution", "truncated": True}
+        self.assertIn("Incomplete action evidence", self.collect(p, r, code=2))
+        turn["items"][1] = command
+        r["thread"]["reasoningEffort"] = None
+        self.assertIn("High unverified", self.collect(p, r, code=2))
+        self.assertFalse((cloud.job_dir(p["job"]) / "review.patch").exists())
+        r["thread"]["reasoningEffort"] = "high"
         ok = self.collect(p, r)
         self.assertEqual(ok["state"], "review")
         self.assertEqual(file.read_bytes(), b"old\n")
+
+    def test_denied_checkout_cannot_verify_even_with_high_effort(self):
+        plan = self.branch_plan()
+        self.reserve(plan)
+        receipt = self.evidence(plan, ["Command denied by sandbox"])
+        command = receipt["turns"][0]["items"][1]
+        command.update(command=cloud_checkout.script(plan), exitCode=128, status="failed")
+        self.assertIn("Checkout unverified", self.collect(plan, receipt, code=2))
+        folder = cloud.job_dir(plan["job"])
+        self.assertEqual(read_json(folder / "status.json")["state"], "unresolved")
+        self.assertFalse((folder / "review.patch").exists())
+        self.assertFalse((folder / "result.md").exists())
+        self.assertEqual(self.calls, [])
 
     def test_actual_single_branch_checkout_script(self):
         if not shell():

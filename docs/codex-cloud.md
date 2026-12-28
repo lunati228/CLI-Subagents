@@ -83,7 +83,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $p.outgoing | & $p.binary exec --cloud --env $p.env --ignore-user-config --skip-git-repo-check --json -m $p.model --effort $p.effort - > $p.events_file
 ```
 
-Use the first approved branch job as the pilot. Get its `thread.started` ID. If stdout is buffered, use desktop `list_threads` with `mode: "history", hostId: "durable"` and page through candidates. The list may omit the job ID. Read candidate threads and match the exact job in the user message. Never bind by title or time alone. Stop on ambiguity. Read the full live receipt below and run `csa-cloud pilot JOB_ID --receipt FILE`. Only fan out once it verifies the exact prompt, checkout, model and High effort. Each job needs its own reservation. Re-read the complete idle thread before collection. If evidence is missing, keep the job pending. Never send follow-ups to poll.
+Use the first approved branch job as the pilot. Get its `thread.started` ID. If stdout is buffered, use desktop `list_threads` with `mode: "history", hostId: "durable"` and page through candidates. The list may omit the job ID. Read candidate threads and match the exact job in the user message. Never bind by title or time alone. Stop on ambiguity. Read the full live receipt below and run `csa-cloud pilot JOB_ID --receipt FILE`. Only fan out once it verifies the exact prompt, checkout, model and High effort. Each job needs its own reservation. Re-read the complete idle thread before collection. An active record may show only the user message until the CLI exits. Keep the pilot pending and wait for the original turn to finish before checking again. Never send follow-ups to poll.
 
 ## Claude or verified different account
 
@@ -94,7 +94,7 @@ Use `csa-cloud start BATCH_ID --catalog work/env-list.json --approval "OWNER'S E
 Use `status BATCH_ID` for job and thread IDs. The trusted manager reads the actual turn, including every page of tool output. Never accept a receipt provided by a worker. For a batch, run this in the Codex desktop JavaScript tool with its thread IDs. Use a private workspace outside any repository. Only the local receipt goes into `work/`.
 
 ```javascript
-const readAll = async (id,live=false,limit=100)=>{
+const readAll = async (id,live=false,limit=12)=>{
  if(!/^[a-f0-9-]{36}$/.test(id))throw Error('Missing thread ID')
  const read=async q=>JSON.parse((await tools.mcp__codex_app__read_thread({threadId:id,includeOutputs:true,maxOutputCharsPerItem:20000,itemLimit:limit,...q})).content[0].text)
  const receipt=await read({includeTurns:true,turnLimit:2})
@@ -105,9 +105,13 @@ const readAll = async (id,live=false,limit=100)=>{
    if(seen.has(t.nextItemCursor))throw Error('Repeated page')
    seen.add(t.nextItemCursor)
    const p=await read({itemCursor:t.nextItemCursor})
-   if(p.threadId!==id||p.turnId!==t.id)throw Error('Wrong page')
+   if(p.threadId!==id||p.turnId!==t.id||!p.items?.length)throw Error('Wrong page')
    t.items=p.items.concat(t.items)
    t.nextItemCursor=p.nextItemCursor
+ }
+ for(const i of t.items){
+   if(i.truncated || (i.type==='commandExecution' && !i.command?.trim()))
+     throw Error('Incomplete action evidence. Read the same thread again with fewer items per page.')
  }
  for(const i of t.items)if(i.type==='reasoning')Object.keys(i).forEach(k=>{if(k!=='type')delete i[k]})
  return receipt
@@ -122,7 +126,14 @@ for (const id of ["THREAD_UUID"]) {
 
 Run `csa-cloud collect JOB_ID --receipt RECEIPT_FILE` for each job. Only for a pre-upgrade direct launch without a reservation, add `--native-thread THREAD_UUID --approval "ORIGINAL CLOUD APPROVAL"` and `--confirm DIGEST` for a single job. CSA verifies the job, model, effort, base, allowed files, patch length and digest and replays the result in an isolated Git index. Receipts rely on a trusted local manager. No private API is involved.
 
-If pages are missing, fetch the same record again. For a truncated chunk, an authorized manager with existing access to the VM may retrieve the original `/tmp/JOB_ID.patch` and pass `--patch FILE` with the complete receipt and manifest. Otherwise keep the result unresolved. A missing effort, wrong model, missing manifest or corrupt patch cannot pass. For a confirmed terminal rejection, append `--discard "reason"`. An empty thread must match the captured thread ID. No turn is resubmitted by collecting or discarding.
+### When evidence is missing
+
+- **Missing pages or commands.** Desktop can shorten a large page even with the per-item limit at 20,000 characters. Start with 12 items per page. If a command is missing or an item is marked truncated, read the same thread from the first page with `readAll(id,false,4)`. Keep each snapshot separate. Never splice reads, clear a truncation flag or submit another turn. If the smaller read is still incomplete, hold the job.
+- **No checkout marker.** Exit 128 alone does not identify the cause. If the first clone reports `Command denied by sandbox` before `CSA0`, stop. The approved checkout never verified. Keep the receipt and pause fan-out. Do not retry the clone, change its directory, change permissions or request a new GitHub grant based on this error.
+- **Missing effort.** A null or absent `reasoningEffort` leaves the job unresolved even if the request specified High. A new complete read of that same idle turn can pass only if Desktop supplies the missing evidence and every other check succeeds. Never infer effort from the command, model name or worker report.
+- **Truncated patch data.** For a truncated chunk, an authorized manager with existing access to the VM may retrieve the original `/tmp/JOB_ID.patch` and pass `--patch FILE` with the complete receipt and manifest. Otherwise keep the result unresolved. A missing effort, wrong model, missing manifest or corrupt patch cannot pass.
+
+For a confirmed terminal rejection, append `--discard "reason"`. An empty thread must match the captured thread ID. No turn is resubmitted by collecting or discarding.
 
 ## Review here
 

@@ -27,8 +27,8 @@ With a Claude Code folder, setup adds [managed context](docs/hosts.md#your-claud
 To install only in Codex, leave instruction files alone and skip the sandbox download, keep the same options on preview and apply. Replace the example folder with the one the user supplied.
 
 ```bash
-csa setup --dry-run --host codex --account codex:spare=./profiles/alt --no-context --no-sandbox
-csa setup --host codex --account codex:spare=./profiles/alt --no-context --no-sandbox
+csa setup --dry-run --host codex --account codex:spare=~/.codex-spare --no-context --no-sandbox
+csa setup --host codex --account codex:spare=~/.codex-spare --no-context --no-sandbox
 csa doctor --runtime codex
 ```
 

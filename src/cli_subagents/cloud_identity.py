@@ -1,6 +1,7 @@
 """Compare login identities using the pinned Codex client's public, read-only account method."""
 
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -26,7 +27,7 @@ def probe_dir(scratch):
             temp.cleanup()
 
 
-def chatgpt_id(binary: str, env: dict[str, str], auth_options: list[str], scratch=None, *, workspace=False):
+def chatgpt_id(binary: str, env: dict[str, str], auth_options: list[str], scratch=None, *, workspace=False, binding=None):
     """Return only the opaque user ID in memory. Never print account responses."""
     with probe_dir(scratch) as empty:
         server = subprocess.Popen(
@@ -58,9 +59,14 @@ def chatgpt_id(binary: str, env: dict[str, str], auth_options: list[str], scratc
             if isinstance(result, dict) and (result.get("account") or {}).get("type") == "chatgpt":
                 user = result.get("userId")
                 if isinstance(user, str) and user.strip():
-                    if workspace:
+                    if workspace or binding:
                         limits = request("account/rateLimits/read", {}, 3)
-                        return limits.get("accountId") if isinstance(limits, dict) else None
+                        account = limits.get("accountId") if isinstance(limits, dict) else None
+                        if binding:
+                            if not account or limits.get("ordinaryUsageAllowed") is not True:
+                                return None
+                            return hashlib.sha256(json.dumps([binding, user, account]).encode()).hexdigest()
+                        return account
                     return user
         except (ValueError, AttributeError, OSError):
             return None

@@ -102,6 +102,7 @@ Follow the [installation checklist](llms-install.md) for account setup, permissi
 |---|---|---|
 | Claude Code (`claude -p`) | Works | [Claude Code](docs/claude-code.md) |
 | Codex (`codex exec`) | Works | [Codex](docs/codex.md) |
+| Codex over SSH (`csa remote`) | Opt-in Linux host or personal GitHub Codespace. Returns reports and reviewable Git patches. | [Remote workers](docs/remote-workers.md) |
 | Codex Cloud (`csa cloud`) | Opt-in on Windows x64. Requires desktop collection and local review. | [Cloud batches](docs/codex-cloud.md) |
 | Antigravity (`agy`, Gemini) | Works; extra accounts at your own risk | [Gemini](docs/gemini.md) |
 | OpenCode v2 (`opencode run`) | First version; fake-CLI tests, live verification pending | [OpenCode](docs/opencode.md) |

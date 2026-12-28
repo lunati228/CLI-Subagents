@@ -23,7 +23,7 @@ class Installer(unittest.TestCase):
         preview.dry_run = False
         self.assertEqual(vars(preview), vars(apply))
         self.assertEqual(apply.host, ["codex"])
-        self.assertEqual(apply.account, ["codex:spare=./profiles/alt"])
+        self.assertEqual(apply.account, ["codex:spare=~/.codex-spare"])
         self.assertTrue(apply.no_sandbox and apply.no_context)
         self.assertEqual((doctor.command, doctor.runtime, doctor.live), ("doctor", "codex", False))
 

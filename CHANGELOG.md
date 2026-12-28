@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.109 (unreleased)
+
+- Managers can delegate approved Codex reports and file changes to a personally billed GitHub Codespace. The new command verifies the remote account, checkout and returned patch separately from local jobs.
+
 ## 0.2.108 (unreleased)
 
 - Cloud managers can reserve native slots, check a published branch in the default environment and verify the first checkout before starting more workers. Public search is opt-in for reports without a repository.

@@ -41,6 +41,7 @@ def digest(data):
 
 
 def prompt(spec, *, legacy=False):
+    check(not spec.get("backend"), "Use the job’s original endpoint")
     job = spec["job"]
     text = (f"[depth 2 of 2: you can't start subagents] Cloud job {job}. "
             "Use only the approved task workspace. No remote writes, publishing, pushes, PRs, "
@@ -212,12 +213,12 @@ def target(runtime, name):
     return account
 
 
-def dispatch_route(runtime, account):
+def dispatch_route(runtime, account, *, route=NATIVE_ROUTE):
     """Check only new dispatches. Recovery must work regardless of the collecting host."""
     host = detect_host()
     if host != "codex" and not (host == "unknown" and os.environ.get("CODEX_SESSION_ID")):
         return
-    refusal = "Cannot start a worker on this session's own Codex account. " + NATIVE_ROUTE
+    refusal = "Cannot start a worker on this session's own Codex account. " + route
     check(not accounts.caller_accounts(runtime, [account]), refusal)
     binary = pinned_binary()
     caller = environment(account)
@@ -225,7 +226,7 @@ def dispatch_route(runtime, account):
     current = chatgpt_id(binary, caller, [])
     chosen = chatgpt_id(binary, environment(account), auth_args(account))
     check(current and chosen, "Cannot verify distinct ChatGPT users. No Cloud worker started. "
-          "Check the selected logins. For your own login, " + NATIVE_ROUTE)
+          "Check the selected logins. For your own login, " + route)
     check(current != chosen, refusal)
 
 
@@ -237,7 +238,10 @@ def acquire(spec, checked=None, *, native=False):
         check(account.is_primary and detect_host() == "codex" and accounts.caller_accounts(runtime, [account]),
               "Reserve only for the current primary Codex login")
     elif checked is None:
-        dispatch_route(runtime, account)
+        if spec.get("backend") == "codespace":
+            dispatch_route(runtime, account, route="Use csa remote reserve and launch the approved job via SSH.")
+        else:
+            dispatch_route(runtime, account)
     else:
         check(checked == account, "Account configuration changed during the batch")
     model_rules.check(config.model_rules, runtime, [account], MODEL, EFFORT, None)
@@ -559,6 +563,7 @@ def collect(args):
     audit = args.operation == "audit-search"
     with nullcontext() if audit else file_lock(job_dir(args.job) / "submit.lock", timeout=0):
         folder, spec, record = load(args.job)
+        check(not spec.get("backend"), "Use the job’s original endpoint")
         native = args.native_thread
         pilot = args.operation == "pilot"
         if native:

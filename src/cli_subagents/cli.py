@@ -790,9 +790,10 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     parser.add_argument("--home", dest="csa_home", help="Use this folder instead of ~/.cli-subagents (sets CLI_SUBAGENTS_HOME).")
     sub = parser.add_subparsers(dest="command", required=True)
     if full_commands:
-        from cli_subagents import cloud, context, pick, rules, scratch
+        from cli_subagents import cloud, codespace, context, pick, rules, scratch
 
         cloud.add_parser(sub)
+        codespace.add_parser(sub)
 
         pick.add_parser(sub)
         scratch.add_parser(sub)
@@ -802,6 +803,7 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
         # Same names and help lines as pick, scratch, rules and context .add_parser, without importing
         # those modules (they pull in config and fsutil). parse_args asks for the full parsers
         # whenever the command actually is one of them, so their options parse as before.
+        sub.add_parser("remote", aliases=["codespace"], help="Delegate via SSH or GitHub Codespaces.")
         sub.add_parser("cloud", help="Prepare, submit or reconcile an explicitly approved Codex Cloud turn.")
         sub.add_parser("pick", help="Advise which pool should take a piece of work, and how to start it.")
         sub.add_parser("scratch", help="Make, compare, land and remove a throwaway copy of a checkout.")
@@ -1099,7 +1101,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         # what the parser's subcommands pull in) just to print the version.
         print(f"cli-subagents {__version__}")
         raise SystemExit(0)
-    parser = build_parser(full_commands=subcommand in ("pick", "scratch", "rules", "context", "cloud"))
+    parser = build_parser(full_commands=subcommand in ("pick", "scratch", "rules", "context", "cloud", "codespace", "remote"))
     args, unknown = parser.parse_known_args(argv)
     # Python 3.11's argparse fills `message`'s optional text before later options, so in
     # `csa message JOB --follow -` the trailing text comes back unparsed. Take it back here.
@@ -1183,6 +1185,10 @@ def main(argv: list[str] | None = None) -> int:
 
         return run_hook(args.action, args.job_id)
     try:
+        if args.command in ("codespace", "remote"):
+            from cli_subagents.codespace import command
+
+            return command(args)
         if args.command == "cloud":
             from cli_subagents.cloud import command
 

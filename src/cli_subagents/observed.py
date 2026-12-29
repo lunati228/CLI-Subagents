@@ -72,7 +72,9 @@ def _metadata(data: dict, now: float) -> dict:
     for key in ("account", "model"):
         _check_name(data[key])
     _require(data["runtime"] in ("claude", "codex") and data["access"] in ("read", "edit"))
-    _require(data["effort"] in ("low", "medium", "high", "xhigh", "max"))
+    efforts = ("low", "medium", "high", "xhigh", "max")
+    _require(data["effort"] in efforts)
+    _require(data.get("worker_effort") is None or data["worker_effort"] in efforts)
     _require(data["state"] in (*ACTIVE, *OUTCOMES, "stale"))
     start, update = data["started_at"], data["updated_at"]
     _require(type(start) in (float, int) and type(update) in (float, int) and 0 < start <= update <= now + 5)
@@ -140,7 +142,8 @@ def _ledger(folder: Path, job: str, now: float) -> tuple[str, dict, str]:
     data = dict(runtime="codex", model=spec["model"], account=spec["account"], effort=spec["effort"],
                 access="edit" if spec["paths"] else "read", started_at=started, updated_at=updated,
                 session_id=record.get("session_id"), owner_session=record.get("owner_session"), state=state,
-                worker_model=record.get("model") if stage == "review" else None)
+                worker_model=record.get("model") if stage == "review" else None,
+                worker_effort=record.get("effort") if stage == "review" else None)
     return backend, _metadata(data, now), message
 
 
@@ -160,7 +163,11 @@ def _row(folder: Path, job: str, *, bridge: bool, now: float, session: str | Non
         if state in ACTIVE and now - updated > BRIDGE_TTL:
             state, message = "stale", MESSAGES["stale"]
         elapsed = round(max(0, (now if state in ACTIVE else updated) - started), 1)
-        fields = ran_model.ModelReport(data["model"], data["worker_model"]).fields()
+        actual = data.get("worker_effort")
+        fields = ran_model.ModelReport(
+            data["model"], data["worker_model"], requested_effort=data["effort"], worker_effort=actual,
+            effort_mismatch=actual if actual != data["effort"] else None,
+        ).fields()
         row = dict(job_id=identifier, source_job_id=job, backend=backend, read_only=True,
                    runtime=data["runtime"], account=data["account"], account_plan=None, model=data["model"],
                    effort=data["effort"], access=data["access"], state=state, outcome=OUTCOMES.get(state),

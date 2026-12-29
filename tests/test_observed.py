@@ -156,11 +156,16 @@ class ObservedTests(JobFiles):
             for changes, expected in (({"started": self.now - 121}, "stale"), ({"remote_pending": False}, "stale"),
                                       ({"client_ended": self.now}, "stale"), ({"state": "discarded"}, "cancelled"),
                                       ({"state": "failed"}, "failed"), ({"state": "refused"}, "failed"),
+                                      ({"state": "review", "model": cloud.MODEL}, "done"),
+                                      ({"state": "review", "model": cloud.MODEL, "effort": "medium"}, "done"),
                                       ({"state": "review", "model": cloud.MODEL, "effort": "high"}, "done")):
                 write_json(folder / "status.json", {**status, **changes, **observed.manager_identity()})
                 before = folder_state(folder)
                 detail = peek.snapshot(identifier)
                 self.assertEqual(detail["state"], expected)
+                self.assertEqual(detail["worker_effort"], changes.get("effort"))
+                self.assertEqual(detail["effort_check"], {"high": "match", "medium": "mismatch"}
+                                 .get(changes.get("effort"), "unverified"))
                 self.assertFalse(detail["running"])
                 self.assertEqual(detail["model_check"], "match" if expected == "done" else "unverified")
                 self.assertNotIn("private", json.dumps(detail))

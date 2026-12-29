@@ -89,6 +89,18 @@ class Manager(TempHome):
         self.call("remote", "collect", p["job"], code=2)
         self.assertEqual(self.request.call_count, 4)
 
+    def test_panel_reads_reservation_without_exposing_owner_to_host(self):
+        plan = self.plan()
+        self.launch(plan)
+        sent = self.request.call_args.args[3]
+        self.assertNotIn("owner_session", sent)
+        self.assertNotIn("session_id", sent)
+        before = self.request.call_count
+        row, = self.call("jobs", "--json", "--include-remote", "--session", "manager")["jobs"]
+        self.assertEqual((row["state"], row["backend"], row["read_only"]), ("waiting", "codespace", True))
+        self.assertEqual(self.request.call_count, before)
+        self.transport.assert_not_called()
+
     def test_missing_or_changed_evidence_stays_pending(self):
         p = self.plan()
         self.launch(p)

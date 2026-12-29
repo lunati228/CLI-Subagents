@@ -506,9 +506,10 @@ def cmd_peek(args: argparse.Namespace) -> int:
     if args.since is not None:
         if not args.json:
             raise ValueError("--since needs --json")
-        from cli_subagents import live
+        from cli_subagents import live, observed
 
-        _print(live.feed(args.job_id, args.since, limit=args.limit))
+        remote = observed.detail(args.job_id, since=args.since)
+        _print(remote if remote is not None else live.feed(args.job_id, args.since, limit=args.limit))
         return 0
     from cli_subagents import peek
 
@@ -709,7 +710,7 @@ def cmd_jobs(args: argparse.Namespace) -> int:
         default_history = args.all and args.session is None and args.limit is None
         limit = 20 if default_history else args.limit
         _print(job_feed(limit, include_finished=args.all, session_id=args.session,
-                        include_chain_history=default_history))
+                        include_chain_history=default_history, include_remote=args.include_remote))
         return 0
     owner = None if getattr(args, "all_sessions", False) else jobs.caller_owner()
     listed = jobs.list_jobs(20 if args.limit is None else args.limit, resumable_only=getattr(args, "resumable", False),
@@ -1006,6 +1007,8 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     jobs_parser.add_argument("--all-sessions", action="store_true",
                              help="List every session's jobs, not only this session's.")
     jobs_parser.add_argument("--all", action="store_true", help="With --json, include recent finished jobs.")
+    jobs_parser.add_argument("--include-remote", action="store_true",
+                             help="With --json, also show read-only bridge, Cloud, SSH and Codespace observations.")
     jobs_parser.add_argument("--session", help="With --json, include only jobs in this host session and their helpers.")
     jobs_format = jobs_parser.add_mutually_exclusive_group()
     jobs_format.add_argument("--json", action="store_true", help="Print active jobs as JSON.")
@@ -1170,6 +1173,9 @@ def main(argv: list[str] | None = None) -> int:
     # Everything after `csa launch [options] --` goes to the launched CLI.
     argv, extra = _split_launch_passthrough(argv)
     args = parse_args(argv)
+    if args.command == "jobs" and args.include_remote and not args.json:
+        print("csa: jobs --include-remote requires --json", file=sys.stderr)
+        return 2
     if args.command == "jobs" and args.session is not None and not args.json:
         print("csa: jobs --session requires --json", file=sys.stderr)
         return 2

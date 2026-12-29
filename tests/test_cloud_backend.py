@@ -514,6 +514,23 @@ class CloudTests(TempHome):
             self.assertFalse(self.calls)
             return result
 
+    def test_panel_reads_native_reservation_and_review_without_dispatch(self):
+        from cli_subagents.peek import job_feed
+
+        def rows():
+            return job_feed(None, include_remote=True, include_finished=True, session_id="fixture")["jobs"]
+
+        plan = self.plan()
+        self.assertEqual(rows(), [])
+        outgoing = self.reserve(plan)["outgoing"]
+        self.assertEqual(plan["outgoing"], outgoing)
+        reserved, = rows()
+        self.assertEqual((reserved["state"], reserved["backend"], reserved["read_only"]), ("waiting", "cloud", True))
+        self.assertEqual(self.collect(plan, self.evidence(plan))["state"], "review")
+        reviewed, = rows()
+        self.assertEqual((reviewed["state"], reviewed["worker_model"]), ("done", cloud.MODEL))
+        self.assertFalse(self.calls)
+
     def test_public_research_scoped_evidence_and_reservation(self):
         args = ["prepare", "--env", "asenvcfg_base", "--repo", "none", "--task", "Find public documentation",
                 "--public-research", "--catalog", self.catalog()]

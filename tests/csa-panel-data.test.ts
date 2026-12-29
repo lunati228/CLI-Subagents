@@ -239,6 +239,8 @@ test('data readers reject malformed JSON shapes and accept empty CLI lists and o
   expect(parseJobs({ jobs: [{ ...job, started_at: 'yesterday' }] })).toBe(null)
   expect(parseJobs({ jobs: [{ ...job, job_id: '--help' }] })).toBe(null)
   expect(parseJobs({ jobs: [{ ...job, cost: { usd: 1, kind: 'free money' } }] })).toBe(null)
+  expect(parseJobs({ jobs: [{ ...job, backend: 'unrelated' }] })).toBe(null)
+  expect(parseJobs({ jobs: [{ ...job, read_only: 'false' }] })).toBe(null)
   expect(parseJobs({ jobs: [] })).toEqual([])
   expect(parseUsage(usage)).toEqual({ accounts: usage.accounts, spend: usage.spend })
   expect(parseUsage({ ...usage, accounts: [{ ...usage.accounts[0], windows: null }] })).toBe(null)
@@ -251,6 +253,7 @@ test('peek projects the selected job details and rejects unrelated or malformed 
     tools: ['Bash · Run the unit tests · (done) · 4 tests passed'],
     lastNote: peek.last_note, lastMessage: peek.last_message,
   })
+  expect(parsePeek({ ...peek, thread_id: 'private value' }, job.job_id)?.threadId).toBeUndefined()
   expect(parsePeek(peek, 'wrong-job')).toBe(null)
   expect(parsePeek({ ...peek, tool_calls: null }, job.job_id)).toBe(null)
 })

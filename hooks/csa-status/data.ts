@@ -1,7 +1,7 @@
 import type { AgentInfo } from 'claude-code'
 
 import type {
-  Account, CostKind, Job, JobCost, Limit, Live, LiveItem, LiveKind, LiveRead, Peek, QuotaWindow, Spend, Usage, WorkflowRun,
+  Account, CostKind, Job, JobBackend, JobCost, Limit, Live, LiveItem, LiveKind, LiveRead, Peek, QuotaWindow, Spend, Usage, WorkflowRun,
 } from '../../types'
 
 const STALE_AFTER_SECONDS = 1800 // Matches usage_view.py.
@@ -26,8 +26,17 @@ const COST_KINDS = ['billed', 'api_estimate', 'none']
 const isCost = (value: unknown): value is JobCost =>
   record(value) && nullableNumber(value.usd) && text(value.kind) && COST_KINDS.includes(value.kind)
 
+const LOCATIONS: Record<JobBackend, string> = {
+  local: 'Local', bridge: 'PC bridge', ssh: 'SSH', codespace: 'Codespace', cloud: 'Codex Cloud',
+}
+export const jobLocation = (job: Job) => LOCATIONS[job.backend ?? 'local']
+export const readOnlyJob = (job: Job) => job.read_only === true || (job.backend ?? 'local') !== 'local'
+export const canControl = (job: Job) => !readOnlyJob(job) && !job.chain_context && !job.parent_job
+
 const isJob = (row: unknown): row is Job =>
   record(row) && text(row.job_id) && /^[a-z0-9][a-z0-9-]{0,63}$/.test(row.job_id) &&
+  optional(row.backend, v => text(v) && Object.hasOwn(LOCATIONS, v)) &&
+  optional(row.read_only, v => typeof v === 'boolean') &&
   text(row.runtime) && nullableText(row.model) &&
   text(row.state) && text(row.title) && text(row.cwd) && nullableText(row.session_id) &&
   nullableNumber(row.started_at) && nullableText(row.heartbeat) &&
@@ -70,6 +79,7 @@ export const parsePeek = (payload: unknown, id: string): Peek | null => {
   if (!record(payload) || payload.job_id !== id || !text(payload.state) || !Array.isArray(payload.tool_calls)) return null
   const now = present(payload.now)
   return {
+    ...(text(payload.thread_id) && /^[a-f0-9]{12}$/.test(payload.thread_id) ? { threadId: payload.thread_id } : {}),
     state: payload.state,
     outcome: present(payload.outcome),
     model: present(payload.worker_model) ?? present(payload.model),
@@ -194,7 +204,7 @@ const continuations = (jobs: Job[]) => {
   const superseded = new Set<string>()
   for (const job of jobs) {
     const previous = job.continues ? byId.get(job.continues) : undefined
-    if (!previous || previous === job) continue
+    if (!previous || previous === job || readOnlyJob(previous) || readOnlyJob(job)) continue
     addLink(links, previous.job_id, job)
     addLink(links, job.job_id, previous)
     superseded.add(previous.job_id)
@@ -219,10 +229,10 @@ export const sessionJobs = (jobs: Job[], sessionId: string, cwd: string) => {
   const dir = comparablePath(cwd)
   const children = new Map<string, Job[]>()
   for (const job of jobs) {
-    if (job.parent_job) addLink(children, job.parent_job, job)
+    if (!readOnlyJob(job) && job.parent_job) addLink(children, job.parent_job, job)
   }
   const own = reachableJobs(jobs.filter(job => job.session_id === null
-    ? comparablePath(job.cwd) === dir : job.session_id === sessionId), children)
+    ? !readOnlyJob(job) && comparablePath(job.cwd) === dir : job.session_id === sessionId), children)
   const matched = reachableJobs([...own.values()], children, continuations(jobs).links)
   return jobs.filter(job => matched.has(job.job_id))
     .map(job => own.has(job.job_id) ? job : { ...job, chain_context: true })
@@ -233,8 +243,8 @@ export const activeJob = (job: Job) => job.state === 'queued' || job.state === '
 // Jobs this session started (not a helper's, not a continuation's context) that were at work in
 // the earlier read and have stopped in this one. A first read names none.
 export const endedJobs = (before: Job[] | null, after: Job[]) => {
-  const active = new Set((before ?? []).filter(activeJob).map(job => job.job_id))
-  return after.filter(job => active.has(job.job_id) && !activeJob(job) && !job.parent_job && !job.chain_context)
+  const pending = new Set((before ?? []).filter(job => activeJob(job) || job.state === 'stale').map(job => job.job_id))
+  return after.filter(job => pending.has(job.job_id) && !activeJob(job) && job.state !== 'stale' && !job.parent_job && !job.chain_context)
 }
 
 // The Agents pane: one row per piece of work, a native agent or a csa job (with its continuations).
@@ -333,14 +343,23 @@ export const jobRow = (job: Job, now: number, chain = [job]): AgentRow => {
   const id = job.runtime === 'antigravity' && job.effort && job.model?.endsWith(suffix)
     ? job.model.slice(0, -suffix.length) : job.model
   const model = `${modelName(id) ?? runtimeName(job.runtime)}${effortText(job.effort)}`
-  // A feed with `account_plan` says whose quota the job uses and that, unlike the native agents
-  // beside it, it isn't part of this app. Older feeds only name an extra account.
-  const where = job.account && job.account_plan !== undefined
-    ? `${runtimeName(job.runtime)} (${[job.account, job.account_plan].filter(Boolean).join(', ')}), separate process`
-    : job.account && job.account !== 'primary' ? `${runtimeName(job.runtime)} (${job.account})` : runtimeName(job.runtime)
+  // The legacy feed only distinguished separate processes by their account plan.
+  const runtime = runtimeName(job.runtime)
+  const location = job.backend === 'cloud' ? jobLocation(job) : job.backend ? `${jobLocation(job)} · ${runtime}` : runtime
+  const account = job.backend || job.account_plan !== undefined
+    ? [job.account, job.account_plan].filter(Boolean).join(', ')
+    : job.account !== 'primary' ? job.account : null
+  const process = !job.backend && job.account && job.account_plan !== undefined ? ', separate process' : ''
+  const where = `${location}${account ? ` (${account})` : ''}${process}`
   const title = cleanTitle(job.title) ?? `${runtimeName(job.runtime)} job`
   const continuation = chain.length > 1 ? continuationNote(chain) : undefined
   const open: RowOpen = { kind: 'peek', jobId: job.job_id }
+  if (job.state === 'stale') {
+    return {
+      key: `job-${job.job_id}`, title, meta: `${model} · ${where}`,
+      status: 'unknown', tone: 'warning', line: null, open, sortAt: startedMs ?? 0,
+    }
+  }
   if (active) {
     const waiting = job.state === 'waiting'
     return {
@@ -389,6 +408,7 @@ export const nativeRow = (agent: AgentInfo, now: number): AgentRow => {
 
 export const agentRows = (native: AgentInfo[], jobs: Job[], now: number) => {
   const running: AgentRow[] = []
+  const unknown: AgentRow[] = []
   const finished: AgentRow[] = []
   for (const agent of native) {
     const row = nativeRow(agent, now);
@@ -405,12 +425,11 @@ export const agentRows = (native: AgentInfo[], jobs: Job[], now: number) => {
       Number(superseded.has(a.job_id)) - Number(superseded.has(b.job_id)) ||
       (b.started_at ?? 0) - (a.started_at ?? 0) || b.job_id.localeCompare(a.job_id)
     const latest = chain.sort(newestFirst)[0]!
-    const section = activeJob(latest) ? running : finished
+    const section = activeJob(latest) ? running : latest.state === 'stale' ? unknown : finished
     section.push(jobRow(latest, now, chain))
   }
-  running.sort((a, b) => b.sortAt - a.sortAt)
-  finished.sort((a, b) => b.sortAt - a.sortAt)
-  return { running, finished }
+  for (const section of [running, unknown, finished]) section.sort((a, b) => b.sortAt - a.sortAt)
+  return { running, unknown, finished }
 }
 
 export const workflowActive = (runs: WorkflowRun[]) => runs.reduce((total, run) => total + Object.keys(run.active).length, 0)

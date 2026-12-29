@@ -5,6 +5,8 @@ export type JobCost = {
   tokens?: { input: number | null; output: number | null; cache_read: number | null; cache_write: number | null } | null
 }
 
+export type JobBackend = 'local' | 'bridge' | 'ssh' | 'codespace' | 'cloud'
+
 // The fields after `heartbeat` come from newer csa releases; an older feed leaves them out.
 export type Job = {
   job_id: string
@@ -16,6 +18,8 @@ export type Job = {
   session_id: string | null
   started_at: number | null
   heartbeat: string | null
+  backend?: JobBackend
+  read_only?: boolean
   account?: string | null
   account_plan?: string | null
   effort?: string | null
@@ -71,6 +75,7 @@ export type Reading<T> = { at: number; data: T | null; failed?: true }
 export type QuotaReading = Reading<Usage> & { generatedAt: number | null; refreshing: boolean; refreshFailed?: boolean }
 
 export type Peek = {
+  threadId?: string
   state: string
   // The ending as csa reports it (`success`, `paused`, `usage_limit`, ...); null while it runs.
   outcome: string | null

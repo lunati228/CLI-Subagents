@@ -17,6 +17,12 @@ export const job = {
   heartbeat_at: 1764999890,
 }
 
+export const remoteJob = {
+  ...job, job_id: `bridge-${job.job_id}`, backend: 'bridge' as const, read_only: true, session_id: 'desktop-session',
+  runtime: 'codex', model: 'gpt-6.3-astra', effort: 'high', account: 'primary', account_plan: null,
+  title: 'Review the parser', heartbeat: 'Worker running',
+}
+
 export const usage = {
   generated_at: now,
   accounts: [

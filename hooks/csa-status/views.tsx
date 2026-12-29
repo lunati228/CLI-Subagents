@@ -21,6 +21,7 @@ export type BandModel = {
   five: Gauge | null
   week: Gauge | null
   agents: number | null
+  unknown: number
   session: { age: string; prompts: number } | null
   cost: number | null
   csaMissing: boolean
@@ -110,12 +111,13 @@ export const band = (ui: Ui, columns: number, m: BandModel, press: { agents: Pre
     <Text key="csa-band-agent-count" color="warning" weight="bold" tabular>{`${m.agents}`}</Text>
   ) : null
   const agentPrefix = m.agents ? (compact ? 'Agents (' : '')
-    : m.agents === null || m.agentsStale ? 'Subagents …' : compact ? 'Agents (0)' : 'No subagents running'
+    : m.agents === null || m.agentsStale ? 'Subagents …' : m.unknown ? 'Agents' : compact ? 'Agents (0)' : 'No subagents running'
   const agentSuffix = m.agents ? (compact ? ')' : ` subagent${m.agents === 1 ? '' : 's'} running`) : ''
   const actions = (
     <Box key="csa-band-actions" flexDirection="row" alignItems="center" columnGap="xs" flexShrink={0}>
       <Button key="csa-agents" dimColor={!m.agents} onPress={press.agents}>
         {agentPrefix}{agentCount}{agentSuffix}
+        {m.unknown > 0 && <Text color="warning" tabular>{` · ${m.unknown} unknown`}</Text>}
       </Button>
       {m.agentsStale && <Text size="footnote" dimColor>{'Updating…'}</Text>}
       <Button key="csa-quota" label="Usage" onPress={press.usage} />
@@ -427,6 +429,7 @@ const sectionTitle = (ui: Ui, title: string, count: number) => {
 export const agentsPane = (ui: Ui, m: {
   showAll: boolean
   running: AgentRow[]
+  unknown: AgentRow[]
   finished: AgentRow[]
   workflows: WorkflowGroup[]
   // 0: Finished is one line; else how many of its newest rows show.
@@ -438,7 +441,7 @@ export const agentsPane = (ui: Ui, m: {
 }, press: { scope: (all: boolean) => Press; open: (row: AgentRow) => Press; finished: (shown: number) => Press }) => {
   const { Box, Button, Text } = ui
   const runningCount = m.running.length + m.workflows.reduce((n, run) => n + run.active.length, 0)
-  const empty = runningCount === 0 && m.finished.length === 0
+  const empty = runningCount === 0 && m.unknown.length === 0 && m.finished.length === 0
   const count = (result: RowResult) => m.finished.filter(row => row.result === result).length
   const tallies = ([['failed', 'failed'], ['limit', 'hit usage limit'], ['cancelled', 'cancelled']] as const)
     .map(([result, words]) => ({ result, n: count(result), words }))
@@ -455,10 +458,16 @@ export const agentsPane = (ui: Ui, m: {
       {m.notice && <Text color="warning" wrap="wrap">{m.notice}</Text>}
       <Box flexDirection="column" rowGap="sm">
         {sectionTitle(ui, 'Running', runningCount)}
-        {runningCount === 0 && <Text dimColor>{m.showAll ? 'Nothing running' : 'Nothing running in this session'}</Text>}
+        {runningCount === 0 && m.unknown.length === 0 && <Text dimColor>{m.showAll ? 'Nothing running' : 'Nothing running in this session'}</Text>}
         {m.running.map(row => agentCard(ui, row, press.open))}
         {m.workflows.map(run => workflowCard(ui, run))}
       </Box>
+      {m.unknown.length > 0 && (
+        <Box flexDirection="column" rowGap="sm">
+          {sectionTitle(ui, 'Status unknown', m.unknown.length)}
+          {m.unknown.map(row => agentCard(ui, row, press.open))}
+        </Box>
+      )}
       {m.finished.length > 0 && (
         <Box flexDirection="column" rowGap="sm">
           <Box flexDirection="row">
@@ -488,6 +497,10 @@ export const agentsPane = (ui: Ui, m: {
 }
 
 export type DetailModel = {
+  location: string | null
+  jobId: string
+  threadId?: string
+  readOnly: boolean
   title: string
   // The row's model and effort, shown at once; the job's own report replaces it once read.
   model: string | null
@@ -567,7 +580,7 @@ export const detailPane = (ui: Ui, m: DetailModel, press: {
   const { Box, Button, Text } = ui
   const model = m.model ?? m.data?.model ?? null
   const { state, outcome } = detailStatus(m.data, m.live)
-  const controls = m.own ? jobControls(state, outcome) : { pause: false, resume: false, cancel: false }
+  const controls = m.own && !m.readOnly ? jobControls(state, outcome) : { pause: false, resume: false, cancel: false }
   const showControls = controls.pause || controls.resume || controls.cancel
   const isLive = state === 'running' || state === 'waiting'
   const heartbeat = m.live?.running ? m.live.heartbeat ?? m.data?.now ?? null : m.data?.now ?? null
@@ -583,7 +596,7 @@ export const detailPane = (ui: Ui, m: DetailModel, press: {
         {!m.pending && !m.confirmCancel && controls.resume && <Button key="csa-resume-job" label="Resume" onPress={press.resume} />}
         {!m.pending && !m.confirmCancel && controls.cancel && <Button key="csa-cancel-job" label="Cancel" onPress={press.cancel} />}
       </Box>
-      {m.confirmCancel && !m.pending && (
+      {controls.cancel && m.confirmCancel && !m.pending && (
         <Box flexDirection="row" columnGap="xs" alignItems="center">
           <Text size="footnote" weight="semibold" color="warning">{'Cancel job?'}</Text>
           <Button key="csa-cancel-confirm" label="Yes" onPress={press.confirmCancel} />
@@ -594,11 +607,15 @@ export const detailPane = (ui: Ui, m: DetailModel, press: {
       {showControls && <Text size="footnote" dimColor wrap="wrap">{"Pause keeps the agent's conversation so you can resume it. Cancel ends it."}</Text>}
       <Box flexDirection="column" rowGap="xs">
         <Text size="heading" weight="semibold" wrap="wrap" maxLines={2}>{m.title}</Text>
+        {m.location && (
+          <Text size="footnote" dimColor wrap="wrap">{m.location}{m.readOnly && ' · View only'}</Text>
+        )}
+        {m.readOnly && <Text size="footnote" dimColor wrap="wrap">{m.jobId}{m.threadId && ` · Thread ${m.threadId}`}</Text>}
         {(model || state) && (
           <Text>
             {model && <Text color="warning" weight="semibold">{model}</Text>}
             {model && state && <Text size="footnote" dimColor>{' · '}</Text>}
-            {state && <Text size="footnote" dimColor>{state}</Text>}
+            {state && <Text size="footnote" dimColor>{state === 'stale' ? 'Status unknown' : state}</Text>}
           </Text>
         )}
       </Box>
@@ -622,7 +639,7 @@ export const detailPane = (ui: Ui, m: DetailModel, press: {
           {live.items.slice(-LIVE_SHOWN).reverse().map(item => liveItem(ui, item))}
         </Box>
       )}
-      {m.data && !live && (
+      {m.data && !live && (!m.readOnly || m.data.tools.length > 0) && (
         <Box flexDirection="column" rowGap="xs">
           <Text size="footnote" weight="semibold" dimColor>{'Recent tool calls'}</Text>
           {m.data.tools.length === 0 && <Text size="footnote" dimColor>{'No tool calls yet'}</Text>}

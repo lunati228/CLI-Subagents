@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
-import { combinedCost, costSummary, parseUsage, usageView } from '../hooks/csa-status/data'
-import { job, now } from './csa-panel-fixtures'
+import { activeJob, agentRows, canControl, combinedCost, costSummary, endedJobs, parseJobs, parseUsage, sessionJobs, usageView } from '../hooks/csa-status/data'
+import { job, now, remoteJob } from './csa-panel-fixtures'
 
 // Properties of the pane's figures over seeded random feeds. A failure names its seed.
 const generator = (seed: number) => {
@@ -94,5 +94,29 @@ test('the cost total is the session plus every priced job, and the models add up
     expect(cents(summary.total)).toBe(cents(total))
     expect(cents(shown)).toBe(cents(total))
     expect(summary.models.reduce((sum, model) => sum + model.missingJobs, 0)).toBe(missing)
+  })
+})
+
+test('mixed worker locations never grant remote controls, cross sessions or count stale records as endings', () => {
+  each(300, g => {
+    const jobs = Array.from({ length: g.integer(1, 16) }, (_, i) => {
+      const backend = g.choice(['local', 'bridge', 'ssh', 'codespace', 'cloud'] as const)
+      const session_id = g.choice(['here', 'there', null])
+      const state = g.choice(['queued', 'running', 'waiting', 'stale', 'done', 'failed', 'cancelled'])
+      return {
+        ...remoteJob, job_id: `${backend}-${i}`, backend, session_id, state, read_only: g.chance(0.5),
+        started_at: now - g.integer(0, 1000),
+      }
+    })
+    const parsed = parseJobs({ jobs })!
+    const own = sessionJobs(parsed, 'here', job.cwd)
+    const expected = jobs.filter(j => j.session_id === 'here' || (j.session_id === null && j.backend === 'local' && !j.read_only))
+    expect(own).toEqual(expected)
+    const { running, unknown, finished } = agentRows([], own, now * 1000)
+    expect(running.length).toBe(own.filter(activeJob).length)
+    expect(unknown.length).toBe(own.filter(j => j.state === 'stale').length)
+    expect(finished.length).toBe(own.filter(j => ['failed', 'done', 'cancelled'].includes(j.state)).length)
+    expect(endedJobs(own.map(j => ({ ...j, state: 'running' })), own).length).toBe(finished.length)
+    for (const j of own) expect(canControl(j)).toBe(j.backend === 'local' && !j.read_only)
   })
 })

@@ -5,8 +5,8 @@ import type { AgentInfo, EngineInterface, ModelUsage, ProcessRunResult, Register
 
 import type { Job, JobControlVerb, Limit, Peek, QuotaReading, Reading, Snapshot, WorkflowRun } from '../../types'
 import {
-  activeAgent, activeJob, agentRows, ago, appendLive, appRow, cleanTitle, combinedCost, costSummary, endedJobs, jobRow, modelName,
-  parseFeed, parseJobs, parsePeek, parseUsage, sessionJobs, usageView, windowLabel, workflowActive,
+  activeAgent, activeJob, agentRows, ago, appendLive, appRow, canControl, cleanTitle, combinedCost, costSummary, endedJobs, jobLocation, jobRow, modelName,
+  parseFeed, parseJobs, parsePeek, parseUsage, readOnlyJob, sessionJobs, usageView, windowLabel, workflowActive,
 } from './data'
 import type { AgentRow } from './data'
 import { agentsPane, band, detailPane, splitMeta, spendPane, usagePane } from './views'
@@ -244,23 +244,37 @@ const peeks = new Map<string, Peek>()
 const PEEKS_KEPT = 100
 const PREFETCH_ROWS = 3
 const LIVE_STATES = ['queued', 'running', 'waiting']
-const isFinal = (peek: Peek | undefined): peek is Peek => peek !== undefined && !LIVE_STATES.includes(peek.state)
+const isFinal = (peek: Peek | undefined): peek is Peek => peek !== undefined && peek.state !== 'stale' && !LIVE_STATES.includes(peek.state)
 // csa before `jobs --session` refuses the argument as argparse does (exit 2, "unrecognized
 // arguments"): then its whole recent feed, filtered here. Only that refusal turns the filter off;
 // a slow or failed read is a failed read.
 let hasSessionFilter = true
+let includeRemote = true
 const refusesArgument = (result: ProcessRunResult | null) =>
   result?.exitCode === 2 && /unrecognized arguments/.test(result.stderr)
 
-const readSessionJobs = async ($: EngineInterface): Promise<Job[] | null> => {
-  const [id, cwd] = await Promise.all([$.session.id(), $.session.cwd()])
-  if (hasSessionFilter) {
-    const result = await run(() => $.process.run(['csa', 'jobs', '--json', '--all', '--session', id], { timeoutMs: JOBS_TIMEOUT_MS }))
-    if (!refusesArgument(result)) return parseJobs(json(result))
-    hasSessionFilter = false
+// An older CLI can lack either flag or both. Drop only the named, unsupported flag and
+// remember it for both scopes. A failed session read must never become an unfiltered one.
+const readJobs = async ($: EngineInterface, session?: string): Promise<Job[] | null> => {
+  const argv = ['csa', 'jobs', '--json', '--all']
+  if (includeRemote) argv.push('--include-remote')
+  if (session && hasSessionFilter) argv.push('--session', session)
+  const result = await run(() => $.process.run(argv, { timeoutMs: JOBS_TIMEOUT_MS }))
+  if (refusesArgument(result)) {
+    const unsupported = result!.stderr.split('unrecognized arguments:').at(-1)!.trim().split(/\s+/)
+    const dropRemote = argv.includes('--include-remote') && unsupported.includes('--include-remote')
+    const dropSession = argv.includes('--session') && unsupported.includes('--session')
+    if (dropRemote) includeRemote = false
+    if (dropSession) hasSessionFilter = false
+    if (dropRemote || dropSession) return readJobs($, session)
   }
-  const all = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: JOBS_TIMEOUT_MS })))
-  return all && sessionJobs(all, id, cwd)
+  const data = parseJobs(json(result))
+  return data && session && !argv.includes('--session') ? sessionJobs(data, session, await $.session.cwd()) : data
+}
+
+const readSessionJobs = async ($: EngineInterface) => {
+  const id = await $.session.id()
+  return id ? readJobs($, id) : null
 }
 
 // The pane switches to the job at once, with what its row already knew or a peek read before; the
@@ -296,7 +310,10 @@ const readPeek = async ($: EngineInterface, id: string, request: number, follow 
   await update($, jobDetail, current => {
     if (current?.request !== request) return current
     const { failed: _, ...shown } = current
-    return data === null ? { ...shown, loading: false, failed: true as const } : { ...shown, loading: false, data }
+    if (data === null) return { ...shown, loading: false, failed: true as const }
+    // A recovered worker's fresh status supersedes an indeterminate final live read.
+    const live = shown.live?.state === 'stale' ? null : shown.live
+    return { ...shown, loading: false, live, data }
   })
   if (follow && data && LIVE_STATES.includes(data.state) && request === peekRequest) startLive($, id)
 }
@@ -403,7 +420,7 @@ const readAllJobs = async ($: EngineInterface, now: number) => {
   if (readingAll) return
   readingAll = true
   try {
-    const data = parseJobs(await payload(() => $.process.run(['csa', 'jobs', '--json', '--all'], { timeoutMs: JOBS_TIMEOUT_MS })))
+    const data = await readJobs($)
     const prev = await read($, jobs)
     const next = keptJobs(prev, data, now, true)
     if (next !== prev) await update($, jobs, () => next)
@@ -435,8 +452,10 @@ const pollJobs = async ($: EngineInterface, now: number, agentsShown: boolean, s
   try {
     const [own, showAll] = await Promise.all([read($, ownJobs), read($, allJobs)])
     const reads: Promise<unknown>[] = []
-    // The session's list at the pane's pace only while a pane shows it; else at the band's.
-    if (jobsReady(false, now, (agentsShown && !showAll) || spendShown ? JOBS_PANE_MS : BAND_MS)) {
+    // A personal bridge can update the ledger outside this app, with no tool event to wake us.
+    // Follow active remote jobs at the pane's pace. Idle sessions stay on the band's cadence.
+    const watchingRemote = own?.data?.some(job => activeJob(job) && readOnlyJob(job))
+    if (jobsReady(false, now, (agentsShown && !showAll) || spendShown || watchingRemote ? JOBS_PANE_MS : BAND_MS)) {
       reads.push(readSessionJobs($).then(async data => {
         const prev = await read($, ownJobs)
         const next = keptJobs(prev, data, now, false)
@@ -477,6 +496,7 @@ const refreshSessionJobsNow = async ($: EngineInterface) => {
 
 // The verbs that start or continue a job, as opposed to reading about one (`csa jobs`, `peek`).
 const CSA_JOB_VERBS = new Set(['run', 'message', 'start', 'resume'])
+const REMOTE_JOB_VERBS = new Set(['start', 'reserve', 'cancel', 'collect'])
 
 // Words that only wrap the real command (`time csa run`, `sudo csa ...`, `env FOO=1 csa ...`,
 // `nohup`/`command`/`nice` likewise). Wrappers that take their own arguments (`timeout 30`,
@@ -549,11 +569,14 @@ const startsCsaJob = (command: string) =>
     let at = 0
     while (at < words.length && (CSA_WRAPPERS.has(words[at]!) || /^[A-Za-z_][A-Za-z0-9_]*=\S+$/.test(words[at]!))) at++
     const program = (words[at] ?? '').replace(/^["']|["']$/g, '').split(/[\\/]/).pop()?.replace(/\.exe$/i, '').toLowerCase()
+    if (program === 'csa-cloud') return REMOTE_JOB_VERBS.has(words[at + 1] ?? '')
     if (program !== 'csa') return false
     let verbAt = at + 1
     while (verbAt < words.length && words[verbAt]!.startsWith('-'))
       verbAt += words[verbAt]!.includes('=') || words[verbAt] !== '--account' ? 1 : 2
-    return CSA_JOB_VERBS.has(words[verbAt] ?? '')
+    const verb = words[verbAt] ?? ''
+    if (['remote', 'codespace', 'cloud'].includes(verb)) return REMOTE_JOB_VERBS.has(words[verbAt + 1] ?? '')
+    return CSA_JOB_VERBS.has(verb)
   })
 
 // The job a resume started: the id its output names when the refreshed lists know it, else the
@@ -577,6 +600,11 @@ const controlFailure = (verb: JobControlVerb, result: ProcessRunResult | null) =
 }
 
 const finishJobControl = async ($: EngineInterface, verb: JobControlVerb, id: string) => {
+  // A queued press can outlive the row that offered it.
+  if (!(await read($, ownJobs))?.data?.some(job => job.job_id === id && canControl(job))) {
+    await update($, jobControl, prev => prev?.id === id ? null : prev)
+    return
+  }
   const result = await run(() => $.process.run(['csa', verb, id], { timeoutMs: CONTROL_TIMEOUT_MS }))
   if (result === null || result.exitCode !== 0) {
     await update($, jobControl, prev => prev?.id === id
@@ -784,13 +812,19 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
     const { id, title, loading, data } = detail
     const model = detail.model ?? null
     const live = detail.live ?? null
-    const controlState = control?.id === id ? control : null
+    const ownJob = own?.data?.find(job => job.job_id === id)
+    const job = ownJob ?? all?.data?.find(job => job.job_id === id)
+    const controllable = ownJob !== undefined && canControl(ownJob)
+    const controlState = controllable && control?.id === id ? control : null
     return detailPane(ui, {
       title, model, loading, failed: detail.failed === true,
       data: data && { ...data, model: modelName(data.model) },
       live: live && { items: live.items, heartbeat: live.heartbeat, state: live.state, outcome: live.outcome, running: live.running, failed: live.failed === true },
-      // Only this session's own jobs offer controls: not a helper's, not a chain's context job.
-      own: own?.data?.some(job => job.job_id === id && !job.chain_context && !job.parent_job) ?? false,
+      location: job ? jobLocation(job) : null,
+      readOnly: job ? readOnlyJob(job) : true,
+      jobId: id,
+      threadId: job?.backend === 'bridge' ? data?.threadId : undefined,
+      own: controllable,
       pending: controlState?.pending ?? null,
       confirmCancel: controlState?.confirmCancel === true,
       controlError: controlState?.error ?? null,
@@ -803,10 +837,11 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
   }
 
   const reading = showAll ? all : own
-  const { running, finished } = agentRows(native, reading?.data ?? [], now)
+  const { running, unknown, finished } = agentRows(native, reading?.data ?? [], now)
   return agentsPane(ui, {
     showAll,
     running,
+    unknown,
     finished,
     workflows: (snap?.runs ?? []).map(run => ({
       runId: run.runId,
@@ -1088,6 +1123,7 @@ export const register: Register = (on, options) => {
           five: app?.five ?? null,
           week: app?.week ?? null,
           agents,
+          unknown: csaJobs?.filter(job => job.state === 'stale').length ?? 0,
           session: snap && { age: ago(snap.at - snap.startedAt), prompts: snap.prompts },
           cost: combinedCost(snap?.costUsd ?? null, csaJobs?.filter(job => !job.chain_context) ?? []),
           csaMissing: own !== null && own.data === null,

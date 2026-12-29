@@ -234,7 +234,7 @@ const quotaRow = (ui: Ui, row: QuotaRow, muted: boolean) => {
           <Text dimColor={muted || row.nested} wrap="truncate-end">{row.name}</Text>
           {row.plan && <Text size="footnote" dimColor>{row.plan}</Text>}
         </Box>
-        {row.note && <Text size="footnote" dimColor={!row.noteTone} color={row.noteTone}>{row.note}</Text>}
+        {row.note && <Text size="footnote" dimColor={!row.noteTone} color={row.noteTone} wrap="wrap">{row.note}</Text>}
       </Box>
       {gaugeCell(ui, `${row.key}-5h`, '5-hour', row.five, muted)}
       {gaugeCell(ui, `${row.key}-wk`, 'Weekly', row.week, muted)}
@@ -362,8 +362,7 @@ const card = (ui: Ui, key: string, children: RenderChildren[]) => {
 
 // Every line of a card opens it, so a press lands wherever the card is pressed; the first line
 // keeps the row's own key. A Button holds only Text, so each line is its own. Amber belongs to
-// the model here: of the running states only the one that waits on the person takes it, and a
-// finished row's status takes its result's colour (RESULT_TONE).
+// the model and waiting states here. A finished row's status takes its result's colour (RESULT_TONE).
 const agentCard = (ui: Ui, row: AgentRow, open: (row: AgentRow) => Press) => {
   const { Box, Button, Text } = ui
   const { model, rest } = splitMeta(row.meta)

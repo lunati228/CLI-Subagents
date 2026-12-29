@@ -48,8 +48,18 @@ test('every csa job opens its details, and an agent of the retired viewers is a 
   expect(row.title).toBe('Fill the quota windows')
   expect(row.meta).toBe('Sol 6.2 high · Codex (free)')
   expect(row.line).toBe(job.heartbeat)
-  expect(row.open).toEqual({ kind: 'peek', jobId: 'sol' })
+  expect(row.open).toEqual({ kind: 'peek', jobId: 'sol', remote: false })
   expect(running.find(r => r.key === 'native-relay')!.open).toEqual({ kind: 'view', agentId: 'relay' })
+})
+
+test('only local waiting jobs need answers, remote reservations stay pending', () => {
+  for (const backend of ['cloud', 'ssh', 'codespace', 'local', undefined] as const) {
+    const remote = backend !== undefined && backend !== 'local'
+    const waiting = { ...job, backend, state: 'waiting' }
+    const row = agentRows([], [waiting], now * 1000).running[0]!
+    expect(row.status).toBe(remote ? 'pending' : 'needs an answer')
+    expect(row.tone).toBe('warning')
+  }
 })
 
 test('finished rows carry outcome and duration, never a heartbeat', () => {
@@ -120,9 +130,29 @@ test('usage hides key-only accounts and treats a passed timestamped reset as ref
   expect(seat.kind === 'row' && seat.five).toEqual({ left: null, reset: 'refreshing' })
   expect(seat.plan).toBe(null)
   const codex = view.sections[1]!.items[0]!
-  expect(codex.kind === 'row' && [codex.name, codex.plan, codex.note]).toEqual(['Main', 'Pro', 'up to 8 jobs · updated 2h 46m ago'])
+  expect(codex.kind === 'row' && [codex.name, codex.plan, codex.note]).toEqual(['Main', 'Pro', '1/8 jobs · updated 2h 46m ago'])
   expect(view.sections[2]!.items.map(item => item.kind)).toEqual(['row'])
   expect(view.tightest).toEqual({ name: 'Codex Main', window: 'weekly', left: 10, reset: '3d 11h' })
+})
+
+test('usage shows occupancy per seat, keeping the old capacity label when counts are absent', () => {
+  const seat = fullUsage.accounts[0]!
+  const { running_jobs: _, ...legacy } = usage.accounts[0]!
+  const accounts = [
+    { ...seat, running_jobs: 2, max_jobs: 3 },
+    { ...seat, account: 'second', running_jobs: 0, max_jobs: 6 },
+    legacy,
+    { ...legacy, account: 'spare', running_jobs: 1, max_jobs: 4 },
+  ]
+  const rows = usageView(parseUsage({ accounts, spend: [] }), [], now * 1000)
+    .sections.flatMap(section => section.items).filter(item => item.kind === 'row')
+  const note = (name: string) => rows.find(row => row.name === name)?.note
+  expect(note('CLI seat')).toBe('2/3 jobs · checked <1m ago')
+  expect(note('second')).toBe('0/6 jobs · checked <1m ago')
+  expect(note('Fable')).toBe(null)
+  expect(note('Main')).toBe('up to 8 jobs · updated 2h 46m ago')
+  expect(note('spare')).toContain('1/4 jobs')
+  expect(parseUsage({ accounts: [{ ...seat, running_jobs: 'two' }], spend: [] })).toBe(null)
 })
 
 test('usage puts important pools first and leaves muted pools out of the closest-limit summary', () => {

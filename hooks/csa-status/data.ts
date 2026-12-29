@@ -30,7 +30,8 @@ const LOCATIONS: Record<JobBackend, string> = {
   local: 'Local', bridge: 'PC bridge', ssh: 'SSH', codespace: 'Codespace', cloud: 'Codex Cloud',
 }
 export const jobLocation = (job: Job) => LOCATIONS[job.backend ?? 'local']
-export const readOnlyJob = (job: Job) => job.read_only === true || (job.backend ?? 'local') !== 'local'
+const remoteJob = (job: Job) => (job.backend ?? 'local') !== 'local'
+export const readOnlyJob = (job: Job) => job.read_only === true || remoteJob(job)
 export const canControl = (job: Job) => !readOnlyJob(job) && !job.chain_context && !job.parent_job
 
 const isJob = (row: unknown): row is Job =>
@@ -55,7 +56,7 @@ const isAccount = (row: unknown): row is Account =>
   record(row) && text(row.runtime) && text(row.account) && nullableText(row.plan) &&
   text(row.state) && nullableNumber(row.cooldown_until) && nullableNumber(row.updated_at) &&
   optional(row.checked_at, nullableNumber) && optional(row.check_failed, v => typeof v === 'boolean') &&
-  optional(row.max_jobs, nullableNumber) &&
+  optional(row.running_jobs, nullableNumber) && optional(row.max_jobs, nullableNumber) &&
   arrayOf(row.windows, isWindow) && optional(row.label, nullableText) && optional(row.provider, nullableText) &&
   optional(row.kind, nullableText) && optional(row.primary, v => typeof v === 'boolean')
 
@@ -249,8 +250,8 @@ export const endedJobs = (before: Job[] | null, after: Job[]) => {
 
 // The Agents pane: one row per piece of work, a native agent or a csa job (with its continuations).
 
-export type RowOpen = { kind: 'view'; agentId: string } | { kind: 'peek'; jobId: string } | null
-// Amber for running work that waits on the person; a finished row's colour comes from its result.
+export type RowOpen = { kind: 'view'; agentId: string } | { kind: 'peek'; jobId: string; remote: boolean } | null
+// Amber for a pending reservation or a question. A finished row's colour comes from its result.
 export type RowTone = 'warning' | undefined
 // How a finished piece of work ended, or that it was paused, which sets its status colour.
 export type RowResult = 'done' | 'failed' | 'limit' | 'cancelled' | 'paused'
@@ -353,7 +354,7 @@ export const jobRow = (job: Job, now: number, chain = [job]): AgentRow => {
   const where = `${location}${account ? ` (${account})` : ''}${process}`
   const title = cleanTitle(job.title) ?? `${runtimeName(job.runtime)} job`
   const continuation = chain.length > 1 ? continuationNote(chain) : undefined
-  const open: RowOpen = { kind: 'peek', jobId: job.job_id }
+  const open: RowOpen = { kind: 'peek', jobId: job.job_id, remote: remoteJob(job) }
   if (job.state === 'stale') {
     return {
       key: `job-${job.job_id}`, title, meta: `${model} · ${where}`,
@@ -361,10 +362,12 @@ export const jobRow = (job: Job, now: number, chain = [job]): AgentRow => {
     }
   }
   if (active) {
+    // The remote ledger reserves a slot before dispatch. Only local workers can ask a question.
     const waiting = job.state === 'waiting'
+    const question = waiting && !open.remote
     return {
       key: `job-${job.job_id}`, title, meta: `${model} · ${where}`,
-      status: waiting ? 'needs an answer' : startedMs === null ? 'running' : ago(now - startedMs),
+      status: question ? 'needs an answer' : waiting ? 'pending' : startedMs === null ? 'running' : ago(now - startedMs),
       tone: waiting ? 'warning' : undefined,
       line: heartbeatLine(job), continuation, open, sortAt: startedMs ?? now,
     }
@@ -541,9 +544,12 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
     const name = accountName(account)
     const plan = planBadge(account.plan)
     const status = accountNote(account, now)
+    const capacity = account.max_jobs == null ? null
+      : account.running_jobs == null ? `up to ${account.max_jobs} jobs` : `${account.running_jobs}/${account.max_jobs} jobs`
+    const withCapacity = (note: string | null) => [capacity, note].filter(Boolean).join(' · ') || null
     const row = (label: string, windows: QuotaWindow[], options: Partial<QuotaRow> = {}): QuotaRow => ({
       kind: 'row', key: `${account.runtime}-${account.account}-${label}`, name: label, plan,
-      note: status.note, noteTone: status.tone, nested: false,
+      note: withCapacity(status.note), noteTone: status.tone, nested: false,
       five: gauge(pick(windows, '5-hour'), now), week: gauge(pick(windows, 'Weekly'), now), ...options,
     })
     if (planSeat) {
@@ -553,14 +559,11 @@ export const usageView = (usage: Usage | null, limits: Limit[], nowMs: number) =
       const lastReading = fresh && account.check_failed ? `figures from ${ago((now - account.updated_at!) * 1000)} ago` : null
       const note = [checked, account.check_failed ? 'refresh failed' : observed && !fresh ? 'figures expired' : status.note, lastReading]
         .filter(Boolean).join(' · ') || null
-      add('claude', row(name, fresh ? account.windows.filter(w => w.group === null) : [], { note }))
+      add('claude', row(name, fresh ? account.windows.filter(w => w.group === null) : [], { note: withCapacity(note) }))
       const fable = fresh ? account.windows.filter(w => w.group === 'Fable') : []
       if (fable.length) add('claude', row('Fable', fable, { plan: null, nested: true, note: null, noteTone: undefined }))
     } else if (provider === 'codex' && isPrimary(account) && plan !== 'Free') {
-      const capacity = account.max_jobs == null ? null : `up to ${account.max_jobs} jobs`
-      add('codex', row(name, account.windows, {
-        note: [capacity, status.note].filter(Boolean).join(' · ') || null, summaryName: `Codex ${name}`,
-      }))
+      add('codex', row(name, account.windows, { summaryName: `Codex ${name}` }))
     } else if (provider === 'antigravity') {
       const groups = [...new Set(account.windows.map(w => w.group))]
       for (const group of groups.length ? groups : [null]) {

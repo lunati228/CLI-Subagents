@@ -51,6 +51,7 @@ export type Account = {
   updated_at: number | null
   checked_at?: number | null
   check_failed?: boolean
+  running_jobs?: number | null
   max_jobs?: number | null
   windows: QuotaWindow[]
   label?: string | null
@@ -117,6 +118,7 @@ export type Live = {
 // `model`: the row's model and effort, shown before the peek arrives. `failed`: the last read
 // failed and `data`, if any, is from before it. `live`: the job's live feed, read while it runs.
 export type JobDetail = {
+  remote?: boolean
   request: number; id: string; title: string; model?: string | null; loading: boolean; data: Peek | null; failed?: true
   live?: Live | null
 }

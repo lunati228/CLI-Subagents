@@ -703,6 +703,70 @@ test('session scope counts active remote workers, keeps stale jobs separate and 
   await band.unmount()
 })
 
+test('an open remote detail follows pending, stale and recovered status until completion', async ($, on) => {
+  const cloud = { ...remoteJob, job_id: `cloud-${job.job_id}`, backend: 'cloud' as const, state: 'waiting', heartbeat: 'Reservation pending' }
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], external: [cloud] }
+  const { calls, clock } = panelWorld(on, w)
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  await clock.advance(1)
+  await pane.press({ key: `csa-open-job-${cloud.job_id}` })
+  await clock.advance(1)
+  expect(await paneText(pane)).not.toContain('waiting')
+  expect(await pane.find({ type: 'Text', text: 'pending' })).toBeDefined()
+  w.external = [{ ...cloud, state: 'stale', heartbeat: 'Check the original job' }]
+  await clock.advance(10_000)
+  expect(await paneText(pane)).toContain('Status unknown')
+  const reads = () => calls.filter(call => call.startsWith(`csa peek ${cloud.job_id} `)).length
+  const staleReads = reads()
+  await clock.advance(9_999)
+  expect(reads()).toBe(staleReads)
+  w.external = [{ ...cloud, state: 'done', heartbeat: 'Ready for local review' }]
+  await clock.advance(1)
+  expect(reads()).toBe(staleReads + 1)
+  const detail = await paneText(pane)
+  expect(detail).toContain('Ready for local review')
+  expect(detail).toContain('Codex Cloud · View only')
+  for (const label of ['Status unknown', 'Reservation pending', 'Pause', 'Resume', 'Cancel']) expect(detail).not.toContain(label)
+  await clock.advance(20_000)
+  expect(reads()).toBe(staleReads + 1)
+})
+
+test('a remote detail opened stale retries failed reads, follows recovery and stops on back', async ($, on) => {
+  const stale = { ...remoteJob, state: 'stale', heartbeat: 'Check the original job' }
+  const w: World = { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], external: [stale], peekFails: true }
+  const { calls, clock } = panelWorld(on, w)
+  await attachDesktop($, clock)
+  const band = await mountBand($)
+  await band.press({ key: 'csa-agents' })
+  const pane = await mountPane($, 'csa-agents')
+  await clock.advance(1)
+  await pane.press({ key: `csa-open-job-${stale.job_id}` })
+  await clock.advance(1)
+  expect(await paneText(pane)).toContain('Job details unavailable')
+  w.peekFails = false
+  await clock.advance(10_000)
+  expect(await paneText(pane)).toContain('Status unknown')
+  w.peekFails = true
+  await clock.advance(10_000)
+  expect(await paneText(pane)).toContain("Couldn't refresh")
+  w.peekFails = false
+  w.external = [remoteJob]
+  await clock.advance(10_000)
+  const detail = await paneText(pane)
+  expect(detail).toContain('Worker running')
+  expect(detail).toContain('PC bridge · View only')
+  expect(detail).not.toContain('Status unknown')
+  expect(detail).not.toContain('Pause')
+  await pane.press({ key: 'csa-back' })
+  const peeks = () => calls.filter(call => call.startsWith(`csa peek ${stale.job_id} `)).length
+  const before = peeks()
+  await clock.advance(20_000)
+  expect(peeks()).toBe(before)
+})
+
 test('an older CLI drops only --include-remote once and still scopes jobs by session', async ($, on) => {
   const { calls, clock } = panelWorld(on, { agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [], legacyJobs: true })
   await attachDesktop($, clock)
@@ -1156,6 +1220,7 @@ test('Usage opens on the shared snapshot at once and refreshes in the background
   expect(text).toContain('40%')
   expect(text).toContain('resets 1h 59m')
   expect(text).toContain('Fable')
+  expect(text).toContain('1/8 jobs · checked')
   expect(text).toContain('DeepSeek (OpenRouter)')
   expect(text).toContain('$3.20 of $20.00')
   expect(text).toContain('api-key · 7 days')

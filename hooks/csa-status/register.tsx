@@ -280,13 +280,14 @@ const readSessionJobs = async ($: EngineInterface) => {
 // The pane switches to the job at once, with what its row already knew or a peek read before; the
 // peek runs after the press has returned, so a slow read never holds the press, and a later press
 // supersedes it. A finished job's kept peek is final: no read, unless Refresh asks for one.
-const loadJob = async ($: EngineInterface, id: string, title: string, model: string | null = null, force = false) => {
+const loadJob = async ($: EngineInterface, id: string, title: string, model: string | null = null,
+  { force = false, remote = false }: { force?: boolean; remote?: boolean } = {}) => {
   const request = ++peekRequest
   const known = peeks.get(id)
   const settled = !force && isFinal(known)
   if (liveId !== id) stopLive()
   await update($, jobDetail, before => request !== peekRequest ? before : ({
-    request, id, title, model: model ?? (before?.id === id ? before.model ?? null : null),
+    request, id, title, remote, model: model ?? (before?.id === id ? before.model ?? null : null),
     loading: !settled, data: known ?? (before?.id === id ? before.data : null),
     live: before?.id === id ? before.live ?? null : null,
   }))
@@ -307,15 +308,20 @@ const fetchPeek = async ($: EngineInterface, id: string) => {
 const readPeek = async ($: EngineInterface, id: string, request: number, follow = true) => {
   if (request !== peekRequest) return
   const data = await fetchPeek($, id)
-  await update($, jobDetail, current => {
+  const detail = await update($, jobDetail, current => {
     if (current?.request !== request) return current
     const { failed: _, ...shown } = current
     if (data === null) return { ...shown, loading: false, failed: true as const }
     // A recovered worker's fresh status supersedes an indeterminate final live read.
-    const live = shown.live?.state === 'stale' ? null : shown.live
+    const live = shown.remote || shown.live?.state === 'stale' ? null : shown.live
     return { ...shown, loading: false, live, data }
   })
-  if (follow && data && LIVE_STATES.includes(data.state) && request === peekRequest) startLive($, id)
+  if (request !== peekRequest || detail?.request !== request) return
+  if (detail.remote && data && isFinal(data)) {
+    if (liveId === id) stopLive()
+  } else if (follow && (detail.remote || (data && LIVE_STATES.includes(data.state)))) {
+    startLive($, id, detail.remote)
+  }
 }
 
 // The open job's live feed (`csa peek <job> --json --since <cursor>`, docs/live-feed.md): read
@@ -340,12 +346,13 @@ const stopLive = () => {
   liveWaitTicks = 0
 }
 
-const startLive = ($: EngineInterface, id: string) => {
+const startLive = ($: EngineInterface, id: string, remote = false) => {
   if (liveId === id) return
   stopLive()
   liveId = id
-  liveTimer = $.clock.every(LIVE_MS, () => void readLive($, id).catch(() => undefined))
-  $.clock.after(1, () => void readLive($, id).catch(() => undefined))
+  const poll = () => void readLive($, id).catch(() => undefined)
+  liveTimer = $.clock.every(remote ? JOBS_PANE_MS : LIVE_MS, poll)
+  if (!remote) $.clock.after(1, poll)
 }
 
 const readLive = async ($: EngineInterface, id: string) => {
@@ -364,6 +371,12 @@ const readLive = async ($: EngineInterface, id: string) => {
   }
   liveReading = true
   try {
+    // A remote feed only repeats its status notice. Refresh the full status while visible,
+    // including unknown observations that can recover after a missed heartbeat.
+    if (detail.remote) {
+      if (!detail.loading) await readPeek($, id, detail.request, false)
+      return
+    }
     const argv = ['csa', 'peek', id, '--json', '--since', detail.live?.cursor ?? '0']
     const result = await run(() => $.process.run(argv, { timeoutMs: COMMAND_TIMEOUT_MS }))
     // Another job opened while this read ran: its answer is not wanted.
@@ -621,18 +634,18 @@ const finishJobControl = async ($: EngineInterface, verb: JobControlVerb, id: st
   // The kept live feed still says the old state and would outrank the fresh peek; drop it.
   await update($, jobDetail, prev => prev?.id === id ? { ...prev, live: null } : prev)
   if (verb !== 'resume') {
-    await loadJob($, id, current.title, current.model ?? null, true)
+    await loadJob($, id, current.title, current.model ?? null, { force: true })
     return
   }
   // A resume is a new job continuing this one; the detail follows it as the same agent.
   const all = await read($, jobs)
   const nextId = continuationId(result.stdout, ownData, all?.data ?? null, id)
   if (nextId === null || nextId === id) {
-    await loadJob($, id, current.title, current.model ?? null, true)
+    await loadJob($, id, current.title, current.model ?? null, { force: true })
     return
   }
   const next = [...(ownData ?? []), ...(all?.data ?? [])].find(job => job.job_id === nextId)
-  await loadJob($, nextId, next ? cleanTitle(next.title) ?? current.title : current.title, current.model ?? null, true)
+  await loadJob($, nextId, next ? cleanTitle(next.title) ?? current.title : current.title, current.model ?? null, { force: true })
 }
 
 // Pressing a control again while one runs changes nothing.
@@ -780,7 +793,7 @@ const openRow = ($: EngineInterface, row: AgentRow) => async () => {
   } else if (row.open?.kind === 'peek') {
     await update($, viewDenied, () => null)
     await update($, jobControl, () => null)
-    await loadJob($, row.open.jobId, row.title, splitMeta(row.meta).model)
+    await loadJob($, row.open.jobId, row.title, splitMeta(row.meta).model, { remote: row.open.remote })
   }
 }
 
@@ -814,14 +827,14 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
     const live = detail.live ?? null
     const ownJob = own?.data?.find(job => job.job_id === id)
     const job = ownJob ?? all?.data?.find(job => job.job_id === id)
-    const controllable = ownJob !== undefined && canControl(ownJob)
+    const controllable = !detail.remote && ownJob !== undefined && canControl(ownJob)
     const controlState = controllable && control?.id === id ? control : null
     return detailPane(ui, {
       title, model, loading, failed: detail.failed === true,
-      data: data && { ...data, model: modelName(data.model) },
+      data: data && { ...data, model: modelName(data.model), state: detail.remote && data.state === 'waiting' ? 'pending' : data.state },
       live: live && { items: live.items, heartbeat: live.heartbeat, state: live.state, outcome: live.outcome, running: live.running, failed: live.failed === true },
       location: job ? jobLocation(job) : null,
-      readOnly: job ? readOnlyJob(job) : true,
+      readOnly: detail.remote || !job || readOnlyJob(job),
       jobId: id,
       threadId: job?.backend === 'bridge' ? data?.threadId : undefined,
       own: controllable,
@@ -829,7 +842,7 @@ const renderAgents = async ($: EngineInterface, e: RenderInput<'Pane', 'desktop'
       confirmCancel: controlState?.confirmCancel === true,
       controlError: controlState?.error ?? null,
     }, {
-      back: () => clearJob($), refresh: () => loadJob($, id, title, model, true),
+      back: () => clearJob($), refresh: () => loadJob($, id, title, model, { force: true, remote: detail.remote }),
       pause: () => runJobControl($, 'pause', id), resume: () => runJobControl($, 'resume', id),
       cancel: () => askCancel($, id), confirmCancel: () => runJobControl($, 'cancel', id),
       dismissCancel: () => dismissCancel($, id),

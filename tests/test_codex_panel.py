@@ -98,6 +98,74 @@ class FeedTests(TempHome):
         with patch.object(data.peek, "snapshot", return_value=entry):
             self.assertNotIn("private", str(data._detail("job-1")))
 
+    def test_detail_tracks_the_same_local_state_as_the_list(self):
+        job = jobs.create_job(runtime="claude", prompt="Test status", cwd=str(self.project), start=False)["job_id"]
+        feed = data.Feed()
+        request = {"view": "jobs", "scope": "session"}
+        feed.read(request)
+        detail = dict(request, view="detail", job=job)
+        with patch.object(data.peek.messages, "open_questions", return_value=[{"text": "private"}]):
+            jobs.update_status(job, state="running")
+            for row in (feed.read(detail), feed.read(request)["jobs"][0]):
+                self.assertEqual(row["state"], "waiting")
+                self.assertNotIn("private", str(row))
+        for state, outcome, expected in (
+                ("starting", None, "running"), ("queued", None, "queued"), ("running", None, "running"),
+                ("paused", "paused", "paused"), ("done", "cancelled", "cancelled"), ("done", "error", "failed"),
+                ("done", "usage_limit", "failed"), ("done", "success", "done")):
+            with self.subTest(state=state, outcome=outcome):
+                jobs.update_status(job, state=state, outcome=outcome)
+                for row in (feed.read(detail), feed.read(request)["jobs"][0]):
+                    self.assertEqual((row["state"], row["outcome"]), (expected, outcome))
+
+    def test_open_remote_detail_follows_pending_stale_then_review(self):
+        job = "20260101-120001-aaa111"
+        folder = self.home / "cloud" / "jobs" / job
+        write_json(folder / "plan.json", {"job": job, "model": "gpt-6.3-astra", "account": "primary",
+                                         "effort": "high", "created": 1000, "paths": []})
+        status = {"owner_session": "host-thread", "state": "unresolved", "remote_pending": True}
+        write_json(folder / "status.json", status)
+        feed = data.Feed()
+        request = {"view": "jobs", "scope": "session"}
+        detail = dict(request, view="detail", job="cloud-" + job)
+        with patch("time.time", return_value=1001) as clock:
+            self.assertEqual(feed.read(request)["jobs"][0]["state"], "waiting")
+            self.assertEqual(feed.read(detail)["state"], "waiting")
+            clock.return_value = 1200
+            self.assertEqual(feed.read(detail)["state"], "stale")
+            self.assertEqual(feed.read(request)["jobs"][0]["state"], "stale")
+            write_json(folder / "status.json", dict(status, state="review", collected_at=1200))
+            self.assertEqual(feed.read(detail)["state"], "done")
+
+    def test_cold_usage_skips_job_repair_and_cache_generation(self):
+        job = jobs.create_job(runtime="claude", prompt="Check cache", cwd=str(self.project), start=False)["job_id"]
+        status = jobs.job_dir(job) / "status.json"
+        status.write_bytes(b"{")
+        cache = state_dir() / "usage-snapshot.json"
+        feed = data.Feed()
+        self.assertTrue(feed.read({"view": "usage"})["pending"])
+        self.assertEqual(status.read_bytes(), b"{")
+        self.assertFalse(cache.exists())
+        self.assertFalse(self.record.exists())
+
+    def test_usage_skips_outdated_configuration_and_recovers_on_refresh(self):
+        cache = state_dir() / "usage-snapshot.json"
+        report = {"generated_at": 12345, "accounts": [{"account": "old", "windows": []}], "spend": []}
+        write_json(cache, report)
+        os.utime(cache, (1, 1))
+        feed = data.Feed()
+        with patch.object(data.usage_view, "snapshot", side_effect=AssertionError):
+            pending = feed.read({"view": "usage"})
+            self.assertTrue(pending["pending"])
+            self.assertEqual(pending["accounts"], [])
+            self.assertEqual(json.loads(cache.read_text(encoding="utf-8")), report)
+            report["accounts"][0].update(account="new", check_failed=True)
+            write_json(cache, report)
+            updated = feed.read({"view": "usage"})
+            self.assertFalse(updated["pending"])
+            self.assertEqual(updated["accounts"][0]["account"], "new")
+            self.assertTrue(updated["accounts"][0]["stale"])
+
     def test_usage_reads_cache_only_and_projects_caps(self):
         usage = {"generated_at": 12345, "accounts": [{"account": "main", "runtime": "codex", "check_error": "private",
                      "windows": [{"name": "week", "left_percent": 15.0, "resets_at": 34567, "notes": "private"}]}],

@@ -9,7 +9,6 @@ import threading
 from typing import Any
 
 from cli_subagents import jobs, peek, usage_view
-from cli_subagents.config import load_config
 
 Row = dict[str, Any]
 JOB_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -41,7 +40,9 @@ def _fields(row: Row, strings: str, numbers: str = "") -> Row:
 
 
 def _usage() -> Row:
-    data = usage_view.json_snapshot(load_config, cached=True)
+    data = usage_view.cached_snapshot()
+    if data is None:
+        return {"generated_at": None, "pending": True, "accounts": [], "spend": []}
     accounts = []
     for row in data["accounts"]:
         account = _fields(row, "account runtime label plan state", "running_jobs max_jobs updated_at cooldown_until")
@@ -82,8 +83,8 @@ def _detail(job_id: str) -> Row:
     if entry.get("read_only"):
         data["activity"] = _text(entry.get("heartbeat"))
         data["thread"] = _text(entry.get("thread_id"))
-    if entry.get("open_questions") and data["state"] in ("starting", "running", "queued"):
-        data["state"] = "waiting"
+    else:
+        data["state"], _ = peek.pane_state(job_id, entry, entry["state"])
     data["tools"] = [_fields(call, "tool status") for call in entry.get("tool_calls", [])[-8:]]
     return data
 

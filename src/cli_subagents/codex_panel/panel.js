@@ -62,7 +62,7 @@ function status(job) {
 function activity(job) {
   const text = status(job);
   const tone = ["Failed", "Usage limit"].includes(text) ? "error"
-    : ["Paused", "Queued", "Pending", "Needs an answer", "Status unknown"].includes(text) ? "warning" : "dot";
+    : ["Cancelled", "Paused", "Queued", "Pending", "Needs an answer", "Status unknown"].includes(text) ? "warning" : "dot";
   const label = job.backend !== "local" ? job.activity : job.state === "running" && cap(job.activity);
   return span("line", span(tone, "●"), " ", label || text);
 }
@@ -116,7 +116,7 @@ function detail(info) {
     fact(label, cap(check) || "Unverified", check === "mismatch" ? "error" : "");
   }
   if (job.continues) fact("Continues", job.continues);
-  if (info.elapsed_seconds != null) fact("Elapsed", age(info.elapsed_seconds));
+  if (job.state !== "stale" && info.elapsed_seconds != null) fact("Elapsed", age(info.elapsed_seconds));
   const tools = info.tools.map(t => el("div", "pair", t.tool || "Tool", span("meta", t.status || "")));
   return [el("h2", "detail", span("model", model(job)), job.title || job.job_id), route(job), activity(job), facts,
     heading("Recent tools"), tools.length ? el("div", "card tools", ...tools) : note("No tool activity reported.")];
@@ -132,9 +132,12 @@ function meter(label, percent, value, reset) {
 function usage(data) {
   const stale = t => t != null && now() - t > 1800;
   const list = [heading("Account usage")];
-  const snapshot = data.generated_at ? " · " + age(now() - data.generated_at) + " ago" : "";
-  list.push(note("Cached" + snapshot + ". Run csa usage --json --refresh in a terminal to update provider readings."));
-  if (!data.accounts.length) list.push(note("No configured accounts."));
+  const action = "Run csa usage --json --refresh in a terminal, then refresh this panel.";
+  if (data.generated_at == null) return [...list, note("Usage pending. " + action)];
+  const snapshot = join("Cached " + age(now() - data.generated_at) + " ago",
+    data.pending ? "Refresh pending" : stale(data.generated_at) && "Stale");
+  list.push(note(snapshot + ". " + action));
+  if (!data.accounts.length && !data.pending) list.push(note("No configured accounts."));
   for (const a of data.accounts) {
     const old = data.pending || stale(data.generated_at) || stale(a.updated_at) || a.stale;
     const slots = a.max_jobs != null && a.running_jobs != null ? a.running_jobs + "/" + a.max_jobs + " jobs" : "";

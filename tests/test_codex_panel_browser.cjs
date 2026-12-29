@@ -48,6 +48,9 @@ function fixture() {
   const job = "20260101-120001-aaa111";
   save("cloud/jobs/" + job + "/plan.json", {...remote,job,paths:[],created:now-350});
   save("cloud/jobs/" + job + "/status.json", {state:"unresolved",owner_session:"sample",remote_pending:true});
+}
+function usageFixture() {
+  const now = Math.floor(Date.now() / 1000);
   save("state/usage-snapshot.json", {generated_at:now,accounts:[
     {account:"primary",runtime:"codex",plan:"Pro",state:"ok",running_jobs:2,max_jobs:4,updated_at:now,windows:[
       {name:"5h",left_percent:83,resets_at:now+4600},{name:"week",left_percent:17,resets_at:now+80000}]},
@@ -72,6 +75,7 @@ async function companion(browser) {
   page.on("pageerror", e => failures.push(e.message));
   page.on("request", r => {if (!r.url().startsWith(new URL(url).origin + "/")) failures.push("external request");});
   const started = Date.now();
+  await page.clock.install();
   await page.goto(url);
   await page.getByText("Running 3", {exact:true}).waitFor();
   console.log("CLI to first visible rows after URL (ms)", Date.now() - started);
@@ -88,12 +92,23 @@ async function companion(browser) {
   assert.match(await page.locator("main").textContent(), /Bash/);
   await capture(page, "detail");
   await page.locator("#back").click();
+  await page.locator("[id^=job-cloud-]").click();
+  await page.getByText(/Status unknown.*Check the original/).waitFor();
+  assert.equal(await page.getByText("Elapsed", {exact:true}).count(), 0);
+  await page.locator("#back").click();
   await page.locator("#all").click();
   await page.getByText("Another session", {exact:false}).first().waitFor();
   await page.setViewportSize({width:320,height:780});
   await capture(page, "narrow");
   await page.locator("[data-view=usage]").click();
+  await page.getByText(/Usage pending.*csa usage --json --refresh/).waitFor();
+  assert.doesNotMatch(await page.locator("main").textContent(), /No configured accounts/);
+  assert.ok(!fs.existsSync(path.join(home, "state/usage-snapshot.json")));
+  await capture(page, "pending");
+  usageFixture();
+  await page.clock.fastForward(30000);
   await page.getByText("83% left").waitFor();
+  await page.getByText("Full · Stale").waitFor();
   assert.doesNotMatch(await page.locator("main").textContent(), /11% left/);
   await capture(page, "usage");
   await page.locator("[data-view=spend]").click();
@@ -126,7 +141,9 @@ async function native(browser) {
   const page = await browser.newPage({viewport:{width:540,height:780}});
   await page.route("https://panel.invalid/", route => route.fulfill({contentType:"text/html", body:"<!doctype html><body>"}));
   await page.goto("https://panel.invalid/");
-  await page.exposeFunction("readPanel", params => call("tools/call", params));
+  await page.clock.install();
+  let failRead = false;
+  await page.exposeFunction("readPanel", params => failRead ? {isError:true} : call("tools/call", params));
   await page.evaluate(({html, opened}) => {
     const frame = document.createElement("iframe");
     frame.style.cssText = "width:100%;height:760px;border:none";
@@ -145,7 +162,28 @@ async function native(browser) {
   await app.getByText("Running 3").waitFor();
   await capture(page, "native");
   save("jobs/task-a/status.json", {state:"done",runtime:"claude",outcome:"cancelled"});
-  await app.getByText("Running 2").waitFor({timeout:18000});
+  await page.clock.fastForward(10000);
+  await app.getByText("Running 2").waitFor();
+  await app.locator("#finished").click();
+  await app.locator("#job-task-a .warning").waitFor();
+  await app.locator("#job-task-a").click();
+  await app.locator(".line .warning").waitFor();
+  assert.match(await app.locator(".line").textContent(), /Cancelled/);
+  await app.locator("#back").click();
+  await app.locator("#job-task-b").click();
+  await app.locator(".line .dot").waitFor();
+  failRead = true;
+  await page.clock.fastForward(4000);
+  await app.getByText(/Showing an earlier reading/).waitFor();
+  failRead = false;
+  save("jobs/task-b/status.json", {state:"done",runtime:"codex",outcome:"error"});
+  await page.clock.fastForward(30000);
+  await app.locator(".line .error").waitFor();
+  assert.match(await app.locator(".line").textContent(), /Failed/);
+  assert.equal(await app.locator("#notice").textContent(), "");
+  await capture(page, "failed");
+  await app.locator("#back").click();
+  await app.locator("#job-task-b .error").waitFor();
   await app.locator("#all").click();
   await app.getByText("Another session", {exact:false}).first().waitFor();
   await page.close();

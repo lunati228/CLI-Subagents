@@ -1011,6 +1011,10 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     jobs_format.add_argument("--json", action="store_true", help="Print active jobs as JSON.")
     jobs_format.add_argument("--resumable", action="store_true",
                              help="Only stopped jobs that can be continued and that no later job continued.")
+    panel = sub.add_parser("panel", help="Open the read-only local Usage and Agents panel.")
+    panel.add_argument("--session", metavar="ID", help="Show jobs for this host session.")
+    panel.add_argument("--no-open", action="store_true", help="Print the private URL without opening a browser.")
+
     usage_parser = sub.add_parser("usage", help="Show account usage and spend caps.")
     usage_parser.add_argument("--json", action="store_true", help="Print usage as JSON.")
     usage_mode = usage_parser.add_mutually_exclusive_group()
@@ -1185,6 +1189,10 @@ def main(argv: list[str] | None = None) -> int:
 
         return run_hook(args.action, args.job_id)
     try:
+        if args.command == "panel":
+            from cli_subagents import codex_panel
+
+            return codex_panel.run(session=args.session, no_open=args.no_open)
         if args.command in ("codespace", "remote"):
             from cli_subagents.codespace import command
 

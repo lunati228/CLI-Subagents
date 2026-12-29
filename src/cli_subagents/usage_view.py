@@ -406,6 +406,13 @@ def snapshot(config: Config, *, refresh: bool = True, force: bool = False) -> di
         usage = accounts.load_usage(name)
         for account in runtime.listed_accounts():
             running = counts.on_account(name, account.name)
+            # Local runners appear in both counts. Remote workers can hold
+            # account slots without creating local job records.
+            if name in ("claude", "codex"):
+                try:
+                    running = max(running, accounts.busy_slots(runtime, account))
+                except OSError:
+                    pass  # A read-only profile can still show the local job count.
             maximum = plans.account_cap(runtime, account)
             plan, _ = plans.effective_plan(runtime, account)
             record = usage.get(account.name) or {}
@@ -713,3 +720,8 @@ def room_line(config: Config, runtimes: list[str] | None = None, now: float | No
             noun = "account" if count == 1 else "accounts"
             parts.append(f"{NAMES[name]} {count} {noun} (no usage data)")
     return ("Room: " + " · ".join(parts)) if parts else ""
+
+
+def cached_snapshot() -> dict[str, Any] | None:
+    """Read the last report without starting refresh, job recovery or ledger maintenance."""
+    return _read_snapshot(state_dir() / "usage-snapshot.json")

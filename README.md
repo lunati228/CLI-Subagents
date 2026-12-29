@@ -83,6 +83,12 @@ Click **Usage** for account limits, reset countdowns, spend caps and session det
 
 If you already use `desktop-statusline`, disable it in **Installed** under `/plugin`. With both enabled, the bands can duplicate, and `desktop-statusline` 0.2.0 can hide the csa controls depending on hook order. To switch back, turn off **csa status band** in the CLI Subagents plugin's configuration and re-enable `desktop-statusline`. Reload plugins or reopen the Desktop Code session after changing the setup.
 
+### Codex and remote workers
+
+Open **CLI Subagents** in a Codex client that supports MCP Apps, or run `csa panel` for the [local browser panel](docs/codex-panel.md). Use **Agents** to switch between this session and all sessions. **Usage** shows cached account limits and **Spend** shows available cost estimates.
+
+Both panels label local jobs and [remote jobs](docs/remote-status.md). Remote details are read-only. Check the original launcher if a job stops reporting. The account count includes occupied slots, even when the worker runs elsewhere.
+
 ## For AI agents
 
 To have your agent (Claude Code, Codex, Antigravity or another) install this for you, paste a prompt like this:

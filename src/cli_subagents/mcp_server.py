@@ -1,7 +1,7 @@
 """Minimal MCP server over stdio (JSON-RPC 2.0, one message per line).
 
 Implements the parts of the protocol a tool server needs: initialize, ping,
-tools/list and tools/call. No third-party dependencies.
+tools/list, tools/call and optional panel resources. No third-party dependencies.
 """
 
 from __future__ import annotations
@@ -45,6 +45,7 @@ class Server:
     def __init__(self, write: Callable[[dict[str, Any]], None], worker_job: str | None = None, *,
                  host: str | None = None, neutral: bool = False) -> None:
         self._write = write
+        self._panel: Any = None
         self._worker_job = worker_job
         # The job-tools server gets the caller's id from the worker environment.
         # --worker instead selects the separate parent messaging server.
@@ -186,23 +187,47 @@ class Server:
         if method == "initialize":
             client = params.get("clientInfo")
             self._client = str(client.get("name")) if isinstance(client, dict) and client.get("name") else None
+            capabilities: dict[str, Any] = {"tools": {"listChanged": False}}
+            self._panel = None
+            manager = not (self._worker_job or self._neutral or self._helper_root)
+            if manager and os.getenv("CLI_SUBAGENTS_DEPTH") in (None, "", "0") and params.get("capabilities"):
+                from cli_subagents.codex_panel import mcp
+
+                if mcp.supported(params["capabilities"]):
+                    self._panel = mcp.Panel()
+                    capabilities["resources"] = {}
             requested = params.get("protocolVersion")
             version = requested if requested in SUPPORTED_VERSIONS else SUPPORTED_VERSIONS[-1]
             return {
                 "protocolVersion": version,
-                "capabilities": {"tools": {"listChanged": False}},
+                "capabilities": capabilities,
                 "serverInfo": {"name": NEUTRAL_SERVER_NAME if self._neutral else "cli-subagents", "version": __version__},
                 "instructions": WORKER_INSTRUCTIONS if self._worker_job else NEUTRAL_INSTRUCTIONS if self._neutral else INSTRUCTIONS,
             }
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": tools.definitions(self._worker_job, neutral=self._neutral)}
+            definitions = tools.definitions(self._worker_job, neutral=self._neutral)
+            if self._panel is not None:
+                from cli_subagents.codex_panel import mcp
+
+                definitions = [*definitions, *mcp.TOOLS]
+            return {"tools": definitions}
+        if self._panel is not None and method in ("resources/list", "resources/read"):
+            from cli_subagents.codex_panel import mcp
+
+            if method == "resources/list":
+                return {"resources": [mcp.RESOURCE]}
+            if params.get("uri") != mcp.RESOURCE["uri"]:
+                raise _RpcError(-32002, "Unknown panel resource")
+            return mcp.resource()
         if method == "tools/call":
             name = params.get("name")
             arguments = params.get("arguments") or {}
             if not isinstance(arguments, dict):
                 raise _RpcError(-32602, "arguments must be an object")
+            if self._panel is not None and name in ("subagent_panel", "subagent_panel_read"):
+                return self._panel.call(name, arguments)
             token = (params.get("_meta") or {}).get("progressToken") if isinstance(params.get("_meta"), dict) else None
             progress_cb = None
             if token is not None:

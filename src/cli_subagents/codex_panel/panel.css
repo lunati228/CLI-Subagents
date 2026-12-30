@@ -1,0 +1,121 @@
+:root {
+  color-scheme: dark;
+  --canvas: #191919;
+  --card: #232323;
+  --hover: #2d2d2d;
+  --line: #393939;
+  --selected: #393939;
+  --ink: #f0f0f0;
+  --muted: #ababab;
+  --model: #ffb526;
+  --live: #65cf77;
+  --remote: #8bc6ff;
+  --error: #ff908a;
+  --gap: 4px;
+  --inset: 16px;
+  --radius: 8px;
+}
+:root[data-theme=light] {
+  color-scheme: light;
+  --canvas: #fff;
+  --card: #f6f6f6;
+  --hover: #eee;
+  --line: #ddd;
+  --selected: #e8e8e8;
+  --ink: #202020;
+  --muted: #5d5d5d;
+  --model: #914c00;
+  --live: #176f31;
+  --remote: #175f9f;
+  --error: #b12929;
+}
+* { box-sizing: border-box }
+body {
+  margin: 0 auto;
+  max-width: 1160px;
+  padding: 8px var(--inset) 24px;
+  background: var(--canvas);
+  color: var(--ink);
+  font: 14px/1.45 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+header, #views, #bar, #scope, .pair, .route, .meter { display: flex; align-items: center; gap: var(--gap) }
+header { padding-bottom: 8px; border-bottom: 1px solid var(--line) }
+h1 { font-size: 15px; margin: 0 16px 0 0; font-weight: 600 }
+h2 { font-size: 13px; font-weight: 600; margin: 20px 0 8px; color: var(--muted) }
+p { margin: 8px 0 }
+p:empty, [hidden] { display: none !important }
+#bar { margin-top: 12px; min-height: 40px }
+#refresh, #stamp { margin-left: auto }
+#stamp, .meta, .route, .note { color: var(--muted); font-size: 13px }
+#stamp { text-align: right }
+#notice { color: var(--muted) }
+#notice.error, .error { color: var(--error) }
+button {
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  min-height: 40px;
+  min-width: 40px;
+  font: inherit;
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--radius);
+}
+button:hover:enabled { color: var(--ink); background: var(--hover) }
+button:focus-visible { outline: 2px solid var(--remote); outline-offset: 2px }
+button:active:enabled, #views button[aria-pressed=true] { color: var(--ink); background: var(--selected) }
+button:disabled { cursor: default; opacity: .7 }
+#refresh { display: grid; place-items: center; padding: 0 }
+#scope button, #back, #more { background: var(--hover); color: var(--ink); font-weight: 500 }
+#scope button[aria-pressed=true], #scope button:hover:enabled, #back:hover, #more:hover {
+  background: var(--ink); color: var(--canvas)
+}
+.card {
+  display: block;
+  width: 100%;
+  margin: 0 0 8px;
+  padding: 12px var(--inset);
+  background: var(--card);
+  border-radius: calc(var(--radius) + 4px);
+  text-align: left;
+  color: var(--ink);
+}
+button.card:hover { box-shadow: inset 0 0 0 1px var(--remote) }
+.pair { justify-content: space-between; gap: 12px }
+.title { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600 }
+.model, .warning { color: var(--model) }
+.model { font-weight: 600; margin-right: 8px }
+.route { margin: 4px 0; flex-wrap: wrap; gap: 8px }
+.badge { color: var(--remote); font-weight: 600; font-size: 12px; border: 1px solid; padding: 0 6px; border-radius: 6px }
+.age { flex: none; font-size: 13px; color: var(--muted) }
+.dot { color: var(--live); margin-right: 6px }
+.line { font-size: 13px }
+#finished { padding: 0 4px; font-weight: 600; font-size: 13px; margin: 12px 0 4px }
+#more { margin-top: 4px; font-size: 13px }
+.detail { font-size: 16px; color: var(--ink); margin-top: 12px }
+dl { display: grid; grid-template-columns: minmax(80px, 1fr) 2fr; margin: 12px 0 0; gap: 8px }
+dt { color: var(--muted) }
+dd { margin: 0 }
+.tools .pair + .pair, .cost + .cost { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 8px }
+.meter { display: grid; grid-template-columns: minmax(72px, 1fr) 1.6fr 80px 84px; gap: 12px; margin-top: 8px; font-size: 13px }
+.meter span:nth-last-child(-n+2) { text-align: right }
+progress { width: 100%; height: 8px; accent-color: var(--remote) }
+progress.low { accent-color: var(--model) }
+progress.empty { accent-color: var(--error) }
+.total { font-weight: 600; font-size: 18px }
+@media (max-width: 560px) {
+  h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+  .meter { grid-template-columns: 1fr auto auto; gap: 4px 8px }
+  .meter progress { grid-row: 2; grid-column: 1 / -1 }
+  .meter span:last-child:empty { display: none }
+  .meter span:nth-last-child(2) { grid-column: 2 }
+  .meter:has(span:last-child:empty) span:nth-last-child(2) { grid-column: 2 / -1 }
+}
+@media (max-width: 380px) {
+  :root { --inset: 12px }
+  button { padding: 0 8px }
+  .pair { gap: 8px }
+  #stamp { font-size: 12px }
+}

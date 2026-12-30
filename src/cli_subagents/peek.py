@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from cli_subagents.records import object_or_empty
-from cli_subagents import jobs, messages, ran_model
+from cli_subagents import jobs, messages, observed, ran_model
 from cli_subagents.account_names import job_record
 from cli_subagents.accounts import account_text, paid_by
 from cli_subagents.config import RuntimeConfig, jobs_dir, load_config
@@ -313,7 +313,7 @@ def _feed_spec(folder: Path) -> dict:
     return job_record(spec) if isinstance(spec, dict) else {}
 
 
-def _session_jobs(folders: list[Path], session_id: str) -> tuple[dict[str, tuple[dict, dict]], set[str]]:
+def _session_jobs(folders: list[Path], session_id: str, *, match_owner: bool = False) -> tuple[dict[str, tuple[dict, dict]], set[str]]:
     """The session's jobs plus the parent/continuation links the feed follows.
 
     Which jobs those are comes from the session index (see jobs.session_index),
@@ -352,7 +352,8 @@ def _session_jobs(folders: list[Path], session_id: str) -> tuple[dict[str, tuple
                     pending.extend(continuations[job_id])
         return seen
 
-    members = [job_id for job_id, entry in index.items() if entry.get("session") == session_id]
+    members = [job_id for job_id, entry in index.items() if entry.get("session") == session_id
+               or (match_owner and entry.get("owner") == session_id)]
     # Seed both passes with the "unknown" jobs, not just the indexed members:
     # a restored unknown rejoins on its fresh record, and everything downstream
     # of it (helpers, continuations, transitively) must already be a candidate.
@@ -393,7 +394,7 @@ def _session_jobs(folders: list[Path], session_id: str) -> tuple[dict[str, tuple
         if isinstance(previous, str):
             continuations[previous].append(job_id)
             continuations[job_id].append(previous)
-        if spec.get("host_session_id") == session_id:
+        if spec.get("host_session_id") == session_id or (match_owner and spec.get("owner_session") == session_id):
             members.append(job_id)
 
     own = reachable(members, entries)
@@ -402,7 +403,7 @@ def _session_jobs(folders: list[Path], session_id: str) -> tuple[dict[str, tuple
 
 
 def job_feed(limit: int | None, *, include_finished: bool = False, session_id: str | None = None,
-             include_chain_history: bool = False) -> dict[str, Any]:
+             include_chain_history: bool = False, include_remote: bool = False) -> dict[str, Any]:
     """Read the job feed without recovering jobs or marking any messages seen."""
 
     now = time.time()
@@ -410,7 +411,8 @@ def job_feed(limit: int | None, *, include_finished: bool = False, session_id: s
     rows = []
     config = load_config()
     folders = sorted((path for path in root.iterdir() if path.is_dir()), reverse=True) if root.is_dir() else []
-    selected, own = _session_jobs(folders, session_id) if session_id is not None else (None, set())
+    selected, own = (_session_jobs(folders, session_id, match_owner=include_remote)
+                     if session_id is not None else (None, set()))
 
     def read_row(job_id: str) -> dict[str, Any] | None:
         try:
@@ -487,7 +489,11 @@ def job_feed(limit: int | None, *, include_finished: bool = False, session_id: s
         if seat not in plans:
             plans[seat] = paid_by(config.runtimes.get(row["runtime"]), row["account"])
         row["account_plan"] = plans[seat]
-    return {"generated_at": int(now), "jobs": rows}
+    feed = {"generated_at": int(now), "jobs": rows}
+    if include_remote:
+        observed.add_rows(feed, local_ids={folder.name for folder in folders}, now=now, session=session_id,
+                          finished=include_finished, limit=limit)
+    return feed
 
 
 def pane_state(job_id: str, status: dict, state: str) -> tuple[str, str | None]:
@@ -566,6 +572,8 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
              helper_root: str | None = None) -> dict[str, Any]:
     """Everything peek shows, as data. Reads only; see the module docstring."""
 
+    if helper_root is None and (remote := observed.detail(job_id)) is not None:
+        return remote
     folder = jobs.job_dir(job_id)
     if not folder.is_dir():
         raise ValueError(f"unknown job: {job_id}")
@@ -646,6 +654,8 @@ def snapshot(job_id: str, *, tool_calls: int = DEFAULT_TOOL_CALLS, text: bool = 
 def render(data: dict[str, Any]) -> str:
     """The snapshot as a few plain lines for `csa peek`."""
 
+    if data.get("read_only"):
+        return f"{data['job_id']} · {data['runtime']} · {data['model']} · {data['state']} (read-only)\n{data['message']}"
     runtime = RUNTIME_LABELS.get(data["runtime"], data["runtime"])
     model = "reported " + data["worker_model"] if data.get("worker_model") else (
         "requested " + (data.get("model") or "default model"))

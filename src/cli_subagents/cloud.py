@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 
-from . import accounts, cloud_checkout as checkout_ops, cloud_research, jobs, limits, model_rules, quota
+from . import accounts, cloud_checkout as checkout_ops, cloud_research, jobs, limits, model_rules, observed, quota
 from .plans import account_cap
 from .cloud_patch import CHUNK, check, decode, origins, repo_base, safe_path, verify
 from .config import default_primary, home, load_config
@@ -457,7 +457,7 @@ def start(args):
                 wire = plan["outgoing"]
                 record = {"state": "unresolved", "started": time.time(), "approval": args.approval,
                           "confirm": args.confirm, "sent_sha256": digest(wire.encode()), "native": native,
-                          "batch": batch, "remote_pending": True}
+                          "batch": batch, "remote_pending": True, **observed.manager_identity()}
                 with file_lock(root() / "admit.lock"):
                     check_pending_paths(spec)
                     write_json(folder / "status.json", record)

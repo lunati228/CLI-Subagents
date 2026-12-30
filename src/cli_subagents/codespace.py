@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 
-from . import cloud, cloud_checkout, cloud_patch, cloud_research, codespace_host, jobs
+from . import cloud, cloud_checkout, cloud_patch, cloud_research, codespace_host, jobs, observed
 from .cloud_patch import check
 from .fsutil import file_lock, find_program, read_json, write_json, write_private, write_text
 
@@ -192,7 +192,8 @@ def launch(args, folder, spec, record):
         with file_lock(cloud.root() / "admit.lock"):
             check_capacity(spec)
             record.update(state="unresolved", started=time.time(), confirm=args.confirm, approval=args.approval,
-                          identity=binding, sent_sha256=cloud.digest(wire.encode()), native=native, remote_pending=True)
+                          identity=binding, sent_sha256=cloud.digest(wire.encode()), native=native, remote_pending=True,
+                          **observed.manager_identity())
             write_json(folder / "status.json", record)
             lease.reserve_cloud(job)
             reserved = True

@@ -8,6 +8,8 @@ the job's `events.jsonl`, so a poll costs about the same at minute 1 and at hour
 
 `csa peek <job> --json` without `--since` is unchanged: the full snapshot.
 
+For [remote jobs](remote-status.md), a poll returns a status notice only when the observed state changes.
+
 ## Reading
 
 ```text

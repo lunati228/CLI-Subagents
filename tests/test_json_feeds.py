@@ -365,6 +365,10 @@ class JobsFeedTests(JobFiles):
             spec.pop("title")
             write_json(path, {**spec, "prompt": "\n[depth 2 of 2]\n\n  Build panel\nDetails"})
         self.finish(parent)
+        # Creating the other jobs can take seconds on a busy machine.
+        # Give this finished job a fixed duration independent of fixture setup.
+        ended = int(time.time()) - 10
+        jobs.update_status(parent, started_at=ended - 75, finished_at=ended)
         self.finish(helper, outcome="usage_limit")
         self.finish(unrelated)
         self.assertEqual([row["job_id"] for row in json_command("jobs", "--session", "host-a")["jobs"]], [nested])
@@ -373,7 +377,7 @@ class JobsFeedTests(JobFiles):
         self.assertEqual(rows[helper]["outcome"], "usage_limit")
         self.assertEqual(rows[parent]["outcome"], "success")
         self.assertIsNone(rows[parent]["heartbeat"])
-        self.assertAlmostEqual(rows[parent]["duration_seconds"], 75, delta=2)
+        self.assertEqual(rows[parent]["duration_seconds"], 75)
         self.assertEqual(rows[nested]["title"], "Build panel")
 
     def test_scoped_history_includes_more_than_the_unscoped_default(self):

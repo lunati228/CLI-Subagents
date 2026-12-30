@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.110 (unreleased)
+
+- [Rovo CLI](docs/hosts.md#rovo-cli) can use `csa mcp --host rovo` to point new Claude Code, Codex and Antigravity workers at the checkout's `AGENTS.md` files.
+
 ## 0.2.109 (unreleased)
 
 - Managers can delegate approved Codex reports and file changes to a personally billed GitHub Codespace. The new command verifies the remote account, checkout and returned patch separately from local jobs.

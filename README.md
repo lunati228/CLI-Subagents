@@ -11,7 +11,7 @@ CLI Subagents manages the subscriptions and integrations you already pay for, so
 
 Your main session, in Claude Code, Codex or Antigravity, can start subagents in Claude Code, Codex, Antigravity or OpenCode. Workers use your existing MCP servers and instructions. Accounts in the same CLI share its skills, plugins and settings too. Eligible jobs can move to another account on a usage limit. Use [strict pins](docs/configuration.md#strict-pins) to keep a named account, model or effort. OpenCode uses one profile; its free-model IP limit does not trigger account rotation.
 
-It installs as a plugin in Claude Code, Codex and Antigravity, and works as a plain MCP server in any other MCP client.
+It installs as a plugin in Claude Code, Codex and Antigravity, and works as a plain MCP server in [Rovo CLI](docs/hosts.md#rovo-cli) and other MCP clients.
 
 ```mermaid
 flowchart LR

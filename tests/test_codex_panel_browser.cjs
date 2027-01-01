@@ -12,12 +12,12 @@ const temp = fs.mkdtempSync(path.join(os.tmpdir(), "csa-panel-"));
 const home = path.join(temp, "csa");
 const env = {...process.env, HOME: temp, USERPROFILE: temp, CLI_SUBAGENTS_HOME: home,
   CODEX_HOME: path.join(temp, "codex"), CLAUDE_CONFIG_DIR: path.join(temp, "claude"),
-  CODEX_THREAD_ID: "sample", CLI_SUBAGENTS_JOB_ID: "", CLI_SUBAGENTS_DEPTH: "0",
+  CLI_SUBAGENTS_JOB_ID: "", CLI_SUBAGENTS_DEPTH: "0",
   CLAUDE_CODE_SESSION_ID: "", CLAUDE_CODE_HOST_SESSION_ID: ""};
 const children = [];
-function csa(...args) {
+function csa(thread, ...args) {
   const proc = spawn(process.env.PYTHON || "python", ["-m", "cli_subagents", ...args],
-    {env, stdio: ["pipe", "pipe", "inherit"], windowsHide: true});
+    {env: {...env, CODEX_THREAD_ID:thread}, stdio: ["pipe", "pipe", "inherit"], windowsHide: true});
   children.push(proc);
   return proc;
 }
@@ -65,7 +65,7 @@ async function capture(page, name) {
   if (output) await page.screenshot({path:path.join(output, name + ".png"), fullPage:true});
 }
 async function companion(browser) {
-  const proc = csa("panel", "--no-open");
+  const proc = csa("sample", "panel", "--no-open");
   const lines = createInterface({input: proc.stdout});
   let url;
   for await (const line of lines) if (line.startsWith("http://127.0.0.1:")) {url = line; break;}
@@ -117,8 +117,9 @@ async function companion(browser) {
   assert.deepEqual(failures, []);
   await page.close();
 }
-async function native(browser) {
-  const proc = csa("mcp", "--host", "codex");
+async function native(browser, entrypoint) {
+  const globalView = entrypoint === "global";
+  const proc = csa(globalView ? "" : "sample", "mcp", "--host", "codex");
   const waiting = new Map();
   let next = 0;
   createInterface({input:proc.stdout}).on("line", line => {
@@ -135,31 +136,69 @@ async function native(browser) {
   const mime = "text/html;profile=mcp-app";
   const init = await call("initialize", {capabilities:{extensions:{"io.modelcontextprotocol/ui":{mimeTypes:[mime]}}}});
   assert.ok(init.capabilities.resources);
-  const tool = (await call("tools/list", {})).tools.find(t => t.name === "subagent_panel");
+  const tool = (await call("tools/list", {})).tools.find(t =>
+    t._meta?.["openai/ui"]?.entrypoints?.some(e => e.type === entrypoint));
+  assert.equal(tool?.name, "subagent_panel", "Discover " + entrypoint + " panel");
   const html = (await call("resources/read", {uri:tool._meta.ui.resourceUri})).contents[0].text;
-  const opened = await call("tools/call", {name:tool.name, arguments:{}});
-  const page = await browser.newPage({viewport:{width:540,height:780}});
+  const page = await browser.newPage({viewport:{width:globalView ? 980 : 540,height:780}});
   await page.route("https://panel.invalid/", route => route.fulfill({contentType:"text/html", body:"<!doctype html><body>"}));
   await page.goto("https://panel.invalid/");
   await page.clock.install();
   let failRead = false;
-  await page.exposeFunction("readPanel", params => failRead ? {isError:true} : call("tools/call", params));
-  await page.evaluate(({html, opened}) => {
-    const frame = document.createElement("iframe");
-    frame.style.cssText = "width:100%;height:760px;border:none";
-    frame.sandbox = "allow-scripts";
-    addEventListener("message", async ({source,data}) => {
-      if (source !== frame.contentWindow) return;
-      const send = msg => source.postMessage({jsonrpc:"2.0",...msg},"*");
-      if (data.method === "ui/initialize") send({id:data.id,result:{hostContext:{theme:"light"}}});
-      if (data.method === "ui/notifications/initialized") send({method:"ui/notifications/tool-result",params:opened});
-      if (data.method === "tools/call") send({id:data.id,result:await window.readPanel(data.params)});
-    });
-    frame.srcdoc = html;
-    document.body.append(frame);
-  }, {html,opened});
+  const reads = [];
+  await page.exposeFunction("readPanel", params => {
+    assert.equal(params.name, "subagent_panel_read");
+    reads.push(params.arguments.view);
+    return failRead ? {isError:true} : call("tools/call", params);
+  });
+  await page.exposeFunction("openPanel", () => call("tools/call", {name:tool.name, arguments:{}}));
+  await page.evaluate(({html, title}) => {
+    const launch = document.createElement("button");
+    launch.textContent = title;
+    launch.onclick = async () => mount(await window.openPanel());
+    document.body.append(launch);
+    function mount(opened) {
+      const frame = document.createElement("iframe");
+      frame.style.cssText = "width:100%;height:760px;border:none";
+      frame.sandbox = "allow-scripts";
+      addEventListener("message", async ({source,data}) => {
+        if (source !== frame.contentWindow) return;
+        const send = msg => source.postMessage({jsonrpc:"2.0",...msg},"*");
+        if (data.method === "ui/initialize") send({id:data.id,result:{hostContext:{theme:"light"}}});
+        if (data.method === "ui/notifications/initialized") send({method:"ui/notifications/tool-result",params:opened});
+        if (data.method === "tools/call") send({id:data.id,result:await window.readPanel(data.params)});
+      });
+      frame.srcdoc = html;
+      document.body.replaceChildren(frame);
+    }
+  }, {html,title:tool.title});
+  await page.getByRole("button", {name:"CLI Subagents"}).click();
   const app = page.frameLocator("iframe");
+  if (globalView) {
+    await app.getByText(/Choose All/).waitFor();
+    assert.ok(await app.locator("#session").isDisabled());
+    await page.clock.fastForward(10000);
+    await app.locator("[data-view=spend]").click();
+    await app.getByText(/Choose All/).waitFor();
+    assert.deepEqual(reads, []);
+    await capture(page, "global-scope");
+    await app.locator("#all").click();
+    await app.getByText("$1.75").first().waitFor();
+    await app.locator("[data-view=usage]").click();
+    await app.getByText("83% left").waitFor();
+    await app.locator("[data-view=jobs]").click();
+    await app.getByText("Running 4").waitFor();
+    await capture(page, "global");
+    await app.locator("#job-task-d").click();
+    await app.getByText("Recent tools").waitFor();
+    await app.locator("#back").click();
+    await app.locator("#job-task-d").waitFor();
+    await page.close();
+    return;
+  }
   await app.getByText("Running 3").waitFor();
+  assert.equal(await app.locator("#session").getAttribute("aria-pressed"), "true");
+  assert.equal(await app.locator("#job-task-d").count(), 0);
   await capture(page, "native");
   save("jobs/task-a/status.json", {state:"done",runtime:"claude",outcome:"cancelled"});
   await page.clock.fastForward(10000);
@@ -196,8 +235,9 @@ async function native(browser) {
     browser = await chromium.launch({chromiumSandbox:true,channel:process.env.CHANNEL || "chrome"});
     console.log("Chromium", browser.version());
     await companion(browser);
-    await native(browser);
-    console.log("PASS companion and simulated MCP Apps host");
+    await native(browser, "global");
+    await native(browser, "thread");
+    console.log("PASS companion and simulated global and thread entrypoints");
   } finally {
     clearTimeout(watchdog);
     if (browser) await browser.close();

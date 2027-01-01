@@ -1,6 +1,14 @@
 # CLI Subagents panel in Codex
 
-Open **CLI Subagents** from a conversation’s side panel if your host lists it. You can also ask Codex to open `subagent_panel` when the tool is available.
+Click **CLI Subagents** in the Codex sidebar to open the full panel, or choose **CLI Subagents** from a thread’s content tabs to keep the conversation in view. Neither shortcut needs a prompt or a browser. Codex decides which shortcuts appear. If your client supports only inline apps, you can still ask Codex to open `subagent_panel`.
+
+For the [Codex plugin from this marketplace](hosts.md#codex), you can also try this desktop shortcut in a launcher that handles `codex://` links.
+
+```text
+codex://plugins/cli-subagents@cli-subagents/app/subagent_panel
+```
+
+The [desktop link](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md#deep-links) names the plugin, marketplace and tool. It needs no token or session ID. It requires a desktop app that recognizes the installed plugin and its global entrypoint. A standalone MCP server registration may lack that plugin identity.
 
 If the host lacks MCP Apps support, run `csa panel` in a terminal on the computer that stores the jobs. It opens the same view in your browser. Leave the terminal running. Press Ctrl+C to stop it.
 
@@ -19,15 +27,15 @@ The browser companion listens on a random port on `127.0.0.1` and exits after 30
 
 ## Host support and checks
 
-Checked 2026-12-29. The local Codex CLI package was 0.177.3. The [Codex status line](https://learn.chatgpt.com/docs/config-file/config-reference) accepts a list of footer items. For an interactive view CSA uses [OpenAI’s thread entrypoint](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md#thread-entrypoint) and the [MCP Apps handshake](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx). The server exposes the panel only to managers whose client advertises `io.modelcontextprotocol/ui` with `text/html;profile=mcp-app`. The [host bridge](https://developers.openai.com/plugins/build/chatgpt-ui) handles refreshes. The implementation uses the Python standard library and browser APIs. No SDK code was copied.
+CSA registers both [OpenAI entrypoints](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md#mcp-app-entrypoints) on `subagent_panel` (spec checked 2027-01-01). Either shortcut calls the same tool with `{}`. Inline calls still use the same [MCP Apps handshake](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx). The server exposes the panel only to managers whose client advertises `io.modelcontextprotocol/ui` with `text/html;profile=mcp-app`. The [host bridge](https://developers.openai.com/plugins/build/chatgpt-ui) handles refreshes. The implementation uses the Python standard library and browser APIs. No SDK code was copied.
 
-The baseline `7112e59` had no Codex panel. On Windows with Python 3.12, Node 24 and Chrome 159, the [unit tests](../tests/test_codex_panel.py) passed, including 250 generated job IDs. The [browser test](../tests/test_codex_panel_browser.cjs) drove both commands with disposable local data. It checked the dark companion at 980 and 320 pixels and a simulated light MCP Apps host at 540 pixels. Three active jobs became two on the next poll. The stale reservation stayed separate. A missing usage cache left a damaged job untouched. An open detail recovered from a failed read and showed the same failure as the list. No live provider or desktop session was used.
+The [registration test](../tests/test_panel_registration.py) checks the entrypoints over stdio. The [browser test](../tests/test_codex_panel_browser.cjs) drives the same server with disposable jobs in a simulated host. It checks that a panel without a session ID waits for **All** before reading jobs and that a thread with an ID starts with just its own jobs. It also checks the browser companion, polling and recovery after a failed read.
 
 Run from the repository root with `src` and `tests` on `PYTHONPATH`. The optional browser test needs Playwright available to Node and an installed Chrome. Pass an existing output directory to keep screenshots.
 
 ```sh
-python -m unittest -v test_codex_panel
+python -m unittest -v test_codex_panel test_panel_registration
 node tests/test_codex_panel_browser.cjs
 ```
 
-A live desktop check still needs a host that advertises MCP Apps and forwards UI metadata. Open the thread panel, compare the session view with `csa jobs --json --include-remote --all --session <host-id>` and verify the host reports the right session.
+Sidebar placement and desktop link handling still need a live Codex check. Try each shortcut with the plugin enabled. In a thread, compare **This session** with `csa jobs --json --include-remote --all --session <host-id>`. If no ID reaches CSA, the panel should wait for **All** before listing jobs.

@@ -229,7 +229,8 @@ function change() {
   for (const b of $("scope").children) b.setAttribute("aria-pressed", String(b.id === scope));
   main.replaceChildren();
   if (!scope && view !== "usage") {
-    notice("No host session ID. Choose All to view jobs across sessions, or run csa panel --session with the host ID.");
+    notice("No host session ID. Choose All to view jobs across sessions." +
+      (embedded ? "" : " To limit jobs to one session, run csa panel --session with the host ID."));
     return;
   }
   notice("Reading…");
@@ -262,7 +263,8 @@ function start(session, reader) {
   change();
 }
 function failed() {
-  notice("Couldn’t connect. Reopen the panel or run csa panel in a terminal.", true);
+  notice(embedded ? "Couldn’t connect. Reopen CLI Subagents."
+    : "Couldn’t connect. Reopen the panel or run csa panel in a terminal.", true);
 }
 async function companion() {
   const key = location.hash.slice(1);

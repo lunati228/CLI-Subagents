@@ -85,7 +85,9 @@ If you already use `desktop-statusline`, disable it in **Installed** under `/plu
 
 ### Codex and remote workers
 
-Open **CLI Subagents** in a Codex client that supports MCP Apps, or run `csa panel` for the [local browser panel](docs/codex-panel.md). Use **Agents** to switch between this session and all sessions. **Usage** shows cached account limits and **Spend** shows available cost estimates.
+Click **CLI Subagents** in the Codex sidebar or open it as a tab in a thread. Both shortcuts open the [read-only panel](docs/codex-panel.md) without a prompt. If your client lacks MCP Apps support, `csa panel` opens the same view in a browser.
+
+**Agents** shows this session’s jobs. Choose **All** to see jobs across sessions or when the host supplies no session ID. **Usage** shows cached account limits and **Spend** shows available cost estimates.
 
 Both panels label local jobs and [remote jobs](docs/remote-status.md). Remote details are read-only. Check the original launcher if a job stops reporting. The account count includes occupied slots, even when the worker runs elsewhere.
 

@@ -343,7 +343,7 @@ class NativeToolTests(PinHome):
     """The hooks as the apps run them: a process, the documented JSON in, JSON out, exit code 0."""
 
     def hook(self, host, payload, raw=None):
-        command = ([sys.executable, "-m", "cli_subagents", "hook", "pin"] if host == "claude" else
+        command = ([sys.executable, "-m", "cli_subagents", "hook", "inbox", hooks.PIN_CHECK] if host == "claude" else
                    [sys.executable, "-I", str(Path(native_guard.__file__)), *(["codex"] if host == "codex" else [])])
         done = subprocess.run(command, input=raw if raw is not None else json.dumps(payload).encode(), capture_output=True, timeout=60)
         self.assertEqual((done.returncode, done.stderr), (0, b""))
@@ -605,7 +605,7 @@ class InstallTests(PinHome):
     def test_plugin_matcher_covers_starts_and_nothing_else(self):
         import re
         group = json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"][0]
-        self.assertEqual(group["hooks"][0]["command"], "csa hook pin")
+        self.assertEqual(group["hooks"][0]["command"], "csa hook inbox " + hooks.PIN_CHECK)
         prefixes = ("mcp__plugin_cli-subagents_cli-subagents__", "mcp__cli-subagents__")
         for name in (*pins.NATIVE_TOOLS["claude"], *(prefix + tool for prefix in prefixes for tool in pins.START_TOOLS)):
             self.assertTrue(re.search(group["matcher"], name), name)

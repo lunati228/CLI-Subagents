@@ -1,7 +1,7 @@
 """PreToolUse hook for the apps' own subagent tools: `<python> -I <path>/native_guard.py [codex]`.
 
 Without an argument it speaks Antigravity's hook format, whose commands can't carry quoted
-arguments on Windows. Claude Code runs the same check as `csa hook pin` from the plugin.
+arguments on Windows. Claude Code runs the same check as `csa hook inbox account-pin` from the plugin.
 
 It only ever denies or stays silent, so the app's own approvals decide everything else. Sessions
 without an account pin leave before anything of csa is imported: Antigravity runs this before

@@ -17,7 +17,7 @@ Notification hooks must never break the session that runs them: every failure
 ends quietly with exit code 0. The read-only shell guard has a separate entry
 point that denies a command when validation fails.
 
-`pin` (PreToolUse on the Agent and Workflow tools and on MCP starts) denies a start that would
+`inbox account-pin` (PreToolUse on the Agent and Workflow tools and on MCP starts) denies a start that would
 leave the account the user pinned with `csa pin`. Sessions without a pin never notice it.
 """
 
@@ -42,6 +42,9 @@ AWAIT_DEADLINE_SECONDS = 7080
 RESULT_PREVIEW_CHARS = 1500
 MAX_PENDING_JOBS = 10
 WAKE = 2
+# The plugin can update before the csa package. An older csa answers an unknown action with exit code 2,
+# which Claude Code takes as a denial of every native agent, but it ignores an inbox it doesn't know.
+PIN_CHECK = "account-pin"
 # A new watcher waits this long for a previous one that is just exiting.
 WATCH_LOCK_SECONDS = 5.0
 
@@ -329,7 +332,7 @@ def main(action: str, job_id: str | None = None) -> int:
         from cli_subagents.sandbox.integrations.claude import main as sandbox_hook
         return sandbox_hook(action)
     try:
-        if action == "pin":
+        if action == "inbox" and job_id == PIN_CHECK:
             from cli_subagents.native_guard import run
 
             return run("claude")

@@ -4,7 +4,7 @@ A pin belongs to one host session and says which account new workers of a runtim
 small file in the state folder, named by a hash of the session's id, so sessions never see each
 other's pins. `csa` checks it in create_job, which every CLI and MCP start, continuation and helper
 passes through, and before a remote dispatch. The apps' own subagent tools are checked by a
-PreToolUse hook (`native_guard.py`, and `csa hook pin` in Claude Code).
+PreToolUse hook (`native_guard.py`, and `csa hook inbox account-pin` in Claude Code).
 
 Helpers find the pin through the job that started them: its record names the session at the top of
 the chain. Nothing is copied, so setting or clearing a pin also counts for the next helper of a

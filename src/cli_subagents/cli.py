@@ -1038,13 +1038,13 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
 
     hook = sub.add_parser("hook", help="Claude Code hook commands (see hooks/hooks.json).")
     hook.add_argument(
-        "action", choices=("await", "pending", "pin", "inbox", "read-first", "claude-sandbox",
+        "action", choices=("await", "pending", "inbox", "read-first", "claude-sandbox",
                            "claude-sandbox-start", "claude-sandbox-end"),
         help="await: wake the main session when a job finishes or asks something. "
-        "pending: list uncollected results at session start. pin: keep starts on the user's pinned account. inbox: a worker's follow-ups. "
+        "pending: list uncollected results at session start. inbox: a worker's follow-ups, or with account-pin the check of the user's pinned account. "
         "claude-sandbox/start/end: opt-in main-session PowerShell containment.",
     )
-    hook.add_argument("job_id", nargs="?", help="The worker's job (inbox and read-first).")
+    hook.add_argument("job_id", nargs="?", help="The worker's job (inbox and read-first), or account-pin.")
 
     runner = sub.add_parser("_runner", help=argparse.SUPPRESS)
     runner.add_argument("job_id")

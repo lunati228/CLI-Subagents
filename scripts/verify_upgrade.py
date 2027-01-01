@@ -44,6 +44,21 @@ class Upgrade(unittest.TestCase):
             with self.subTest(version=version):
                 self.check_upgrade(version, revision)
 
+    def test_new_plugin_hook_is_harmless_with_an_older_package(self):
+        group = json.loads((ROOT / "hooks/hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"][0]
+        command = group["hooks"][0]["command"].split()
+        self.assertEqual(command[0], "csa")
+        for version, revision in PREVIOUS.items():
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                archive = subprocess.check_output(["git", "archive", "--format=zip", revision, "src"], cwd=ROOT)
+                with ZipFile(io.BytesIO(archive)) as files:
+                    files.extractall(tmp)
+                env = {**os.environ, "PYTHONPATH": str(Path(tmp) / "src"), "CLI_SUBAGENTS_HOME": tmp, "HOME": tmp, "USERPROFILE": tmp}
+                done = subprocess.run([sys.executable, "-m", "cli_subagents", *command[1:]], input=b'{"tool_name": "Agent"}',
+                                      cwd=tmp, env=env, capture_output=True, timeout=60, check=False)
+                # Exit code 2 would deny every native agent until the package is updated too.
+                self.assertEqual((done.returncode, done.stdout), (0, b""), done.stderr)
+
     def check_upgrade(self, version, revision):
         archive = subprocess.check_output(["git", "archive", "--format=zip", revision, "src"], cwd=ROOT)
         for stage in ("initialized", "discovered"):

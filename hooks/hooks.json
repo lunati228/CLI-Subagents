@@ -8,7 +8,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "csa hook pin",
+            "command": "csa hook inbox account-pin",
             "timeout": 30,
             "onFailure": "continue"
           }

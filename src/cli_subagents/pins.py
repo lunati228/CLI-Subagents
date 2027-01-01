@@ -44,14 +44,18 @@ NATIVE_TOOLS = {
 }
 START_TOOLS = ("subagent_start", "subagent_resume", "subagent_message")
 KEY = re.compile(r"[0-9a-f]{24}")
+# Claude Code's shells name only the session, also in a subagent. Its hook input has the subagent's own id.
+SHELL_TOOLS = ("Bash", "PowerShell")
+CHANGE = re.compile(r"""\bcsa(?:\.exe)?["']?\s+(?:--home[=\s]\S+\s+)?pin\s+(?:set|clear|hooks\b[^|;&\n]*--(?:install|remove))\b""")
 ASK = "Wait for it or ask the user. Only the user's own words may change the pin."
+CHILD = "A subagent can't change the user's account pin. Report to the session that started you."
 
 # Session keys an MCP client sent with the call now being handled (Codex names the session there).
 _calling: ContextVar[tuple[str, ...]] = ContextVar("csa_calling_session", default=())
 
 
 class PinError(ValueError):
-    """A start that would leave the account the user pinned."""
+    """A start that would leave the account the user pinned, or a pin that can't be read or changed here."""
 
 
 def scope_key(host: str, session: str) -> str:
@@ -93,6 +97,26 @@ def _read(key: str) -> dict[str, Any] | None:
             return data
     raise PinError(f"The user's account pin for this session is damaged ({path}), so no worker was started. Ask the "
                    "user which account to use, then set it again with `csa pin set`.")
+
+
+def _root_path(key: str) -> Path:
+    return folder() / "roots" / f"{key}.json"
+
+
+def _root(key: str) -> str | None:
+    """The main conversation of an Antigravity subagent, as its hook reported it."""
+
+    path = _root_path(key)
+    try:
+        root = json.loads(path.read_text(encoding="utf-8"))["root"]
+        if KEY.fullmatch(root):
+            return root
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    raise PinError(f"csa can't read which conversation this subagent belongs to ({path}), so no worker was started. "
+                   "Ask the user which account to use.")
 
 
 @dataclass(frozen=True)
@@ -140,17 +164,20 @@ class Pin:
 
 def find(keys: Iterable[str]) -> Pin | None:
     for key in keys:
-        record = _read(key)
-        if record and "scope" in record:
-            key = record["scope"]
+        key = _root(key) or key
+        seen: set[str] = set()
+        while key not in seen:
+            seen.add(key)
             record = _read(key)
-        if record and "pins" in record:
-            return Pin(key, record["pins"], bool(record.get("only")))
+            if record and "pins" in record:
+                return Pin(key, record["pins"], bool(record.get("only")))
+            if record:
+                key = record["scope"]
     return None
 
 
 def _job_keys(job_id: str) -> list[str]:
-    """The session at the top of a worker's chain of starting jobs."""
+    """The session a worker belongs to: the one its record names, else that of the job that started it."""
 
     from cli_subagents import jobs
 
@@ -162,10 +189,13 @@ def _job_keys(job_id: str) -> list[str]:
         try:
             spec = jobs._read_record(jobs.job_dir(current) / "spec.json")
         except ValueError:
-            return []
+            spec = {}
+        if spec.get("pin_scope"):
+            return [str(spec["pin_scope"])]
+        if not spec and any(folder().glob("*.json")):
+            raise PinError(f"The record of job {current} can't be read, so csa can't tell whether the user pinned an account "
+                           "for this task. No worker was started. Ask the user.")
         current = spec.get("parent_job")
-    if spec.get("pin_scope"):
-        return [str(spec["pin_scope"])]
     # Jobs started by a csa without pins recorded only the host's own session ids.
     host = str((spec.get("parent") or {}).get("host") or "")
     return [scope_key(host, str(spec[name])) for name in ("owner_session", "host_session_id") if spec.get(name)]
@@ -354,6 +384,10 @@ def guard(host: str, payload: dict[str, Any]) -> str | None:
 
     name, arguments, keys = _event(host, payload)
     native, start = name in NATIVE_TOOLS[host], _start_tool(name)
+    if host == "codex":  # the tool's configurable namespace comes first, without a separator
+        native = name.endswith(NATIVE_TOOLS[host]) and not name.startswith("mcp__")
+    if host == "claude" and name in SHELL_TOOLS:
+        return CHILD if payload.get("agent_id") and CHANGE.search(str(arguments.get("command") or "")) else None
     worker = bool(os.environ.get("CLI_SUBAGENTS_JOB_ID"))
     try:
         # One Codex or Antigravity process serves many chats: an id of its own in its environment
@@ -362,8 +396,15 @@ def guard(host: str, payload: dict[str, Any]) -> str | None:
         if pin is None:
             return None
         if host == "antigravity" and not worker and len(keys) == 2 and keys[1] not in (keys[0], pin.key):
-            # A subagent's shell only knows its own conversation id: let `csa` find the pin from there.
-            _write(keys[1], {"scope": pin.key})
+            # A subagent's shell only knows its own conversation id. This names the main conversation, not
+            # the pin, so it stays true when the pin is lifted or set again.
+            try:
+                known = _root(keys[1])
+            except PinError:
+                known = None  # a damaged note is written again
+            if known != keys[0]:
+                _write(f"roots/{keys[1]}", {"root": keys[0]})
+                (folder() / f"{keys[1]}.json").unlink(missing_ok=True)
         if native:
             return native_refusal(host, pin, payload.get("transcriptPath"))
         # These servers keep the session id they were started with, or get none at all, so the
@@ -405,9 +446,21 @@ def _write(key: str, data: dict[str, Any]) -> None:
     write_json(folder() / f"{key}.json", data)
 
 
+def _refuse_children() -> None:
+    """Only the main session changes a pin. Claude Code's subagents share its ids, so its hook covers them."""
+
+    env = os.environ
+    worker = env.get("CLI_SUBAGENTS_JOB_ID") or env.get("CLI_SUBAGENTS_DEPTH") not in (None, "", "0")
+    # In Codex's main thread both ids are the same.
+    session, thread = env.get("CODEX_SESSION_ID"), env.get("CODEX_THREAD_ID")
+    conversation = env.get("ANTIGRAVITY_CONVERSATION_ID")
+    if worker or (session and thread and session != thread) or (
+            conversation and _root(scope_key("antigravity", conversation))):
+        raise PinError(CHILD)
+
+
 def _own_keys() -> list[str]:
-    if os.environ.get("CLI_SUBAGENTS_JOB_ID") or os.environ.get("CLI_SUBAGENTS_DEPTH") not in (None, "", "0"):
-        raise PinError("A worker can't change the user's account pin. Report to the session that started you.")
+    _refuse_children()
     keys = env_keys()
     if not keys:
         raise PinError("This shell names no Claude Code, Codex or Antigravity session, so a pin would belong to nobody. "
@@ -473,7 +526,16 @@ def clear_pin(runtimes: list[str], words: str) -> Pin | None:
             pin = Pin(current.key, left, current.only)
             _write(current.key, {"pins": left, "only": pin.only, "words": words, "at": time.time()})
             return pin
-        for key in {*keys, *([current.key] if current else [])}:
+        gone = {*keys, *([current.key] if current else [])}
+        for path in folder().glob("*.json"):
+            # Ids the session had before a /clear or restart still point at this pin.
+            try:
+                record = _read(path.stem) or {}
+            except PinError:
+                continue
+            if record.get("scope") in gone:
+                gone.add(path.stem)
+        for key in gone:
             (folder() / f"{key}.json").unlink(missing_ok=True)
     return None
 
@@ -552,6 +614,8 @@ def command(args: argparse.Namespace) -> int:
         targets = native_guard.TARGETS if args.target == "all" else (args.target,)
         config = load_config()
         if args.install or args.remove:
+            if not args.dry_run:
+                _refuse_children()
             print("\n".join(native_guard.update(config, targets, args.install, args.dry_run)))
         else:
             print("\n".join(native_guard.status(config, targets)))

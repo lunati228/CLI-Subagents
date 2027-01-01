@@ -13,6 +13,25 @@
             "onFailure": "continue"
           }
         ]
+      },
+      {
+        "matcher": "^(Bash|PowerShell)$",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "Bash(csa *)",
+            "command": "csa hook inbox account-pin",
+            "timeout": 30,
+            "onFailure": "continue"
+          },
+          {
+            "type": "command",
+            "if": "PowerShell(csa *)",
+            "command": "csa hook inbox account-pin",
+            "timeout": 30,
+            "onFailure": "continue"
+          }
+        ]
       }
     ],
     "PostToolUse": [

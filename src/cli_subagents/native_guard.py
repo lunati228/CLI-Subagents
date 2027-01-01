@@ -16,7 +16,8 @@ HOOK_SET = "cli-subagents-pin"
 LABEL = "CLI Subagents: checking the pinned account"
 TARGETS = ("codex", "antigravity")
 MATCHERS = {
-    "codex": "^spawn_agent$",
+    # Newer multi-agent versions put the tool in a namespace, by default as `collaborationspawn_agent`.
+    "codex": "^[A-Za-z0-9_-]*spawn_agent$",
     "antigravity": "invoke_subagent|run_command|call_mcp_tool|mcp_.*subagent_(start|resume|message)",
 }
 
@@ -60,7 +61,8 @@ def run(host):
 
     try:
         raw = getattr(sys.stdin, "buffer", sys.stdin).read()  # always drained, so the app's write never blocks
-        pinned = _any_pin()
+        # A subagent in Claude Code shares its session's ids, so a pin it sets would bind the main session.
+        pinned = _any_pin() or (host == "claude" and b'"agent_id"' in raw and b"pin" in raw)
     except OSError:
         raw, pinned = b"", True
     result = {}

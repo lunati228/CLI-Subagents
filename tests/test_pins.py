@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -73,6 +74,9 @@ class PinHome(TempHome):
     def pin(self, *targets, code=0):
         return self.csa("pin", "set", *targets, "--words", WORDS, code=code)
 
+    def pin_files(self):
+        return {str(path): path.read_bytes() for path in (self.home / "state" / "pins").rglob("*.json")}
+
     def folders(self):
         return {path.name for path in (self.home / "jobs").glob("*")}
 
@@ -94,7 +98,11 @@ class PinHome(TempHome):
     @contextlib.contextmanager
     def worker(self, job):
         """The environment a worker's own csa calls run in."""
-        depth = jobs.read_spec(job).depth
+        with self.worker_env(job, jobs.read_spec(job).depth):
+            yield
+
+    @contextlib.contextmanager
+    def worker_env(self, job, depth):
         with patch.dict(os.environ):
             self.session(CLI_SUBAGENTS_JOB_ID=job, CLI_SUBAGENTS_DEPTH=str(depth), CLAUDECODE="1",
                          CLAUDE_CODE_SESSION_ID="the-workers-own-session")
@@ -153,7 +161,11 @@ class StartTests(PinHome):
         with self.nothing_starts("pinned"):
             self.start(account="a1")
         self.assertIn("No account pin", self.csa("pin", "clear", "--words", "any account again"))
-        self.assertEqual(list((self.home / "state" / "pins").iterdir()), [])
+        self.assertEqual(self.pin_files(), {})
+        self.pin("claude:a2")
+        self.desktop("chat-1", session="after-a-restart")
+        self.csa("pin", "clear", "--words", "any account again")
+        self.assertEqual(self.pin_files(), {})
         self.assertIsNone(jobs.read_spec(self.start()["job_id"]).account)
 
     def test_set_refuses_what_it_cannot_hold(self):
@@ -253,6 +265,23 @@ class HelperTests(PinHome):
         self.pin("codex:second")
         with self.worker(job), self.nothing_starts("pinned"):
             self.start("codex", account="primary")
+
+    def test_helper_keeps_the_pin_when_the_job_that_started_it_is_gone(self):
+        import shutil
+        manager = self.start("codex")["job_id"]
+        with self.worker(manager):
+            helper = self.start("codex")["job_id"]
+        self.pin("claude:a2")
+        shutil.rmtree(jobs.job_dir(manager))
+        with self.worker(helper):
+            self.assertIn("claude:a2", self.csa("pin", "show"))
+        # A record that can't name its session: refused while a pin exists, as before without one.
+        (jobs.job_dir(helper) / "spec.json").write_text("{", encoding="utf-8")
+        with self.worker_env(helper, 1):
+            self.assertIn("can't tell", self.csa("pin", "check", "claude:a1", code=2))
+        self.csa("pin", "clear", "--words", "lifted")
+        with self.worker_env(helper, 1):
+            self.assertIn("no pin", self.csa("pin", "check", "claude:a1"))
 
     def test_worker_hook_uses_the_account_the_job_runs_on(self):
         job = self.start(account="a2")["job_id"]
@@ -428,7 +457,20 @@ class NativeToolTests(PinHome):
         os.environ["CODEX_THREAD_ID"] = "child"
         with self.nothing_starts("pinned"):
             self.start("codex", account="primary")
+        for name, guarded in (("spawn_agent", True), ("collaborationspawn_agent", True), ("my_teamspawn_agent", True),
+                              ("collaborationwait_agent", False), ("collaborationsend_message", False), ("Bash", False)):
+            self.assertEqual(bool(re.search(native_guard.MATCHERS["codex"], name)), guarded, name)
+            self.assertEqual(bool(self.hook("codex", {**call, "tool_name": name})), guarded, name)
+        self.assertIsNone(self.hook("codex", {**call, "tool_name": "mcp__other__spawn_agent"}))
         self.assertIsNone(self.hook("codex", {**call, "tool_name": "update_plan"}))
+        before = self.pin_files()
+        for change in (("set", "codex:primary"), ("clear",), ("clear", "codex")):
+            self.assertIn("subagent can't change", self.csa("pin", *change, "--words", WORDS, code=2))
+        for change in ("--install", "--remove"):
+            self.assertIn("subagent can't change", self.csa("pin", "hooks", change, code=2))
+        self.assertEqual(self.pin_files(), before)
+        self.assertIn("codex:second", self.csa("pin", "show"))
+        os.environ["CODEX_THREAD_ID"] = "root"  # the main thread still can
         self.pin("codex:primary")
         self.assertIsNone(self.hook("codex", call))
         self.session()
@@ -497,6 +539,64 @@ class NativeToolTests(PinHome):
         self.csa("pin", "clear", "--words", "lifted")
         os.environ["ANTIGRAVITY_CONVERSATION_ID"] = AGY_CHILD
         self.assertFalse(jobs.read_spec(self.start("antigravity")["job_id"]).account_pinned)
+
+    def test_antigravity_subagent_cannot_change_the_pin(self):
+        self.session(ANTIGRAVITY_AGENT="1", ANTIGRAVITY_CONVERSATION_ID=AGY_ROOT)
+        self.pin("antigravity:second")
+        self.hook("antigravity", self.agy_call("run_command", AGY_CHILD, CommandLine="csa pin clear"))
+        before = self.pin_files()
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = AGY_CHILD
+        for change in (("set", "antigravity:primary"), ("clear",)):
+            self.assertIn("subagent can't change", self.csa("pin", *change, "--words", WORDS, code=2))
+        self.assertEqual(self.pin_files(), before)
+        # Lifting the pin leaves the subagent known, and no file that makes the hook load csa for everyone.
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = AGY_ROOT
+        self.csa("pin", "clear", "--words", "lifted")
+        self.assertFalse(native_guard._any_pin())
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = AGY_CHILD
+        self.assertIn("subagent can't change", self.pin("antigravity:primary", code=2))
+        job = self.start("antigravity")["job_id"]
+        jobs.update_status(job, state="running")
+        # A new pin of the main conversation reaches it without another hook call, and its job's helpers.
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = AGY_ROOT
+        self.pin("antigravity:second")
+        with self.worker(job), self.nothing_starts("pinned"):
+            self.start("antigravity", account="primary")
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = AGY_CHILD
+        with self.nothing_starts("pinned"):
+            self.start("antigravity", account="primary")
+        next((self.home / "state" / "pins" / "roots").iterdir()).write_text("{", encoding="utf-8")
+        with self.nothing_starts("can't read which conversation"):
+            self.start("antigravity", account="second")
+        self.hook("antigravity", self.agy_call("run_command", AGY_CHILD, CommandLine="csa run"))  # writes it again
+        with self.nothing_starts("pinned"):
+            self.start("antigravity", account="primary")
+
+    def test_antigravity_subagent_keeps_the_pin_when_its_root_pin_is_an_alias(self):
+        # The app was opened from a Claude Code shell, so the pin is filed under that session.
+        self.session(CLAUDE_CODE_SESSION_ID="outer", ANTIGRAVITY_CONVERSATION_ID=AGY_ROOT)
+        self.pin("antigravity:second")
+        self.session()
+        self.hook("antigravity", self.agy_call("run_command", AGY_CHILD, CommandLine="csa run"))
+        self.session(ANTIGRAVITY_AGENT="1", ANTIGRAVITY_CONVERSATION_ID=AGY_CHILD)
+        with self.nothing_starts("pinned"):
+            self.start("antigravity", account="primary")
+
+    def test_claude_subagent_cannot_change_the_pin(self):
+        main = self.claude_call("Bash", command="csa pin set claude:a1 --words x")
+        for child in (False, True):
+            if child:
+                self.pin("claude:a2")
+            for command in ("csa pin set claude:a1 --words x", "cd x && csa.exe pin clear --words x",
+                            "csa --home h pin clear --words x", "csa pin hooks --remove"):
+                for tool in pins.SHELL_TOOLS:
+                    call = {**self.claude_call(tool, command=command), "agent_id": "a", "agent_type": "worker"}
+                    self.assertIn("subagent can't change", self.hook("claude", call), command)
+            for command in ("csa pin show", "csa run --watch x", "csa pin check claude:a2", "npm run pin set"):
+                call = {**self.claude_call("Bash", command=command), "agent_id": "a"}
+                self.assertIsNone(self.hook("claude", call), command)
+            self.assertIsNone(self.hook("claude", main))
+            self.assertIsNone(self.hook("claude", {**main, "agent_type": "my-main-agent"}))  # claude --agent
 
     def test_broken_input_denies_only_where_a_pin_exists(self):
         for host in ("claude", "codex", "antigravity"):
@@ -573,7 +673,7 @@ class InstallTests(PinHome):
         self.assertIn("trust", self.csa("pin", "hooks", "--install"))
         data = self.read(codex)["hooks"]
         self.assertEqual((data["SessionStart"], data["PreToolUse"][0], len(data["PreToolUse"])), ([mine], mine, 2))
-        self.assertEqual(data["PreToolUse"][1]["matcher"], "^spawn_agent$")
+        self.assertEqual(data["PreToolUse"][1]["matcher"], native_guard.MATCHERS["codex"])
         self.assertEqual(set(self.read(agy)), {"lint", native_guard.HOOK_SET})
         self.assertIn("unchanged", self.csa("pin", "hooks", "--install"))
         self.assertEqual(self.csa("pin", "hooks").count("json: installed"), 2)
@@ -583,7 +683,7 @@ class InstallTests(PinHome):
         write_json(codex, {"hooks": data})
         self.assertIn("stale", self.csa("pin", "hooks"))
         self.csa("pin", "hooks", "--install", "--target", "codex")
-        self.assertEqual([group["matcher"] for group in self.read(codex)["hooks"]["PreToolUse"]], ["Bash", "^spawn_agent$", "Bash"])
+        self.assertEqual([group["matcher"] for group in self.read(codex)["hooks"]["PreToolUse"]], ["Bash", native_guard.MATCHERS["codex"], "Bash"])
         self.csa("pin", "hooks", "--remove")
         self.assertEqual(self.read(codex)["hooks"]["PreToolUse"], [mine, mine])
         self.assertEqual(self.read(agy), before[1])
@@ -603,7 +703,6 @@ class InstallTests(PinHome):
         self.assertEqual(done.stdout, b"{}", done.stderr)
 
     def test_plugin_matcher_covers_starts_and_nothing_else(self):
-        import re
         group = json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"][0]
         self.assertEqual(group["hooks"][0]["command"], "csa hook inbox " + hooks.PIN_CHECK)
         prefixes = ("mcp__plugin_cli-subagents_cli-subagents__", "mcp__cli-subagents__")
@@ -611,6 +710,10 @@ class InstallTests(PinHome):
             self.assertTrue(re.search(group["matcher"], name), name)
         for name in ("TaskStop", "ListAgents", "TaskCreate", "Bash", prefixes[0] + "subagent_wait", "mcp__csa-parent__message_parent"):
             self.assertFalse(re.search(group["matcher"], name), name)
+        shells = json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"][1]
+        self.assertEqual({item["command"] for item in shells["hooks"]}, {group["hooks"][0]["command"]})
+        # Without `if` every shell command of every session would start csa.
+        self.assertEqual([item["if"] for item in shells["hooks"]], [f"{tool}(csa *)" for tool in pins.SHELL_TOOLS])
 
 
 class RemoteTests(Manager):

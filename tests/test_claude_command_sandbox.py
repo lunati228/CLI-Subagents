@@ -333,7 +333,13 @@ class ClaudeCommandSandboxTests(TempHome):
         root = Path(__file__).resolve().parents[1]
         definitions = json.loads((root / "hooks/hooks.json").read_text(encoding="utf-8"))["hooks"]
         self.assertNotIn("SessionEnd", definitions)
-        self.assertNotIn("PreToolUse", definitions)
+        self.assertNotIn("claude-sandbox", json.dumps(definitions))
+        # Before a tool call only the account pin is checked.
+        before = definitions.pop("PreToolUse")
+        self.assertEqual({hook["command"] for group in before for hook in group["hooks"]}, {"csa hook inbox account-pin"})
+        self.assertEqual([group["matcher"] for group in before if "PowerShell" in group["matcher"]], ["^(Bash|PowerShell)$"])
+        self.assertEqual([hook.get("if") for group in before for hook in group["hooks"]],
+                         [None, "Bash(csa *)", "PowerShell(csa *)"])
         self.assertEqual([group["matcher"] for group in definitions["SessionStart"]], ["startup|resume|compact"])
         commands = [hook["command"] for groups in definitions.values() for group in groups for hook in group["hooks"]]
         self.assertEqual(commands, ["csa hook await", "csa hook await", "csa hook await", "csa hook pending"])

@@ -46,7 +46,7 @@ As soon as the user says which account this session's workers should use, set it
 - It holds for your native subagent tool, for csa and for every helper. If the pinned account is your session's own, use the native tool. Otherwise start workers with `--account NAME`.
 - Full, cooling down or refused: wait or ask. Never pick another account, a shell command such as `claude -p`, or a new chat to get around it.
 - A refusal may name a `pin` id. Repeat the MCP call with it.
-- `csa pin clear --words "<the user's words>"` only when the user lifts it. A worker never sets or clears a pin.
+- `csa pin clear --words "<the user's words>"` only when the user lifts it. A worker or subagent never sets or clears a pin.
 - `csa pin show` says what is pinned. In Codex and Antigravity it also says if the native tool isn't guarded yet: tell the user, and install the hook only with their consent.
 
 ## What the user sees

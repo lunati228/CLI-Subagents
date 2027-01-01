@@ -79,3 +79,11 @@ class DesktopSeatTests(TempHome):
             self.assertFalse(self.path.exists())
             cli.main(["jobs", "--json", "--all", "--session", "sample"])
         self.assertEqual(desktop_seat.active_account(self.runtime), "two")
+
+    def test_explicit_primary_matches_even_outside_unpinned_workers(self):
+        self.runtime.include_primary = False
+        self.identity("primary", "desktop", "team")
+        os.environ.update(CLAUDE_CODE_ACCOUNT_UUID="desktop", CLAUDE_CODE_ORGANIZATION_UUID="team")
+        desktop_seat.observe()
+        self.assertNotIn("primary", [a.name for a in self.runtime.worker_accounts()])
+        self.assertEqual(desktop_seat.active_account(self.runtime), "primary")

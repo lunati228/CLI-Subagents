@@ -147,6 +147,10 @@ csa recognizes the jobs it started. A native subagent looks like the main sessio
 
 ## Room
 
+For Claude, set `account_order = "first_reset"` in both [the runtime](configuration.md#claude-weekly-resets) and the pool to rank subscriptions together. Include all competing accounts in that pool. Separate pools follow the order you gave them, regardless of reset time.
+
+The Claude Desktop status band marks its regular session poll. When Claude supplies both the account and organization, CSA matches that pair against the subscription profiles. It stores a local fingerprint and a timestamp for three minutes. A missing, ambiguous or expired match gives no account a Desktop penalty. This hint only changes ranking. It never authorizes a job or changes the current login.
+
 The figures are the ones csa already has: usage readings, cooldowns, running jobs, spend caps. Pools at a limit, cooling down, turned off or with all slots taken are listed at the end with the reason and, when known, the reset time. Unknown figures and readings older than 30 minutes count as "may have room". A reading that said "used up" counts until its window resets, however old it is. A spend cap counts as reached exactly when a start would be refused for it. csa's own caps don't apply to native agents.
 
 A pool whose model and effort your [model rules](configuration.md#model-rules) refuse stays in the answer, with the rule's text as a note. Its start line has no `override_model`; that takes the user's own words.

@@ -70,7 +70,8 @@ def active_account(runtime: RuntimeConfig) -> str | None:
         if not current:
             return None
         matches = []
-        for account in runtime.listed_accounts():
+        # A named pool can include a primary excluded from automatic dispatch.
+        for account in [runtime.primary_account(), *runtime.accounts]:
             if not account.enabled or account_kind(account) != "subscription":
                 continue
             home = account.home.expanduser()

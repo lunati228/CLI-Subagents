@@ -115,6 +115,7 @@ def runtime_config(g, name, root):
     values = {
         "runtime": name, "primary": folder(g, root), "binary": maybe(g, lambda: some_text(g)),
         "include_primary": g.boolean(), "failover": g.choice(config_module.FAILOVER_MODES),
+        "account_order": g.choice(("usage", "first_reset")) if name == "claude" else "usage",
         "max_jobs_per_account": g.integer(1, 9), "connectors": g.choice(("account", "off")),
         "edit_permission_mode": some_text(g), "default_model": maybe(g, lambda: some_text(g)),
         "cooldown_minutes": g.integer(1, 900), "queue_minutes": g.integer(1, 90),

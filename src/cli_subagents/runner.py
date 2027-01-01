@@ -823,9 +823,9 @@ class Runner:
                           pinned: str | None = None, cache_owner: str | None = None) -> accounts.Lease | None:
         queued_since = time.time()
         last_wait: tuple[str, float] | None = None
-        selection = dict(model=self.spec.model, job_id=self.job_id, override=self.spec.override,
+        selection = dict(model=self.spec.model, effort=self.spec.effort, job_id=self.job_id, override=self.spec.override,
                          override_spend=self.spec.override_spend, override_model=self.spec.override_model,
-                         started_on=self._started_on())
+                         started_on=self._started_on(), fresh=not self.attempts and not self.spec.resume_session)
         while True:
             if self._stop_outcome():
                 return None

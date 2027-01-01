@@ -14,6 +14,7 @@ import argparse
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -356,6 +357,7 @@ class _Rooms:
         self.counts = limits.count_active(now)
         self._usage: dict[str, dict[str, Any]] = {}
         self._pools: dict[str, quota.PoolState] = {}
+        self.claude_readings: dict[str, dict[str, Any]] = {}
         self._installed: dict[str, bool] = {}
 
     def usage(self, runtime: str, account: str) -> dict[str, Any]:
@@ -386,6 +388,9 @@ class _Rooms:
             seen = claude_usage.observation(runtime, refresh=False, account=account)
             if seen.get("windows") and (_stamp(seen.get("observed_at")) or 0) > (_stamp(record.get("observed_at")) or 0):
                 reading = seen
+                if runtime.account_order == "first_reset":
+                    reading = {**record, **seen, "windows": accounts.merged_windows(record, seen["windows"])}
+            self.claude_readings[account.name] = reading
         windows = dict(reading.get("windows") or {})
         if runtime.runtime == "antigravity":
             windows = dict(accounts.antigravity_group_windows(reading, model or runtime.default_model))
@@ -467,7 +472,7 @@ class _Rooms:
 
 
 def _stamp(value: Any) -> float | None:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    return float(value) if type(value) in (int, float) and math.isfinite(value) else None
 
 
 # Options
@@ -581,11 +586,26 @@ def _options(pool: Pool, tier: Tier, access: str, caller: Caller, cwd: Path | No
         return _Option(pool, effort, model, how, start, room, account, arguments, notes)
 
     others = [account for account in candidates if account.name not in own]
-    if pool.accounts:
-        options += [through_csa(account.name, rooms.judge(runtime, account, model, effort, native=False)) for account in others]
-        options.sort(key=lambda option: _account_key(pool, option))
-        return options
     judged = [(account, rooms.judge(runtime, account, model, effort, native=False)) for account in others]
+    by_reset = (runtime.runtime == "claude" and runtime.account_order == "first_reset"
+                and (not pool.accounts or pool.account_order == "first_reset"))
+    if by_reset:
+        accounts.order_claude_seats(runtime, candidates, rooms.claude_readings, rooms.now, quota.pool_for(runtime, model), effort)
+        rank = {account.name: index for index, account in enumerate(candidates)}
+    if pool.accounts:
+        options += [through_csa(account.name, room) for account, room in judged]
+        if by_reset:
+            options.sort(key=lambda option: rank.get(option.account or "", len(rank)))
+        else:
+            options.sort(key=lambda option: _account_key(pool, option))
+        return options
+    if by_reset:
+        # Keep the automatic start unpinned, but show the room on the seat that would take it.
+        for account, room in sorted(judged, key=lambda pair: rank[pair[0].name]):
+            if room.ok:
+                slot = 0 if mine is None or rank[account.name] < rank[mine.name] else len(options)
+                options.insert(slot, through_csa(None, room))
+                return options
     offering = [room for account, room in judged if plans.model_allowed(runtime, plans.account_limits(runtime, account), model)]
     if offering:  # csa takes the account with the most room; with none free, the first to free up counts
         best = max((room for room in offering if room.ok), key=lambda room: 50 if room.left is None else room.left, default=None)

@@ -241,6 +241,17 @@ def load_usage(runtime: str) -> dict[str, dict[str, Any]]:
         unlock(handle)
 
 
+def merged_windows(record: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """A session-only event must not give an older weekly reading a new timestamp."""
+
+    windows = {**object_or_empty(record.get("windows")), **incoming}
+    week = windows.get("seven_day")
+    if "seven_day" not in incoming and isinstance(week, dict) and "observed_at" not in week:
+        observed = record.get("observed_at")
+        windows["seven_day"] = {**week, "observed_at": observed if observed != record.get("updated") else None}
+    return windows
+
+
 def update_usage(runtime: str, account: str, **fields: Any) -> dict[str, Any]:
     """Merge fields into one account's usage record under a lock."""
 
@@ -288,7 +299,8 @@ def update_usage(runtime: str, account: str, **fields: Any) -> dict[str, Any]:
         # erasing windows an event did not mention.
         new_windows = updates.get("windows")
         if isinstance(new_windows, dict) and isinstance(record.get("windows"), dict):
-            updates["windows"] = {**record["windows"], **new_windows}
+            updates["windows"] = (merged_windows(record, new_windows) if runtime == "claude"
+                                  else {**record["windows"], **new_windows})
         record.update(updates)
         if backfilled and (stale_dropped or not isinstance(incoming, (int, float))
                            or isinstance(incoming, bool)):
@@ -769,6 +781,54 @@ def busy_slots(runtime: RuntimeConfig, account: Account) -> int:
     return busy
 
 
+def _week_reset(record: dict[str, Any], now: float) -> float | None:
+    """Only rank a live week from a recent reading. A lease also changes updated."""
+
+    from cli_subagents.usage_view import STALE_AFTER_SECONDS
+
+    week = object_or_empty(object_or_empty(record.get("windows")).get("seven_day"))
+    observed = week.get("observed_at", record.get("observed_at"))
+    reset, used = week.get("resets_at"), week.get("utilization")
+    if any(type(value) not in (int, float) for value in (observed, reset, used)):
+        return None
+    if observed == record.get("updated") or not 0 <= now - observed <= STALE_AFTER_SECONDS:
+        return None
+    # Allow for daylight saving time across a week. Reject milliseconds and impossible dates.
+    if not 0 <= used <= 1 or not now < reset <= observed + 169 * 3600:
+        return None
+    return reset
+
+
+def order_claude_seats(runtime: RuntimeConfig, candidates: list[Account], usage: dict[str, dict[str, Any]],
+                       now: float, pool: QuotaPool | None, effort: str | None, *, lifted: bool = False) -> None:
+    """Order subscription seats in place without moving API or OpenRouter accounts."""
+
+    from cli_subagents import desktop_seat, limits, plans
+
+    slots = [i for i, account in enumerate(candidates) if account_kind(account) == "subscription"]
+    if len(slots) < 2:
+        return
+    active = desktop_seat.active_account(runtime)
+
+    def key(account: Account) -> tuple:
+        record = usage.get(account.name) or {}
+        pool_record = (record.get("pools") or {}).get(pool.name) if pool else None
+        probe = cooldown_probe_due(record, now) or cooldown_probe_due(pool_record, now)
+        reset = None if probe else _week_reset(record, now)
+        counted = limits.utilization(record, now, runtime.usage_ceiling_windows)
+        used = None if probe else limits.utilization(record, now, ("five_hour", "seven_day"))
+        low = used is not None and round((1 - used) * 100, 1) <= 10
+        # A seat that would lower the requested effort cannot serve a strict pin.
+        lowers_effort = plans.cap_effort(effort, account_limits(runtime, account, lifted=lifted)) != effort
+        return (account.fallback, counted is not None and counted >= runtime.usage_ceiling, lowers_effort,
+                low, reset is None, account.name == active, reset or math.inf,
+                used if used is not None else math.inf, float(record.get("last_used") or 0))
+
+    seats = sorted((candidates[i] for i in slots), key=key)
+    for i, account in zip(slots, seats):
+        candidates[i] = account
+
+
 def ranked_accounts(
     runtime: RuntimeConfig,
     *,
@@ -776,8 +836,10 @@ def ranked_accounts(
     exclude: set[str] | None = None,
     prefer: str | None = None,
     model: str | None = None,
+    effort: str | None = None,
     pool: QuotaPool | None = None,
     now: float | None = None,
+    fresh: bool = True,
     check_model: bool = True,
     lifted: bool = False,
 ) -> tuple[list[Account], float | None]:
@@ -831,6 +893,8 @@ def ranked_accounts(
         )
 
     usable.sort(key=key)
+    if runtime.runtime == "claude" and runtime.account_order == "first_reset" and fresh and not (pinned or prefer):
+        order_claude_seats(runtime, usable, usage, now, pool, effort, lifted=lifted)
     return usable, (earliest if not usable else None)
 
 
@@ -841,11 +905,13 @@ def _acquire(
     exclude: set[str] | None = None,
     prefer: str | None = None,
     model: str | None = None,
+    effort: str | None = None,
     job_id: str | None = None,
     override: str | None = None,
     override_spend: str | None = None,
     override_model: str | None = None,
     started_on: Collection[str] = (),
+    fresh: bool = True,
 ) -> tuple[Lease | None, float | None, bool]:
     """Lease the best free account.
 
@@ -862,7 +928,7 @@ def _acquire(
     state = quota.pool_state(runtime, limits.count_active(), time.time(), exclude_job=job_id) if pool else None
     accounts, earliest = ranked_accounts(
         runtime, pinned=pinned, exclude=exclude, prefer=prefer, model=model or runtime.default_model, pool=pool,
-        lifted=bool(override_model),
+        effort=effort, lifted=bool(override_model), fresh=fresh and not started_on,
     )
     if not override and pool and pool.total is not None and state.executing_totals.get(pool.name, 0) >= pool.total:
         return None, earliest, bool(accounts)

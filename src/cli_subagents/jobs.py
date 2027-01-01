@@ -26,7 +26,7 @@ import subprocess
 import time
 from typing import Any
 
-from cli_subagents import accounts, limits, model_rules, plans, quota
+from cli_subagents import accounts, limits, model_rules, pins, plans, quota
 from cli_subagents.account_names import job_record
 from cli_subagents.config import RUNTIMES, jobs_dir, load_config, state_dir
 from cli_subagents.constants import OVERRIDES
@@ -412,6 +412,7 @@ def _create_job(
     host: str | None = None,
     start: bool = True,
     helper_root: str | None = None,
+    pin: str | None = None,
 ) -> dict[str, Any]:
     limits.validate_overrides(override=override, override_spend=override_spend, override_model=override_model)
     if allow_same_account is not None and (not isinstance(allow_same_account, str) or not allow_same_account.strip()):
@@ -442,6 +443,7 @@ def _create_job(
     named = runtime_config.find(account) if account else None
     account = named.name if named else account  # the job's records hold own names, whichever name the caller used
 
+    pin_scope, pin_account = _session_pin(runtime_config, account, pin, resume_job)
     resume_session = None
     resume_account = None
     resume_activity_at = None
@@ -477,6 +479,11 @@ def _create_job(
                 "Start the task again as a new job."
             )
         resume_session, resume_account = point
+        if pin_account:
+            pins.check_conversation(runtime, pin_account, resume_job, resume_account, named=account is not None,
+                                    movable=hasattr(get_runtime(runtime), "transfer_session"))
+            account = pin_account
+            named = runtime_config.find(pin_account)
         previous_spec = job_record(_read_record(job_dir(resume_job) / "spec.json"))
         require_local_execution(previous_spec)
         if access is None:
@@ -546,6 +553,7 @@ def _create_job(
             if runtime_config.failover == "off" and not account:
                 account = resume_account
 
+    account = pin_account or account
     if access is None:
         access = "edit"
     path, directories = _checked_access(access, cwd, add_dirs, depth, parent_job)
@@ -601,9 +609,12 @@ def _create_job(
                                  override_spend=override_spend, override_model=override_model,
                                  continuation=resume_job, exclude=excluded_accounts) if start else None
     except limits.LimitError as exc:
-        if not resume_job:
+        text = limits.continuation_refusal(str(exc), resume_job) if resume_job else str(exc)
+        if pin_account:
+            text = pins.limit_refusal(runtime, pin_account, text)
+        elif not resume_job:
             raise
-        raise limits.LimitError(limits.continuation_refusal(str(exc), resume_job)) from None
+        raise limits.LimitError(text) from None
     # ACCT-22: admission's capped effort is a prediction for one account; the runner
     # re-derives the effective effort from the account it actually leases, so the spec
     # keeps the requested effort (and its lowered-note is regenerated there).
@@ -665,6 +676,8 @@ def _create_job(
         parent_job=parent_job,
         host_session_id=os.environ.get("CLAUDE_CODE_SESSION_ID") or previous_host_session or None,
         owner_session=(caller_owner() or previous_owner) if depth == 0 else None,
+        account_pinned=bool(pin_account),
+        pin_scope=pin_scope,
         depth=depth + 1,
         can_delegate=depth + 1 < config.max_depth,
         created=time.time(),
@@ -726,6 +739,17 @@ def _create_job(
         if resume_job:
             record_continuation(resume_job, spec.job_id)
     return status
+
+
+def _session_pin(runtime: Any, account: str | None, pin: str | None, resume_job: str | None) -> tuple[str | None, str | None]:
+    """(the session key helpers look the pin up by, the account the user pinned this runtime to)."""
+
+    keys = pins.scope_keys(pin)
+    if not keys and resume_job:
+        # A resume from the pane or a plain terminal names no session: the job's own still counts.
+        keys = pins._job_keys(resume_job)
+    found = pins.find(keys)
+    return (found.key if found else keys[0] if keys else None), (found.check(runtime, account) if found else None)
 
 
 def check_access(access: str, cwd: str, add_dirs: list[str] | None) -> tuple[str, list[str]]:

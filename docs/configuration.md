@@ -187,6 +187,8 @@ When every extra account is disabled or explicit-only, workers without an `accou
 
 ## Strict pins
 
+These pins fix one job. To keep all new workers of a session on one account, use an [account pin](account-pins.md).
+
 For a fixed choice, use `--strict-pins` on `csa run` or `csa start`, or `strict_pins: true` on `subagent_start`. Supply each choice that must stay fixed.
 
 | Choice | On retry or continuation |

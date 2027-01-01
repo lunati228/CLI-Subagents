@@ -52,6 +52,11 @@ def run_hook(claude: Path | None) -> int:
             spec = read_spec(worker)
             if Path(spec.cwd) == cwd:
                 body += "\n\n" + context.required_context(spec.cwd, spec.read_first)
+        if not worker:
+            from cli_subagents import pins
+
+            if pinned := pins.notice("codex", payload.get("session_id")):
+                body = f"{pinned}\n\n{body}" if body else pinned
         if not body:
             return 0
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": body}}))

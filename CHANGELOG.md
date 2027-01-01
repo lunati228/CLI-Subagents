@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.112 (unreleased)
+
+- `csa pin` keeps a session's new workers and their helpers on the account the user named. Other accounts, failover and other ways around it are refused before anything starts. Native subagents in Claude Code are checked by the plugin's hook. Codex and Antigravity get theirs with `csa pin hooks --install`. Sessions without a pin work as before. See [account pins](docs/account-pins.md).
+
 ## 0.2.109 (unreleased)
 
 - Managers can delegate approved Codex reports and file changes to a personally billed GitHub Codespace. The new command verifies the remote account, checkout and returned patch separately from local jobs.

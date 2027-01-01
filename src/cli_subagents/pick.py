@@ -23,7 +23,7 @@ import time
 import tomllib
 from typing import Any
 
-from cli_subagents import accounts, limits, model_rules, plans, quota, spend
+from cli_subagents import accounts, limits, model_rules, pins, plans, quota, spend
 from cli_subagents.config import Account, Config, RUNTIMES, RuntimeConfig, config_path, home, load_config, state_dir
 from cli_subagents.hosts import HOST_LABELS, HOSTS, _checkout_root, detect_host
 
@@ -546,11 +546,24 @@ def _csa_start(caller: Caller, pool: Pool, account: str | None, model: str | Non
     return "subagent_start", "subagent_start: " + ", ".join(f"{key}={value}" for key, value in arguments.items()), arguments
 
 
-def _options(pool: Pool, tier: Tier, access: str, caller: Caller, cwd: Path | None, rooms: _Rooms) -> list[_Option]:
+def _options(pool: Pool, tier: Tier, access: str, caller: Caller, cwd: Path | None, rooms: _Rooms,
+             pin: pins.Pin | None = None) -> list[_Option]:
     """One option per account of the pool, or one for the accounts csa chooses from."""
 
     effort = pool.effort or tier.effort
     model = pool.model.replace("{effort}", effort or "") if pool.model else None
+    if pin and (pool.runtime or pin.only):
+        try:
+            if pool.runtime is None:
+                raise pins.PinError(f"the user pinned this task's workers to {pin.text}")
+            runtime = rooms.config.runtime(pool.runtime)
+            pinned = pin.account(runtime)
+            if pinned and pool.accounts and pinned not in {getattr(runtime.find(name), "name", None) for name in pool.accounts}:
+                raise pins.PinError(f"the user pinned {pool.runtime} workers to '{pinned}'")
+        except pins.PinError as exc:
+            return [_Option(pool, effort, model, "csa run", "", Room(str(exc)))]
+        if pinned:
+            pool = replace(pool, accounts=(pinned,))
     if pool.runtime is None:
         start = pool.start or ""
         for key, value in (("effort", effort), ("model", model), ("tier", tier.name)):
@@ -667,9 +680,12 @@ def choose(config: PickConfig, csa: Config, *, group: str, tier: str, kind: str 
         answer["next"] = f"this job can't start helpers (max_depth = {csa.max_depth}): do the work yourself."
         return answer
     rooms = _Rooms(csa, now)
+    pin = pins.find(pins.scope_keys())
+    if pin:
+        answer["notes"].append(f"the user pinned this session's workers to {pin.text}")
     for pool in pools:
         native_level = _native_tier(config, group, level, pool) if rule and caller.app == "claude" else level
-        for option in _options(pool, native_level, access or OPEN_ACCESS, caller, cwd, rooms):
+        for option in _options(pool, native_level, access or OPEN_ACCESS, caller, cwd, rooms, pin):
             room = option.room
             if (room.ok and pool.keep_below is not None and room.left is not None and room.left <= pool.keep_below
                     and kind not in pool.keep_for):
@@ -697,6 +713,8 @@ def choose(config: PickConfig, csa: Config, *, group: str, tier: str, kind: str 
         else:
             answer["next"] = ("If the user named a pool, model or account, use that exact choice and ask before switching. "
                               f"Otherwise start 1{choice}. If refused or limited, take the next option.")
+    elif pin:
+        answer["next"] = f"nothing the pin allows has room. {pins.ASK}"
     else:
         fallback = (rule.fallback if rule else None) or level.fallback or config.fallback
         soonest = min((item for item in answer["no_room"] if item["until"]), key=lambda item: item["until"], default=None)

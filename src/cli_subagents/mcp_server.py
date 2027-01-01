@@ -239,6 +239,9 @@ class Server:
                     })
 
                 progress_cb = progress_fn
+            from cli_subagents import pins
+
+            called = pins.calling(params.get("_meta") if "codex" in str(self._host or self._client).lower() else None)
             try:
                 value = tools.call(str(name), arguments, progress=progress_cb, worker_job=self._worker_job,
                                    client=self._host or self._client, helper_root=self._helper_root,
@@ -247,6 +250,8 @@ class Server:
             except tools.ToolError as exc:
                 value = {"error": str(exc)}
                 is_error = True
+            finally:
+                pins.done(called)
             if self._neutral:
                 value = tools.neutralize(value)
             return {

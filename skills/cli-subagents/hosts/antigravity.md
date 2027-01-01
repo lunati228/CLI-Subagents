@@ -14,6 +14,8 @@ worker can keep running after a restart of the PC or the app, and peek shows
 it. For a stopped Antigravity worker, `subagent_message` keeps its model; ask
 the user before changing models in the same conversation.
 
+If the user named an account for the workers, `csa pin` holds it for `invoke_subagent` too, once its hook is installed. See [Account pins](../../../docs/account-pins.md).
+
 ## Watching a job
 
 `csa setup --host antigravity` installs the main MCP/skill plugin and a

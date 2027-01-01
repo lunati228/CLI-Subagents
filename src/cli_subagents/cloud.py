@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 
-from . import accounts, cloud_checkout as checkout_ops, cloud_research, jobs, limits, model_rules, observed, quota
+from . import accounts, cloud_checkout as checkout_ops, cloud_research, jobs, limits, model_rules, observed, pins, quota
 from .plans import account_cap
 from .cloud_patch import CHUNK, check, decode, origins, repo_base, safe_path, verify
 from .config import default_primary, home, load_config
@@ -234,6 +234,8 @@ def acquire(spec, checked=None, *, native=False):
     config = load_config()
     runtime = config.runtime("codex")
     account = target(runtime, spec["account"])
+    if pin := pins.find(pins.scope_keys()):
+        pin.check(runtime, account.name)
     if native:
         check(account.is_primary and detect_host() == "codex" and accounts.caller_accounts(runtime, [account]),
               "Reserve only for the current primary Codex login")

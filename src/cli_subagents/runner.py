@@ -355,7 +355,7 @@ class Runner:
         session = self.spec.resume_session
         owner = self.spec.resume_account
         failover = self.runtime_config.failover == "on-limit" and (
-            not self.spec.account or (session is not None and not self.spec.strict_pins))
+            not self.spec.account or (session is not None and not self.spec.strict_pins)) and not self.spec.account_pinned
         pin = self.spec.account
         # Fresh caller check, here as well as at creation: the caller's own account
         # is never a failover target. The first attempt's pinned target is exempt

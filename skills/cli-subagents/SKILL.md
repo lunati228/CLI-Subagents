@@ -36,6 +36,19 @@ Options: `--runtime` (`claude` by default, `codex`, `antigravity`, `opencode`), 
 
 csa never starts a fresh job on a seat signed in to your own session's account, not even when asked: it is not a separate seat. If it refuses with "same account as this session", use your native subagent tool, or tell the user the seat needs `claude auth login` with another account. A continuation is different: naming your own account on `csa message` or `csa resume` for a stopped job is allowed and moves the job there (see [Continuing a stopped job](#continuing-a-stopped-job)).
 
+## When the user names an account for the workers
+
+As soon as the user says which account this session's workers should use, set it before the first start, with their words:
+
+`csa pin set claude:NAME --words "<the user's words>"`
+
+- Add `codex:NAME` or `antigravity:NAME` if they named those too, and `--only` if they meant all workers, not just one CLI's.
+- It holds for your native subagent tool, for csa and for every helper. If the pinned account is your session's own, use the native tool. Otherwise start workers with `--account NAME`.
+- Full, cooling down or refused: wait or ask. Never pick another account, a shell command such as `claude -p`, or a new chat to get around it.
+- A refusal may name a `pin` id. Repeat the MCP call with it.
+- `csa pin clear --words "<the user's words>"` only when the user lifts it. A worker never sets or clears a pin.
+- `csa pin show` says what is pinned. In Codex and Antigravity it also says if the native tool isn't guarded yet: tell the user, and install the hook only with their consent.
+
 ## What the user sees
 
 The user watches jobs in the Agents pane: one card per job with its model, state, heartbeat and cost. Opening a running job shows its live feed: the worker's thinking (where its CLI gives it), steps, messages and notes, read with `csa peek <JOB> --json --since <cursor>` (shape in [docs/live-feed.md](https://github.com/lunati228/CLI-Subagents/blob/main/docs/live-feed.md)). You start nothing extra for it, at any effort or model. Never start an agent just to show a job.

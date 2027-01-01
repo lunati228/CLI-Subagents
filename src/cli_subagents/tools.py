@@ -72,6 +72,7 @@ accounts = _LazyModule("cli_subagents.accounts")
 jobs = _LazyModule("cli_subagents.jobs")
 limits = _LazyModule("cli_subagents.limits")
 messages = _LazyModule("cli_subagents.messages")
+pins = _LazyModule("cli_subagents.pins")
 plans = _LazyModule("cli_subagents.plans")
 quota = _LazyModule("cli_subagents.quota")
 ran_model = _LazyModule("cli_subagents.ran_model")
@@ -123,6 +124,9 @@ def _overrides(when: str) -> dict[str, Any]:
             for name, lifts in OVERRIDES.items()}
 
 
+PIN = {"type": "string", "description": "Only when a refusal names it: the id of the user's account pin for this session."}
+
+
 def _words(arguments: dict[str, Any]) -> dict[str, Any]:
     return {name: arguments[name] for name in OVERRIDES if arguments.get(name) is not None}
 
@@ -164,6 +168,7 @@ DEFINITIONS: list[dict[str, Any]] = [
                 "add_dirs": {"type": "array", "items": {"type": "string"}, "description": "Extra absolute folders the subagent may use."},
                 "read_first": {"type": "array", "items": {"type": "string"},
                                "description": "Required project Markdown files relative to cwd. Retained on resume."},
+                "pin": PIN,
                 "resume_job": {"type": "string", "description": "Continue the session of an earlier job. With account, the continuation can move to another account keeping the conversation where the runtime supports it (Claude/Antigravity)."},
                 "wait_seconds": WAIT,
             },
@@ -202,6 +207,7 @@ DEFINITIONS: list[dict[str, Any]] = [
                 "job_id": JOB_ID,
                 "text": {"type": "string"},
                 "reply_to": {"type": "string", "description": "Id of the question you are answering."},
+                "pin": PIN,
                 **_overrides(ON_CONTINUE),
                 "access": {
                     "type": "string",
@@ -278,6 +284,7 @@ DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": _schema({
             "job_id": JOB_ID,
             "text": {"type": "string", "description": "Optional follow-up for the resumed worker."},
+            "pin": PIN,
             "account": {"type": "string", "description": "Continue on this account instead of the job's own, "
                         "keeping the conversation where the runtime supports moving it (Claude/Antigravity)."},
             **_overrides(ON_CONTINUE),
@@ -642,6 +649,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
             host=detect_host(client), helper_root=helper_root, **_words(arguments),
             access=arguments.get("access") or None, cwd=arguments.get("cwd") or None,
             add_dirs=None if add_dirs is None else list(add_dirs), account=arguments.get("account") or None,
+            pin=arguments.get("pin") or None,
         )
     if name == "subagent_start":
         earlier_job = arguments.get("resume_job")
@@ -665,6 +673,7 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
             read_first=arguments.get("read_first"),
             host=detect_host(client),
             helper_root=helper_root,
+            pin=arguments.get("pin") or None,
         )
         wait = _wait(arguments, client)
         if wait:
@@ -694,7 +703,8 @@ def _call(name: str, arguments: dict[str, Any], progress=None, client: str | Non
         return summarize(jobs.pause(_job_id(arguments, helper_root)), helper_root=helper_root)
     if name == "subagent_resume":
         return resume_job(_job_id(arguments, helper_root), arguments.get("text") or None,
-                          helper_root=helper_root, account=arguments.get("account") or None, **_words(arguments))
+                          helper_root=helper_root, account=arguments.get("account") or None,
+                          pin=arguments.get("pin") or None, **_words(arguments))
     if name == "subagent_list":
         owner = None if helper_root is not None or arguments.get("all_sessions") else jobs.caller_owner()
         listed = jobs.list_jobs(int(arguments.get("limit") or 20), resumable_only=bool(arguments.get("resumable_only")),
@@ -720,7 +730,7 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
                  timeout_seconds: int | None = None, host: str | None = None,
                  model: str | None = None, helper_root: str | None = None, access: str | None = None,
                  cwd: str | None = None, add_dirs: list[str] | None = None,
-                 account: str | None = None) -> dict[str, Any]:
+                 account: str | None = None, pin: str | None = None) -> dict[str, Any]:
     """Deliver a message to a running job, or continue a stopped job's conversation as a new job.
 
     The continuation keeps everything the original job was started with (runtime, folder,
@@ -748,6 +758,12 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
             and not hasattr(get_runtime(spec.runtime), "transfer_session"):
         raise ValueError(f"job {target} has a conversation but no record of which account holds it, "
                          f"so it cannot be continued on '{account}'")
+    if status.get("state") not in jobs.ACTIVE_STATES or (access, cwd, add_dirs, account) != (None, None, None, None):
+        # Checked before a running job is paused for the change. A plain message to it starts nothing.
+        pinned = jobs._session_pin(load_config().runtime(spec.runtime), account or spec.account, pin, target)[1]
+        if pinned:
+            pins.check_conversation(spec.runtime, pinned, target, owner, named=account is not None,
+                                    movable=hasattr(get_runtime(spec.runtime), "transfer_session"))
     transfer_notice = jobs.transfer_session_notice(spec.runtime, account, owner)
     if transfer_notice and spec.strict_pins:
         raise ValueError(f"cannot honor the pinned account: {transfer_notice}")
@@ -787,6 +803,7 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
             access=changed.get("access", spec.access), max_turns=spec.max_turns,
             timeout_seconds=int(timeout_seconds or spec.timeout_seconds),
             add_dirs=changed.get("add_dirs", spec.add_dirs), resume_job=target, host=host, helper_root=helper_root,
+            pin=pin,
         )
     except ValueError as exc:
         if not paused:
@@ -813,7 +830,7 @@ def continue_job(job_id: str, text: str, *, reply_to: str | None = None, overrid
 def resume_job(job_id: str, text: str | None = None, *, override: str | None = None,
                override_spend: str | None = None, override_model: str | None = None,
                host: str | None = None, helper_root: str | None = None,
-               account: str | None = None) -> dict[str, Any]:
+               account: str | None = None, pin: str | None = None) -> dict[str, Any]:
     """Continue a stopped job's conversation as a new job, with an optional follow-up text.
 
     Works on paused, cancelled and otherwise stopped jobs, like subagent_message on a stopped
@@ -830,7 +847,7 @@ def resume_job(job_id: str, text: str | None = None, *, override: str | None = N
         raise ValueError(jobs.still_running(target, f"its worker process {status.get('child_pid')} is still alive"))
     reply = continue_job(target, text or "Continue the task from where you stopped.",
                          override=override, override_spend=override_spend, override_model=override_model,
-                         host=host, helper_root=helper_root, account=account)
+                         host=host, helper_root=helper_root, account=account, pin=pin)
     jobs.claim_delivery(target)  # the caller resumed it: no SessionStart pending listing for the old job
     return reply
 

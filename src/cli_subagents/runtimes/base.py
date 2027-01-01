@@ -283,6 +283,8 @@ class JobSpec:
     title: str | None = None  # original task, inherited by continuations
     strict_pins: bool = False
     read_first: list[str] = field(default_factory=list)
+    account_pinned: bool = False  # the user pinned this session's workers to `account` (csa pin): never fail over
+    pin_scope: str | None = None  # key of the session whose pin this job's helpers follow (pins.scope_key)
 
     @classmethod
     def probe(cls, runtime: str, cwd: str | None = None) -> "JobSpec":

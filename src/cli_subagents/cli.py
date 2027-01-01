@@ -797,22 +797,24 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
     parser.add_argument("--home", dest="csa_home", help="Use this folder instead of ~/.cli-subagents (sets CLI_SUBAGENTS_HOME).")
     sub = parser.add_subparsers(dest="command", required=True)
     if full_commands:
-        from cli_subagents import cloud, codespace, context, pick, rules, scratch
+        from cli_subagents import cloud, codespace, context, pick, pins, rules, scratch
 
         cloud.add_parser(sub)
         codespace.add_parser(sub)
 
         pick.add_parser(sub)
+        pins.add_parser(sub)
         scratch.add_parser(sub)
         rules.add_parser(sub)
         context.add_parser(sub)
     else:
-        # Same names and help lines as pick, scratch, rules and context .add_parser, without importing
+        # Same names and help lines as pick, pin, scratch, rules and context .add_parser, without importing
         # those modules (they pull in config and fsutil). parse_args asks for the full parsers
         # whenever the command actually is one of them, so their options parse as before.
         sub.add_parser("remote", aliases=["codespace"], help="Delegate via SSH or GitHub Codespaces.")
         sub.add_parser("cloud", help="Prepare, submit or reconcile an explicitly approved Codex Cloud turn.")
         sub.add_parser("pick", help="Advise which pool should take a piece of work, and how to start it.")
+        sub.add_parser("pin", help="Keep this session's new workers on the account the user named.")
         sub.add_parser("scratch", help="Make, compare, land and remove a throwaway copy of a checkout.")
         sub.add_parser("rules", help="Show, install or remove optional delegation rules.")
         sub.add_parser("context", help="Show, install or remove the shared-context block in Codex's and Antigravity's instruction files.")
@@ -1036,10 +1038,10 @@ def build_parser(*, full_commands: bool = True) -> argparse.ArgumentParser:
 
     hook = sub.add_parser("hook", help="Claude Code hook commands (see hooks/hooks.json).")
     hook.add_argument(
-        "action", choices=("await", "pending", "inbox", "read-first", "claude-sandbox",
+        "action", choices=("await", "pending", "pin", "inbox", "read-first", "claude-sandbox",
                            "claude-sandbox-start", "claude-sandbox-end"),
         help="await: wake the main session when a job finishes or asks something. "
-        "pending: list uncollected results at session start. inbox: a worker's follow-ups. "
+        "pending: list uncollected results at session start. pin: keep starts on the user's pinned account. inbox: a worker's follow-ups. "
         "claude-sandbox/start/end: opt-in main-session PowerShell containment.",
     )
     hook.add_argument("job_id", nargs="?", help="The worker's job (inbox and read-first).")
@@ -1114,7 +1116,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         # what the parser's subcommands pull in) just to print the version.
         print(f"cli-subagents {__version__}")
         raise SystemExit(0)
-    parser = build_parser(full_commands=subcommand in ("pick", "scratch", "rules", "context", "cloud", "codespace", "remote"))
+    parser = build_parser(full_commands=subcommand in ("pick", "pin", "scratch", "rules", "context", "cloud", "codespace", "remote"))
     args, unknown = parser.parse_known_args(argv)
     # Python 3.11's argparse fills `message`'s optional text before later options, so in
     # `csa message JOB --follow -` the trailing text comes back unparsed. Take it back here.
@@ -1167,6 +1169,12 @@ def _scratch_command(args: argparse.Namespace) -> int:
     from cli_subagents import scratch
 
     return scratch.command(args)
+
+
+def _pin_command(args: argparse.Namespace) -> int:
+    from cli_subagents import pins
+
+    return pins.command(args)
 
 
 def _context_command(args: argparse.Namespace) -> int:
@@ -1223,6 +1231,7 @@ def main(argv: list[str] | None = None) -> int:
             return run_job(args.job_id)
         handlers = {
             "pick": _pick_command,
+            "pin": _pin_command,
             "scratch": _scratch_command,
             "rules": _rules_command,
             "context": _context_command,

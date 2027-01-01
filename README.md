@@ -174,6 +174,7 @@ docs/                   Guides, design and research
 | [Sandbox](docs/sandbox.md) | The Windows sandbox for workers: what it allows, setup, limits |
 | [Picking a pool](docs/pick.md) | `csa pick`: your order of models and accounts per tier and kind of work, with room and start lines |
 | [Throwaway copies](docs/scratch.md) | `csa scratch`: a copy of your checkout for an agent, with uncommitted files; compare, land or remove it |
+| [Account pins](docs/account-pins.md) | `csa pin`: keep one session's workers and helpers on the account you named |
 | [Delegation rules](docs/delegation.md) | Optional model tiers, work folders and helper limits |
 | [Design](docs/design.md) | Architecture, decisions and what was verified |
 | [Research](docs/research/) | CLI comparison, prior art, multi-account tools, provider terms |

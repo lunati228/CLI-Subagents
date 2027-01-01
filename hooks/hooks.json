@@ -1,7 +1,20 @@
 {
   "modules": ["./csa-status/register.tsx"],
-  "description": "CLI Subagents: wake the main session when a subagent finishes or asks something (watched again after each subagent_message), and name uncollected results and re-attach watchers to running jobs after a restart, resume or compaction.",
+  "description": "CLI Subagents: wake the main session when a subagent finishes or asks something (watched again after each subagent_message), and name uncollected results and re-attach watchers to running jobs after a restart, resume or compaction. Keep native agents on the account the user pinned.",
   "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Agent|Task|Workflow|mcp__(plugin_cli-subagents_)?cli-subagents__subagent_(start|resume|message))$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "csa hook pin",
+            "timeout": 30,
+            "onFailure": "continue"
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "mcp__plugin_cli-subagents_cli-subagents__subagent_start|mcp__cli-subagents__subagent_start",

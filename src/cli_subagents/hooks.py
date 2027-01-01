@@ -16,6 +16,9 @@
 Notification hooks must never break the session that runs them: every failure
 ends quietly with exit code 0. The read-only shell guard has a separate entry
 point that denies a command when validation fails.
+
+`pin` (PreToolUse on the Agent and Workflow tools and on MCP starts) denies a start that would
+leave the account the user pinned with `csa pin`. Sessions without a pin never notice it.
 """
 
 from __future__ import annotations
@@ -294,7 +297,10 @@ def _active_lines(found: list[dict[str, Any]]) -> list[str]:
 
 def pending_context(payload: dict[str, Any]) -> dict[str, Any] | None:
     cwd = str(payload.get("cwd") or os.getcwd())
-    lines: list[str] = []
+    from cli_subagents import pins
+
+    pinned = pins.notice("claude", payload.get("session_id"))
+    lines: list[str] = [pinned] if pinned else []
     # A fresh start (or /clear) gets no list of old results, only this session's own running jobs.
     if payload.get("source") not in ("startup", "clear") and (found := pending_jobs(cwd)):
         lines += _finished_lines(found)
@@ -323,6 +329,10 @@ def main(action: str, job_id: str | None = None) -> int:
         from cli_subagents.sandbox.integrations.claude import main as sandbox_hook
         return sandbox_hook(action)
     try:
+        if action == "pin":
+            from cli_subagents.native_guard import run
+
+            return run("claude")
         if action == "await":
             code, text = await_job(read_input())
             if text:

@@ -15,6 +15,8 @@ still runs is waited on or messaged, never resumed. If your shell can run a
 command in the background and tell you when it exits, `csa run --watch`,
 `csa peek` and `csa message --watch` work as in the main skill.
 
+If the user named an account for the workers, `csa pin` holds it for `spawn_agent` too, once its hook is installed and trusted. See [Account pins](../../../docs/account-pins.md).
+
 ## Watching a job
 
 `subagent_peek` shows what a job is doing. Earlier csa versions installed four

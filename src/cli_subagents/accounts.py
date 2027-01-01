@@ -789,6 +789,8 @@ def _week_reset(record: dict[str, Any], now: float) -> float | None:
     week = object_or_empty(object_or_empty(record.get("windows")).get("seven_day"))
     observed = week.get("observed_at", record.get("observed_at"))
     reset, used = week.get("resets_at"), week.get("utilization")
+    if observed is None or reset is None or used is None:
+        return None
     if any(type(value) not in (int, float) for value in (observed, reset, used)):
         return None
     if observed == record.get("updated") or not 0 <= now - observed <= STALE_AFTER_SECONDS:

@@ -55,7 +55,7 @@ def _current() -> str | None:
     if not isinstance(record, dict):
         return None
     stamp = record.get("at")
-    if type(stamp) not in (int, float) or not math.isfinite(stamp) or not 0 <= time.time() - stamp <= MAX_AGE:
+    if stamp is None or type(stamp) not in (int, float) or not math.isfinite(stamp) or not 0 <= time.time() - stamp <= MAX_AGE:
         return None
     seat = record.get("seat")
     return seat if isinstance(seat, str) and len(seat) == 64 else None

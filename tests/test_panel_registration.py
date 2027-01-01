@@ -44,17 +44,23 @@ class PanelRegistration(TempHome):
 
                 result = request("initialize", **initialize())["result"]
                 self.assertIn("resources", result["capabilities"])
-                names = [t["name"] for t in request("tools/list")["result"]["tools"]]
+                tools = request("tools/list")["result"]["tools"]
+                names = [t["name"] for t in tools]
                 self.assertIn("subagent_start", names)
                 for name in ("subagent_panel", "subagent_panel_read"):
                     self.assertEqual(names.count(name), 1)
+                panel, = [t for t in tools if t.get("_meta", {}).get("openai/ui", {}).get("entrypoints")]
+                self.assertEqual(panel["name"], "subagent_panel")
+                self.assertEqual(panel["_meta"]["openai/ui"]["entrypoints"], [{"type": "global"}, {"type": "thread"}])
+                self.assertTrue(panel["annotations"]["readOnlyHint"])
                 resource, = request("resources/list")["result"]["resources"]
+                self.assertEqual(panel["_meta"]["ui"]["resourceUri"], resource["uri"])
                 self.assertEqual(resource["uri"], mcp.RESOURCE["uri"])
                 page, = request("resources/read", uri=resource["uri"])["result"]["contents"]
                 self.assertIn("<script", page["text"])
                 self.assertEqual(page["mimeType"], mcp.MIME)
                 self.assertEqual(request("resources/read", uri="file:///not-allowed")["error"]["code"], -32002)
-                result = request("tools/call", name="subagent_panel")["result"]
+                result = request("tools/call", name=panel["name"], arguments={})["result"]
                 token = result["_meta"]["panelData"]["panel"]
                 self.assertNotIn(token, str(result["content"]))
                 args = {"panel": token, "view": "jobs", "scope": "session"}

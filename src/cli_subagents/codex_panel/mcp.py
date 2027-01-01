@@ -21,7 +21,7 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": _HINTS,
         "_meta": {"ui": {"resourceUri": RESOURCE["uri"], "visibility": ["model"]},
-                  "openai/ui": {"entrypoints": [{"type": "thread"}]}},
+                  "openai/ui": {"entrypoints": [{"type": "global"}, {"type": "thread"}]}},
     },
     {
         "name": "subagent_panel_read", "description": "Refresh the open panel.",
@@ -80,7 +80,7 @@ class Panel:
                         del self._views[next(iter(self._views))]
                     self._views[panel] = view
                 data = {"panel": panel, **view.read({"view": "init"})}
-                text = "CLI Subagents panel opened. If the panel isn't visible, run csa panel in a terminal."
+                text = "CLI Subagents panel ready. If hidden, open CLI Subagents from the sidebar or thread tabs."
             elif name == "subagent_panel_read":
                 request = arguments.copy()
                 with self._lock:
@@ -93,5 +93,5 @@ class Panel:
                 raise ValueError("Invalid request")
         except Exception:  # noqa: BLE001 - shield the MCP transcript from arbitrary backend errors
             # Never include paths, raw records or exception messages in the transcript.
-            return {"isError": True, "content": [{"type": "text", "text": "Panel unavailable. Reopen it or run csa panel."}]}
+            return {"isError": True, "content": [{"type": "text", "text": "Panel unavailable. Reopen CLI Subagents."}]}
         return {"content": [{"type": "text", "text": text}], "_meta": {"panelData": data}}

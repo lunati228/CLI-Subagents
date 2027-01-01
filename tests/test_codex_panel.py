@@ -184,14 +184,25 @@ class NativeTests(TempHome):
             self.assertFalse(mcp.supported(cap))
         self.assertTrue(mcp.supported({"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": [mcp.MIME]}}}))
         show, read = mcp.TOOLS
-        self.assertEqual(show["_meta"]["openai/ui"]["entrypoints"], [{"type": "thread"}])
+        self.assertEqual(show["_meta"]["openai/ui"]["entrypoints"], [{"type": "global"}, {"type": "thread"}])
+        self.assertEqual(show["_meta"]["ui"]["visibility"], ["model"])
+        self.assertNotIn("openai/ui", read["_meta"])
         self.assertEqual(read["_meta"]["ui"]["visibility"], ["app"])
         app = mcp.resource()["contents"][0]
         self.assertEqual(app["uri"], show["_meta"]["ui"]["resourceUri"])
+        self.assertEqual(app["_meta"]["openai/ui"]["preferredDisplayMode"], "inline")
+        self.assertIn("fullscreen", app["_meta"]["openai/ui"]["availableDisplayModes"])
         for word in ("ui/initialize", "ui/notifications/initialized", "tools/call", "This session", "Spend"):
             self.assertIn(word, app["text"])
         for word in ("innerHTML", "localStorage", "https:", "{{script}}"):
             self.assertNotIn(word, app["text"])
+
+    def test_open_needs_no_arguments_and_cannot_set_scope(self):
+        panel = mcp.Panel()
+        for args in ({}, {"scope": "all"}, {"session": "someone-else"}):
+            result = panel.call("subagent_panel", args)
+            self.assertEqual(bool(result.get("isError")), bool(args))
+            self.assertNotIn("csa panel", str(result["content"]))
 
     def test_hidden_data_and_isolated_views(self):
         panel = mcp.Panel()

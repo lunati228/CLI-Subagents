@@ -488,7 +488,9 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,
     }
     return { value: e.agentId === 'gone' ? { deny: 'no agent holds the id' } : {} } as never
   })
-  on('process.run', async (_$, { argv }) => {
+  const markers: string[] = []
+  on('process.run', async (_$, { argv, init }) => {
+    if (init?.env?.CLI_SUBAGENTS_DESKTOP_POLL === '1') markers.push(argv.join(' '))
     calls.push(argv.join(' '))
     if (w.csaHangs && argv[0] === 'csa') return new Promise(() => undefined) as never
     if (argv.includes('--include-remote') && w.legacyJobs) {
@@ -540,7 +542,7 @@ const panelWorld = (on: On, w: World, failure?: 'all' | 'peek', usageAt = now,
     const failed = failure === 'all' || ((failure === 'peek' || w.peekFails) && argv[1] === 'peek')
     return { value: { exitCode: failed ? 1 : 0, stdout: JSON.stringify(data) } } as never
   })
-  return { calls, clock, viewed, focused, mainViews, sequence, opened: () => pane, hidePane: () => { pane = null } }
+  return { calls, markers, clock, viewed, focused, mainViews, sequence, opened: () => pane, hidePane: () => { pane = null } }
 }
 
 // The attach starts the csa reads on the clock's next tick: given the clock, they have run.
@@ -565,6 +567,14 @@ const viewText = async ($: Engine, id: string) => {
 }
 
 const jobCalls = (calls: string[]) => calls.filter(call => call.startsWith('csa jobs') || call.startsWith('csa peek'))
+
+test('only a scoped desktop jobs poll reports the current seat', async ($, on) => {
+  const { markers, clock } = panelWorld(on, {
+    agents: [], weekly: 10, isNotifySent: false, toasts: [], notes: [],
+  })
+  await attachDesktop($, clock)
+  expect(markers).toEqual(['csa jobs --json --all --include-remote --session desktop-session'])
+})
 
 test('pressing the total opens Spend with this session’s jobs and helper costs', async ($, on) => {
   const { opened, clock } = panelWorld(on, {

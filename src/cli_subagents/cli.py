@@ -707,6 +707,12 @@ def cmd_jobs(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         from cli_subagents.peek import job_feed
 
+        if args.session and os.getenv("CLI_SUBAGENTS_DESKTOP_POLL") == "1":
+            from cli_subagents import desktop_seat
+            from cli_subagents.config import load_config
+
+            if load_config().runtime("claude").account_order == "first_reset":
+                desktop_seat.observe()
         default_history = args.all and args.session is None and args.limit is None
         limit = 20 if default_history else args.limit
         _print(job_feed(limit, include_finished=args.all, session_id=args.session,

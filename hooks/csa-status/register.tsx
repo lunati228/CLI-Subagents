@@ -259,7 +259,10 @@ const readJobs = async ($: EngineInterface, session?: string): Promise<Job[] | n
   const argv = ['csa', 'jobs', '--json', '--all']
   if (includeRemote) argv.push('--include-remote')
   if (session && hasSessionFilter) argv.push('--session', session)
-  const result = await run(() => $.process.run(argv, { timeoutMs: JOBS_TIMEOUT_MS }))
+  // Only a scoped poll from the Desktop surface can refresh the seat preference.
+  // The host supplies its account and organization in the inherited environment.
+  const env = session && hasSessionFilter ? { CLI_SUBAGENTS_DESKTOP_POLL: '1' } : undefined
+  const result = await run(() => $.process.run(argv, { timeoutMs: JOBS_TIMEOUT_MS, env }))
   if (refusesArgument(result)) {
     const unsupported = result!.stderr.split('unrecognized arguments:').at(-1)!.trim().split(/\s+/)
     const dropRemote = argv.includes('--include-remote') && unsupported.includes('--include-remote')

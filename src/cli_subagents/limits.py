@@ -219,12 +219,13 @@ def _source(limits: Limits) -> str:
 
 def room(config: Config, runtime_name: str, counts: Counts, *, pinned: str | None, model: str | None,
          now: float, override: str | None = None, override_spend: str | None = None,
-         override_model: str | None = None, exclude: set[str] | None = None) -> Room:
+         override_model: str | None = None, exclude: set[str] | None = None, effort: str | None = None,
+         fresh: bool = True) -> Room:
     runtime = config.runtime(runtime_name)
     usage = accounts.load_usage(runtime_name)
     pool = quota.pool_for(runtime, model)
     ranked, earliest = accounts.ranked_accounts(runtime, pinned=pinned, model=model, now=now, check_model=False,
-                                                exclude=exclude, pool=pool)
+                                                exclude=exclude, pool=pool, fresh=fresh, effort=effort, lifted=bool(override_model))
     state = quota.pool_state(runtime, counts, now)
     # The earliest pool cooldown end over the same candidates ranked_accounts
     # saw, so a refusal can tell a pool-sourced end from an account-wide one.
@@ -476,7 +477,7 @@ def admit(
     from cli_subagents import usage_view
 
     validate_overrides(override=override, override_spend=override_spend, override_model=override_model)
-    now = now or time.time()
+    before_refresh = now or time.time()
     runtime = config.runtime(runtime_name)
     model, effort = plans.normalize_model(runtime_name, model, effort)  # ACCT-6: suffix efforts count here too
     if runtime_name == "codex":
@@ -485,6 +486,8 @@ def admit(
         usage_view.refresh_antigravity(runtime)
     elif runtime_name == "claude":
         usage_view.refresh_claude(config)  # X-1: throttled (180s cache), merges into the stored record
+    # A weekly reading obtained during the refresh must not look future-dated.
+    now = time.time() if now is None and runtime.account_order == "first_reset" else before_refresh
     counts = count_active(now)
     queue = runtime.when_full == "queue" and not override
     continuing = bool(continuation) and not override
@@ -522,7 +525,8 @@ def admit(
         raise _refusal(config, f"{name} {detail}, so {cap} jobs at a time (max_jobs_by_room); {running} are running. {tail}",
                        model=model, model_runtime=runtime_name)
     current = room(config, runtime_name, counts, pinned=account, model=model, now=now, override=override,
-                   override_spend=override_spend, override_model=override_model, exclude=exclude)
+                   override_spend=override_spend, override_model=override_model, exclude=exclude,
+                   effort=effort, fresh=not continuation)
     admission = Admission(effort=effort)
 
     def problem_on(limits: Limits) -> str | None:

@@ -284,6 +284,7 @@ class RuntimeConfig:
     network_access: bool = True  # [codex] only: network inside the sandbox for edit jobs (local test sockets too)
     accounts: list[Account] = field(default_factory=list)
     enabled: bool = True  # [opencode]: auto-discover unless explicitly disabled
+    account_order: str = "usage"  # [claude] fresh workers only
 
     def review_chain(self) -> tuple[list[ReviewerEntry], bool]:
         """(reviewers in order, True when they are the built-in defaults). An empty list means off."""
@@ -727,6 +728,9 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
         )
     _own_names(name, data)
     opt_in = name in OPT_IN_FAILOVER
+    account_order = data.get("account_order", "usage") if name == "claude" else "usage"
+    if account_order not in ("usage", "first_reset"):
+        raise ValueError("[claude] account_order must be usage or first_reset")
     # On by default everywhere; for Antigravity, "off" keeps unpinned jobs on the primary account.
     failover = str(data.get("failover", "off" if name == "opencode" else "on-limit"))
     if failover not in FAILOVER_MODES:
@@ -794,6 +798,7 @@ def _runtime_from(name: str, data: dict[str, Any]) -> RuntimeConfig:
         # These runtimes rotate through the primary account too, unless told otherwise.
         include_primary=_flag(data.get("include_primary", opt_in), f"[{name}] include_primary"),
         failover=failover,
+        account_order=account_order,
         max_jobs_per_account=max(1, int(data.get("max_jobs_per_account", 1))),
         connectors=connectors,
         edit_permission_mode=str(data.get("edit_permission_mode", "accept-edits" if name == "antigravity" else "auto")),
@@ -1037,6 +1042,8 @@ def dump_config(config: Config) -> str:
             f"capacity_retries = {runtime.capacity_retries}",
             f"capacity_retry_seconds = {runtime.capacity_retry_seconds}",
         ]
+        if name == "claude" and runtime.account_order != "usage":
+            lines.append(f"account_order = {_toml_value(runtime.account_order)}")
         if runtime.queue_minutes != 15:
             lines.append(f"queue_minutes = {runtime.queue_minutes}")
         if runtime.proxy:

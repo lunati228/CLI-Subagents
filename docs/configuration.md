@@ -198,6 +198,21 @@ For a fixed choice, use `--strict-pins` on `csa run` or `csa start`, or `strict_
 
 Check `model_check` and `effort_check` separately. A request or a missing provider report cannot confirm what ran. Nested jobs inherit strict handling of their own choices. See [pin tests](../tests/test_strict_pins.py) and [continuation tests](../tests/test_worker_context.py).
 
+## Claude weekly resets
+
+By default, csa favors accounts with more quota left (`account_order = "usage"`). To use the quota that expires soonest, set this in `config.toml`.
+
+```toml
+[claude]
+account_order = "first_reset"
+```
+
+For a new worker without an account pin, csa first looks for Claude subscriptions that can run the requested effort. It favors those with more than 10% left in both the five-hour and weekly windows. It uses weekly resets from readings at most 30 minutes old. Among those accounts, it saves the active Claude Desktop seat for last and picks the earliest reset on the others. If csa can't identify the Desktop seat, the reset alone decides. A missing, expired or stale week gets no reset preference. A known full window still blocks starts until it resets.
+
+Team and Pro accounts can share this order. Include the primary with `include_primary = true` if needed. Fallback accounts still come after regular accounts. Pins, limits, continuations and interactive `csa launch` keep their usual rules.
+
+[Picking a pool](pick.md) uses the same policy when csa chooses the account. For a pool with named accounts, put them in the same `accounts` list in `pick.toml` and set `account_order = "first_reset"` on that pool too. Otherwise the list keeps its written order. Advice uses cached readings. A start checks usage and slots again.
+
 ## Explicit-only accounts
 
 Set `explicit_only = true` in an account entry to keep it out of automatic selection and failover. This applies to every runtime. The account runs only when a start or a continuation names it: `--account NAME` on `csa run`, `csa start`, `csa message` or `csa resume`, or the MCP `account` field on `subagent_start`, `subagent_message` or `subagent_resume`. It must also be enabled and pass the other limits. With only explicit-only extra accounts and `include_primary = false`, unpinned jobs still fall back to the primary account.

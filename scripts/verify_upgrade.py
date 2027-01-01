@@ -12,6 +12,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 PREVIOUS = {
+    "0.2.110": "7d0b5394c9e89f2d1e0f3056e08b2b34c8b1dec6",
     "0.2.101": "e07e87cd23e62e6d4d23b654b84cb8a51cb6540f",
     "0.2.106": "baa2a51365248880f6a43f0da029d56a5bcdbd63",
 }
